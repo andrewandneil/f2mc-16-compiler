@@ -2863,6 +2863,18 @@ fn stmt_first_leaf(s: &Stmt) -> Option<&Expr> {
 fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collections::HashMap<VKey, usize>, in_a: &mut std::collections::HashSet<VKey>) {
     match s {
         Stmt::Block(v, ..) => {
+            // (a case's first statement grouped with its label: the
+            // statements after it follow on)
+            let flat: Vec<Stmt>;
+            let v = if std::env::var("NOFWDCASE").is_err() && v.iter().any(|x| matches!(x, Stmt::Block(w, ..) if matches!(w.first(), Some(Stmt::Case(..) | Stmt::Default(..))))) {
+                flat = v.iter().flat_map(|x| match x {
+                    Stmt::Block(w, ..) if matches!(w.first(), Some(Stmt::Case(..) | Stmt::Default(..))) => w.clone(),
+                    _ => vec![x.clone()],
+                }).collect();
+                &flat
+            } else {
+                v
+            };
             for k in 0..v.len() {
                 if k + 1 < v.len() {
                     if let Stmt::Expr(e) = &v[k] {
