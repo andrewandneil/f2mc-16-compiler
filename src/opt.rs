@@ -2745,6 +2745,24 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             }
         }
     }
+    // (a local never read, kept for a call's value: the stores of a value
+    // narrowed dropped all the same)
+    if std::env::var("NOCALLKEEPN").is_err() {
+        let unread: std::collections::HashSet<VKey> = cands.iter().filter(|k| n.get(k).copied().unwrap_or(0) == 0 && !dead.contains(k) && !in_a.contains(k)).copied().collect();
+        stmt_exprs_mut(body, &mut |e| {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let ExprKind::Var(v) = &l.kind {
+                    let c = strip_casts(r);
+                    if unread.contains(&vkey(v)) && matches!(c.kind, ExprKind::Call(..)) && c.ty.size(&Default::default()) > l.ty.size(&Default::default()) && l.ty.size(&Default::default()) == 1 {
+                        let line = e.line;
+                        let mut c = c.clone();
+                        c.line = line;
+                        *e = c;
+                    }
+                }
+            }
+        });
+    }
     dead.extend(in_a.iter().copied());
     drop_dead(body, &dead);
     // (a dead local set inside an expression: its value used as it is)
