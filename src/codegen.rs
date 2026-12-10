@@ -11975,6 +11975,29 @@ impl<'a> Gen<'a> {
         let o = f.stemp_offs[f.stemp_next];
         f.stemp_next += 1;
         let sz = e.ty.size(&self.m);
+        // far data: by MEMCPYFF (the size, the source, the temporary)
+        if self.m.far_data && std::env::var("NOFARDISCARD").is_err() {
+            let n0 = self.out.len();
+            self.address_of(e);
+            let n = self.out.len();
+            if n > n0 && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOVL" && a.starts_with("A, RL")) {
+                let reload = self.out.pop().unwrap();
+                self.load_const(sz as i64, 2, false);
+                self.emit("PUSHW", "A");
+                self.out.push(reload);
+                self.emit("PUSHW", "AH");
+                self.emit("PUSHW", "A");
+                self.emit("MOV", "A, USB");
+                self.emit("MOVEA", &format!("A, {}", Mem::Frame(o).fmt()));
+                self.emit("PUSHW", "AH");
+                self.emit("PUSHW", "A");
+                self.helper("MEMCPYFF");
+                self.emit("CALLP", "MEMCPYFF");
+                self.emit("ADDSP", "#10");
+                return;
+            }
+            self.out.truncate(n0);
+        }
         let one_load = match &e.kind {
             ExprKind::Deref(p) => self.mem_operand(strip_casts(p)).is_some() || self.const_address(p).is_some(),
             _ => self.const_object_parts(e).is_some() || self.in_frame(e),
