@@ -307,6 +307,8 @@ pub struct Gen<'a> {
     loop_pre: std::collections::VecDeque<[String; 4]>,
     /// -O 3: ifs whose labels are being numbered after their contents
     if_post: std::collections::HashSet<*const Stmt>,
+    /// the label count where an if's end label was taken
+    if_mid: std::collections::HashMap<*const Stmt, u32>,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
     /// generating a function in the late pass
@@ -356,6 +358,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             level_over: None,
             loop_pre: Default::default(),
             if_post: Default::default(),
+            if_mid: Default::default(),
             late_ph: 0,
             in_late: false,
             known_loops: 0,
@@ -2224,7 +2227,7 @@ impl<'a> Gen<'a> {
         if let Stmt::If(_, a, b, _) = s {
             let p = s as *const Stmt;
             if self.loops_late() && std::env::var("NOIFPOST").is_err() && !self.if_post.contains(&p)
-                && (stmt_has_loop(a) || b.as_ref().map_or(false, |b| stmt_has_loop(b)))
+                && (stmt_has_loop(a) || b.as_ref().map_or(false, |b| stmt_has_loop(b)) || std::env::var("NOIFPOSTALL").is_err() && self.in_late)
             {
                 self.if_post.insert(p);
                 let n0 = self.label_n;
@@ -2232,11 +2235,44 @@ impl<'a> Gen<'a> {
                 self.stmt_t(s, tail);
                 self.if_post.remove(&p);
                 let n1 = self.label_n;
+                let mid = self.if_mid.remove(&p).filter(|_| std::env::var("NOIFMID").is_err());
                 if n1 >= n0 + 2 {
                     let map = |k: u32| -> u32 {
                         if k < n0 || k >= n1 {
-                            k
-                        } else if k < n0 + 2 {
+                            return k;
+                        }
+                        // (with an else: the then arm's, the if's two, the
+                        // else arm's, the end)
+                        // (H4: the then label first, the else label after
+                        // the then arm's, the end after the else arm's)
+                        if std::env::var("NOIFH4").is_err() {
+                            return if k == n0 {
+                                k
+                            } else if k == n0 + 1 {
+                                match mid {
+                                    Some(m) => m - 1,
+                                    None => n1 - 1,
+                                }
+                            } else if mid.map_or(true, |m| k < m) {
+                                k - 1
+                            } else if Some(k) == mid {
+                                n1 - 1
+                            } else {
+                                k - 1
+                            };
+                        }
+                        if let Some(m) = mid {
+                            return if k < n0 + 2 {
+                                k - n0 + m - 2
+                            } else if k < m {
+                                k - 2
+                            } else if k == m {
+                                n1 - 1
+                            } else {
+                                k - 1
+                            };
+                        }
+                        if k < n0 + 2 {
                             k - n0 + n1 - 2
                         } else {
                             k - 2
@@ -2447,6 +2483,7 @@ impl<'a> Gen<'a> {
                     self.inf_sync(e);
                 }
                 if let Some(b) = b {
+                    self.if_mid.insert(s as *const Stmt, self.label_n);
                     let lend = match lend_pre.clone() {
                         Some(l) => l,
                         None => self.new_label(),
