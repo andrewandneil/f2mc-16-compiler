@@ -1828,10 +1828,17 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         }
         false
     }).collect();
+    // (a field's value compared: as a bit test's branch)
+    let field_cmp: Vec<bool> = (0..body.len()).map(|i| {
+        std::env::var("NOTHRFLD").is_err() && i >= 4 && matches!(&body[i], Line::Br(o, a, _) if a.is_empty() && (o == "BNE" || o == "BEQ"))
+            && matches!(&body[i - 1], Line::Ins(o, a) if o == "CMPW" && a == "A")
+            && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
+            && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && a == "A, R0")
+    }).collect();
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {
-            *t = if o.starts_with("BB") { resolve(t) } else { resolve_nb(t) };
-            if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && map_ll.contains_key(t.as_str()) {
+            *t = if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
+            if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
                 }
