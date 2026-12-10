@@ -2223,6 +2223,23 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     });
     dead.extend(in_a.iter().copied());
     drop_dead(body, &dead);
+    // (a dead local set inside an expression: its value used as it is)
+    if std::env::var("NODEADIN").is_err() {
+        stmt_exprs_mut(body, &mut |e| {
+            walk_mut(e, &mut |x| {
+                if let ExprKind::Assign(None, l, r) = &x.kind {
+                    if let ExprKind::Var(v) = &strip_casts(l).kind {
+                        if dead.contains(&vkey(v)) {
+                            let (ty, line) = (l.ty.clone(), x.line);
+                            let r = (**r).clone();
+                            *x = Expr { kind: ExprKind::Cast(Box::new(r), true), ty, line };
+                        }
+                    }
+                }
+                false
+            });
+        });
+    }
     // stores whose value is never read
     let fl = flow(body);
     let mut gone: std::collections::HashSet<*const Expr> = Default::default();
@@ -3686,6 +3703,8 @@ pub fn cse_addrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
         drop(b);
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
+        // (kept to go back to: the set may have no statement to go in)
+        let saved = body.clone();
         // the uses replaced
         stmt_exprs_mut(body, &mut |e| {
             value_addrs(e, &mut |x| {
@@ -3699,7 +3718,12 @@ pub fn cse_addrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
         // the set ahead of the first use, in its statement
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(a.clone())), ty: a.ty.clone(), line: a.line };
         if !insert_first(body, &tv, &set) {
-            return vec![];
+            // (the uses as they were: a temporary never set read nothing)
+            *body = saved;
+            if std::env::var("OLDCSEFAIL").is_ok() {
+                return vec![];
+            }
+            continue;
         }
         out.push(tv);
     }
