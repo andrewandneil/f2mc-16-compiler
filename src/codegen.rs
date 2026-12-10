@@ -6296,7 +6296,7 @@ impl<'a> Gen<'a> {
         }
         // (optimized: a word less a constant, made long: the constant's
         // negative added)
-        if ts == 4 && fs == 2 && from.is_signed() && self.level() >= 1 && std::env::var("NOSUBNEG").is_err() {
+        if ts == 4 && fs == 2 && from.is_signed() && (1..4).contains(&self.level()) && std::env::var("NOSUBNEG").is_err() {
             if let ExprKind::Bin(BinOp::Sub, a, k) = &x.kind {
                 if let Some(k) = const_of(k) {
                     if k > 0 {
