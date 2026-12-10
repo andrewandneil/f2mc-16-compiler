@@ -9,6 +9,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
         stmts(&mut body, &mut implied_elif);
     }
+    SINK_ORDER.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOSINKELSE").is_err() {
         stmts(&mut body, &mut sink_to_else);
     }
@@ -6073,7 +6074,61 @@ fn sink_to_else(s: &mut Stmt) {
         if std::env::var("DBGSINK").is_ok() {
             eprintln!("SINK i={} j={} n={} all={:?}", i, j, v.len(), v.iter().map(|x| format!("{:?}", std::mem::discriminant(x))).collect::<Vec<_>>());
         }
-        let fits = match v.get(j) {
+        // (the then arm's first use `x op= k` with x's constant known:
+        // folded to a store)
+        let mut cand = v.get(j).cloned();
+        if std::env::var("NOSINKCMPD").is_err() && !global {
+            let c0 = match &v[i] {
+                Stmt::Expr(e) => match &e.kind {
+                    ExprKind::Assign(None, _, r) => const_val(r),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(c0), Some(Stmt::If(_, a, None, _))) = (c0, cand.as_mut()) {
+                let list: Vec<&mut Stmt> = match a.as_mut() {
+                    Stmt::Block(xs, ..) => xs.iter_mut().collect(),
+                    x => vec![x],
+                };
+                for st in list {
+                    let Stmt::Expr(e) = st else { break };
+                    if !stmt_mentions(&Stmt::Expr(e.clone()), k) {
+                        let mut call = false;
+                        crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)));
+                        if call {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let ExprKind::Assign(Some(op), l, r) = &e.kind {
+                        if let (ExprKind::Var(x), Some(kk)) = (&strip_casts(l).kind, const_val(r)) {
+                            if vkey(x) == k && x.borrow().ty.is_integer() {
+                                let val = match op {
+                                    BinOp::Or => Some(c0 | kk),
+                                    BinOp::And => Some(c0 & kk),
+                                    BinOp::Xor => Some(c0 ^ kk),
+                                    BinOp::Add => Some(c0 + kk),
+                                    BinOp::Sub => Some(c0 - kk),
+                                    _ => None,
+                                };
+                                if let Some(val) = val {
+                                    let sz = l.ty.size(&Default::default());
+                                    let val = if sz < 8 { let m = (1i64 << (8 * sz)) - 1; let u = val & m; if l.ty.is_signed() && u >> (8 * sz - 1) & 1 == 1 { u - (m + 1) } else { u } } else { val };
+                                    let line = r.line;
+                                    let nl = (**l).clone();
+                                    let ty = e.ty.clone();
+                                    let lt = l.ty.clone();
+                                    e.kind = ExprKind::Assign(None, Box::new(nl), Box::new(Expr { kind: ExprKind::Const(val), ty: lt, line }));
+                                    e.ty = ty;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let fits = match cand.as_ref() {
             Some(Stmt::If(c, a, None, _)) if !mentions(c, k) && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
                 // (the then arm: x set at its top level before any read, or
                 // a call when x is not a local)
@@ -6116,10 +6171,16 @@ fn sink_to_else(s: &mut Stmt) {
             _ => 0,
         };
         let st = std::mem::replace(&mut v[i], Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: Ty::int(), line }));
+        if let Some(c) = cand {
+            v[j] = c;
+        }
+        if let Stmt::If(c, ..) = &v[j] {
+            SINK_ORDER.with(|m| m.borrow_mut().push(c.line));
+        }
         if let Stmt::If(_, _, b, _) = &mut v[j] {
             *b = Some(Box::new(Stmt::Block(vec![st], line, LATE_ELSE)));
         }
-        i = j + 1;
+        i = if std::env::var("NOSINKCMPD").is_err() { i + 1 } else { j + 1 };
     }
 }
 
@@ -6223,4 +6284,10 @@ fn pure_read(e: &Expr) -> bool {
         }
     });
     ok
+}
+
+thread_local! {
+    /// The tests of ifs given an else by sink_to_else, in the order made
+    /// (their late labels numbered so).
+    pub static SINK_ORDER: std::cell::RefCell<Vec<u32>> = Default::default();
 }

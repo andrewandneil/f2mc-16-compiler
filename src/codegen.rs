@@ -329,6 +329,8 @@ pub struct Gen<'a> {
     if_mid: std::collections::HashMap<*const Stmt, u32>,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
+    /// the late labels' count before this function
+    late_ph0: u32,
     /// generating a function in the late pass
     in_late: bool,
     /// loops made whose first test is known to pass
@@ -383,6 +385,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             if_post: Default::default(),
             if_mid: Default::default(),
             late_ph: 0,
+            late_ph0: 0,
             in_late: false,
             known_loops: 0,
             guard_ph: 0,
@@ -1074,6 +1077,7 @@ impl<'a> Gen<'a> {
                     }
                     self.out.clear();
                     let ph0 = self.late_ph;
+                    self.late_ph0 = ph0;
                     // (a function generated again later: its first pass as
                     // -O 1's, a label fewer for each loop)
                     let first = late_on && stmt_has_loop(&f.body) && std::env::var("NOLATE1").is_err();
@@ -1105,7 +1109,18 @@ impl<'a> Gen<'a> {
                     let lines = relax(lines, self.level() >= 1);
                     let lines = self.inf_resolve(lines);
                     let at = code.len();
-                    code.push_str(&render(&lines));
+                    let mut text = render(&lines);
+                    // (a function's late labels numbered from its last back)
+                    if std::env::var("NOSINKCMPD").is_err() && self.late_ph > ph0 + 1 {
+                        let n = self.late_ph - ph0;
+                        for i in 1..=n {
+                            text = replace_label(&text, &format!("L_{}", LATE_BASE + ph0 + i), &format!("L_{}", LATE_BASE + 5000 + ph0 + n + 1 - i));
+                        }
+                        for i in 1..=n {
+                            text = replace_label(&text, &format!("L_{}", LATE_BASE + 5000 + ph0 + i), &format!("L_{}", LATE_BASE + ph0 + i));
+                        }
+                    }
+                    code.push_str(&text);
                     if late_on && stmt_has_loop(&f.body) {
                         late.push((at, code.len(), f, 0));
                     } else if self.late_ph > ph0 {
