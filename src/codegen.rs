@@ -12136,7 +12136,7 @@ impl<'a> Gen<'a> {
 
     fn far_copy_emit(&mut self, d: &(CopyAddr, i32), s: &(CopyAddr, i32), ty: &Ty) -> bool {
         let n = match (&d.0, &s.0) {
-            (CopyAddr::C { .. }, _) => 0,
+            (CopyAddr::C { .. }, _) | (CopyAddr::D { .. }, _) => 0,
             (CopyAddr::B { .. }, CopyAddr::B { .. }) => 3,
             (CopyAddr::A { .. }, CopyAddr::A { .. }) => 2,
             _ => return false,
@@ -12149,6 +12149,46 @@ impl<'a> Gen<'a> {
         let sym = |g: &mut Self, e: &Expr| g.sym_address(e).map(|x| format!("#{}", x));
         let tm = self.taken_mask;
         match (&d.0, &s.0) {
+            // (a long from a row's: the index (RL0), the row (RL3), the
+            // destination's address (RL0), the row's symbol, the column;
+            // the source through ADB:@RW4, the bank set again from RW1)
+            (CopyAddr::D { sym: ds, y: dy, sh: dsh }, CopyAddr::A { sym: ss, row: sr, y: sy, sym_first: true }) => {
+                let (Some(dsn), Some(ssn)) = (sym(self, ds), sym(self, ss)) else { return false };
+                if !(-128..=127).contains(&s.1) || d.1 != 0 {
+                    return false;
+                }
+                self.ev(dy);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.taken_mask |= 0x03;
+                self.ev(sr);
+                self.use_reg(6);
+                self.use_reg(7);
+                self.emit("MOVL", "RL3, A");
+                self.taken_mask = tm;
+                self.emit("MOVL", "A, RL0");
+                self.shift_n("LSLL", *dsh);
+                self.emit("ADDL", &format!("A, {}", dsn));
+                self.emit("MOVL", "RL0, A");
+                self.add_ops(&[ssn, "RL3".into()]);
+                self.emit("MOVL", "RL3, A");
+                self.taken_mask |= 0x03 | 0xc0;
+                self.ev(sy);
+                self.taken_mask = tm;
+                self.emit("ADDL", "A, RL3");
+                self.use_reg(4);
+                self.use_reg(5);
+                self.emit("MOVW", "RW4, A");
+                self.emit0("SWAPW");
+                self.emit("MOV", "ADB, A");
+                self.load_mem(&Mem::Adb(4, s.1), ty);
+                self.emit("MOVL", "RL2, A");
+                self.emit("MOVW", "A, RW1");
+                self.emit("MOV", "ADB, A");
+                self.emit("MOVL", "A, RL2");
+                self.store_mem(&Mem::Adb(0, 0), ty);
+            }
             // (an element from a row's: the index (RL0), the row (RL2),
             // both symbols added, then the column)
             (CopyAddr::C { sym: ds, y: dy }, CopyAddr::A { sym: ss, row: sr, y: sy, sym_first: true }) => {
@@ -15158,6 +15198,8 @@ enum CopyAddr<'e> {
     A { sym: &'e Expr, row: &'e Expr, y: &'e Expr, sym_first: bool },
     /// &sym + y
     C { sym: &'e Expr, y: &'e Expr },
+    /// &sym + y << sh
+    D { sym: &'e Expr, y: &'e Expr, sh: u32 },
     /// (&sym + (row + col << sh)) + y
     B { sym: &'e Expr, row: &'e Expr, col: &'e Expr, sh: u32, y: &'e Expr },
 }
@@ -15184,6 +15226,16 @@ fn copy_addr<'e>(p: &'e Expr) -> Option<CopyAddr<'e>> {
     let ExprKind::Bin(BinOp::Add, a, b) = &peel_member0(p).kind else { return None };
     if is_sym_addr(a) && leaf(b) && !needs_r0(b) && !matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::Mul, ..)) {
         return Some(CopyAddr::C { sym: a, y: b });
+    }
+    // &sym + y << sh
+    if is_sym_addr(a) {
+        if let ExprKind::Bin(BinOp::Mul, y, k) = &strip_casts(b).kind {
+            if let Some(k) = const_of(k).filter(|k| *k > 1 && k & (k - 1) == 0) {
+                if leaf(y) {
+                    return Some(CopyAddr::D { sym: a, y, sh: k.trailing_zeros() });
+                }
+            }
+        }
     }
     // &sym + (row + y)
     if is_sym_addr(a) {
@@ -15221,7 +15273,7 @@ fn copy_addr<'e>(p: &'e Expr) -> Option<CopyAddr<'e>> {
 /// helper, as their parts and displacements.
 fn far_copy<'e>(l: &'e Expr, r: &'e Expr, m: &Model) -> Option<((CopyAddr<'e>, i32), (CopyAddr<'e>, i32))> {
     let (ExprKind::Deref(lp), ExprKind::Deref(rp)) = (&l.kind, &strip_casts(r).kind) else { return None };
-    if l.ty.size(m) > 2 || strip_casts(r).ty.size(m) != l.ty.size(m) || lp.ty.size(m) != 4 || rp.ty.size(m) != 4 {
+    if l.ty.size(m) > 4 || strip_casts(r).ty.size(m) != l.ty.size(m) || lp.ty.size(m) != 4 || rp.ty.size(m) != 4 {
         return None;
     }
     if !matches!(l.kind, ExprKind::Deref(_)) || l.ty.is_struct() {
@@ -15233,9 +15285,13 @@ fn far_copy<'e>(l: &'e Expr, r: &'e Expr, m: &Model) -> Option<((CopyAddr<'e>, i
         return None;
     }
     let (da, sa) = (copy_addr(lb)?, copy_addr(rb)?);
+    if l.ty.size(m) == 4 && !matches!(da, CopyAddr::D { .. }) {
+        return None;
+    }
     match (&da, &sa) {
         (CopyAddr::A { .. }, CopyAddr::A { .. }) | (CopyAddr::B { .. }, CopyAddr::B { .. }) | (CopyAddr::C { .. }, CopyAddr::C { .. }) => Some(((da, ld), (sa, rd))),
         (CopyAddr::C { .. }, CopyAddr::A { sym_first: true, .. }) => Some(((da, ld), (sa, rd))),
+        (CopyAddr::D { .. }, CopyAddr::A { sym_first: true, y, .. }) if l.ty.size(m) == 4 && matches!(&strip_casts(y).kind, ExprKind::Bin(BinOp::Mul, ..)) => Some(((da, ld), (sa, rd))),
         _ => None,
     }
 }
