@@ -12555,7 +12555,7 @@ impl<'a> Gen<'a> {
             self.load_mem(&t, to);
             return;
         }
-        self.ev(r);
+        let r0 = r;
         let mut r = r;
         while let ExprKind::Cast(x, _) = &r.kind {
             if r.ty.size(&self.m) != 1 {
@@ -12565,12 +12565,22 @@ impl<'a> Gen<'a> {
         }
         let rs = r.ty.size(&self.m);
         let field_value = matches!(&r.kind, ExprKind::Assign(_, l, _) if matches!(l.kind, ExprKind::Member(_, _, _, Some(_))));
-        if to.size(&self.m) == 1 && (rs >= 2 || field_value) && !is_load(r) && !(self.narrow_loads && (narrow_source(r) && !r.ty.is_far_ptr(&self.m) || byte_step(r).is_some() && !to.is_signed())) {
-            if to.is_signed() {
-                self.emit0("EXT");
-            } else {
-                self.emit0("ZEXT");
-            }
+        let ext = to.size(&self.m) == 1 && (rs >= 2 || field_value) && !is_load(r) && !(self.narrow_loads && (narrow_source(r) && !r.ty.is_far_ptr(&self.m) || byte_step(r).is_some() && !to.is_signed()));
+        let ext_op = if to.is_signed() { "EXT" } else { "ZEXT" };
+        // (a value put in a variable's place: narrowed at its own statement)
+        if ext && r0.line & crate::opt::SUBST_MARK != 0 && r0.line != crate::opt::SUNK && self.level() >= 1 && std::env::var("NONXBL").is_err() {
+            let all = if std::env::var("NOBLALL").is_err() { crate::opt::COPY_LINES.with(|m| m.borrow().get(&(r0.line & !crate::opt::SUBST_MARK)).copied()) } else { None };
+            let save = std::mem::replace(&mut self.before_all, all);
+            self.before_line(|g| {
+                g.ev_in(r0);
+                g.emit0(ext_op);
+            });
+            self.before_all = save;
+            return;
+        }
+        self.ev(r0);
+        if ext {
+            self.emit0(ext_op);
         }
     }
 
