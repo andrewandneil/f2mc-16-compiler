@@ -8319,6 +8319,18 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                if op == BinOp::Sub && sz <= 2 && const_of(b).is_none() && const_of(a).is_none() && self.level() >= 1 && std::env::var("NOSUBRVN").is_err() {
+                    // (optimized: a local in a register less a value: the
+                    // value, less the register, negated)
+                    let sa = strip_casts(a);
+                    let rb = matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_)));
+                    if let (Some(Mem::Rv(r)), false) = (self.mem_operand(sa).filter(|_| matches!(sa.kind, ExprKind::Var(_))), rb) {
+                        self.ev(b);
+                        self.emit("SUBW", &format!("A, VW{}", r));
+                        self.emit("NEGW", "A");
+                        return;
+                    }
+                }
                 if op == BinOp::Sub && sz <= 2 && const_of(a).is_some() {
                     // k - x: x first, then k, and the difference negated
                     self.ev(b);
