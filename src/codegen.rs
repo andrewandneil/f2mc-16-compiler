@@ -295,6 +295,8 @@ pub struct Gen<'a> {
     scalars: std::collections::HashSet<String>,
     /// registers keeping a file-level scalar's address ("@RWn")
     gscalar_regs: Vec<String>,
+    /// O1: the far table whose address RL0 holds
+    far_base: Option<String>,
     /// optimized: the function calls nothing
     fn_leaf: bool,
     /// optimized: locals kept in registers
@@ -418,6 +420,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             init_at: None,
             scalars: Default::default(),
             gscalar_regs: vec![],
+            far_base: None,
             fn_leaf: false,
             reg_vars: Default::default(),
         f16: crate::cpu_family(cfg).as_deref() == Some("FMC16F"),
@@ -1810,6 +1813,9 @@ impl<'a> Gen<'a> {
             let mut skip = std::collections::HashSet::new();
             let mut gskip = std::collections::HashSet::new();
             let mut no_scse = false;
+            let fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
+            self.far_base = fb.map(|v| v.borrow().label.clone().unwrap_or_else(|| format!("_{}", v.borrow().name)));
+            crate::opt::RESV01.with(|c| c.set(self.far_base.is_some()));
             loop {
                 let mut b2 = body.clone();
                 let mut tmps = crate::opt::cse_addrs(&mut b2, &skip);
@@ -2132,11 +2138,142 @@ impl<'a> Gen<'a> {
                 let _ = self.new_label();
             }
         }
-        let body: Vec<Line> = self.out.drain(body_start..).collect();
+        let mut body: Vec<Line> = self.out.drain(body_start..).collect();
+        // (O1: the far table read through RL0)
+        let mut fb_done = false;
+        if let (Some(fsym), true) = (self.far_base.take(), self.level() >= 1) {
+            let adb = format!("ADB:{}", fsym);
+            let imm = format!("A, #{}", fsym);
+            for l in body.iter_mut() {
+                if let Line::Ins(o, a) = l {
+                    if o == "ADDL" && *a == imm {
+                        *a = "A, \u{1}".into();
+                        fb_done = true;
+                    } else if let Some(p) = a.find(&adb) {
+                        let rest = &a[p + adb.len()..];
+                        let (disp, tail) = match rest.strip_prefix('+') {
+                            Some(r) => {
+                                let n: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                                (n.parse::<i64>().ok(), r[n.len()..].to_string())
+                            }
+                            None if rest.is_empty() || rest.starts_with(',') || rest.starts_with(':') => (Some(0), rest.to_string()),
+                            None => (None, String::new()),
+                        };
+                        if let Some(d) = disp.filter(|d| *d <= 127) {
+                            let m = if d == 0 { "@\u{1}".to_string() } else { format!("@\u{1}+{}", d) };
+                            *a = format!("{}{}{}", &a[..p], m, tail);
+                            fb_done = true;
+                        } else if let (Some(d), true) = (disp, a.starts_with("A, ") && std::env::var("NOFBWIDE").is_err()) {
+                            // (past a byte's displacement: the bank from RW1,
+                            // the offset from RW0)
+                            *a = format!("{}ADB:@\u{11}+{}{}", &a[..p], d, tail);
+                            fb_done = true;
+                        }
+                    }
+                }
+            }
+            // (an element past the table's start: the offset, then RL0)
+            if std::env::var("NOFBK").is_err() {
+                let pre = format!("A, #{}+", fsym);
+                let mut i = 0;
+                while i < body.len() {
+                    let k = match &body[i] {
+                        Line::Ins(o, a) if o == "ADDL" && a.starts_with(&pre) => a[pre.len()..].parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    if let Some(k) = k {
+                        body[i] = Line::Ins("ADDL".into(), format!("A, #{}", k));
+                        body.insert(i + 1, Line::Ins("ADDL".into(), "A, \u{1}".into()));
+                        fb_done = true;
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            // (a row computed again: kept in RL2 from its first use)
+            if std::env::var("NOFBROW").is_err() {
+                let is_rl0 = |l: &Line| matches!(l, Line::Ins(o, a) if o == "ADDL" && a == "A, \u{1}");
+                let mut kept: Option<(Vec<Line>, usize)> = None;
+                let mut i = 0;
+                while i < body.len() {
+                    if !is_rl0(&body[i]) {
+                        i += 1;
+                        continue;
+                    }
+                    // the offset added before it, if any
+                    let (k, end) = match &body[i - 1] {
+                        Line::Ins(o, a) if o == "ADDL" && a.starts_with("A, #") && a[4..].parse::<i64>().is_ok() => (a[4..].parse::<i64>().unwrap(), i - 1),
+                        _ => (0, i),
+                    };
+                    let start = (0..end).rev().find(|&j| matches!(&body[j], Line::Dbg(d) if d.contains("._LINE")) || matches!(&body[j], Line::Label(_))).map_or(0, |j| j + 1);
+                    let seq: Vec<Line> = body[start..end].to_vec();
+                    let reuse = match &kept {
+                        Some((ks, kend)) if *ks == seq && seq.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "CALLP" || o == "CALL")) => {
+                            body[*kend..start].iter().all(|l| match l {
+                                Line::Dbg(_) => true,
+                                Line::Ins(o, a) => {
+                                    let dest = a.split(", ").next().unwrap_or("");
+                                    !matches!(o.as_str(), "CALL" | "CALLP" | "MULU" | "MULUW" | "DIVU" | "DIVUW")
+                                        && (matches!(dest, "A" | "RL0" | "RL1" | "RL3" | "RW0" | "RW1" | "RW2" | "RW6" | "RW7" | "R4" | "R5" | "R6" | "R7")
+                                            || dest.starts_with("VW") && !seq.iter().any(|q| matches!(q, Line::Ins(_, x) if x.contains(dest)))
+                                            || dest.starts_with('_') && !seq.iter().any(|q| matches!(q, Line::Ins(_, x) if x.contains(dest.split(':').next().unwrap_or(dest)))))
+                                }
+                                _ => false,
+                            })
+                        }
+                        _ => false,
+                    };
+                    if std::env::var("DBGFBROW").is_ok() {
+                        eprintln!("FBROW k={} reuse={} seq={:?} kept={:?} mid={:?}", k, reuse, seq, kept.as_ref().map(|x| &x.0), kept.as_ref().map(|x| body[x.1..start].to_vec()));
+                    }
+                    if reuse {
+                        let mut rep = vec![];
+                        if k == 0 {
+                            rep.push(Line::Ins("MOVL".into(), "A, RL2".into()));
+                        } else {
+                            rep.push(Line::Ins(if (0..=15).contains(&k) { "MOVN" } else { "MOV" }.into(), format!("A, #{}", k)));
+                            rep.push(Line::Ins("ZEXTW".into(), String::new()));
+                            rep.push(Line::Ins("ADDL".into(), "A, RL2".into()));
+                        }
+                        let n = rep.len();
+                        body.splice(start..i, rep);
+                        i = start + n + 1;
+                        kept = Some((seq, i));
+                        continue;
+                    }
+                    if k == 0 && seq.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "CALLP" || o == "CALL")) {
+                        body.insert(i, Line::Ins("MOVL".into(), "RL2, A".into()));
+                        i += 2;
+                        kept = Some((seq, i));
+                        continue;
+                    }
+                    kept = None;
+                    i += 1;
+                }
+            }
+            let mut i = 0;
+            while i < body.len() {
+                if matches!(&body[i], Line::Ins(_, a) if a.contains("ADB:@\u{11}")) {
+                    body.insert(i, Line::Ins("MOV".into(), "ADB, A".into()));
+                    body.insert(i, Line::Ins("MOVW".into(), "A, \u{12}".into()));
+                    i += 2;
+                }
+                i += 1;
+            }
+            if fb_done {
+                body.insert(0, Line::Ins("MOVL".into(), format!("A, #{}", fsym)));
+                body.insert(1, Line::Ins("MOVL".into(), "\u{1}, A".into()));
+            }
+        }
+        crate::opt::RESV01.with(|c| c.set(false));
         let body = self.set_banks(body);
         let mut body = if self.level() >= 1 { crate::opt::peephole(body) } else { body };
-        if !self.reg_vars.is_empty() {
-            let vars: std::collections::HashSet<u8> = self.reg_vars.values().copied().collect();
+        if !self.reg_vars.is_empty() || fb_done {
+            let mut vars: std::collections::HashSet<u8> = self.reg_vars.values().copied().collect();
+            if fb_done {
+                vars.insert(0);
+                vars.insert(1);
+            }
             let (used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
             if std::env::var("NOHIIX").is_err() {
                 body = crate::opt::high_index(body);
@@ -2151,6 +2288,19 @@ impl<'a> Gen<'a> {
                 for w in used {
                     if (w as usize) < 8 && w != 3 {
                         f.used[w as usize] = true;
+                    }
+                }
+                if fb_done {
+                    f.used[0] = true;
+                    f.used[1] = true;
+                }
+            }
+            if fb_done {
+                for l in body.iter_mut() {
+                    if let Line::Ins(_, a) = l {
+                        if a.contains(['\u{1}', '\u{11}', '\u{12}']) {
+                            *a = a.replace('\u{1}', "RL0").replace('\u{11}', "RW0").replace('\u{12}', "RW1");
+                        }
                     }
                 }
             }

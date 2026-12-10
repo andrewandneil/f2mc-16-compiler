@@ -115,6 +115,45 @@ fn local_const(body: &mut Stmt) {
 
 /// A global stored a constant: read again in the straight code after,
 /// the constant (until a call, a store through a pointer or another store).
+/// Folds constants met in an element's address (after propagation).
+fn gc_fold(e: &mut Expr, in_addr: bool) {
+    let addr = in_addr || matches!(&e.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if a.ty.is_ptr() || b.ty.is_ptr() || a.ty.is_array() || b.ty.is_array());
+    let deref = matches!(e.kind, ExprKind::Deref(_));
+    match &mut e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            gc_fold(a, addr);
+            gc_fold(b, addr);
+        }
+        ExprKind::Cast(x, _) | ExprKind::Un(_, x) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::IncDec(_, _, x) => gc_fold(x, addr && !deref),
+        ExprKind::Member(x, ..) => gc_fold(x, false),
+        ExprKind::Call(f, args) => {
+            gc_fold(f, false);
+            for a in args.iter_mut() {
+                gc_fold(a, false);
+            }
+        }
+        ExprKind::Cond(c, a, b) => {
+            gc_fold(c, false);
+            gc_fold(a, false);
+            gc_fold(b, false);
+        }
+        _ => {}
+    }
+    // (an element at index 0: the address itself)
+    if let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) = &e.kind {
+        if a.ty.is_ptr() && e.ty.is_ptr() && matches!(b.kind, ExprKind::Const(0)) && std::env::var("NOGCF0").is_err() {
+            let mut a = (**a).clone();
+            a.ty = e.ty.clone();
+            *e = a;
+            return;
+        }
+    }
+    if in_addr && matches!(&e.kind, ExprKind::Cast(..) | ExprKind::Bin(BinOp::Mul | BinOp::Add | BinOp::Sub | BinOp::Shl, ..)) && !e.ty.is_ptr() {
+        let x = std::mem::replace(e, konst(0, &Ty::int()));
+        *e = crate::parse::fold_expr(x);
+    }
+}
+
 fn gconst_prop(s: &mut Stmt) {
     fn is_g(v: &VarRef) -> bool {
         let b = v.borrow();
@@ -171,6 +210,9 @@ fn gconst_prop(s: &mut Stmt) {
                         crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)) || matches!(&y.kind, ExprKind::Builtin(n, _) if n.contains("asm")));
                         if !known.is_empty() {
                             replace(e, &known, !call);
+                            if std::env::var("NOGCFOLD").is_err() {
+                                gc_fold(e, false);
+                            }
                         }
                         if call {
                             known.clear();
@@ -2794,6 +2836,38 @@ fn switch_holds_rw0_here(s: &Stmt) -> bool {
     }
 }
 
+thread_local! {
+    /// a far table's address kept in RL0: RW0 and RW1 not given out
+    pub static RESV01: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// O1: the far table read most in the function, its address kept in RL0
+pub fn far_base_pick(body: &Stmt) -> Option<VarRef> {
+    let min = std::env::var("FBWT").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(6);
+    let mut cnt: Vec<(VarRef, usize)> = vec![];
+    each_expr(body, &mut |e| {
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Var(v) = &x.kind {
+                let b = v.borrow();
+                if (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.is_array() && b.ty.q & Q_FAR != 0 {
+                    drop(b);
+                    match cnt.iter_mut().find(|q| Rc::ptr_eq(&q.0, v)) {
+                        Some(q) => q.1 += 1,
+                        None => cnt.push((v.clone(), 1)),
+                    }
+                }
+            }
+        })
+    });
+    let mut best: Option<(VarRef, usize)> = None;
+    for (v, n) in cnt {
+        if n >= min && best.as_ref().map_or(true, |b| n > b.1) {
+            best = Some((v, n));
+        }
+    }
+    best.map(|b| b.0)
+}
+
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     let cands = candidates(locals);
     let live: Vec<&VarRef> = locals.iter().filter(|v| cands.contains(&vkey(v)) && !dead.contains(&vkey(v))).collect();
@@ -2920,6 +2994,18 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     each_expr(body, &mut |e| {
         let mut e = e.clone();
         walk_mut(&mut e, &mut |x| {
+            // (a variable multiplied by a constant not a power of two)
+            if let ExprKind::Bin(BinOp::Mul, a, b) = &x.kind {
+                if std::env::var("NOMULLOW").is_err() {
+                    for (p, c) in [(a, b), (b, a)] {
+                        if let (ExprKind::Var(v), Some(k)) = (&strip_casts(p).kind, const_val(strip_casts(c))) {
+                            if k > 0 && k & (k - 1) != 0 {
+                                indexing.insert(vkey(v));
+                            }
+                        }
+                    }
+                }
+            }
             if let ExprKind::Bin(BinOp::Add, a, b) = &x.kind {
                 for (p, i) in [(a, b), (b, a)] {
                     let glob = matches!(&strip_casts(p).kind, ExprKind::Addr(y) if matches!(&y.kind, ExprKind::Var(g) if { let g = g.borrow(); g.global || matches!(g.storage, Storage::Extern | Storage::Static) }));
@@ -2967,10 +3053,13 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let synth = v.borrow().name.starts_with('.');
         let _ = synth;
         let leaf_only = std::env::var("NOLEAF").is_err() && fl.nodes.iter().any(|n| n.call)
-            || std::env::var("NOLOWALL").is_err() && live.iter().any(|x| indexing.contains(&vkey(x)));
+            || std::env::var("NOLOWALL").is_err() && live.iter().any(|x| indexing.contains(&vkey(x)) && (std::env::var("NOCSBLOW").is_ok() || &*x.borrow().name != ".csb"));
         let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") || indexing.contains(&k) || leaf_only { &[0, 1, 2, 6, 7] } else { &[4, 5, 0, 1, 2, 6, 7] };
         for r in regs {
             if *r == 0 && sw0.contains(&k) {
+                continue;
+            }
+            if *r <= 1 && RESV01.with(|c| c.get()) {
                 continue;
             }
             if !out.iter().any(|(o, rr)| rr == r && inter.contains(&(k, *o))) {
@@ -3313,6 +3402,34 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 }
                 Reg::L(_) => {
                     let segs = if std::env::var("NOSEGW").is_err() { segments(r).unwrap_or(vec![sp]) } else { vec![sp] };
+                    // (set afresh in each statement of straight code: each
+                    // setting given the first long free there)
+                    let flat = segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))));
+                    if segs.len() > 1 && flat && std::env::var("NOLSEG").is_err() {
+                        let mut chosen = vec![];
+                        let mut hl = held.clone();
+                        for s in &segs {
+                            match [0u8, 2, 3].iter().find(|l| free(&hl, 2 * **l, *s) && free(&hl, 2 * **l + 1, *s)) {
+                                Some(l) => {
+                                    hl.push((2 * *l, *s));
+                                    hl.push((2 * *l + 1, *s));
+                                    chosen.push((*s, Reg::L(*l)));
+                                }
+                                None => break,
+                            }
+                        }
+                        if chosen.len() == segs.len() && chosen.iter().any(|c| c.1 != chosen[0].1) {
+                            held = hl;
+                            split.insert(*r);
+                            let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
+                            for (sp, t) in chosen {
+                                for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
+                                    posmap.entry(i).or_default().push((*r, t));
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let t = [0u8, 2, 3].iter().find(|l| segs.iter().all(|s| free(&held, 2 * **l, *s) && free(&held, 2 * **l + 1, *s))).map(|l| Reg::L(*l));
                     if let (Some(t), true) = (t, segs.len() > 1) {
                         for w in words(t) {
