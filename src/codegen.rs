@@ -7328,6 +7328,19 @@ impl<'a> Gen<'a> {
                         self.emit(&format!("{}L", ins), &format!("A, {}", m.fmt()));
                         return;
                     }
+                    // (a pointer in memory cast to another: the other side,
+                    // then the pointer added where it is)
+                    if op == BinOp::Add && !helper(b) && std::env::var("NOCASTPA").is_err() {
+                        if let ExprKind::Cast(x, _) = &strip_casts(a).kind {
+                            if strip_casts(a).ty.is_ptr() && x.ty.is_ptr() && x.ty.size(&self.m) == 4 {
+                                if let Some(m) = self.mem_operand(strip_casts(x)) {
+                                    self.ev(b);
+                                    self.emit("ADDL", &format!("A, {}", m.fmt()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     // (a local array's address: the index first)
                     let frame_a = matches!(&strip_casts(a).kind, ExprKind::Addr(v) if matches!(self.mem_operand(v), Some(Mem::Frame(_))));
                     if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && !light(self, b) && !frame_a {
