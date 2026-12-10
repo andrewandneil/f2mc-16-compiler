@@ -4272,7 +4272,7 @@ impl<'a> Gen<'a> {
                         }
                         // (a long just read through a far pointer: kept too)
                         let via_ptr = std::env::var("NOVIAPTR").is_err() && matches!(out.last(), Some(Line::Ins(o, a)) if o == "MOVL" && a.starts_with("A, ADB:@RW"));
-                        if cur.as_ref() != Some(&key) && far && long && store_a && ((out.len() > at || ret_a) && keep_a || via_ptr) {
+                        if cur.as_ref() != Some(&key) && far && long && store_a && ((out.len() > at || ret_a) && (keep_a || std::env::var("NOLONGKEEP").is_err() && computed(&out[at..])) || via_ptr) {
                             // a long value kept in RL0 across the bank load
                             // (not again when just stored from there)
                             let n = out.len();
@@ -8935,6 +8935,23 @@ impl<'a> Gen<'a> {
             let ExprKind::Bin(BinOp::Add, base, idx) = &p.kind else { unreachable!() };
             let sp = self.spill_slot();
             self.ev(idx);
+            let farix = self.m.far_data && std::env::var("NOFARSPIX").is_err();
+            if farix {
+                self.store_mem(&sp, &idx.ty);
+                let t = self.cond_to_temp(strip_casts(r));
+                self.f.as_mut().unwrap().temp_next += 1;
+                self.ev(base);
+                self.emit("ADDL", &format!("A, {}", sp.fmt()));
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.load_mem(&t, &strip_casts(r).ty);
+                self.store_mem(&Mem::RegL(0, 0), &ty);
+                if want {
+                    self.load_mem(&Mem::RegL(0, 0), &ty);
+                }
+                return;
+            }
             self.store_mem(&sp, &Ty::int());
             let t = self.cond_to_temp(strip_casts(r));
             self.f.as_mut().unwrap().temp_next += 1;
@@ -14218,7 +14235,8 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             }
         }
         ExprKind::Assign(None, l, r) if cond_spill_index(l, r).is_some() => {
-            spill.push((strip_casts(r) as *const Expr, 2));
+            // (far data: a long index)
+            spill.push((strip_casts(r) as *const Expr, if m.far_data && std::env::var("NOFARSPIX").is_err() { 4 } else { 2 }));
         }
         ExprKind::Assign(Some(_), l, r) if cond_spill_compound(l, r) => {
             // the old value, then the address
