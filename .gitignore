@@ -1,0 +1,5 @@
+golden/
+target/
+*.obj
+__pycache__/
+c.log

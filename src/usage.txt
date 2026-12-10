@@ -1,0 +1,122 @@
+Usage  :   fcc907 [options...] filename [filename...]
+
+[EXECUTION CONTROL OPTION]
+<option>	       <mean>					<default>
+-E                  :  Only the preprocessing is executed and the
+		       result is output to a standard output.
+-P                  :  Only the preprocessing is executed and the
+		       result is output to a file '*.i'.
+-S                  :  The processing until compiling is executed 
+		       and the result is output to a file '*.asm'.
+-o  pathname        :  The result is output to a file 'pathname'.
+-T  item,arg1       :  The argument is passed to the tool.
+        [,arg2...] 
+-Y  item,dir        :  The position of 'item' is changed to 'dir'.
+-f  filename        :  The option file is specified.
+-Xdof               :  Reading the default option file is controlled.
+
+[OUTPUT INFORMATION CONTROL OPTION]
+-cmsg               :  Generate the complete-message.
+-g                  :  Information necessary for debugging is added
+		       to the object.
+-help		    :  The option list is output to a standard output.
+-I  dir             :  The directory which retrieves include-file is
+		       specified.
+-INF  SRCIN         :  The corresponding C source is inserted in the
+		       assembler source.
+-INF  LINENO        :  The line-number of the corresponding C source
+		       is inserted in the assembler source.
+-INF  STACK[=filename]
+	            :  The generation of the stack use amount
+		       information file is specified.
+-INF  LIST          :  The assembly list is generated.
+-w  {0-8}           :  The output level of the warning message is      (1)
+		       specified.
+-V                  :  Version information on the executed tools is
+		       output to a standard output.
+
+[PRE-PROCESSOR OPTION]
+-C                  :  The annotation is left for the preprocessing
+		       result.
+-D  name[=tokens ]  :  Macro 'name' is defined.
+-U  name            :  Macro 'name' definition is canceled.
+-H                  :  The path name of taken include-file is output
+		       to a standard output.
+
+[OPTIMIZATION OPTION]
+-K  ADDSP           :  The real argument area is released collectively.
+-K  EOPT            :  Optimization to which the order of evaluating 
+		       the operation is changed is done.
+-K  NOALIAS         :  It is optimized by the condition by there is no
+		       different pointer which indicates the same area.
+-K  NOUNROLL        :  The loop-unroll optimization is controlled.
+-K  NOVOLATILE      :  When '__io' is specified, it is not regarded as
+		       'volatile'.
+-K  {A1|A2}         :  The lowest boundary adjustment value of the     (A1)
+		       static data is specified.
+-K  {SIZE|SPEED}    :  The size/the speed valuing optimization is
+		       selected.
+-O  [0-4]           :  General-purpose optimization is specified.      (2)
+-x  func[,fun2...]  :  An in-line of function development is specified.
+-xauto  [size]      :  The function with a logical line of size lines  (30)
+		       or less is targeted about an in-line development.
+
+[BUILT-IN FUNCTION OPTION]
+-K  NOINTLIB        :  The interruption function does not progress
+		       in-line.
+-K  LIB             :  A standard function progresses in-line. Or, it
+		       is substituted for other functions which do the
+		       same operation.
+-K  REALOS          :  The ITRON system call function progresses in-line.
+
+[LANGUAGE SPECIFICATION CONTROL OPTION]
+-K  {FCONST|DCONST} :  The type of the real number constant without    (DCONST)
+		       the suffix is specified.
+-K  {SCHAR|UCHAR}   :  Mere char is either signed or unsigned is       (UCHAR)
+		       specified.
+-K  {SBIT|UBIT}     :  The bit field of mere int is either signed      (UBIT)
+		       or unsigned isspecified.
+-J  {a|c}           :  The language specification level which the      (a)
+		       compiler interprets is specified.
+
+[OUTPUT CONTROL OPTION]
+-cpu {MB902**|MB905**|MB906**|MB906**A|MB907**|MB907**H}
+		    :  The kind of cpu is specified.
+-except             :  The generation of the object which selects
+		       stack pointer (SSB/USB) automatically is
+		       specified.
+-ilm  [0-7]         :  The interruption level is specified.
+-model {SMALL|MEDIUM|COMPACT|LARGE}
+                    :  The memory model is specified.
+-s  defname=newname :  The section name is changed.
+  [,attr[,address]]
+-ramconst           :  It is specified to allocate a static variable
+		       to which the const type is modified in the
+		       RAM area. If the mirror function is not used, 
+		       this option is specified.
+-regbank [0-31]     :  The register bank number is specified.
+-ssb                :  The output of the code to which the use of
+		       the system stack is required is specified.
+
+<Notes>
+        Either of p,c or a can be set in item. It means cpp,ccom
+        or asm907a.
+
+        As for the order of retrieving include-file, the file with 
+	the name enclosed by a double quotation mark is retrieved 
+	first in the directory of the file with the line of #include.
+	Next is retrieved in the directory specified by option '-I'.
+	A standard directory is retrieved at the end.
+
+	The directory of the file with the #include line is not 
+	retrieved at include-file of the name enclosed with <>.
+
+        After all options of the command line are processed, the 
+	compilation work is done.
+
+	When the option of the contradicted meaning is described, the 
+	last option becomes effective.
+	Please refer to the manual for the '-D'/'-U' option.
+	
+        Option '-E/-P/-S' are given to priority in following the order.
+	-E > -P > -S
