@@ -53,6 +53,8 @@ pub enum Mem {
     Adb(u8, i32),
     /// optimized: a local kept in RWn (a byte one too, as a word)
     Rv(u8),
+    /// optimized: a long local kept in the pair RWn, RWn+1
+    RvL(u8),
     /// optimized: a value left in A by the statement before
     InA,
     /// (the same, narrowed from a call's wider value)
@@ -110,6 +112,7 @@ impl Mem {
                 }
             }
             Mem::Rv(r) => format!("VW{}", r),
+            Mem::RvL(r) => format!("VL{}", r),
             Mem::InA | Mem::InAx => "A".to_string(),
             Mem::Vp(r, d) => {
                 if *d == 0 {
@@ -139,6 +142,7 @@ impl Mem {
             Mem::Ix(r, s) => Mem::Ix(*r, if d == 0 { s.clone() } else { format!("{}+{}", s, d) }),
             Mem::Adb(r, o) => Mem::Adb(*r, o + d),
             Mem::Rv(r) => Mem::Rv(*r),
+            Mem::RvL(r) => Mem::RvL(*r),
             Mem::InA => Mem::InA,
             Mem::InAx => Mem::InAx,
             Mem::Vp(r, o) => Mem::Vp(*r, o + d),
@@ -2288,6 +2292,11 @@ impl<'a> Gen<'a> {
         let mut body = if self.level() >= 1 { crate::opt::peephole(body) } else { body };
         if !self.reg_vars.is_empty() || fb_done {
             let mut vars: std::collections::HashSet<u8> = self.reg_vars.values().copied().collect();
+            for (k, r) in &self.reg_vars {
+                if unsafe { &**k }.borrow().ty.size(&self.m) == 4 {
+                    vars.insert(r + 1);
+                }
+            }
             if fb_done {
                 vars.insert(0);
                 vars.insert(1);
@@ -6009,7 +6018,11 @@ impl<'a> Gen<'a> {
                     }
                     Some(Mem::Sym(name, 0, sp))
                 } else if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(v)) {
-                    Some(Mem::Rv(*r))
+                    if vb.ty.size(&self.m) == 4 {
+                        Some(Mem::RvL(*r))
+                    } else {
+                        Some(Mem::Rv(*r))
+                    }
                 } else if self.in_a.contains(&std::rc::Rc::as_ptr(v)) || &*vb.name == ".a" {
                     if self.in_a_wide.contains(&std::rc::Rc::as_ptr(v)) {
                         return Some(Mem::InAx);
@@ -6130,6 +6143,12 @@ impl<'a> Gen<'a> {
             }
             return;
         }
+        if let Mem::RvL(r) = m {
+            self.use_reg(*r as usize);
+            self.use_reg(*r as usize + 1);
+            self.emit("MOVL", &format!("A, VL{}", r));
+            return;
+        }
         if let Mem::Rv(r) = m {
             // (a byte local in a register: its word)
             self.use_reg(*r as usize);
@@ -6172,6 +6191,12 @@ impl<'a> Gen<'a> {
 
     fn store_mem(&mut self, m: &Mem, ty: &Ty) {
         let sz = ty.size(&self.m);
+        if let Mem::RvL(r) = m {
+            self.use_reg(*r as usize);
+            self.use_reg(*r as usize + 1);
+            self.emit("MOVL", &format!("VL{}, A", r));
+            return;
+        }
         if let Mem::Rv(r) = m {
             if sz == 1 && std::mem::take(&mut self.rv_narrow) {
                 self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });

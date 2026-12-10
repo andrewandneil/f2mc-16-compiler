@@ -1404,7 +1404,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 }
             }
             // (a long just stored to a symbol: A holds it)
-            if op == "MOVL" && (a.starts_with("A, _") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
+            if op == "MOVL" && (a.starts_with("A, _") || a.starts_with("A, VL") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) {
                     continue;
@@ -4106,9 +4106,20 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         switch_rw0_vars(body, &mut sw0);
     }
     let mut out: std::collections::HashMap<VKey, u8> = Default::default();
+    let mut longs: std::collections::HashSet<VKey> = Default::default();
     for (_, v) in order {
         let k = vkey(v);
-        if v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
+        let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
+        if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
+            continue;
+        }
+        if is_long {
+            // (a long: the pair RW0, RW1)
+            let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
+            if !clash && !sw0.contains(&k) && !RESV01.with(|c| c.get()) {
+                out.insert(k, 0);
+                longs.insert(k);
+            }
             continue;
         }
         // (a common value not kept over a call: a scratch register)
@@ -4124,7 +4135,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             if *r <= 1 && RESV01.with(|c| c.get()) {
                 continue;
             }
-            if !out.iter().any(|(o, rr)| rr == r && inter.contains(&(k, *o))) {
+            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && inter.contains(&(k, *o))) {
                 out.insert(k, *r);
                 break;
             }
@@ -4570,6 +4581,12 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     let mut used: std::collections::BTreeSet<u8> = Default::default();
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+            for n in [0u8, 2, 4, 6] {
+                let t = format!("VL{}", n);
+                if a.contains(&t) {
+                    *a = a.replace(&t, &format!("RL{}", n / 2));
+                }
+            }
             if !fixed[i] {
                 if let Some(ov) = posmap.get(&i) {
                     let mut m2 = map.clone();
@@ -5255,7 +5272,8 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let k = vkey(p);
         {
             let b = p.borrow();
-            if b.addr_taken || b.ty.q & Q_VOLATILE != 0 || b.ty.is_float() || !(b.ty.is_scalar() || b.ty.is_ptr()) || b.ty.size(&Default::default()) > 2 {
+            let long_ok = std::env::var("NOLONGRV").is_err() && b.ty.size(&Default::default()) == 4 && b.ty.is_integer();
+            if b.addr_taken || b.ty.q & Q_VOLATILE != 0 || b.ty.is_float() || !(b.ty.is_scalar() || b.ty.is_ptr()) || b.ty.size(&Default::default()) > 2 && !long_ok {
                 continue;
             }
         }
