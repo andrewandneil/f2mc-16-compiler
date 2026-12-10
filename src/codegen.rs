@@ -2305,6 +2305,29 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (a field's other bits kept in RW4 in a function using RW0 anyway:
+        // RW0, when free there)
+        if std::env::var("NOBF4R0").is_err() && body.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}bf4")) {
+            let uses_rw0 = |l: &Line| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains("RW0") || a.contains("R0,") || a.ends_with("R0") || a.contains("RL0"));
+            let marks: Vec<usize> = body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Dbg(d) if d == "\u{0}bf4")).map(|(i, _)| i).collect();
+            let mut spans = vec![];
+            for &m in &marks {
+                let a = (m + 1..body.len()).find(|&i| matches!(&body[i], Line::Ins(o, x) if o == "MOVW" && x == "RW4, A"));
+                let b = a.and_then(|a| (a + 1..body.len()).find(|&i| matches!(&body[i], Line::Ins(o, x) if o == "ORW" && x == "A, RW4")));
+                if let (Some(a), Some(b)) = (a, b) {
+                    spans.push((a, b));
+                }
+            }
+            let outside = body.iter().enumerate().any(|(i, l)| !spans.iter().any(|&(a, b)| a <= i && i <= b) && uses_rw0(l));
+            if outside {
+                for (a, b) in spans {
+                    if !body[a..=b].iter().any(|l| uses_rw0(l)) && !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) {
+                        body[a] = Line::Ins("MOVW".into(), "RW0, A".into());
+                        body[b] = Line::Ins("ORW".into(), "A, RW0".into());
+                    }
+                }
+            }
+        }
         // (optimized: memory reached through RW2 named in DTB)
         if self.level() >= 1 && std::env::var("NODTBRW2").is_err() {
             for l in body.iter_mut() {
@@ -12124,6 +12147,9 @@ impl<'a> Gen<'a> {
             _ => self.rt,
         };
         self.use_reg(ob);
+        if ob == 4 && !matches!(f.mem, Mem::Reg(..)) {
+            self.out.push(Line::Dbg("\u{0}bf4".into()));
+        }
         self.emit("MOVW", &format!("RW{}, A", ob));
         // f = f +/- k (or f +=/-= k) on an unsigned byte field: a byte add
         let step = match (op, &strip_casts(r).kind) {
