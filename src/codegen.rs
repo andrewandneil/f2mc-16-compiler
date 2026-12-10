@@ -13922,6 +13922,13 @@ impl<'a> Gen<'a> {
             self.rt = saved;
             return;
         }
+        if let Some(m) = self.mem_operand(x).filter(|m| std::env::var("NOPOSTINCG").is_err() && self.level() >= 1 && !pre && sz <= 2 && step == 1 && matches!(m, Mem::Sym(..))) {
+            // x++ on a global: read, then stepped in place
+            self.load_mem(&m, &x.ty);
+            let s = if sz == 1 { "" } else { "W" };
+            self.emit(&format!("{}{}", if inc { "INC" } else { "DEC" }, s), &m.fmt_pref());
+            return;
+        }
         if let Some(m) = self.mem_operand(x).filter(|_| !pre && sz <= 2) {
             // x++: the old value kept in a register
             self.load_mem(&m, &x.ty);
