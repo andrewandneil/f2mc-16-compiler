@@ -8870,6 +8870,21 @@ impl<'a> Gen<'a> {
     }
 
     fn assign_in(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (optimized: a word local set from another sharing its register,
+        // less a constant: the constant taken off the register)
+        if op.is_none() && !want && self.level() >= 1 && l.ty.size(&self.m) == 2 && std::env::var("NOSUBRR").is_err() {
+            if let ExprKind::Bin(BinOp::Sub, x, k) = &strip_casts(r).kind {
+                let sx = strip_casts(x);
+                if let (Some(k), Some(Mem::Rv(a)), Some(Mem::Rv(b)), true) = (const_of(k), self.mem_operand(strip_casts(l)), self.mem_operand(sx), (sx.ty.size(&self.m) == 2 || !sx.ty.is_signed()) && !same_lvalue(sx, l)) {
+                    if a == b && k != 1 {
+                        self.emit("MOVW", &format!("A, #{}", k as u16));
+                        self.use_reg(a as usize);
+                        self.emit("SUBW", &format!("{}, A", Mem::Rv(a).fmt()));
+                        return;
+                    }
+                }
+            }
+        }
         // optimized: a byte register local operated on: in A as a word,
         // extended back
         if let (Some(bop), Some(m @ Mem::Rv(_))) = (op, if self.level() >= 1 && l.ty.size(&self.m) == 1 { self.mem_operand(l) } else { None }) {
