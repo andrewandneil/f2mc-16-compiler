@@ -139,16 +139,66 @@ fn global_dse(body: &mut Stmt) {
     }
     let fl = flow(body);
     let n = fl.nodes.len();
+    let mut preds = vec![0usize; n];
+    for nd in fl.nodes.iter() {
+        for &s in nd.succ.iter() {
+            preds[s] += 1;
+        }
+    }
     let mut gone: std::collections::HashSet<*const Expr> = Default::default();
     for k in 0..n {
         let Some(e) = fl.nodes[k].expr else { continue };
         let e = unsafe { &*e };
         let ExprKind::Assign(None, l, r) = &e.kind else { continue };
-        let ExprKind::Var(g) = &strip_casts(l).kind else { continue };
-        if !is_g(g) || side_effects(r) {
-            continue;
+        // (a global's bit field: written again, the same field)
+        let fld = |l: &Expr| -> Option<(VKey, u32, (u32, u32))> {
+            match &strip_casts(l).kind {
+                ExprKind::Member(b, _, off, Some(bf)) => match &b.kind {
+                    ExprKind::Var(g) if {
+                        let x = g.borrow();
+                        (x.global || matches!(x.storage, Storage::Extern | Storage::Static)) && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && l.ty.q & Q_VOLATILE == 0
+                    } => Some((vkey(g), *off, *bf)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let my_fld = if std::env::var("NOGDSEBF").is_err() && OPT_LEVEL.with(|l| l.get()) < 4 { fld(l) } else { None };
+        // (a field: only along straight code)
+        if my_fld.is_some() {
+            let mut j = k;
+            let mut ok = false;
+            loop {
+                let sc = &fl.nodes[j].succ;
+                if sc.len() != 1 || preds[sc[0]] != 1 {
+                    break;
+                }
+                j = sc[0];
+                let nd = &fl.nodes[j];
+                if nd.expr.map_or(false, |x| matches!(&unsafe { &*x }.kind, ExprKind::Assign(None, l2, _) if fld(l2) == my_fld)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
         }
-        let gk = vkey(g);
+        let gk = match (&strip_casts(l).kind, my_fld) {
+            (_, Some((k, ..))) => {
+                if side_effects(r) {
+                    continue;
+                }
+                k
+            }
+            (ExprKind::Var(g), None) => {
+                if !is_g(g) || side_effects(r) {
+                    continue;
+                }
+                vkey(g)
+            }
+            _ => continue,
+        };
         // (every way on: written again before it could be read)
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = fl.nodes[k].succ.clone();
@@ -159,12 +209,18 @@ fn global_dse(body: &mut Stmt) {
             }
             seen[j] = true;
             let nd = &fl.nodes[j];
+            if my_fld.is_some() {
+                let same = nd.expr.map_or(false, |x| matches!(&unsafe { &*x }.kind, ExprKind::Assign(None, l2, r2) if fld(l2) == my_fld && !side_effects(r2) && !mem_read(r2) && !mentions(r2, gk)));
+                if same {
+                    continue;
+                }
+            }
             let reads = nd.uses.contains(&gk) || nd.call || nd.expr.map_or(false, |x| mem_read(unsafe { &*x }));
             if reads {
                 dead = false;
                 break;
             }
-            if nd.defs.contains(&gk) {
+            if nd.defs.contains(&gk) && my_fld.is_none() {
                 continue;
             }
             if nd.succ.is_empty() || fl.fin.contains(&j) {
