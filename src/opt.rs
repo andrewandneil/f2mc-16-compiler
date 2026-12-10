@@ -601,6 +601,7 @@ pub fn atemp(ty: &Ty) -> Expr {
         ord: 0,
         referenced: true,
         implicit: false,
+        implicit_read: 0,
     };
     Expr { kind: ExprKind::Var(Rc::new(std::cell::RefCell::new(t))), ty: ty.clone(), line: 0 }
 }
@@ -2677,6 +2678,7 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
             ord: 0,
             referenced: true,
             implicit: false,
+            implicit_read: 0,
         }))
     };
     fn walk(s: &Stmt, out: &mut Vec<(VarRef, *const Expr)>, mk: &dyn Fn(&str, u32, u32) -> VarRef) {
@@ -3562,6 +3564,7 @@ pub fn cse_addrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
             ord: b.ord,
             referenced: true,
             implicit: false,
+            implicit_read: 0,
         };
         drop(b);
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
@@ -3697,6 +3700,7 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
             ord: b.ord,
             referenced: true,
             implicit: false,
+            implicit_read: 0,
         };
         drop(b);
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
@@ -3833,6 +3837,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         ord: 0,
                         referenced: true,
                         implicit: false,
+                        implicit_read: 0,
                     };
                     let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
@@ -4035,6 +4040,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
             ord: b.ord,
             referenced: true,
             implicit: false,
+            implicit_read: 0,
         };
         let pe = Expr { kind: ExprKind::Var(p.clone()), ty: b.ty.clone(), line: 0 };
         drop(b);
@@ -4227,6 +4233,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             ord: 0,
             referenced: true,
             implicit: false,
+            implicit_read: 0,
         };
         let gty = b.ty.clone();
         drop(b);
@@ -4360,6 +4367,7 @@ pub fn cse_gptrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
             ord: 0,
             referenced: true,
             implicit: false,
+            implicit_read: 0,
         };
         let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: gty.unqual(), line: 0 };

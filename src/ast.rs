@@ -86,6 +86,8 @@ pub struct Tag {
     /// debug type id once emitted
     pub dbg: Option<u32>,
     pub id: u32,
+    /// the line it was first named or opened on
+    pub line: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +324,9 @@ pub struct Var {
     pub referenced: bool,
     /// first declared implicitly (`int f()` from a call)
     pub implicit: bool,
+    /// -INF: the line the lexer had read when the statement declaring it
+    /// implicitly ended
+    pub implicit_read: u32,
 }
 
 pub type VarRef = Rc<RefCell<Var>>;

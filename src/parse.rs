@@ -69,6 +69,7 @@ pub struct Parser<'a> {
     ord: u32,
     static_n: u32,
     pending_items: Vec<TopItem>,
+    pending_impl: Vec<VarRef>,
 }
 
 #[derive(Default, Clone)]
@@ -121,6 +122,7 @@ impl<'a> Parser<'a> {
             ord: 0,
             static_n: 0,
             pending_items: vec![],
+            pending_impl: vec![],
         }
     }
 
@@ -397,6 +399,7 @@ impl<'a> Parser<'a> {
             ord: self.ord,
             referenced: false,
             implicit: false,
+            implicit_read: 0,
         }))
     }
 
@@ -712,6 +715,7 @@ impl<'a> Parser<'a> {
             enumerators: vec![],
             dbg: None,
             id: self.tag_id,
+            line: self.line(),
         }));
         if let Some(n) = name {
             self.scopes.last_mut().unwrap().tags.insert(n, t.clone());
@@ -1308,6 +1312,10 @@ impl<'a> Parser<'a> {
         }
         let e = self.expr();
         self.expect(";");
+        let rd = self.line();
+        for v in std::mem::take(&mut self.pending_impl) {
+            v.borrow_mut().implicit_read = rd;
+        }
         Stmt::Expr(e)
     }
 
@@ -1887,6 +1895,7 @@ impl<'a> Parser<'a> {
                             let v = self.declare_global(t.text.clone(), fty.clone(), Storage::Extern, line, file);
                             v.borrow_mut().referenced = true;
                             v.borrow_mut().implicit = true;
+                            self.pending_impl.push(v.clone());
                             return self.mk(ExprKind::Var(v), fty, line);
                         }
                         self.err(&format!("undefined symbol `{}'", t.text));

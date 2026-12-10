@@ -9,11 +9,13 @@ pub struct Dbg {
     pending: Vec<TagRef>,
     /// past the file's type table: pending definitions follow their use
     pub local: bool,
+    /// -INF: a marker (\u{3}O<line>) after each definition
+    pub inf_mark: bool,
 }
 
 impl Dbg {
     pub fn new() -> Self {
-        Dbg { next_id: 16, pending: vec![], local: false }
+        Dbg { next_id: 16, pending: vec![], local: false, inf_mark: false }
     }
 
     pub fn header(&mut self, out: &mut String) {
@@ -116,6 +118,9 @@ impl Dbg {
         let _ = writeln!(out, "\t._MEMBER\tE");
         let name = t.borrow().name.clone().map(|s| s.to_string()).unwrap_or_default();
         let _ = writeln!(out, "\t._SYMBOL\t\"{}\", G, {}, {}", name, id, k);
+        if self.inf_mark {
+            let _ = writeln!(out, "\u{3}O{}", t.borrow().line);
+        }
         id
     }
 

@@ -707,6 +707,8 @@ impl<'a> Gen<'a> {
                             self.inf_last = 0;
                             vec![t]
                         }
+                        b'O' if t > self.inf_pos => vec![t],
+                        b'O' => vec![],
                         _ if t > self.inf_pos => self.inf_lines.range(self.inf_pos + 1..=t).cloned().collect(),
                         b'P' => vec![],
                         _ => vec![t],
@@ -1379,12 +1381,21 @@ impl<'a> Gen<'a> {
         }
         let lb = l.borrow();
         let mut pre = String::new();
+        self.dbg.inf_mark = self.cfg.inf.is_some() && std::env::var("NOTAGMARK").is_err();
         let (id, tail) = self.dbg.type_ref(&mut pre, &lb.ty, &self.m);
+        self.dbg.inf_mark = false;
         // a type defined in the function: its definition first
+        // (-INF: each followed by its own line)
+        let mut marked = false;
         for t in pre.lines() {
+            if t.starts_with('\u{3}') {
+                self.out.push(Line::Dbg(t.to_string()));
+                marked = true;
+                continue;
+            }
             self.dbgl(t.trim_start().to_string());
         }
-        if !pre.is_empty() {
+        if !pre.is_empty() && !marked {
             // (-INF: the type read, the line printed before the symbol)
             self.inf_read(lb.line);
         }
@@ -2429,6 +2440,20 @@ impl<'a> Gen<'a> {
                 } else {
                     self.effect(e);
                 }
+                // -INF: a function declared implicitly here: the line read
+                // past the statement
+                if self.cfg.inf.is_some() && std::env::var("NOIMPLRD").is_err() {
+                    let mut rd = 0;
+                    walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind {
+                        let vb = v.borrow();
+                        if vb.implicit_read != 0 && vb.line == x.line {
+                            rd = vb.implicit_read;
+                        }
+                    });
+                    if rd != 0 {
+                        self.inf_read(rd);
+                    }
+                }
             }
             Stmt::Block(v, e, st) => {
                 // (-INF: its braces read)
@@ -2483,6 +2508,10 @@ impl<'a> Gen<'a> {
                 }
                 if !expr_pure(c) {
                     self.effect(c);
+                }
+                // (-INF: its `}` read)
+                if let (Stmt::Block(_, e, _), true) = (&**a, std::env::var("NOEMPTYIFE").is_err()) {
+                    self.inf_read(*e);
                 }
             }
             Stmt::If(c, a, b, line) => {

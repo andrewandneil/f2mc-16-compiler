@@ -47,12 +47,12 @@ column.
 | default (`-O 0`) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | no `-g` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-model SMALL` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
-| `-model COMPACT` | 1541 / 1558 (98.9%) | 1541 / 1558 (98.9%) | near parity |
-| `-model LARGE` | 1541 / 1558 (98.9%) | 1541 / 1558 (98.9%) | near parity |
+| `-model COMPACT` | 1644 / 1659 (99.1%) | 1644 / 1659 (99.1%) | near parity |
+| `-model LARGE` | 1644 / 1659 (99.1%) | 1644 / 1659 (99.1%) | near parity |
 | `-cpu` F2MC-16 / 16F / 16H / 16L parts | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
-| `-INF LINENO`, `-INF SRCIN` | 1656 / 1659 (99.8%) | 1656 / 1659 (99.8%) | near parity |
+| `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | **`-O 1`** (optimiser) | 1158 / 1659 (69.8%) | 1184 / 1659 (71.4%) | in progress |
 | `-K SIZE` | 1151 / 1659 (69.4%) | 1180 / 1659 (71.1%) | in progress |
 | `-O 3` | 1128 / 1659 (68.0%) | 1176 / 1659 (70.9%) | in progress |
