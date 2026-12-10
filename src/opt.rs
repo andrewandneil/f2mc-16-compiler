@@ -1316,7 +1316,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let bb_between = bitb && pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Br(o, _, _) if o.starts_with("BB"))));
                 // (or a zero test of the register just loaded)
-                let zt_between = std::env::var("NORLZT").is_err() && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, a) if o == "MOVW" && *a == format!("A, {}", r)) && out[p + 1..].iter().any(|x| matches!(x, Line::Br(..))));
+                let zt_between = std::env::var("NORLZT").is_err() && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, a) if o == "MOVW" && (*a == format!("A, {}", r) || std::env::var("NOZTST").is_err() && !swk && *a == format!("{}, A", r))) && out[p + 1..].iter().any(|x| matches!(x, Line::Br(..))));
                 let prev = if cmp_between || bb_between || zt_between { pi.map(|p| &out[p]) } else { prev };
                 // (a switch's first read of its value: kept)
                 // (unless the value was stored in the prologue)
