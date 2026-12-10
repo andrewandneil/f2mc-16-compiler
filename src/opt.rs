@@ -2708,6 +2708,19 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     count_uses(body, &mut n);
     // a call's value read once, first thing, by the next statement: left in A
     let mut in_a = std::collections::HashSet::new();
+    MULTI.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOFWDMULTI").is_err() {
+        let mut pairs = std::collections::HashMap::new();
+        let mut defs = std::collections::HashMap::new();
+        pair_defs(body, &mut pairs, &mut defs);
+        MULTI.with(|m| {
+            for (k, p) in pairs.iter() {
+                if *p > 1 && defs.get(k) == Some(p) && n.get(k) == Some(p) {
+                    m.borrow_mut().insert(*k);
+                }
+            }
+        });
+    }
     forward(body, &cands, &n, &mut in_a);
     if std::env::var("DBGINA").is_ok() {
         for l in locals {
@@ -2972,6 +2985,68 @@ fn stmt_first_leaf(s: &Stmt) -> Option<&Expr> {
 }
 
 thread_local! {
+    /// (locals set more than once, each value read once by the next statement)
+    static MULTI: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+
+/// Each `x = v;` followed by a statement reading x once, first: counted.
+fn pair_defs(s: &Stmt, pairs: &mut std::collections::HashMap<VKey, usize>, defs: &mut std::collections::HashMap<VKey, usize>) {
+    match s {
+        Stmt::Block(v, ..) => {
+            let flat: Vec<Stmt> = v.iter().flat_map(|x| match x {
+                Stmt::Block(w, ..) if matches!(w.first(), Some(Stmt::Case(..) | Stmt::Default(..))) => w.clone(),
+                _ => vec![x.clone()],
+            }).collect();
+            for k in 0..flat.len() {
+                if let Stmt::Expr(e) = &flat[k] {
+                    if let ExprKind::Assign(None, l, _) = &e.kind {
+                        if let ExprKind::Var(x) = &l.kind {
+                            let key = vkey(x);
+                            *defs.entry(key).or_default() += 1;
+                            if k + 1 < flat.len() {
+                                if let Some(u) = stmt_first_leaf(&flat[k + 1]) {
+                                    if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
+                                        let mut m = std::collections::HashMap::new();
+                                        count_uses(&flat[k + 1], &mut m);
+                                        if m.get(&key).copied() == Some(1) {
+                                            *pairs.entry(key).or_default() += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !matches!(&flat[k], Stmt::Expr(_)) {
+                    pair_defs(&flat[k], pairs, defs);
+                }
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            pair_defs(a, pairs, defs);
+            if let Some(b) = b {
+                pair_defs(b, pairs, defs);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => pair_defs(b, pairs, defs),
+        Stmt::Expr(e) => {
+            each_assign_var(e, defs);
+        }
+        _ => {}
+    }
+}
+
+fn each_assign_var(e: &Expr, defs: &mut std::collections::HashMap<VKey, usize>) {
+    crate::ast::walk_expr(e, &mut |x| {
+        if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+            if let ExprKind::Var(v) = &l.kind {
+                *defs.entry(vkey(v)).or_default() += 1;
+            }
+        }
+    });
+}
+
+thread_local! {
     static FOLDED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
 }
 
@@ -3121,7 +3196,7 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                 }
                                 // (a compound assignment folded: not carried in A)
                                 let sw_val = std::env::var("NOFOLDKEEP").is_err() && FOLDED.with(|m| m.borrow().contains(&e.line));
-                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead) && x.borrow().ty.size(&Default::default()) <= 2 && !tree && !sw_val {
+                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && x.borrow().ty.size(&Default::default()) <= 2 && !tree && !sw_val {
                                     if let Some(u) = stmt_first_leaf(&v[j]) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
                                             if copied_dead {
