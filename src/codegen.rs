@@ -329,6 +329,8 @@ pub struct Gen<'a> {
     if_mid: std::collections::HashMap<*const Stmt, u32>,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
+    /// loops whose first test is made (by their bodies)
+    tail_loops: std::collections::HashSet<*const Stmt>,
     /// the late labels' count before this function
     late_ph0: u32,
     /// generating a function in the late pass
@@ -385,6 +387,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             if_post: Default::default(),
             if_mid: Default::default(),
             late_ph: 0,
+            tail_loops: Default::default(),
             late_ph0: 0,
             in_late: false,
             known_loops: 0,
@@ -1816,6 +1819,7 @@ impl<'a> Gen<'a> {
         // (statements are keyed by address: none kept from another body)
         self.if_mid.clear();
         self.if_post.clear();
+        self.tail_loops.clear();
         self.gscalar_regs.clear();
         self.sw_regs.clear();
         let mut calls = false;
@@ -2655,6 +2659,16 @@ impl<'a> Gen<'a> {
         match s {
             Stmt::Block(v, e, st) if tail => {
                 self.inf_sync(*st);
+                if std::env::var("NOTAILLOOP").is_err() {
+                    // (a loop just before a break: entered at its test)
+                    for k in 1..v.len() {
+                        if matches!(v[k], Stmt::Break(..)) {
+                            if let Stmt::For(_, _, _, b, ..) = &v[k - 1] {
+                                self.tail_loops.insert(&**b as *const Stmt);
+                            }
+                        }
+                    }
+                }
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
@@ -2727,6 +2741,16 @@ impl<'a> Gen<'a> {
             Stmt::Block(v, e, st) => {
                 // (-INF: its braces read)
                 self.inf_sync(*st);
+                if std::env::var("NOTAILLOOP").is_err() {
+                    // (a loop just before a break: entered at its test)
+                    for k in 1..v.len() {
+                        if matches!(v[k], Stmt::Break(..)) {
+                            if let Stmt::For(_, _, _, b, ..) = &v[k - 1] {
+                                self.tail_loops.insert(&**b as *const Stmt);
+                            }
+                        }
+                    }
+                }
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
@@ -2784,6 +2808,13 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::If(c, a, b, line) => {
+                if std::env::var("NOTAILLOOP").is_err() && b.is_some() {
+                    // (a loop ending a then arm: entered at its test)
+                    let last = match &**a { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+                    if let Some(Stmt::For(_, _, _, b, ..)) = last {
+                        self.tail_loops.insert(&**b as *const Stmt);
+                    }
+                }
                 let was_else = std::mem::take(&mut self.else_if);
                 if *line != crate::opt::NOLINE {
                     self.line(*line);
@@ -3465,7 +3496,8 @@ impl<'a> Gen<'a> {
             None
         };
         let o3_skip = o3 && (known || guard.is_some());
-        let skip_first = always || o3_skip || !other_live && blk_first && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        let tail = self.tail_loops.contains(&(body as *const Stmt));
+        let skip_first = always || o3_skip || !other_live && blk_first && !tail && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
         if std::env::var("DBGLOOP").is_ok() {
