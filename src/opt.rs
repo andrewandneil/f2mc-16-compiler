@@ -301,18 +301,27 @@ fn gconst_prop(s: &mut Stmt) {
         });
     }
     // (a global's value read from the local it was set from)
-    fn replace_copy(e: &mut Expr, copies: &[(VarRef, VarRef)]) {
+    fn replace_copy(e: &mut Expr, copies: &[(VarRef, VarRef)], ok: bool) {
         walk_mut(e, &mut |x| {
             match &mut x.kind {
                 ExprKind::Assign(_, l, r) => {
                     if !matches!(strip_casts(l).kind, ExprKind::Var(_)) {
-                        replace_copy(l, copies);
+                        replace_copy(l, copies, ok);
                     }
-                    replace_copy(r, copies);
+                    replace_copy(r, copies, ok);
                     true
                 }
                 ExprKind::IncDec(..) | ExprKind::Addr(_) => true,
-                ExprKind::Var(v) => {
+                ExprKind::Call(f, args) => {
+                    if std::env::var("NOGFWDARG").is_err() {
+                        replace_copy(f, copies, ok);
+                        for a in args.iter_mut() {
+                            replace_copy(a, copies, true);
+                        }
+                    }
+                    true
+                }
+                ExprKind::Var(v) if ok => {
                     if let Some((_, l)) = copies.iter().find(|(g, _)| Rc::ptr_eq(g, v)) {
                         if std::env::var("DBGGFWD").is_ok() {
                             eprintln!("GCOPY {} <- {} line {}", v.borrow().name, l.borrow().name, x.line);
@@ -335,8 +344,8 @@ fn gconst_prop(s: &mut Stmt) {
                     Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
                         let mut call = false;
                         crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)) || matches!(&y.kind, ExprKind::Builtin(n, _) if n.contains("asm")));
-                        if fwd && !copies.is_empty() && !call {
-                            replace_copy(e, &copies);
+                        if fwd && !copies.is_empty() {
+                            replace_copy(e, &copies, !call);
                         }
                         // (a known global stepped: set to the next value)
                         if !call && std::env::var("NOGCINC").is_err() {
@@ -383,8 +392,10 @@ fn gconst_prop(s: &mut Stmt) {
                                 if let (ExprKind::Var(g), ExprKind::Var(lv)) = (&strip_casts(l).kind, &strip_casts(r).kind) {
                                     let lb = lv.borrow();
                                     let local = !lb.global && !matches!(lb.storage, Storage::Extern | Storage::Static) && !lb.addr_taken && !lb.ty.is_float() && lb.ty.size(&Default::default()) == g.borrow().ty.size(&Default::default()) && lb.ty.is_signed() == g.borrow().ty.is_signed();
+                                    let same = lb.ty.size(&Default::default()) == g.borrow().ty.size(&Default::default()) && lb.ty.is_signed() == g.borrow().ty.is_signed();
                                     drop(lb);
-                                    if is_g(g) && local {
+                                    let other_g = std::env::var("NOGFWDG").is_err() && same && is_g(lv) && !Rc::ptr_eq(g, lv);
+                                    if is_g(g) && (local || other_g) {
                                         copies.push((g.clone(), lv.clone()));
                                     }
                                 }
@@ -418,9 +429,7 @@ fn gconst_prop(s: &mut Stmt) {
                             if let Stmt::If(c, ..) | Stmt::Switch(c, ..) = other {
                                 let mut call = false;
                                 crate::ast::walk_expr(c, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)));
-                                if !call {
-                                    replace_copy(c, &copies);
-                                }
+                                replace_copy(c, &copies, !call);
                             }
                         }
                         known.clear();
@@ -843,6 +852,40 @@ fn is_bitfield(e: &Expr) -> bool {
 
 /// `x.a = x.b = k` (bit fields): two stores of the constant.
 fn chain_const(e: &mut Expr) {
+    // (a longer chain of fields: each set in turn, the innermost first)
+    if std::env::var("NOCHAINN").is_err() {
+        let mut targets: Vec<Expr> = vec![];
+        let mut cur: &Expr = e;
+        while let ExprKind::Assign(None, l, r) = &cur.kind {
+            if !is_bitfield(l) {
+                break;
+            }
+            targets.push((**l).clone());
+            cur = strip_casts(r);
+        }
+        if targets.len() >= 3 && matches!(cur.kind, ExprKind::Const(_)) && targets.len() == {
+            let mut n = 0;
+            let mut c: &Expr = e;
+            while let ExprKind::Assign(None, _, r) = &c.kind {
+                n += 1;
+                c = strip_casts(r);
+            }
+            n
+        } {
+            let mut v = const_val(cur).unwrap();
+            let mut acc: Option<Expr> = None;
+            for t in targets.iter().rev() {
+                let a = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(konst(v, &t.ty))), ty: t.ty.clone(), line: e.line };
+                acc = Some(match acc {
+                    None => a,
+                    Some(p) => Expr { kind: ExprKind::Comma(Box::new(p), Box::new(a)), ty: t.ty.clone(), line: e.line },
+                });
+                v = width_of(t).map_or(v, |w| v & ((1 << w) - 1));
+            }
+            *e = acc.unwrap();
+            return;
+        }
+    }
     let ExprKind::Assign(None, l, r) = &mut e.kind else { return };
     let ExprKind::Assign(None, l2, k) = &mut strip_mut(r).kind else { return };
     if !is_bitfield(l) || !is_bitfield(l2) {
@@ -1214,8 +1257,31 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     continue;
                 }
             }
+            // (a word in memory after a label reached only by a branch on
+            // its compare, the code before it ending in a jump: A holds it)
+            let byte_ok = std::env::var("RLLABB").is_ok() && op == "MOV";
+            if (op == "MOVW" || byte_ok) && ((a.starts_with("A, @RW") || a.starts_with("A, @VW")) && !a.contains('+') || a.starts_with("A, _")) && std::env::var("NORLLABM").is_err() {
+                let src = &a[3..];
+                if let Some(Line::Label(lab)) = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))) {
+                    let li = out.iter().rposition(|x| matches!(x, Line::Label(y) if y == lab)).unwrap();
+                    let before = out[..li].iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
+                    let jumps_away = matches!(before, Some(Line::Br(o, _, _)) if o == "BRA" || o == "BRA16");
+                    let refs: Vec<usize> = out.iter().enumerate().filter(|(_, x)| matches!(x, Line::Br(_, _, t) if t == lab)).map(|(k, _)| k).collect();
+                    if jumps_away && refs.len() == 1 && !body[i + 1..].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == lab)) {
+                        let bi = refs[0];
+                        let conditional = matches!(&out[bi], Line::Br(o, p, _) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
+                        let mut it = out[..bi].iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                        let cmp = if op == "MOV" { "CMP" } else { "CMPW" };
+                        let ok = conditional && matches!(it.next(), Some(Line::Ins(o, p)) if o == cmp && p.starts_with("A, ")) && matches!(it.next(), Some(Line::Ins(o, p)) if o == op && p == a);
+                        let _ = src;
+                        if ok {
+                            continue;
+                        }
+                    }
+                }
+            }
             // (a long just stored to a symbol: A holds it)
-            if op == "MOVL" && a.starts_with("A, _") && std::env::var("NORLL").is_err() {
+            if op == "MOVL" && (a.starts_with("A, _") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) {
                     continue;
@@ -1248,7 +1314,9 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let cmp_between = pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Ins(o, _) if o.starts_with("CMP"))));
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let bb_between = bitb && pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Br(o, _, _) if o.starts_with("BB"))));
-                let prev = if cmp_between || bb_between { pi.map(|p| &out[p]) } else { prev };
+                // (or a zero test of the register just loaded)
+                let zt_between = std::env::var("NORLZT").is_err() && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, a) if o == "MOVW" && *a == format!("A, {}", r)) && out[p + 1..].iter().any(|x| matches!(x, Line::Br(..))));
+                let prev = if cmp_between || bb_between || zt_between { pi.map(|p| &out[p]) } else { prev };
                 // (a switch's first read of its value: kept)
                 // (unless the value was stored in the prologue)
                 let in_prologue = std::env::var("NORLPRO").is_err() && !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(..))) && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)) && !matches!(out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, @RW3+")));
@@ -1277,7 +1345,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                                     break;
                                 }
                                 // (or its zero tested on loading)
-                                Line::Ins(o, p) if !seen_cmp && o == "MOVW" && *p == format!("A, {}", r) && std::env::var("NORLZ").is_err() => {
+                                Line::Ins(o, p) if !seen_cmp && o == "MOVW" && (*p == format!("A, {}", r) || std::env::var("NORLZS").is_err() && *p == format!("{}, A", r)) && std::env::var("NORLZ").is_err() => {
                                     ok = true;
                                     break;
                                 }
@@ -1286,18 +1354,21 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         }
                         let next = body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_)));
                         let keep = matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && n.starts_with('_') && n.ends_with(", A") && std::env::var("NOKEEPRLG").is_err());
-                        if ok && !keep {
+                        if ok && (!keep || std::env::var("KEEPRLLAB").is_err()) {
                             continue;
                         }
                     }
                 }
-                let ld = std::env::var("NORLLD").is_err() && !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, _)) if o.starts_with("CMP"));
-                if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && (*p == format!("{}, A", r) || ld && cmp_between && *p == format!("A, {}", r))) {
+                let swld = out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}swld"));
+                let ld = std::env::var("NORLLD").is_err() && if std::env::var("RLLDCMP").is_ok() { !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, _)) if o.starts_with("CMP")) } else { !swld };
+                if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && (*p == format!("{}, A", r) || ld && (cmp_between || zt_between) && *p == format!("A, {}", r))) {
                     let next = body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_)));
                     let reads_ah = matches!(next, Some(Line::Ins(o, n)) if n == "A" && o != "PUSHW" || n.starts_with("A, ") && matches!(o.as_str(), "CMPW" | "CMP"));
                     let reads_ah = reads_ah && !matches!(next, Some(Line::Ins(o, n)) if o == "CMPW" && n != "A");
                     // (a store to a global symbol: the reload kept)
                     let was_load = matches!(prev, Some(Line::Ins(_, p)) if p.starts_with("A, ")) && std::env::var("NORLLDG").is_err();
+                    // (an operation on A alone: AH not read)
+                    let reads_ah = reads_ah && !(was_load && std::env::var("NORLSH").is_err() && matches!(next, Some(Line::Ins(o, n)) if n == "A" && matches!(o.as_str(), "LSLW" | "LSRW" | "ASRW" | "NEGW" | "NOTW")));
                     let reads_ah = reads_ah || !was_load && std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && n.starts_with('_') && n.ends_with(", A"));
                     if !reads_ah {
                         continue;
@@ -1338,6 +1409,16 @@ fn reuse_stored_byte(body: Vec<Line>) -> Vec<Line> {
                     let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                     if !x.starts_with('#') && !x.starts_with("R") && matches!(prev, Some(Line::Ins(o, p)) if o == "MOV" && *p == format!("{}, A", x)) {
                         out.push(Line::Ins(if o1 == "MOV" { "ZEXT" } else { "EXT" }.into(), String::new()));
+                        // (through a pointer, then masked for a test: the word masked)
+                        if o1 == "MOV" && x.starts_with('@') && std::env::var("NORSBT").is_err() {
+                            if let (Some(Line::Ins(o2, a2)), Some(Line::Br(b, ..))) = (body.get(i + 1), body.get(i + 2)) {
+                                if o2 == "AND" && a2.starts_with("A, #") && matches!(b.as_str(), "BEQ" | "BNE") {
+                                    out.push(Line::Ins("ANDW".into(), a2.clone()));
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
                         i += 1;
                         continue;
                     }

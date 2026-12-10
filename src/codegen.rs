@@ -3595,6 +3595,10 @@ impl<'a> Gen<'a> {
     fn switch_tree(&mut self, e: &Expr, vals: &[(i64, String)], dt: &str, simple: bool, first: bool, byte: bool, signed: bool) {
         // the value: the variable itself on the first path, else RW0
         let load = |g: &mut Self, first: bool| {
+            // (a switch's reload: kept)
+            if g.cfg.level() >= 1 {
+                g.out.push(Line::Dbg("\u{0}swld".into()));
+            }
             if simple && (first || !byte) {
                 if first && g.cfg.level() >= 1 {
                     g.out.push(Line::Dbg("\u{0}keep".into()));
