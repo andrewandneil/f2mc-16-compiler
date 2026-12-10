@@ -44,20 +44,20 @@ column.
 
 | Mode / option | Exact functions | Normalised | Status |
 |---|---|---|---|
-| default (`-O 0`) | 1659 / 1659 | 1659 / 1659 | parity (35/35 files) |
-| no `-g` | 1659 / 1659 | 1659 / 1659 | parity |
-| `-model SMALL` | 1659 / 1659 | 1659 / 1659 | parity |
-| `-model COMPACT` | 1541 / 1558 | 1541 / 1558 | near parity |
-| `-model LARGE` | 1541 / 1558 | 1541 / 1558 | near parity |
-| `-cpu` F2MC-16 / 16F / 16H / 16L parts | 1659 / 1659 | 1659 / 1659 | parity |
-| `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 | 1659 / 1659 | parity |
-| `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 | 1659 / 1659 | parity |
-| `-INF LINENO`, `-INF SRCIN` | 1656 / 1659 | 1656 / 1659 | near parity |
-| **`-O 1`** (optimiser) | 1141 / 1659 | 1165 / 1659 | in progress (69%) |
-| `-K SIZE` | 1114 / 1659 | 1139 / 1659 | in progress (67%) |
-| `-O 3` | 698 / 1659 | 1098 / 1659 | in progress (42%) |
-| `-O 4` | 699 / 1659 | 1099 / 1659 | in progress (42%) |
-| `-K SPEED` | 699 / 1659 | 1098 / 1659 | in progress (42%) |
+| default (`-O 0`) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
+| no `-g` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
+| `-model SMALL` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
+| `-model COMPACT` | 1541 / 1558 (98.9%) | 1541 / 1558 (98.9%) | near parity |
+| `-model LARGE` | 1541 / 1558 (98.9%) | 1541 / 1558 (98.9%) | near parity |
+| `-cpu` F2MC-16 / 16F / 16H / 16L parts | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
+| `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
+| `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
+| `-INF LINENO`, `-INF SRCIN` | 1656 / 1659 (99.8%) | 1656 / 1659 (99.8%) | near parity |
+| **`-O 1`** (optimiser) | 1141 / 1659 (68.8%) | 1165 / 1659 (70.2%) | in progress |
+| `-K SIZE` | 1114 / 1659 (67.1%) | 1139 / 1659 (68.7%) | in progress |
+| `-O 3` | 698 / 1659 (42.1%) | 1098 / 1659 (66.2%) | in progress |
+| `-O 4` | 699 / 1659 (42.1%) | 1099 / 1659 (66.2%) | in progress |
+| `-K SPEED` | 699 / 1659 (42.1%) | 1098 / 1659 (66.2%) | in progress |
 
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
