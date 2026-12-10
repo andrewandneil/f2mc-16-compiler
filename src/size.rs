@@ -45,7 +45,7 @@ pub fn shape(op: &str, args: &str) -> String {
         // immediates
         if c == '#' {
             let rest = &args[i + 1..];
-            if rest.starts_with('_') || rest.starts_with("LI_") || rest.starts_with("LS_") || rest.starts_with("bnksym") {
+            if rest.starts_with('_') || rest.starts_with("LI_") || rest.starts_with("LS_") || rest.starts_with("L_") || rest.starts_with("bnksym") {
                 out.push_str("#SYM");
                 i += 1;
                 while i < b.len() && (b[i] as char != ',') {
@@ -119,9 +119,104 @@ pub fn shape(op: &str, args: &str) -> String {
     format!("{} {}", op, out)
 }
 
+/// A shape not measured: a sibling's size (another register of the same
+/// kind, a wider immediate class, a symbol's displacement).
+fn sibling(sh: &str) -> Option<u32> {
+    let t = table();
+    if let Some(&n) = t.get(sh) {
+        return Some(n);
+    }
+    if std::env::var("NOSIZESIB").is_ok() {
+        return None;
+    }
+    if sh.contains("+d8SYM") {
+        if let Some(n) = sibling(&sh.replace("+d8SYM", "+SYM")) {
+            return Some(n);
+        }
+    }
+    // (a library routine: as a symbol)
+    if let Some(r) = sh.strip_prefix("CALLP ") {
+        if r.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) && !r.is_empty() {
+            return t.get("CALLP SYM").copied();
+        }
+    }
+    // (registers renumbered: RWn / RLn)
+    let b = sh.as_bytes();
+    for i in 0..b.len().saturating_sub(2) {
+        if b[i] == b'R' && (b[i + 1] == b'W' || b[i + 1] == b'L') && b[i + 2].is_ascii_digit() {
+            let max = if b[i + 1] == b'W' { b'7' } else { b'3' };
+            for d in [b'0', b'1', b'4', b'2', b'3', b'5', b'6', b'7'] {
+                if d > max || d == b[i + 2] {
+                    continue;
+                }
+                let mut v = b.to_vec();
+                v[i + 2] = d;
+                let alt = String::from_utf8(v).unwrap();
+                if let Some(&n) = t.get(&alt) {
+                    return Some(n);
+                }
+                // (and a second register renumbered)
+                let ab = alt.as_bytes();
+                for j in i + 3..ab.len().saturating_sub(2) {
+                    if ab[j] == b'R' && (ab[j + 1] == b'W' || ab[j + 1] == b'L') && ab[j + 2].is_ascii_digit() {
+                        let max2 = if ab[j + 1] == b'W' { b'7' } else { b'3' };
+                        for d2 in [b'0', b'1', b'4', b'2', b'3', b'5', b'6', b'7'] {
+                            if d2 > max2 {
+                                continue;
+                            }
+                            let mut w = ab.to_vec();
+                            w[j + 2] = d2;
+                            if let Some(&n) = t.get(&String::from_utf8(w).unwrap()) {
+                                return Some(n);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    // (a second register alone renumbered)
+    let first = (0..b.len().saturating_sub(2)).find(|&i| b[i] == b'R' && (b[i + 1] == b'W' || b[i + 1] == b'L') && b[i + 2].is_ascii_digit());
+    if let Some(f) = first {
+        for j in f + 3..b.len().saturating_sub(2) {
+            if b[j] == b'R' && (b[j + 1] == b'W' || b[j + 1] == b'L') && b[j + 2].is_ascii_digit() {
+                let max = if b[j + 1] == b'W' { b'7' } else { b'3' };
+                for d in [b'0', b'1', b'4', b'2', b'3', b'5', b'6', b'7'] {
+                    if d > max {
+                        continue;
+                    }
+                    let mut v = b.to_vec();
+                    v[j + 2] = d;
+                    if let Some(&n) = t.get(&String::from_utf8(v).unwrap()) {
+                        return Some(n);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // (a small immediate: as a byte's, then a word's)
+    if sh.contains("#n4") && !sh.starts_with("MOVN") {
+        if let Some(n) = sibling(&sh.replacen("#n4", "#n8", 1)) {
+            return Some(n);
+        }
+        if let Some(n) = sibling(&sh.replacen("#n4", "#n16", 1)) {
+            return Some(n);
+        }
+    }
+    if sh.contains("#n8") {
+        if let Some(n) = sibling(&sh.replacen("#n8", "#n16", 1)) {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// Size in bytes, if known.
 pub fn size(op: &str, args: &str) -> Option<u32> {
-    table().get(&shape(op, args)).copied().or_else(|| {
+    sibling(&shape(op, args)).or_else(|| {
         // (a bank prefix: one byte before the instruction)
         if args.contains("DTB:@") {
             size(op, &args.replace("DTB:@", "@")).map(|n| n + 1)

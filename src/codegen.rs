@@ -15212,7 +15212,7 @@ fn ins_size(op: &str, args: &str) -> u32 {
         Some(s) => s,
         None => {
             if std::env::var_os("FCC907_SIZE_WARN").is_some() {
-                eprintln!("size? {}", crate::size::shape(op, args));
+                eprintln!("size? {} [{} {:?}]", crate::size::shape(op, args), op, args);
             }
             2
         }

@@ -1298,6 +1298,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     }
                 }
             }
+            let swk = std::env::var("NOSWKEEP").is_err() && out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}swld"));
             if op == "MOVW" && (a.starts_with("A, VW") || a == "A, RW0") {
                 let r = &a[3..];
                 let thru = std::env::var("NORLCMP").is_err();
@@ -1324,7 +1325,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let prev = if crosses_line { None } else { prev };
                 // (after a label reached only by one branch on a compare of
                 // A, the code before it ending in a jump: A as at the branch)
-                if let Some(Line::Label(lab)) = prev.filter(|_| std::env::var("NORLLAB").is_err()) {
+                if let Some(Line::Label(lab)) = prev.filter(|_| std::env::var("NORLLAB").is_err() && !swk) {
                     let li = out.iter().rposition(|x| matches!(x, Line::Label(y) if y == lab)).unwrap();
                     let before = out[..li].iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                     let jumps_away = matches!(before, Some(Line::Br(o, _, _)) if o == "BRA" || o == "BRA16");
