@@ -6630,6 +6630,18 @@ impl<'a> Gen<'a> {
                             return Mem::Ix(r | 0x80, sym);
                         }
                     }
+                    // (a register index plus a constant: the element's
+                    // address by MOVEA, the constant as the displacement)
+                    if let ExprKind::Bin(bop @ (BinOp::Add | BinOp::Sub), x, k) = &strip_casts(o).kind {
+                        if let (Some(Mem::Rv(r)), Some(k), true) = (self.mem_operand(strip_casts(x)), const_of(k), std::env::var("NOIXK").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2) {
+                            let k = if *bop == BinOp::Sub { -k } else { k };
+                            let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
+                            let t = self.rt;
+                            self.use_reg(t);
+                            self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                            return Mem::Reg(t as u8, k as i32);
+                        }
+                    }
                 }
                 if let Some(m) = self.mem_operand(base) {
                     // (a long is not reached through @A)
