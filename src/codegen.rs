@@ -307,6 +307,10 @@ pub struct Gen<'a> {
     loop_pre: std::collections::VecDeque<[String; 4]>,
     /// -O 3: ifs whose labels are being numbered after their contents
     if_post: std::collections::HashSet<*const Stmt>,
+    /// labels numbered in the late pass (placeholders), the count so far
+    late_ph: u32,
+    /// generating a function in the late pass
+    in_late: bool,
     m: Model,
     out: Vec<Line>,
     label_n: u32,
@@ -348,6 +352,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             level_over: None,
             loop_pre: Default::default(),
             if_post: Default::default(),
+            late_ph: 0,
+            in_late: false,
             rw0_skip: false,
             reuse_ok: false,
             free_mask: 0,
@@ -1007,7 +1013,8 @@ impl<'a> Gen<'a> {
         // (-O 3 and up, not -K SIZE: a function with a loop is generated
         // again after the last one, that version kept)
         let late_on = self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOLATE").is_err();
-        let mut late: Vec<(usize, usize, &Func)> = vec![];
+        let mut late: Vec<(usize, usize, &Func, u32)> = vec![];
+        self.late_ph = 0;
         for it in &unit.items {
             match it {
                 TopItem::Func(f) => {
@@ -1021,6 +1028,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                     self.out.clear();
+                    let ph0 = self.late_ph;
                     // (a function generated again later: its first pass as
                     // -O 1's, a label fewer for each loop)
                     let first = late_on && stmt_has_loop(&f.body) && std::env::var("NOLATE1").is_err();
@@ -1047,7 +1055,9 @@ impl<'a> Gen<'a> {
                     let at = code.len();
                     code.push_str(&render(&lines));
                     if late_on && stmt_has_loop(&f.body) {
-                        late.push((at, code.len(), f));
+                        late.push((at, code.len(), f, 0));
+                    } else if self.late_ph > ph0 {
+                        late.push((at, code.len(), f, self.late_ph - ph0));
                     }
                 }
                 TopItem::Asm(s) => {
@@ -1058,12 +1068,29 @@ impl<'a> Gen<'a> {
             }
         }
         if !late.is_empty() {
-            // each again, in order; its text replaced
+            // each again, in order; its text replaced (or its late labels
+            // numbered)
             let mut redo: Vec<(usize, usize, String)> = vec![];
-            for (at, end, f) in &late {
+            let mut ph = 0u32;
+            for (at, end, f, nph) in &late {
                 let (at, end) = (*at, *end);
+                if *nph > 0 {
+                    // (only its late labels numbered)
+                    let mut t = code[at..end].to_string();
+                    for _ in 0..*nph {
+                        ph += 1;
+                        let from = format!("L_{}", LATE_BASE + ph);
+                        let to = format!("L_{}", self.label_n);
+                        self.label_n += 1;
+                        t = replace_label(&t, &from, &to);
+                    }
+                    redo.push((at, end, t));
+                    continue;
+                }
                 self.out.clear();
+                self.in_late = true;
                 self.func(f);
+                self.in_late = false;
                 let mut lines = std::mem::take(&mut self.out);
                 if !self.dbg_on {
                     let mut ends = std::mem::take(&mut self.switch_ends);
@@ -2357,7 +2384,16 @@ impl<'a> Gen<'a> {
                     self.line(*line);
                 }
                 let lthen = self.new_label();
-                let lelse = self.new_label();
+                // (an else made by moving a store into it: its label given
+                // in the late pass, the if's own the end's)
+                let late_else = !self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE);
+                let (lelse, lend_pre) = if late_else {
+                    let e = self.new_label();
+                    self.late_ph += 1;
+                    (format!("L_{}", LATE_BASE + self.late_ph), Some(e))
+                } else {
+                    (self.new_label(), None)
+                };
                 self.cond_with(c, false, &lelse, &lthen);
                 self.label(&lthen);
                 // optimized: a test reading a bit field: its branch over a
@@ -2389,11 +2425,16 @@ impl<'a> Gen<'a> {
                     self.inf_sync(e);
                 }
                 if let Some(b) = b {
-                    let lend = self.new_label();
+                    let lend = match lend_pre.clone() {
+                        Some(l) => l,
+                        None => self.new_label(),
+                    };
                     self.br("BRA", &lend);
                     self.label(&lelse);
                     if let Stmt::Block(_, _, st) = **b {
-                        self.inf_sync(st);
+                        if st != crate::opt::LATE_ELSE {
+                            self.inf_sync(st);
+                        }
                     }
                     self.else_if = if matches!(**b, Stmt::If(..)) { was_else + 1 } else { 0 };
                     // (an else-if whose test always passes: the else reached
@@ -13761,4 +13802,22 @@ fn collect_loops(s: &Stmt, out: &mut Vec<()>) {
         Stmt::Switch(_, b, _) => collect_loops(b, out),
         _ => {}
     }
+}
+
+/// Placeholder numbers of labels given in the late pass.
+const LATE_BASE: u32 = 70000;
+
+/// `from` (a whole label name) replaced by `to`.
+fn replace_label(t: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find(from) {
+        let end = i + from.len();
+        let next_digit = rest.as_bytes().get(end).map_or(false, |c| c.is_ascii_digit());
+        out.push_str(&rest[..i]);
+        out.push_str(if next_digit { from } else { to });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }

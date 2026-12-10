@@ -9,6 +9,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
         stmts(&mut body, &mut implied_elif);
     }
+    if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOSINKELSE").is_err() {
+        stmts(&mut body, &mut sink_to_else);
+    }
     stmts(&mut body, &mut |s| {
         if let Stmt::Expr(e) = s {
             chain_const(e);
@@ -4630,5 +4633,99 @@ fn implied_elif(s: &mut Stmt) {
         *e2 = None;
         *l2 = NOLINE;
         let _ = y;
+    }
+}
+
+/// The `{` line of an else made by sink_to_else (its label given late).
+pub const LATE_ELSE: u32 = u32::MAX - 9;
+
+/// Optimized (-O 3): `x = k; ...; if (c) { ..x = e.. }` with the then
+/// arm setting x before any read of it: the first store moved to an else
+/// of its own.
+fn sink_to_else(s: &mut Stmt) {
+    let Stmt::Block(v, ..) = s else { return };
+    let mut i = 0;
+    while i < v.len() {
+        let key = match &v[i] {
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Assign(None, l, r) if const_val(r).is_some() => match &strip_casts(l).kind {
+                    ExprKind::Var(x) if x.borrow().ty.q & Q_VOLATILE == 0 && !x.borrow().addr_taken && x.borrow().ty.is_integer() => Some((vkey(x), x.borrow().global || x.borrow().storage == Storage::Static)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((k, global)) = key else {
+            i += 1;
+            continue;
+        };
+        // (constants stored to others between)
+        let mut j = i + 1;
+        while j < v.len() {
+            let ok = match &v[j] {
+                Stmt::Expr(e) => match &e.kind {
+                    ExprKind::Assign(None, l, r) => {
+                        let mut bad = false;
+                        crate::ast::walk_expr(e, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::IncDec(..) | ExprKind::Assign(..)) && !std::ptr::eq(y, e));
+                        crate::ast::walk_expr(l, &mut |y| bad |= matches!(y.kind, ExprKind::Deref(_)));
+                        !bad && !mentions(l, k) && !mentions(r, k)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !ok {
+                break;
+            }
+            j += 1;
+        }
+        let fits = match v.get(j) {
+            Some(Stmt::If(c, a, None, _)) if !mentions(c, k) && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
+                // (the then arm: x set at its top level before any read, or
+                // a call when x is not a local)
+                let list: Vec<&Stmt> = match a.as_ref() {
+                    Stmt::Block(xs, ..) => xs.iter().collect(),
+                    x => vec![x],
+                };
+                // (nothing but plain statements in it)
+                if std::env::var("SINKANY").is_err() && list.iter().any(|x| !matches!(x, Stmt::Expr(_) | Stmt::Empty(_))) {
+                    i += 1;
+                    continue;
+                }
+                let mut set = false;
+                for st in list {
+                    let Stmt::Expr(e) = st else { break };
+                    let lhs_x = matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(x) if vkey(x) == k) && !mentions(r, k));
+                    if lhs_x {
+                        set = true;
+                        break;
+                    }
+                    if mentions(e, k) {
+                        break;
+                    }
+                    let mut call = false;
+                    crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)));
+                    if call && global {
+                        break;
+                    }
+                }
+                set
+            }
+            _ => false,
+        };
+        if !fits {
+            i += 1;
+            continue;
+        }
+        let line = match &v[i] {
+            Stmt::Expr(e) => e.line,
+            _ => 0,
+        };
+        let st = std::mem::replace(&mut v[i], Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: Ty::int(), line }));
+        if let Stmt::If(_, _, b, _) = &mut v[j] {
+            *b = Some(Box::new(Stmt::Block(vec![st], line, LATE_ELSE)));
+        }
+        i = j + 1;
     }
 }
