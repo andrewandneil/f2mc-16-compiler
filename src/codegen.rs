@@ -5007,6 +5007,16 @@ impl<'a> Gen<'a> {
             }
         }
         let after_call = |l: Option<&Line>| matches!(l, Some(Line::Ins(op, _)) if op == "CALLP" || op == "CALL");
+        // (past constant stores to memory: A and its flags as the call left them)
+        if std::env::var("NOZTK").is_err() {
+            let mut m = n;
+            while m > 0 && (matches!(self.out.get(m - 1), Some(Line::Dbg(_))) || matches!(self.out.get(m - 1), Some(Line::Ins(op, a)) if op == "MOV" && a.contains(", #") && !a.starts_with("A,") && !a.starts_with("R"))) {
+                m -= 1;
+            }
+            if m < n && m >= 2 && matches!(self.out.get(m - 1), Some(Line::Ins(op, a)) if op == "POPW" && a == "AH") && after_call(self.out.get(m - 2)) {
+                n = m;
+            }
+        }
         let last = if n > 0 { self.out.get(n - 1) } else { None };
         let popped = matches!(last, Some(Line::Ins(op, a)) if (op == "POPW" && a == "AH") || op == "ADDSP")
             && n >= 2

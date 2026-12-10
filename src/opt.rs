@@ -2582,6 +2582,13 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     // a call's value read once, first thing, by the next statement: left in A
     let mut in_a = std::collections::HashSet::new();
     forward(body, &cands, &n, &mut in_a);
+    if std::env::var("DBGINA").is_ok() {
+        for l in locals {
+            if in_a.contains(&vkey(l)) {
+                eprintln!("INA {}", l.borrow().name);
+            }
+        }
+    }
     // (a ?: value's own temporary: kept in its register)
     if std::env::var("NOCONDKEEP").is_err() {
         each_expr(body, &mut |e| {
@@ -2789,8 +2796,15 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     let nn = cs.len() as i64;
                                     nn >= 6 && !(cs[cs.len() - 1] - cs[0] + 1 < 2 * nn)
                                 });
+                                // (past stores of a nonzero constant to a global byte: A untouched)
+                                let mut j = k + 1;
+                                if std::env::var("NOFWDK").is_err() {
+                                    while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if l2.ty.size(&Default::default()) == 1 && matches!(const_val(r2), Some(c) if c != 0) && matches!(&strip_casts(l2).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static)) && l2.ty.q & Q_VOLATILE == 0)) {
+                                        j += 1;
+                                    }
+                                }
                                 if cands.contains(&key) && n.get(&key).copied() == Some(1) && x.borrow().ty.size(&Default::default()) <= 2 && !tree {
-                                    if let Some(u) = stmt_first_leaf(&v[k + 1]) {
+                                    if let Some(u) = stmt_first_leaf(&v[j]) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
                                             in_a.insert(key);
                                         }
