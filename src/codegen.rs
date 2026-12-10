@@ -2900,8 +2900,9 @@ impl<'a> Gen<'a> {
                         let ex = self.f.as_ref().unwrap().exit.clone();
                         self.out.iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == ex))
                             // (a bit test's branch reaching the label)
-                            && self.out.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lelse && o.starts_with("BB")))
+                            && (std::env::var("NOCLANYBR").is_err() || self.out.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lelse && o.starts_with("BB"))))
                     };
+                    let rbb = self.out.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lelse && o.starts_with("BB")));
                     if (was_else >= 1 || rany) && bf && self.level() >= 1 && std::env::var("NOELIF").is_err() {
                         if let Stmt::Block(_, e, _) = **a {
                             let k = self.out.len();
@@ -2913,7 +2914,7 @@ impl<'a> Gen<'a> {
                                         if d.trim_start_matches('\u{0}').starts_with("._LINE") {
                                             let p = d.find('.').unwrap();
                                             // (the function's last: its own mark)
-                                            d.insert(p, if rany && was_else == 0 { '\u{6}' } else { '\u{7}' });
+                                            d.insert(p, if rany && was_else == 0 && (rbb || std::env::var("NOCLNB7").is_ok()) { '\u{6}' } else { '\u{7}' });
                                         }
                                     }
                                 }
