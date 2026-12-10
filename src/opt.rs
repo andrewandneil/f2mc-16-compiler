@@ -300,16 +300,25 @@ fn cond_temp(s: &mut Stmt) {
     if matches!(r.kind, ExprKind::Cond(..)) && matches!(l.kind, ExprKind::Var(_)) {
         return;
     }
-    if cv.ty.is_float() || cv.ty.size(&Default::default()) > 2 || !cv.ty.is_integer() || l.ty.is_float() || l.ty.size(&Default::default()) > 2 || is_bitfield(l) {
+    let reuse = std::env::var("NOCONDRE").is_err()
+        && matches!(&cv.kind, ExprKind::Cond(c, a, b) if matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, x, y) if const_val(y).is_some() && const_val(b).is_some() && crate::codegen::same_lvalue(strip_casts(x), strip_casts(a))));
+    if cv.ty.is_float() || cv.ty.size(&Default::default()) > 2 || !cv.ty.is_integer() || l.ty.is_float() || l.ty.size(&Default::default()) > 2 || is_bitfield(l) && !reuse {
         return;
     }
-    let mut t = atemp(&cv.ty);
+    let tty = match &cv.kind {
+        ExprKind::Cond(_, a, _) if reuse && std::env::var("NOCRTY").is_err() => strip_casts(a).ty.clone(),
+        _ => cv.ty.clone(),
+    };
+    let mut t = atemp(&tty);
     if let ExprKind::Var(x) = &t.kind {
         x.borrow_mut().name = ".lv".into();
     }
     t.line = line;
     let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
-    let rv = if r.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && r.ty.is_signed() == cv.ty.is_signed() {
+    let rv = if reuse && tty.size(&Default::default()) < 2 && std::env::var("NOCRZ").is_err() {
+        // (read as the conditional's int)
+        Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: cv.ty.clone(), line }
+    } else if r.ty.size(&Default::default()) == tty.size(&Default::default()) && r.ty.is_signed() == tty.is_signed() {
         t.clone()
     } else {
         Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: r.ty.clone(), line }
@@ -344,10 +353,30 @@ fn cond_temp(s: &mut Stmt) {
             x.line = 0;
         }
     }
+    // (the value tested then the one taken: kept from the test, only the
+    // other set)
+    if reuse {
+        if let ExprKind::Cond(c, a, b) = &cv.kind {
+            if let ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), x, y) = &strip_casts(c).kind {
+                if const_val(y).is_some() && crate::codegen::same_lvalue(strip_casts(x), strip_casts(a)) && const_val(b).is_some() {
+                    let tl = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new((**a).clone())), ty: cv.ty.clone(), line };
+                    let tb = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new((**b).clone())), ty: cv.ty.clone(), line };
+                    let tv = if t.ty.size(&Default::default()) < 2 { Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: Ty::int(), line } } else { t.clone() };
+                    let test = Expr { kind: ExprKind::Bin(*op, Box::new(tv), y.clone()), ty: Ty::int(), line };
+                    let keep = Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: Ty::int(), line });
+                    set = Stmt::Block(vec![Stmt::Expr(tl), Stmt::If(test, Box::new(Stmt::Block(vec![keep], 0, KEEP_JUMP)), Some(Box::new(Stmt::Expr(tb))), NOLINE)], line, 0);
+                }
+            }
+        }
+    }
     pre.push(set);
     pre.push(store);
     *s = Stmt::Block(pre, line, 0);
 }
+
+/// The `{` line of a then arm made by the optimizer whose jump over the else
+/// is kept.
+pub const KEEP_JUMP: u32 = u32::MAX - 11;
 
 /// A statement made by the optimizer without a line of its own.
 pub const NOLINE: u32 = u32::MAX - 1;

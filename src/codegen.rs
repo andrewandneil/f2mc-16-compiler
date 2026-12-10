@@ -311,6 +311,8 @@ pub struct Gen<'a> {
     late_ph: u32,
     /// generating a function in the late pass
     in_late: bool,
+    /// loops made whose first test is known to pass
+    known_loops: u32,
     m: Model,
     out: Vec<Line>,
     label_n: u32,
@@ -354,6 +356,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             if_post: Default::default(),
             late_ph: 0,
             in_late: false,
+            known_loops: 0,
             rw0_skip: false,
             reuse_ok: false,
             free_mask: 0,
@@ -1035,10 +1038,17 @@ impl<'a> Gen<'a> {
                     if first {
                         self.level_over = Some(1);
                     }
+                    self.known_loops = 0;
                     self.func(f);
                     if first {
                         self.level_over = None;
-                        self.label_n -= count_loops(&f.body);
+                        if std::env::var("KNOWNONLY").is_err() {
+                            self.label_n -= count_loops(&f.body);
+                        } else {
+                            // (a label fewer for each loop whose first test
+                            // is known to pass)
+                            self.label_n -= self.known_loops;
+                        }
                     }
                     let mut lines = std::mem::take(&mut self.out);
                     if !self.dbg_on {
@@ -2383,7 +2393,10 @@ impl<'a> Gen<'a> {
                 if *line != crate::opt::NOLINE {
                     self.line(*line);
                 }
-                let lthen = self.new_label();
+                // (a then arm made only to jump over the else: no label of
+                // its own)
+                let keepj = matches!(&**a, Stmt::Block(_, _, st) if *st == crate::opt::KEEP_JUMP);
+                let lthen = if keepj { "L_99999".to_string() } else { self.new_label() };
                 // (an else made by moving a store into it: its label given
                 // in the late pass, the if's own the end's)
                 let late_else = !self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE);
@@ -2395,7 +2408,9 @@ impl<'a> Gen<'a> {
                     (self.new_label(), None)
                 };
                 self.cond_with(c, false, &lelse, &lthen);
-                self.label(&lthen);
+                if !keepj {
+                    self.label(&lthen);
+                }
                 // optimized: a test reading a bit field: its branch over a
                 // jump never inverted
                 if self.level() >= 1 && (b.is_none() || std::env::var("NOBFNOINVE").is_err() && stmt_empty(a)) && std::env::var("NOBFNOINV").is_err() {
@@ -2418,7 +2433,11 @@ impl<'a> Gen<'a> {
                 }
                 // (-INF: a block's `{` read after the label)
                 if let Stmt::Block(_, _, st) = **a {
-                    self.inf_sync(st);
+                    if st == crate::opt::KEEP_JUMP {
+                        self.out.push(Line::Dbg("\u{0}noinv".into()));
+                    } else {
+                        self.inf_sync(st);
+                    }
                 }
                 self.stmt_t(a, tail && matches!(**a, Stmt::Return(..)));
                 if let Stmt::Block(_, e, _) = **a {
@@ -2429,6 +2448,10 @@ impl<'a> Gen<'a> {
                         Some(l) => l,
                         None => self.new_label(),
                     };
+                    // (the conditional's third label: after the others)
+                    if keepj {
+                        self.new_label();
+                    }
                     self.br("BRA", &lend);
                     self.label(&lelse);
                     if let Stmt::Block(_, _, st) = **b {
@@ -2943,7 +2966,11 @@ impl<'a> Gen<'a> {
         });
         // (-O 3: the first test known to pass is enough)
         let o3 = self.loops_late() && std::env::var("NOO3LOOP").is_err();
-        let o3_skip = o3 && !always && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        let known = !always && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        if known || always && std::env::var("KNOWNALWAYS").is_ok() {
+            self.known_loops += 1;
+        }
+        let o3_skip = o3 && known;
         let skip_first = always || o3_skip || !other_live && blk_first && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, lbody) = if o3_skip && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
@@ -10973,6 +11000,14 @@ impl<'a> Gen<'a> {
                 self.narrow_loads = l.ty.size(&self.m) == 1;
                 self.ev_narrow(r, &l.ty);
                 self.narrow_loads = saved;
+                // (a byte kept in a register: its upper byte cleared)
+                let x = strip_casts(r);
+                if let ExprKind::Var(v) = &x.kind {
+                    let lv = v.borrow().name.as_ref() == ".lv" || std::env::var("BFRVZALL").is_ok();
+                    if lv && x.ty.size(&self.m) == 1 && !x.ty.is_signed() && matches!(self.mem_operand(x), Some(Mem::Rv(_))) && std::env::var("NOBFRVZ").is_err() {
+                        self.emit0("ZEXT");
+                    }
+                }
             }
             Some(bop) => {
                 let tmp = Expr {
@@ -13140,7 +13175,7 @@ fn rmw_ins(op: BinOp, sz: u32) -> &'static str {
     }
 }
 
-fn same_lvalue(a: &Expr, b: &Expr) -> bool {
+pub(crate) fn same_lvalue(a: &Expr, b: &Expr) -> bool {
     match (&a.kind, &b.kind) {
         (ExprKind::Var(x), ExprKind::Var(y)) => Rc::ptr_eq(x, y),
         (ExprKind::Member(x, _, o1, b1), ExprKind::Member(y, _, o2, b2)) => o1 == o2 && b1 == b2 && same_lvalue(x, y),
@@ -13776,7 +13811,9 @@ fn stmt_has_loop(s: &Stmt) -> bool {
 /// The loops in the statement.
 fn count_loops(s: &Stmt) -> u32 {
     match s {
-        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => 1 + count_loops(b),
+        Stmt::While(c, b, ..) | Stmt::For(_, Some(c), _, b, ..) if std::env::var("CHAINCOUNT").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => count_loops(b),
+        Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) => 1 + count_loops(b),
+        Stmt::DoWhile(b, ..) => (std::env::var("DOCOUNT").is_ok() as u32) + count_loops(b),
         Stmt::Block(v, ..) => v.iter().map(count_loops).sum(),
         Stmt::If(_, a, b, _) => count_loops(a) + b.as_ref().map_or(0, |b| count_loops(b)),
         Stmt::Switch(_, b, _) => count_loops(b),
