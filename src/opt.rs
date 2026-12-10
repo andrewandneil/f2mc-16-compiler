@@ -2886,6 +2886,12 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                         j += 1;
                                     }
                                 }
+                                // (past a global's one bit set or cleared: A untouched)
+                                if std::env::var("NOFWDBIT").is_err() {
+                                    while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if matches!(const_val(r2), Some(0 | 1)) && matches!(&strip_casts(l2).kind, ExprKind::Member(b2, _, _, Some((_, 1))) if l2.ty.q & Q_VOLATILE == 0 && matches!(&b2.kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))))) {
+                                        j += 1;
+                                    }
+                                }
                                 // (read only as one far table's row, the product kept for the
                                 // statements after: read once)
                                 let row_once = std::env::var("NOFLMUL").is_err() && {
