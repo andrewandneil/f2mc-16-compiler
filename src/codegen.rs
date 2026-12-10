@@ -461,6 +461,11 @@ fn lib_name(cfg: &Config) -> String {
 
 impl<'a> Gen<'a> {
     fn emit(&mut self, op: &str, args: &str) {
+        if let Ok(w) = std::env::var("DBGEMITBT") {
+            if format!("{} {}", op, args) == w {
+                eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            }
+        }
         if std::env::var("TRAPI").map_or(false, |t| t == format!("{} {}", op, args)) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
         // F2MC-16F: a shift count as an immediate (the count held back)
         if self.f16 {
@@ -3834,6 +3839,11 @@ impl<'a> Gen<'a> {
 
     /// Loads ADB before far operands: it holds until a label or a call.
     fn set_banks(&mut self, body: Vec<Line>) -> Vec<Line> {
+        if std::env::var("DBGPREBANK").is_ok() {
+            for l in &body {
+                eprintln!("PRE {:?}", l);
+            }
+        }
         let far = self.m.far_data;
         // (far data: an element's address before an I/O read: the symbol
         // added after the index is set aside)
@@ -7190,6 +7200,51 @@ impl<'a> Gen<'a> {
                             }
                         }
                     }
+                    // far data: &sym + x (x calling a helper) and a column
+                    // read from another far element whose index calls one
+                    // too: x in RL0, the element's address in RL2, the
+                    // symbol added, then the column
+                    if op == BinOp::Add && self.rt <= 4 && self.m.far_data && helper(a) && helper(b) && std::env::var("NOROWHH").is_err() {
+                        let (s, x): (Option<String>, &Expr) = match &strip_casts(a).kind {
+                            ExprKind::Bin(BinOp::Add, p, q) if self.sym_address(p).is_some() => (self.sym_address(p), q),
+                            ExprKind::Bin(BinOp::Add, p, q) if self.sym_address(q).is_some() => (self.sym_address(q), p),
+                            ExprKind::Bin(BinOp::Mul, ..) => (None, a),
+                            _ => (None, b),
+                        };
+                        if let (false, ExprKind::Bin(BinOp::Mul, ix, k)) = (std::ptr::eq(x, b), &strip_casts(b).kind) {
+                            let kk = const_of(k).filter(|c| *c > 1 && c & (c - 1) == 0);
+                            let inner = strip_casts(ix);
+                            if let (Some(c), ExprKind::Deref(addr)) = (kk, &inner.kind) {
+                                if inner.ty.size(&self.m) == 1 && addr.ty.size(&self.m) == 4 {
+                                    // (the row in RL0, or RL3 when RL0 is taken)
+                                    let rr = if self.rt == 0 { 0 } else { 3 };
+                                    let rt0 = self.rt;
+                                    self.ev(x);
+                                    self.use_reg(rr * 2);
+                                    self.use_reg(rr * 2 + 1);
+                                    self.emit("MOVL", &format!("RL{}, A", rr));
+                                    if rr == 0 {
+                                        self.rt = 4;
+                                    }
+                                    self.ev(addr);
+                                    self.rt = rt0;
+                                    self.use_reg(4);
+                                    self.use_reg(5);
+                                    self.emit("MOVL", "RL2, A");
+                                    if let Some(s) = &s {
+                                        self.emit("MOVL", &format!("A, #{}", s));
+                                        self.emit("ADDL", &format!("A, RL{}", rr));
+                                        self.emit("MOVL", &format!("RL{}, A", rr));
+                                    }
+                                    self.load_mem(&Mem::RegL(2, 0), &inner.ty);
+                                    self.emit0("EXTW");
+                                    self.shift_n("LSLL", c.trailing_zeros());
+                                    self.emit("ADDL", &format!("A, RL{}", rr));
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     let (a, b) = if helper(a) && !helper(b) && op != BinOp::Sub || arow { (b, a) } else { (a, b) };
                     let shl_r0 = needs_r0(a) || {
                         let mut c = false;
@@ -8362,6 +8417,24 @@ impl<'a> Gen<'a> {
             self.struct_copy(l, r);
             return;
         }
+        // far data: an element stored from another, both addressed through
+        // helpers (not yet as the original: it spills to the frame): the
+        // value pushed, the address, then the store
+        if op.is_none() && self.m.far_data && self.rt == 0 && sz <= 2 && !want {
+            if let (ExprKind::Deref(lp), ExprKind::Deref(rp)) = (&l.kind, &strip_casts(r).kind) {
+                if lp.ty.size(&self.m) == 4 && rp.ty.size(&self.m) == 4 && calls_helper(lp) && calls_helper(rp) && !has_call(lp) && !has_call(rp) {
+                    self.ev(r);
+                    self.emit("PUSHW", "A");
+                    self.ev(lp);
+                    self.use_reg(0);
+                    self.use_reg(1);
+                    self.emit("MOVL", "RL0, A");
+                    self.emit("POPW", "A");
+                    self.store_mem(&Mem::RegL(0, 0), &ty);
+                    return;
+                }
+            }
+        }
         if let (Some(bop), true) = (op, cond_spill_compound(l, r)) {
             if matches!(bop, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) && sz >= 2 {
                 let ExprKind::Deref(p0) = &l.kind else { unreachable!() };
@@ -9134,6 +9207,41 @@ impl<'a> Gen<'a> {
                             self.store_mem(&m, &ty);
                         }
                         return;
+                    }
+                }
+                // far data, RL0 taken, the value shifting by R0: the
+                // element's index in RL3, the value in RW5, then the address
+                if self.m.far_data && want && sz == 2 && self.rt != 0 && self.rt <= 4 && needs_r0(r) && !has_call(r) && !calls_helper(r) && std::env::var("NOFARIX3").is_err() {
+                    if let Some((sym, i, d)) = far_indexed(l, &self.m) {
+                        let (x, sh) = match &strip_casts(i).kind {
+                            ExprKind::Bin(BinOp::Mul, x, k) if const_of(k).map_or(false, |c| c > 1 && c & (c - 1) == 0) => (x.as_ref(), const_of(k).unwrap().trailing_zeros()),
+                            _ => (i, 0),
+                        };
+                        if !has_call(x) && !calls_helper(x) {
+                            let rt0 = self.rt;
+                            self.ev(x);
+                            self.use_reg(6);
+                            self.use_reg(7);
+                            self.emit("MOVL", "RL3, A");
+                            let tm = self.taken_mask;
+                            self.taken_mask |= 0xc0;
+                            self.ev_narrow(r, &ty);
+                            self.rt = rt0;
+                            self.taken_mask = tm;
+                            self.use_reg(5);
+                            self.emit("MOVW", "RW5, A");
+                            self.emit("MOVL", "A, RL3");
+                            if sh > 0 {
+                                self.emit("MOV", &format!("R0, #{}", sh));
+                                self.emit("LSLL", "A, R0");
+                            }
+                            self.emit("ADDL", &format!("A, #{}", sym));
+                            self.emit("MOVL", "RL3, A");
+                            self.emit("MOVW", "A, RW5");
+                            self.store_mem(&Mem::RegL(3, d), &ty);
+                            self.emit("MOVW", "A, RW5");
+                            return;
+                        }
                     }
                 }
                 let m = self.address_operand(l);
