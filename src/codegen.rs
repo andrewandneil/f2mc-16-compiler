@@ -2297,6 +2297,10 @@ impl<'a> Gen<'a> {
                     };
                     if let Some(f) = self.f.as_mut() {
                         f.exit = fix(&f.exit);
+                        // (the labels open loops and switches took inside)
+                        for b in f.breaks.iter_mut().chain(f.conts.iter_mut()).flatten() {
+                            *b = fix(b);
+                        }
                     }
                     self.last_exit = fix(&self.last_exit);
                     self.switch_ends = self.switch_ends.iter().map(|x| fix(x)).collect();
