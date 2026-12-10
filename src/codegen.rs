@@ -7300,6 +7300,31 @@ impl<'a> Gen<'a> {
                     // read from another far element whose index calls one
                     // too: x in RL0, the element's address in RL2, the
                     // symbol added, then the column
+                    // ((&sym + x) + y, x calling a helper: x in RL0, y in
+                    // RL2, then the symbol and both added)
+                    if op == BinOp::Add && self.rt == 0 && self.m.far_data && std::env::var("NOSYMXY").is_err() && !calls_helper(b) && !has_call(b) && const_of(b).is_none() && !self.is_simple(b)
+                        && !needs_r0(b) && !matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::Mul, ..))
+                    {
+                        if let ExprKind::Bin(BinOp::Add, p0, q0) = &strip_casts(a).kind {
+                            let (p, x) = if self.sym_address(p0).is_some() { (p0, q0) } else { (q0, p0) };
+                            if let Some(sym) = self.sym_address(p).filter(|_| calls_helper(x) && !has_call(x)) {
+                                self.ev(x);
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                self.rt = 4;
+                                self.ev(b);
+                                self.rt = 0;
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit("ADDL", "A, RL0");
+                                self.emit("ADDL", "A, RL2");
+                                return;
+                            }
+                        }
+                    }
                     // (&sym + (row + column) + k: k in RL3 once the column's
                     // element is addressed, the symbol and k added last)
                     if op == BinOp::Add && self.rt == 0 && self.m.far_data && std::env::var("NOROWHH").is_err() && !calls_helper(b) && !has_call(b) && const_of(b).is_none() {
@@ -11670,7 +11695,10 @@ impl<'a> Gen<'a> {
         if rr == 0 {
             self.rt = 4;
         }
-        self.ev(addr);
+        // (a constant index in the displacement)
+        let (abase, ad) = split_disp(addr);
+        let (abase, ad) = if (0..=127).contains(&ad) && std::env::var("NOHHDISP").is_err() { (abase, ad) } else { (*addr, 0) };
+        self.ev(abase);
         self.rt = rt0;
         self.use_reg(4);
         self.use_reg(5);
@@ -11684,7 +11712,7 @@ impl<'a> Gen<'a> {
             self.emit("ADDL", &format!("A, RL{}", rr));
             self.emit("MOVL", &format!("RL{}, A", rr));
         }
-        self.load_mem(&Mem::RegL(2, 0), ity);
+        self.load_mem(&Mem::RegL(2, ad), ity);
         self.emit0("EXTW");
         self.shift_n("LSLL", *sh);
         self.emit("ADDL", &format!("A, RL{}", rr));
