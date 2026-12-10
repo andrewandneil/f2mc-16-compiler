@@ -6438,6 +6438,66 @@ impl<'a> Gen<'a> {
                 let far = p.ty.is_far_ptr(&self.m);
                 let load_only = std::mem::take(&mut self.load_only);
                 let member_off = std::mem::take(&mut self.far_member_off);
+                // optimized, far data: a table's two indexes, the first kept
+                // in RL2 (RL3 when that took RL2), the second added, then the
+                // symbol with the displacement; read through RL2
+                if far && self.level() >= 1 && self.rt == 0 && !self.f16 && std::env::var("NOFAR2").is_err() {
+                    fn flat<'e>(e: &'e Expr, v: &mut Vec<&'e Expr>) {
+                        match &strip_casts(e).kind {
+                            ExprKind::Bin(BinOp::Add, a, b) if strip_casts(e).ty.is_ptr() || strip_casts(e).ty.size(&Model::default()) == 4 => {
+                                flat(a, v);
+                                flat(b, v);
+                            }
+                            _ => v.push(e),
+                        }
+                    }
+                    let mut v = vec![];
+                    flat(base, &mut v);
+                    if std::env::var("DBGF2").is_ok() {
+                        eprintln!("F2 n={} {:?}", v.len(), v.iter().map(|t| format!("{:?}", std::mem::discriminant(&strip_casts(t).kind))).collect::<Vec<_>>());
+                    }
+                    let mut sym = None;
+                    let mut k = disp as i64 + member_off.unwrap_or(0) as i64;
+                    let mut rest = vec![];
+                    let mut ok = true;
+                    for t in &v {
+                        if let Some(c) = const_of(t) {
+                            k += c;
+                        } else if let ExprKind::Addr(_) = &strip_casts(t).kind {
+                            match (self.sym_address(strip_casts(t)), &sym) {
+                                (Some(n), None) => sym = Some(n),
+                                _ => ok = false,
+                            }
+                        } else {
+                            rest.push(*t);
+                        }
+                    }
+                    let helper = |x: &Expr| { let mut h = false; crate::ast::walk_expr(x, &mut |y| h |= matches!(&y.kind, ExprKind::Bin(BinOp::Mul | BinOp::Div | BinOp::Mod, _, q) if !matches!(const_of(q), Some(c) if c > 0 && c & (c - 1) == 0)) || matches!(y.kind, ExprKind::Call(..))); h };
+                    if ok && rest.len() == 2 && !helper(rest[1]) {
+                        if let Some(sym) = sym {
+                            if member_off.is_some() {
+                                self.far_member_used = true;
+                            }
+                            let start = self.out.len();
+                            self.ev(rest[0]);
+                            let _ = start;
+                            // (RL3 when the second is scaled itself)
+                            let scaled = matches!(&strip_casts(rest[1]).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, ..));
+                            let t = if scaled { 3 } else { 2 };
+                            self.use_reg(2 * t);
+                            self.use_reg(2 * t + 1);
+                            self.emit("MOVL", &format!("RL{}, A", t));
+                            self.ev(rest[1]);
+                            self.emit("ADDL", &format!("A, RL{}", t));
+                            let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
+                            self.emit("ADDL", &format!("A, #{}", s));
+                            self.use_reg(4);
+                            self.use_reg(5);
+                            self.emit("MOVL", "RL2, A");
+                            return Mem::RegL(2, 0);
+                        }
+                    }
+                }
                 if far {
                     self.ev(base);
                     // (a member's offset folded in with the element's)
@@ -10201,7 +10261,12 @@ impl<'a> Gen<'a> {
                         let sr = strip_casts(r);
                         let plain_r = self.mem_operand(sr).is_some()
                             || matches!(sr.kind, ExprKind::Member(_, _, _, None)) && ptr_disp(sr).map_or(false, |(pb, _)| self.mem_operand(pb).is_some());
-                        if self.level() >= 1 && sz == 1 && matches!(m, Mem::Sym(..)) && !self.m.far_data && const_of(r).is_none() && (plain_r || bop == BinOp::Sub) {
+                        // (a global reached through its address kept in a register: as the global)
+                        let gref = std::env::var("NOGRMW").is_err() && matches!(m, Mem::Vp(..)) && matches!(&strip_casts(l).kind, ExprKind::Deref(x) if matches!(&strip_casts(x).kind, ExprKind::Var(t) if &*t.borrow().name == ".g"));
+                        if std::env::var("DBGGR").is_ok() {
+                            eprintln!("GR m={:?} gref={} plain_r={} l={:?}", m, gref, plain_r, std::mem::discriminant(&strip_casts(l).kind));
+                        }
+                        if self.level() >= 1 && sz == 1 && (matches!(m, Mem::Sym(..)) || gref) && !self.m.far_data && const_of(r).is_none() && (plain_r || bop == BinOp::Sub) {
                             // optimized: a byte's difference loaded; else in memory
                             if bop == BinOp::Sub {
                                 let tmp = Expr { kind: ExprKind::Bin(bop, Box::new(l.clone()), Box::new(r.clone())), ty: r.ty.clone(), line: l.line };
