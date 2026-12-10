@@ -148,8 +148,10 @@ struct Fn {
     temp_next: usize,
     temp_sizes: Vec<u32>,
     /// far copies through helper-computed addresses: the frame below
-    /// which their long temporaries lie, and how many
+    /// which their long temporaries lie, and how many; their word
+    /// temporary
     copy_temps: (i32, usize),
+    copy_wtemp: i32,
     /// frame offsets of the discarded-struct temporaries, in source order
     stemp_offs: Vec<i32>,
     stemp_next: usize,
@@ -1995,7 +1997,9 @@ impl<'a> Gen<'a> {
         }
         // far copies through helper-computed addresses: long temporaries
         // after the locals, shared by all of them
-        let ncopy = if self.m.far_data { copy_temp_count(&f.body, &self.m) } else { 0 };
+        let (wcopy, ncopy) = if self.m.far_data { copy_temp_count(&f.body, &self.m) } else { (0, 0) };
+        frame += 2 * wcopy as i32;
+        let copy_wtemp = if wcopy > 0 { -frame } else { 0 };
         let copy_temps = (frame, ncopy);
         frame += 4 * ncopy as i32;
         let mut stemp_offs = vec![];
@@ -2054,6 +2058,7 @@ impl<'a> Gen<'a> {
             case_labels,
             temp_next: 0,
             copy_temps,
+            copy_wtemp,
             temp_sizes: temps.clone(),
             stemp_offs,
             stemp_next: 0,
@@ -8481,6 +8486,21 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        if op.is_none() && self.m.far_data && self.rt == 0 && !want && std::env::var("NOFARCOPY2").is_err() {
+            if let Some((da, sa)) = far_copy(l, r, &self.m) {
+                if self.far_copy_emit(&da, &sa, &l.ty.clone()) {
+                    return;
+                }
+            }
+        }
+        // (its value wanted)
+        if op.is_none() && self.m.far_data && self.rt == 0 && want && std::env::var("NOFARCOPYW").is_err() {
+            if let Some((da, sa)) = far_copy(l, r, &self.m) {
+                if self.far_copy_want(&da, &sa, &l.ty.clone()) {
+                    return;
+                }
+            }
+        }
         if !want && op.is_none() && self.rt == 0 && self.far_helper_copy(l, r) {
             return;
         }
@@ -8710,7 +8730,6 @@ impl<'a> Gen<'a> {
         }
         // far data: an element copied from another, both addressed through
         // helpers: the parts in frame temporaries and registers
-        if std::env::var("DBGFC").is_ok() && op.is_none() && self.m.far_data { eprintln!("FC rt={} want={} {} = {} -> {} {:?}", self.rt, want, shape(l), shape(r), far_copy(l, r, &self.m).is_some(), match (&l.kind, &strip_casts(r).kind) { (ExprKind::Deref(a), ExprKind::Deref(b)) => (a.ty.size(&self.m), b.ty.size(&self.m), copy_addr(split_disp(a).0).is_some(), copy_addr(split_disp(b).0).is_some(), l.ty.size(&self.m), strip_casts(r).ty.size(&self.m)), _ => (0,0,false,false,0,0) }); }
         if op.is_none() && self.m.far_data && self.rt == 0 && !want && std::env::var("NOFARCOPY").is_err() {
             if let Some((da, sa)) = far_copy(l, r, &self.m) {
                 if self.far_copy_emit(&da, &sa, &ty) {
@@ -11821,6 +11840,51 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn far_copy_want(&mut self, d: &(CopyAddr, i32), s: &(CopyAddr, i32), ty: &Ty) -> bool {
+        let (CopyAddr::A { sym: ds, row: dr, y: dy, sym_first: df }, CopyAddr::A { sym: ss, row: sr, y: sy, sym_first: sf }) = (&d.0, &s.0) else { return false };
+        let (fb, nt) = self.f.as_ref().unwrap().copy_temps;
+        let wt = self.f.as_ref().unwrap().copy_wtemp;
+        if nt < 1 || wt == 0 || ty.size(&self.m) > 2 {
+            return false;
+        }
+        let t0 = Mem::Frame(-(fb + 4 * nt as i32));
+        let tw = Mem::Frame(wt);
+        let (Some(dsn), Some(ssn)) = (self.sym_address(ds).map(|x| format!("#{}", x)), self.sym_address(ss).map(|x| format!("#{}", x))) else { return false };
+        let tm = self.taken_mask;
+        self.ev(dr);
+        self.emit("MOVL", &format!("{}, A", t0.fmt()));
+        self.ev(dy);
+        self.use_reg(6);
+        self.use_reg(7);
+        self.emit("MOVL", "RL3, A");
+        self.taken_mask |= 0xc0;
+        self.ev(sr);
+        self.use_reg(4);
+        self.use_reg(5);
+        self.emit("MOVL", "RL2, A");
+        self.taken_mask |= 0x30;
+        self.ev(sy);
+        self.use_reg(0);
+        self.use_reg(1);
+        self.emit("MOVL", "RL0, A");
+        self.taken_mask = tm | 0xc0;
+        let sops = if *sf { vec![ssn, "RL2".into(), "RL0".into()] } else { vec!["RL2".into(), "RL0".into(), ssn] };
+        self.add_ops(&sops);
+        self.emit("MOVL", "RL0, A");
+        self.load_mem(&Mem::RegL(0, s.1), ty);
+        self.emit("MOVW", &format!("{}, A", tw.fmt()));
+        self.taken_mask = tm;
+        let dops = if *df { vec![dsn, t0.fmt(), "RL3".into()] } else { vec![t0.fmt(), "RL3".into(), dsn] };
+        self.add_ops(&dops);
+        self.emit("MOVL", "RL0, A");
+        self.emit("MOVW", &format!("A, {}", tw.fmt()));
+        self.use_reg(4);
+        self.emit("MOVW", "RW4, A");
+        self.store_mem(&Mem::RegL(0, d.1), ty);
+        self.emit("MOVW", "A, RW4");
+        true
+    }
+
     fn far_copy_emit(&mut self, d: &(CopyAddr, i32), s: &(CopyAddr, i32), ty: &Ty) -> bool {
         let n = match (&d.0, &s.0) {
             (CopyAddr::C { .. }, CopyAddr::C { .. }) => 0,
@@ -14885,15 +14949,47 @@ fn far_copy<'e>(l: &'e Expr, r: &'e Expr, m: &Model) -> Option<((CopyAddr<'e>, i
     }
 }
 
-/// Far data: the long temporaries the function's far copies take.
-fn copy_temp_count(body: &Stmt, m: &Model) -> usize {
-    let mut n = 0;
+/// Far data: the temporaries the function's far copies take: words (for
+/// a copy whose value is used) and longs.
+fn copy_temp_count(body: &Stmt, m: &Model) -> (usize, usize) {
+    fn roots(s: &Stmt, v: &mut Vec<*const Expr>) {
+        match s {
+            Stmt::Expr(e) => v.push(e as *const Expr),
+            Stmt::Block(b, _, _) => b.iter().for_each(|x| roots(x, v)),
+            Stmt::If(_, a, b, _) => {
+                roots(a, v);
+                if let Some(b) = b {
+                    roots(b, v);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => roots(b, v),
+            Stmt::For(i, _, st, b, ..) => {
+                for e in [i, st].into_iter().flatten() {
+                    v.push(e as *const Expr);
+                }
+                roots(b, v);
+            }
+            _ => {}
+        }
+    }
+    let mut top = vec![];
+    roots(body, &mut top);
+    let (mut w, mut n) = (0, 0);
     crate::ast::walk_stmt(body, &mut |e| {
         if let ExprKind::Assign(None, l, r) = &e.kind {
             if let Some((d, _)) = far_copy(l, r, m) {
-                n = n.max(match d.0 { CopyAddr::B { .. } => 3, CopyAddr::C { .. } => 0, _ => 2 });
+                let want = !top.contains(&(e as *const Expr));
+                match d.0 {
+                    CopyAddr::B { .. } if !want => n = n.max(3),
+                    CopyAddr::A { .. } if want => {
+                        w = 1;
+                        n = n.max(1);
+                    }
+                    CopyAddr::A { .. } => n = n.max(2),
+                    _ => {}
+                }
             }
         }
     });
-    n
+    (w, n)
 }
