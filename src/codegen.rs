@@ -8020,7 +8020,11 @@ impl<'a> Gen<'a> {
                 }
                 if a.ty.is_ptr() && op == BinOp::Add && const_of(b).is_none() {
                     // a word index in memory: the pointer first
-                    if strip_casts(b).ty.size(&self.m) == 2 && (self.mem_operand(a).is_some() || self.sym_address(a).is_some()) {
+                    // (or a byte index in a register, a pointer in a register too)
+                    let breg = std::env::var("NOBREGIX").is_err() && self.level() >= 1
+                        && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_)))
+                        && matches!(self.mem_operand(a), Some(Mem::Rv(_)));
+                    if (strip_casts(b).ty.size(&self.m) == 2 || breg) && (self.mem_operand(a).is_some() || self.sym_address(a).is_some()) {
                         if let Some(m) = self.mem_operand(strip_casts(b)) {
                             self.ev(a);
                             self.emit(&format!("{}W", ins), &format!("A, {}", m.fmt()));
