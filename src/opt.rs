@@ -4027,6 +4027,33 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     }
     // (an index into a global array: addressed @RWn+symbol, RW0-RW3 only)
     let mut indexing: std::collections::HashSet<VKey> = Default::default();
+    // (a pointer read through with no displacement: @RW0..@RW2 only)
+    let mut deref0: std::collections::HashSet<VKey> = Default::default();
+    if std::env::var("NODEREF012").is_err() {
+        each_expr(body, &mut |e| {
+            let mut lhs: std::collections::HashSet<*const Expr> = Default::default();
+            crate::ast::walk_expr(e, &mut |x| {
+                if let ExprKind::Assign(None, l, _) = &x.kind {
+                    lhs.insert(&**l as *const Expr);
+                }
+                // (a member at a displacement: @RWn+d serves)
+                if let ExprKind::Member(y, _, off, _) = &x.kind {
+                    if *off != 0 || lhs.contains(&(x as *const Expr)) {
+                        lhs.insert(&**y as *const Expr);
+                    }
+                }
+                if let ExprKind::Deref(p) = &x.kind {
+                    if !lhs.contains(&(x as *const Expr)) {
+                        if let ExprKind::Var(v) = &strip_casts(p).kind {
+                            if v.borrow().ty.is_ptr() {
+                                deref0.insert(vkey(v));
+                            }
+                        }
+                    }
+                }
+            })
+        });
+    }
     each_expr(body, &mut |e| {
         let mut e = e.clone();
         walk_mut(&mut e, &mut |x| {
@@ -4137,7 +4164,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let _ = synth;
         let leaf_only = std::env::var("NOLEAF").is_err() && fl.nodes.iter().any(|n| n.call)
             || std::env::var("NOLOWALL").is_err() && live.iter().any(|x| indexing.contains(&vkey(x)) && (std::env::var("NOCSBLOW").is_ok() || &*x.borrow().name != ".csb"));
-        let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") || indexing.contains(&k) || leaf_only || std::env::var("NOLONGNO45").is_err() && has_long { &[0, 1, 2, 6, 7] } else { &[4, 5, 0, 1, 2, 6, 7] };
+        let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if deref0.contains(&k) { &[0, 1, 2] } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") || indexing.contains(&k) || leaf_only || std::env::var("NOLONGNO45").is_err() && has_long { &[0, 1, 2, 6, 7] } else { &[4, 5, 0, 1, 2, 6, 7] };
         for r in regs {
             if *r == 0 && sw0.contains(&k) {
                 continue;
