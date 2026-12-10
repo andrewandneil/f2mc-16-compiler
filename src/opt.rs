@@ -35,11 +35,69 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     let mut uses = std::collections::HashMap::new();
     count_uses(&body, &mut uses);
     SUNK_W.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOPATEMP").is_err() {
+        addr_temp(&mut body);
+    }
     // (stores merged past joins at the end instead: cross_jump)
     if std::env::var("SINK").is_ok() {
         sink_stores(&mut body, &uses, false);
     }
     body
+}
+
+/// (a byte of a wider local read through its address: the address put in
+/// a variable of its own first, never read)
+fn addr_temp(s: &mut Stmt) {
+    match s {
+        Stmt::Block(v, ..) => {
+            let mut k = 0;
+            while k < v.len() {
+                let mut found: Option<(Expr, u32)> = None;
+                if let Stmt::Expr(e) = &v[k] {
+                    crate::ast::walk_expr(e, &mut |x| {
+                        if found.is_some() {
+                            return;
+                        }
+                        if let ExprKind::Deref(p) = &x.kind {
+                            let mut q: &Expr = p;
+                            while let ExprKind::Cast(z, _) = &q.kind {
+                                q = z;
+                            }
+                            if let ExprKind::Addr(y) = &q.kind {
+                                if let ExprKind::Var(w) = &y.kind {
+                                    let b = w.borrow();
+                                    if !b.param && !b.global && matches!(b.storage, Storage::Auto) && x.ty.size(&Default::default()) == 1 && b.ty.size(&Default::default()) >= 2 && !b.ty.is_array() && !b.ty.is_struct() && !matches!(p.kind, ExprKind::Addr(_)) {
+                                        found = Some((q.clone(), e.line));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some((a, line)) = found {
+                    let mut t = atemp(&a.ty);
+                    if let ExprKind::Var(x) = &t.kind {
+                        x.borrow_mut().name = ".pa".into();
+                    }
+                    t.line = line;
+                    let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t), Box::new(a.clone())), ty: a.ty.clone(), line });
+                    v.insert(k, set);
+                    k += 2;
+                    continue;
+                }
+                addr_temp(&mut v[k]);
+                k += 1;
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            addr_temp(a);
+            if let Some(b) = b {
+                addr_temp(b);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => addr_temp(b),
+        _ => {}
+    }
 }
 
 /// A store to a global overwritten on every way on before anything could
@@ -456,7 +514,7 @@ pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     each_expr(body, &mut |e| {
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Var(v) = &x.kind {
-                if &*v.borrow().name == ".lv" && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
+                if matches!(&*v.borrow().name, ".lv" | ".pa") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
                     out.push(v.clone());
                 }
             }
@@ -2861,6 +2919,12 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         });
     }
     dead.extend(in_a.iter().copied());
+    // (an address put aside: kept)
+    for l in locals {
+        if &*l.borrow().name == ".pa" {
+            dead.remove(&vkey(l));
+        }
+    }
     drop_dead(body, &dead);
     // (a dead local set inside an expression: its value used as it is)
     if std::env::var("NODEADIN").is_err() {
@@ -2888,7 +2952,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             if let ExprKind::Assign(None, l, r) = &e.kind {
                 if let ExprKind::Var(v) = &strip_casts(l).kind {
                     let kept = cross.get(&vkey(v)).map_or(false, |&ln| r.line == ln && const_val(r).is_some() && !dead.contains(&vkey(v)));
-                    if cands.contains(&vkey(v)) && !fl.live_out[k].contains(&vkey(v)) && !side_effects(r) && !kept {
+                    if cands.contains(&vkey(v)) && !fl.live_out[k].contains(&vkey(v)) && !side_effects(r) && !kept && &*v.borrow().name != ".pa" {
                         gone.insert(e as *const Expr);
                     }
                 }
@@ -3927,6 +3991,18 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             false
         });
     });
+    // (an address put aside, never read: its register held to the end)
+    for g in live.iter().filter(|v| &*v.borrow().name == ".pa") {
+        let gk = vkey(g);
+        let Some(lo) = fl.nodes.iter().position(|n| n.defs.contains(&gk)) else { continue };
+        for o in live.iter() {
+            let ok = vkey(o);
+            if ok != gk && fl.nodes.iter().enumerate().any(|(i, n)| i > lo && (n.defs.contains(&ok) || n.uses.contains(&ok))) {
+                inter.insert((gk, ok));
+                inter.insert((ok, gk));
+            }
+        }
+    }
     if std::env::var("DBGINT").is_ok() {
         for a in live.iter() {
             for b in live.iter() {
@@ -3951,8 +4027,8 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let cb = cf && b.1.borrow().name.starts_with(".cse");
         // (a block's kept scaled index: after the rest)
         let hi = std::env::var("NOCSBHI").is_err();
-        let la = hi && &*a.1.borrow().name == ".csb";
-        let lb = hi && &*b.1.borrow().name == ".csb";
+        let la = hi && &*a.1.borrow().name == ".csb" || &*a.1.borrow().name == ".pa";
+        let lb = hi && &*b.1.borrow().name == ".csb" || &*b.1.borrow().name == ".pa";
         let gf = std::env::var("NOGFIRST").is_err();
         // (a kept global's address used in a loop: first)
         let gloop = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));

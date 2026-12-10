@@ -768,6 +768,9 @@ impl<'a> Gen<'a> {
     }
 
     fn line(&mut self, n: u32) {
+        if PA_LINE.with(|p| p.take()) == Some(n) {
+            return;
+        }
         if std::env::var("DBGL").ok().and_then(|x| x.parse::<u32>().ok()) == Some(n) {
             eprintln!("{}", std::backtrace::Backtrace::force_capture());
         }
@@ -2664,6 +2667,10 @@ impl<'a> Gen<'a> {
                     self.struct_discard(e);
                 } else {
                     self.effect(e);
+                }
+                // (an address put aside: the statement it was taken for on the same line)
+                if matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".pa")) {
+                    PA_LINE.with(|p| p.set(Some(e.line)));
                 }
                 // -INF: a function declared implicitly here: the line read
                 // past the statement
@@ -15932,4 +15939,9 @@ fn copy_temp_count(body: &Stmt, m: &Model) -> (usize, usize) {
 thread_local! {
     /// (the operands of a chain given their statement's line again)
     static RELINED: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default();
+}
+
+thread_local! {
+    /// (the line of an address just put aside)
+    static PA_LINE: std::cell::Cell<Option<u32>> = Default::default();
 }
