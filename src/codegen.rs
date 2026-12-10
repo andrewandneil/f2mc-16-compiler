@@ -2807,6 +2807,18 @@ impl<'a> Gen<'a> {
                     self.inf_read(*e);
                 }
             }
+            Stmt::If(c, a, b, line) if std::env::var("NOIFKFOLD").is_err() && self.level() >= 1 && b.is_some() && matches!(&c.kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, x, y) if const_of(strip_casts(x)).is_some() && const_of(strip_casts(y)).is_some() && ((const_of(strip_casts(x)) == const_of(strip_casts(y))) == matches!(c.kind, ExprKind::Bin(BinOp::Ne, ..)))) => {
+                // (a test known false: the else arm only, the test's line after)
+                let nl: usize = std::env::var("IFKL").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
+                for _ in 0..nl {
+                    self.new_label();
+                }
+                self.stmt(b.as_ref().unwrap());
+                if *line != crate::opt::NOLINE {
+                    self.line(*line);
+                }
+                let _ = a;
+            }
             Stmt::If(c, a, b, line) => {
                 if std::env::var("NOTAILLOOP").is_err() && b.is_some() {
                     // (a loop ending a then arm: entered at its test)
@@ -6519,7 +6531,7 @@ impl<'a> Gen<'a> {
     fn spill_slot_n(&self, n: usize) -> Mem {
         let f = self.f.as_ref().unwrap();
         let k = f.temp_next + n;
-        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(2);
+        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(3);
         Mem::Frame(-(off.max(2) as i32))
     }
 
@@ -6528,7 +6540,7 @@ impl<'a> Gen<'a> {
         let f = self.f.as_mut().unwrap();
         // in reverse order, like the locals
         let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
-        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(2);
+        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(3);
         let t = Mem::Frame(-(off.max(2) as i32));
         f.temp_next += 1;
         if let ExprKind::Cond(c, a, b) = &e.kind {
@@ -7355,7 +7367,7 @@ impl<'a> Gen<'a> {
             // a frame temporary set to 0, then to 1 when true
             let f = self.f.as_mut().unwrap();
             let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
-            let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(2);
+            let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(3);
             let t = Mem::Frame(-(off.max(2) as i32));
             f.temp_next += 1;
             self.emit("MOVN", "A, #0");
@@ -12779,7 +12791,7 @@ impl<'a> Gen<'a> {
     /// The frame temporary at index k.
     fn temp_at(&self, k: usize) -> Mem {
         let f = self.f.as_ref().unwrap();
-        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(2);
+        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(3);
         Mem::Frame(-(off.max(2) as i32))
     }
 
