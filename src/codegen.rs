@@ -2317,6 +2317,19 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (a parameter's address taken unused: RW4, or RW5 when RW4 is in use)
+        if body.iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with("\u{0}pmovea"))) {
+            let first_line = body.iter().position(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))).unwrap_or(0);
+            let r4 = body.iter().any(|l| matches!(l, Line::Dbg(d) if d.contains("R, \"RW4\"")))
+                || body[..first_line].iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MOVW" && a.starts_with("RW4, ")));
+            for l in body.iter_mut() {
+                if let Line::Dbg(d) = l {
+                    if let Some(m) = d.strip_prefix("\u{0}pmovea") {
+                        *l = Line::Ins("MOVEA".into(), format!("RW{}, {}", if r4 { 5 } else { 4 }, m));
+                    }
+                }
+            }
+        }
         // (a field's other bits kept in RW4 in a function using RW0 anyway:
         // RW0, when free there)
         if std::env::var("NOBF4R0").is_err() && body.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}bf4")) {
@@ -6174,7 +6187,33 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// (optimized: a parameter read through its address cast: the address
+    /// taken first, unused)
+    fn param_movea(&mut self, e: &Expr) {
+        if self.level() >= 1 && std::env::var("NOPMOVEA").is_err() {
+            if let ExprKind::Deref(x) = &strip_casts(e).kind {
+                let mut x0: &Expr = x;
+                while let ExprKind::Cast(z, _) = &x0.kind {
+                    x0 = z;
+                }
+                if let ExprKind::Addr(y) = &x0.kind {
+                    if let ExprKind::Var(v) = &y.kind {
+                        if v.borrow().param && !matches!(x.kind, ExprKind::Addr(_)) {
+                            if let Some(Mem::Frame(o)) = self.mem_operand(y) {
+                                let ins = Line::Dbg(format!("\u{0}pmovea{}", Mem::Frame(o).fmt()));
+                                if self.out.last() != Some(&ins) {
+                                    self.out.push(ins);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn ev_in(&mut self, e: &Expr) {
+        self.param_movea(e);
         if self.float_ev(e) {
             return;
         }
@@ -8875,7 +8914,8 @@ impl<'a> Gen<'a> {
         // (a byte register local set from a wider value: extended)
         let narrow = op.is_none() && l.ty.size(&self.m) == 1 && {
             let c = strip_casts(r);
-            c.ty.size(&self.m) > 1 && !matches!(c.kind, ExprKind::Const(_) | ExprKind::Call(..) | ExprKind::Var(_) | ExprKind::Member(_, _, _, Some(_)))
+            c.ty.size(&self.m) > 1 && (!matches!(c.kind, ExprKind::Const(_) | ExprKind::Call(..) | ExprKind::Var(_) | ExprKind::Member(_, _, _, Some(_)))
+                || std::env::var("NOLVNARROW").is_err() && matches!(&c.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv"))
         } && std::env::var("NORVX").is_err();
         let save = std::mem::replace(&mut self.rv_narrow, narrow);
         self.assign_in(op, l, r, want);
@@ -8883,6 +8923,9 @@ impl<'a> Gen<'a> {
     }
 
     fn assign_in(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        if op.is_none() && self.mem_operand(strip_casts(r)).is_some() {
+            self.param_movea(r);
+        }
         // (optimized: a word local set from another sharing its register,
         // less a constant: the constant taken off the register)
         if op.is_none() && !want && self.level() >= 1 && l.ty.size(&self.m) == 2 && std::env::var("NOSUBRR").is_err() {
