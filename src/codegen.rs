@@ -9788,6 +9788,14 @@ impl<'a> Gen<'a> {
                             let other = if same_lvalue(a, l) {
                                 if sz == 1 && *bop != BinOp::Sub && const_of(b).is_none() {
                                     self.ev(b);
+                                    // (a local in a register: the register as the operand)
+                                    if let (Mem::Rv(rr), true) = (&m, std::env::var("NORVOP1").is_err() && self.level() >= 1 && matches!(*bop, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor)) {
+                                        let rr = *rr;
+                                        self.use_reg(rr as usize);
+                                        self.emit(rmw_ins(*bop, 2), &format!("A, {}", Mem::Rv(rr).fmt()));
+                                        self.store_mem(&m, &ty);
+                                        return;
+                                    }
                                     self.load_mem(&m, &ty);
                                     self.emit(&format!("{}W", rmw_ins(*bop, 2).trim_end_matches('W')), "A");
                                     self.store_mem(&m, &ty);
