@@ -3323,7 +3323,19 @@ impl<'a> Gen<'a> {
                 }
                 parent(unsafe { &*r }, p).map_or(false, |l| matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)))
             });
-            self.byte_op(lead) || mem_ref(lead) || bit && !all_bits && nops >= 3 && std::env::var("NOBITL").is_err() || bf3
+            // (a bit test: only as the whole chain's last operand)
+            let top_right = std::env::var("NOBITTOP").is_ok() || self.roots.last().map_or(false, |&r| match &strip_casts(unsafe { &*r }).kind {
+                ExprKind::Bin(BinOp::LAnd | BinOp::LOr, _, rr) => std::ptr::eq(&**rr, b) || std::ptr::eq(strip_casts(rr), b),
+                _ => false,
+            });
+            let var_last = std::env::var("NOVARLAST").is_err() && nops >= 3 && top_right && {
+                let mut y = strip_casts(b);
+                while let ExprKind::Un(UnOp::LNot, z) = &y.kind {
+                    y = strip_casts(z);
+                }
+                matches!(y.kind, ExprKind::Var(_))
+            };
+            self.byte_op(lead) || mem_ref(lead) || bit && !all_bits && nops >= 3 && top_right && std::env::var("NOBITL").is_err() || bf3 || var_last
         };
         if self.level() >= 1 && (mode == 2 || mode == 1 && self.extra_at.iter().any(|&(q, _)| q == p) || mode == 3 && lead_mem) {
             // optimized: the statement's line again at the second operand
