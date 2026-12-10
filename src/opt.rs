@@ -4107,7 +4107,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     }
     let mut out: std::collections::HashMap<VKey, u8> = Default::default();
     let mut longs: std::collections::HashSet<VKey> = Default::default();
-    let has_long = std::env::var("NOLONGRV").is_err() && live.iter().any(|v| v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some());
+    let mut has_long = std::env::var("NOLONGRV").is_err() && live.iter().any(|v| v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some());
+    if std::env::var("NOFARNO45").is_err() && !has_long && !RESV01.with(|c| c.get()) {
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| has_long |= x.ty.is_ptr() && x.ty.size(&Default::default()) == 4));
+    }
     for (_, v) in order {
         let k = vkey(v);
         let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
@@ -6033,7 +6036,7 @@ fn sink_to_else(s: &mut Stmt) {
     while i < v.len() {
         let key = match &v[i] {
             Stmt::Expr(e) => match &e.kind {
-                ExprKind::Assign(None, l, r) if const_val(r).is_some() => match &strip_casts(l).kind {
+                ExprKind::Assign(None, l, r) if const_val(r).is_some() || std::env::var("NOSINKPURE").is_err() && pure_read(r) && matches!(v.get(i + 1), Some(Stmt::If(..))) => match &strip_casts(l).kind {
                     ExprKind::Var(x) if x.borrow().ty.q & Q_VOLATILE == 0 && !x.borrow().addr_taken && x.borrow().ty.is_integer() => Some((vkey(x), x.borrow().global || x.borrow().storage == Storage::Static)),
                     _ => None,
                 },
@@ -6058,12 +6061,17 @@ fn sink_to_else(s: &mut Stmt) {
                     }
                     _ => false,
                 },
+                // (any statement leaving a local alone)
+                x if std::env::var("NOSINKOVER").is_err() && !global && !stmt_mentions(x, k) && !has_label_stmt(x) => true,
                 _ => false,
             };
             if !ok {
                 break;
             }
             j += 1;
+        }
+        if std::env::var("DBGSINK").is_ok() {
+            eprintln!("SINK i={} j={} n={} all={:?}", i, j, v.len(), v.iter().map(|x| format!("{:?}", std::mem::discriminant(x))).collect::<Vec<_>>());
         }
         let fits = match v.get(j) {
             Some(Stmt::If(c, a, None, _)) if !mentions(c, k) && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
@@ -6186,4 +6194,33 @@ pub fn sx(e: &Expr) -> String {
         ExprKind::Call(f, args) => format!("{}({})", sx(f), args.iter().map(sx).collect::<Vec<_>>().join(", ")),
         _ => format!("{:?}", std::mem::discriminant(&e.kind)),
     }
+}
+
+fn stmt_mentions(s: &Stmt, k: VKey) -> bool {
+    let mut c = s.clone();
+    let mut m = false;
+    stmt_exprs_mut(&mut c, &mut |e| crate::ast::walk_expr(e, &mut |x| m |= matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k)));
+    m
+}
+
+fn has_label_stmt(s: &Stmt) -> bool {
+    match s {
+        Stmt::Label(..) | Stmt::Case(..) | Stmt::Default(..) => true,
+        Stmt::Block(v, ..) => v.iter().any(has_label_stmt),
+        Stmt::If(_, a, b, _) => has_label_stmt(a) || b.as_ref().map_or(false, |b| has_label_stmt(b)),
+        Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => true,
+        _ => false,
+    }
+}
+
+/// No calls, stores or volatile reads.
+fn pure_read(e: &Expr) -> bool {
+    let mut ok = true;
+    crate::ast::walk_expr(e, &mut |x| {
+        ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) && x.ty.q & Q_VOLATILE == 0;
+        if let ExprKind::Var(v) = &x.kind {
+            ok &= v.borrow().ty.q & Q_VOLATILE == 0;
+        }
+    });
+    ok
 }
