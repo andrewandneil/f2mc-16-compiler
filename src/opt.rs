@@ -865,6 +865,20 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
 }
 
 /// Adjacent labels: one name (the last).
+/// A bit field's test marked after the branch at `i` (past labels and
+/// line markers).
+fn noinv_after(body: &[Line], i: usize) -> bool {
+    let mut j = i + 1;
+    while let Some(l) = body.get(j) {
+        match l {
+            Line::Dbg(d) if d.contains("noinv") => return true,
+            Line::Dbg(_) | Line::Label(_) if std::env::var("NOINVNEXT").is_err() => j += 1,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn merge_labels(body: Vec<Line>) -> Vec<Line> {
     // (a label only bit branches reach: kept)
     let mut bit_only: std::collections::HashMap<String, bool> = Default::default();
@@ -880,9 +894,12 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
     let bitany = std::env::var("NOBITANY").is_err();
     let mut bit_any: std::collections::HashSet<String> = Default::default();
     if bitany {
-        for l in &body {
+        let fld = std::env::var("NOFLDBR").is_err();
+        for (i, l) in body.iter().enumerate() {
             if let Line::Br(o, _, t) = l {
-                if o.starts_with("BB") {
+                // (a field's bits tested: AND with a mask, then the branch)
+                let field = fld && matches!(o.as_str(), "BNE" | "BEQ") && noinv_after(&body, i);
+                if o.starts_with("BB") || field {
                     bit_any.insert(t.clone());
                 }
             }
@@ -959,12 +976,14 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
         out.push(body[i].clone());
         i += 1;
     }
-    for l in out.iter_mut() {
+    let fld = std::env::var("NOFLDBR").is_err();
+    let field_at: Vec<bool> = (0..out.len()).map(|i| fld && matches!(&out[i], Line::Br(o, ..) if matches!(o.as_str(), "BNE" | "BEQ")) && noinv_after(&out, i)).collect();
+    for (i, l) in out.iter_mut().enumerate() {
         match l {
             Line::Br(o, _, t) => {
                 if let Some(n) = map.get(t) {
                     *t = n.clone();
-                } else if !o.starts_with("BB") {
+                } else if !o.starts_with("BB") && !field_at[i] {
                     if let Some(n) = map_nb.get(t) {
                         *t = map.get(n).unwrap_or(n).clone();
                     }
@@ -1344,10 +1363,22 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         }
         t
     };
-    for l in body.iter_mut() {
+    let llc = std::env::var("NOLLCOND").is_err();
+    let field_at: Vec<bool> = (0..body.len()).map(|i| {
+        let mut j = i + 1;
+        while let Some(l) = body.get(j) {
+            match l {
+                Line::Dbg(d) if d.contains("noinv") => return true,
+                Line::Dbg(_) | Line::Label(_) => j += 1,
+                _ => return false,
+            }
+        }
+        false
+    }).collect();
+    for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {
             *t = if o.starts_with("BB") { resolve(t) } else { resolve_nb(t) };
-            if o == "BRA" {
+            if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && map_ll.contains_key(t.as_str()) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
                 }
@@ -1484,6 +1515,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     if std::env::var("NOPEEP").is_ok() {
         return body;
     }
+    let body = if std::env::var("NOIXDIST").is_err() { index_distribute(body) } else { body };
     let body = drop_reload(body);
     let body = reuse_stored_byte(body);
     let body = drop_unused_labels(body);
@@ -1509,6 +1541,58 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = if std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
     drop_unused_labels(body)
+}
+
+/// `sym[x - c]` (scaled by shifts): x scaled, then c times the scale
+/// less the member's offset taken off, then the bare symbol added.
+fn index_distribute(body: Vec<Line>) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        // the constant taken off
+        let (c, n0) = match (&body[i], body.get(i + 1)) {
+            (Line::Ins(o, a), Some(Line::Ins(o2, a2))) if o == "MOVN" && o2 == "SUBW" && a2 == "A" => (a.strip_prefix("A, #").and_then(|x| x.parse::<i64>().ok()), 2),
+            (Line::Ins(o, a), _) if o == "SUBW" && a.starts_with("A, #") => (a[4..].parse::<i64>().ok(), 1),
+            _ => (None, 0),
+        };
+        if let Some(c) = c {
+            let mut j = i + n0;
+            let mut sh = 0u32;
+            while matches!(body.get(j), Some(Line::Ins(o, a)) if o == "LSLW" && a == "A") {
+                sh += 1;
+                j += 1;
+            }
+            let add = match body.get(j) {
+                Some(Line::Ins(o, a)) if o == "ADDW" && a.starts_with("A, #_") => {
+                    let t = &a[4..];
+                    match t.split_once('+') {
+                        Some((s, m)) => m.parse::<i64>().ok().map(|m| (s.to_string(), m)),
+                        None if !t.contains('-') => Some((t.to_string(), 0)),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            if let (true, Some((sym, m))) = (sh > 0, add) {
+                for _ in 0..sh {
+                    out.push(Line::Ins("LSLW".into(), "A".into()));
+                }
+                let net = (c << sh) - m;
+                if (1..=15).contains(&net) {
+                    out.push(Line::Ins("MOVN".into(), format!("A, #{}", net)));
+                    out.push(Line::Ins("SUBW".into(), "A".into()));
+                } else if net != 0 {
+                    out.push(Line::Ins("SUBW".into(), format!("A, #{}", net)));
+                }
+                out.push(Line::Ins("ADDW".into(), format!("A, #{}", sym)));
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(body[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// A stored to two registers in a row: the second copied from the first.
@@ -3723,11 +3807,56 @@ pub fn cse_addrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
             if std::env::var("OLDCSEFAIL").is_ok() {
                 return vec![];
             }
+            // (each inner block using it twice: kept there)
+            if std::env::var("NOCSENEST").is_err() {
+                cse_addrs_nested(body, skip, k, &mut out);
+            }
             continue;
         }
         out.push(tv);
     }
     out
+}
+
+/// The frame address `k` kept in each inner block using it twice or more.
+fn cse_addrs_nested(s: &mut Stmt, skip: &std::collections::HashSet<VKey>, k: VKey, out: &mut Vec<VarRef>) {
+    let mut sub = |b: &mut Stmt, out: &mut Vec<VarRef>| {
+        let got = cse_addrs_only(b, skip, k);
+        if got.is_empty() {
+            cse_addrs_nested(b, skip, k, out);
+        }
+        out.extend(got);
+    };
+    match s {
+        Stmt::Block(v, ..) => {
+            for x in v.iter_mut() {
+                match x {
+                    Stmt::Block(..) => sub(x, out),
+                    _ => cse_addrs_nested(x, skip, k, out),
+                }
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            sub(a, out);
+            if let Some(b) = b {
+                sub(b, out);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => sub(b, out),
+        _ => {}
+    }
+}
+
+/// cse_addrs for the one address `k`.
+fn cse_addrs_only(body: &mut Stmt, skip: &std::collections::HashSet<VKey>, k: VKey) -> Vec<VarRef> {
+    if !matches!(body, Stmt::Block(..)) {
+        return vec![];
+    }
+    let mut sk = skip.clone();
+    let mut all: Vec<VKey> = vec![];
+    stmt_exprs_mut(body, &mut |e| value_addrs(e, &mut |x| all.push(frame_addr(x).unwrap())));
+    sk.extend(all.into_iter().filter(|x| *x != k));
+    cse_addrs(body, &sk)
 }
 
 fn mentions(e: &Expr, k: VKey) -> bool {

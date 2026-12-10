@@ -121,5 +121,12 @@ pub fn shape(op: &str, args: &str) -> String {
 
 /// Size in bytes, if known.
 pub fn size(op: &str, args: &str) -> Option<u32> {
-    table().get(&shape(op, args)).copied()
+    table().get(&shape(op, args)).copied().or_else(|| {
+        // (a bank prefix: one byte before the instruction)
+        if args.contains("DTB:@") {
+            size(op, &args.replace("DTB:@", "@")).map(|n| n + 1)
+        } else {
+            None
+        }
+    })
 }

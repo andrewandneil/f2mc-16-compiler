@@ -2305,6 +2305,29 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (optimized: memory reached through RW2 named in DTB)
+        if self.level() >= 1 && std::env::var("NODTBRW2").is_err() {
+            for l in body.iter_mut() {
+                if let Line::Ins(o, a) = l {
+                    if o != "MOVEA" && a.contains("@RW2") {
+                        let b = a.as_bytes();
+                        let mut out = String::new();
+                        let mut i = 0;
+                        while i < a.len() {
+                            if a[i..].starts_with("@RW2") && !a[i + 4..].starts_with(|c: char| c.is_ascii_digit()) {
+                                let pre = i >= 4 && &a[i - 4..i] == "ADB:" || i >= 4 && &a[i - 4..i] == "DTB:" || i >= 4 && &a[i - 4..i] == "PCB:" || i >= 4 && &a[i - 4..i] == "SPB:" || i >= 4 && &a[i - 4..i] == "USB:";
+                                if !pre {
+                                    out.push_str("DTB:");
+                                }
+                            }
+                            out.push(b[i] as char);
+                            i += 1;
+                        }
+                        *a = out;
+                    }
+                }
+            }
+        }
         let fs = self.f.take().unwrap();
         self.last_exit = fs.exit.clone();
 
@@ -5039,6 +5062,15 @@ impl<'a> Gen<'a> {
                 }
             }
             if const_of(b).is_none() {
+                // (two locals in registers: the first in A, as written)
+                if std::env::var("NORVRV").is_err() && rv(self, a).is_some() {
+                    if let Some(m) = rv(self, b) {
+                        self.ev(a);
+                        self.emit("CMPW", &format!("A, {}", m.fmt()));
+                        self.br(branch_op(op, uns), target);
+                        return;
+                    }
+                }
                 if let Some(m) = rv(self, a) {
                     self.ev(b);
                     self.emit("CMPW", &format!("A, {}", m.fmt()));
@@ -5051,7 +5083,12 @@ impl<'a> Gen<'a> {
                     crate::ast::walk_expr(x, &mut |y| far |= y.ty.is_far_ptr(&g.m));
                     far
                 };
-                if let Some(m) = rv(self, b).filter(|_| self.is_simple(a) || far_el(self, a)) {
+                // (or an element indexed by a register: read, then against it)
+                let ix_el = std::env::var("NOCMPIX").is_err() && !has_call(a) && match self.sym_offset(strip_casts(a)) {
+                    Some((_, o, _)) => matches!(strip_casts(o).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(o)), Some(Mem::Rv(_))),
+                    None => false,
+                };
+                if let Some(m) = rv(self, b).filter(|_| self.is_simple(a) || far_el(self, a) || ix_el) {
                     self.ev(a);
                     self.emit("CMPW", &format!("A, {}", m.fmt()));
                     self.br(branch_op(op, uns), target);
