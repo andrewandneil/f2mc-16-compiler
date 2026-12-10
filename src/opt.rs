@@ -484,7 +484,16 @@ fn if_to_value(s: &mut Stmt) {
     }
     let ty = ea.ty.clone();
     let l = *line;
-    let v = if ka == 1 { c.clone() } else { Expr { kind: ExprKind::Un(UnOp::LNot, Box::new(c.clone())), ty: Ty::int(), line: l } };
+    let v = if ka == 1 {
+        c.clone()
+    } else if let (ExprKind::Un(UnOp::LNot, x), true) = (&c.kind, std::env::var("NODBLNOT").is_err()) {
+        // (`!!x`: x tested against 0)
+        let z = Expr { kind: ExprKind::Const(0), ty: Ty::int(), line: l };
+        let x = if x.ty.size(&Default::default()) < 2 { Expr { kind: ExprKind::Cast(x.clone(), true), ty: Ty::int(), line: x.line } } else { (**x).clone() };
+        Expr { kind: ExprKind::Bin(BinOp::Ne, Box::new(x), Box::new(z)), ty: Ty::int(), line: l }
+    } else {
+        Expr { kind: ExprKind::Un(UnOp::LNot, Box::new(c.clone())), ty: Ty::int(), line: l }
+    };
     // (a chain: a value of its own, set to 0, then to 1 when true)
     if matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && std::env::var("NOLV").is_err() {
         let mut t = atemp(&Ty::int());
