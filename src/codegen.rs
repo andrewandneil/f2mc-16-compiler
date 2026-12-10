@@ -2807,6 +2807,36 @@ impl<'a> Gen<'a> {
                         self.inf_sync(e);
                     }
                     self.label(&lend);
+                    // (an else-if whose arm ends in an if of its own: the
+                    // chain's closing line after its end too)
+                    if std::env::var("NOELIFEND").is_err() && was_else >= 1 && self.level() >= 1 && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(_, _, None, _)))) {
+                        fn close(s: &Stmt) -> Option<(u32, bool)> {
+                            match s {
+                                Stmt::If(c, _, Some(b), _) => {
+                                    let _ = c;
+                                    close(b)
+                                }
+                                Stmt::If(c, a, None, _) => {
+                                    let mut bf = false;
+                                    crate::ast::walk_expr(c, &mut |x| bf |= is_bitfield(x));
+                                    if let Stmt::Block(_, e, _) = **a { Some((e, bf)) } else { None }
+                                }
+                                _ => None,
+                            }
+                        }
+                        if let Some((e, true)) = close(b) {
+                            let k = self.out.len();
+                            self.line(e);
+                            for l in self.out[k..].iter_mut() {
+                                if let Line::Dbg(d) = l {
+                                    if d.trim_start_matches('\u{0}').starts_with("._LINE") {
+                                        let p = d.find('.').unwrap();
+                                        d.insert(p, '\u{7}');
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     self.label(&lelse);
                     if std::env::var("DBGCL").is_ok() {
@@ -3764,6 +3794,9 @@ impl<'a> Gen<'a> {
             };
             self.byte_op(lead) || mem_ref(lead) || bit && !all_bits && nops >= 3 && top_right && std::env::var("NOBITL").is_err() || bf3 || var_last
         };
+        // (after a bit test's branch: the line again)
+        let after_bb = std::env::var("NORLBB2").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o == "BBS" || o == "BBC");
+        let lead_mem = lead_mem || after_bb;
         if self.level() >= 1 && (mode == 2 || mode == 1 && self.extra_at.iter().any(|&(q, _)| q == p) || mode == 3 && lead_mem) {
             // optimized: the statement's line again at the second operand
             let last = self.out.iter().rev().find_map(|l| match l {

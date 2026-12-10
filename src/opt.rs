@@ -3597,6 +3597,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     // with a 16-bit displacement): moved to a free one
     let mut vars = vars.clone();
     let mut vmap: std::collections::HashMap<u8, u8> = Default::default();
+    let mut keep4: Option<(Vec<Reg>, u8)> = None;
     let temp_words: std::collections::HashSet<u8> = temps.iter().flat_map(|r| words(*r)).collect();
     for v in [4u8, 5] {
         if !vars.contains(&v) {
@@ -3624,6 +3625,26 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
         } };
         if std::env::var("DBGCSB").is_ok() {
             eprintln!("fin v={} hi={} busy={} indexes={}", v, hi, busy, indexes);
+        }
+        // (RW4 busy, RW5 free: the code's temporary moved to RW5 instead)
+        if busy && !indexes && v == 4 && !hi && std::env::var("NOSWT5").is_err() {
+            // (the conflicting temporaries: each a switch's value, set once
+            // and then only read for compares)
+            let sw_temp = |w: u8| -> bool {
+                let name = format!("RW{}", w);
+                let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::W(w)))).collect();
+                pos.len() >= 3
+                    && matches!(&body[pos[0]], Line::Ins(o, a) if o == "MOVW" && *a == format!("{}, A", name))
+                    && pos[1..].iter().all(|&i| matches!(&body[i], Line::Ins(o, a) if o == "MOVW" && *a == format!("A, {}", name)))
+                    && body[pos[0]..=*pos.last().unwrap()].iter().filter(|l| matches!(l, Line::Ins(o, _) if o == "CMPW" || o == "CMP")).count() >= 2
+            };
+            let others: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_))).collect();
+            if others.len() == 1 && others.iter().all(|r| matches!(r, Reg::W(w) if sw_temp(*w))) {
+                if let Some(to) = [5u8, 6, 7].iter().find(|w| !vars.contains(w) && !temps.contains(&Reg::W(**w))) {
+                    keep4 = Some((others.iter().copied().collect::<Vec<_>>(), *to));
+                    continue;
+                }
+            }
         }
         if busy || indexes {
             let order: &[u8] = &[0, 1, 2, 6, 7];
@@ -3656,6 +3677,32 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 }
             }
         }
+    }
+    // (the switch's value moved off the local's register)
+    let mut temps = temps;
+    if let Some((rs, to)) = &keep4 {
+        for l in body.iter_mut() {
+            if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+                let toks = reg_tokens(a);
+                if toks.iter().any(|t| rs.contains(&t.2)) {
+                    let mut out = String::new();
+                    let mut at = 0;
+                    for (x, y, r) in toks {
+                        out.push_str(&a[at..x]);
+                        if rs.contains(&r) {
+                            out.push_str(&format!("RW{}", to));
+                        } else {
+                            out.push_str(&a[x..y]);
+                        }
+                        at = y;
+                    }
+                    out.push_str(&a[at..]);
+                    *a = out;
+                }
+            }
+        }
+        temps.retain(|r| !rs.contains(r));
+        temps.push(Reg::W(*to));
     }
     let vars = &vars;
     // each temporary's extent
