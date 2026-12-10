@@ -2283,8 +2283,18 @@ impl<'a> Gen<'a> {
                 i += 1;
             }
             if fb_done {
-                body.insert(0, Line::Ins("MOVL".into(), format!("A, #{}", fsym)));
-                body.insert(1, Line::Ins("MOVL".into(), "\u{1}, A".into()));
+                // (after the parameters' copies into registers)
+                let mut at = 0;
+                if std::env::var("NOFBAFTERP").is_err() {
+                    while at + 1 < body.len()
+                        && matches!(&body[at], Line::Ins(o, a) if o == "MOVW" && a.starts_with("A, @RW3+"))
+                        && matches!(&body[at + 1], Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A"))
+                    {
+                        at += 2;
+                    }
+                }
+                body.insert(at, Line::Ins("MOVL".into(), format!("A, #{}", fsym)));
+                body.insert(at + 1, Line::Ins("MOVL".into(), "\u{1}, A".into()));
             }
         }
         crate::opt::RESV01.with(|c| c.set(false));
