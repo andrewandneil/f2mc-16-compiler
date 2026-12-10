@@ -11,6 +11,9 @@ use std::rc::Rc;
 
 // ---------------------------------------------------------------- output
 
+/// A mark for set_banks (removed there): a symbol added after a bank.
+const SYM_LATE: &str = "\u{1}symlate";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
     Raw(String),
@@ -4345,7 +4348,10 @@ impl<'a> Gen<'a> {
                                     Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL") && a.ends_with(", A") => Some(a[..3].to_string()),
                                     _ => None,
                                 };
-                                if let (Some(sa), Some(rl)) = (sym_add, rl) {
+                                // (not straight after a multiplication)
+                                let marked = out[..at].iter().rev().take_while(|x| !matches!(x, Line::Label(_) | Line::Br(..))).any(|x| matches!(x, Line::Raw(m) if m == SYM_LATE));
+                                let after_mul = at >= 3 && !marked && std::env::var("NOSYMMUL").is_err() && matches!(&out[at - 3], Line::Ins(o, a) if o == "CALLP" && a == "MULUL");
+                                if let (Some(sa), Some(rl), false) = (sym_add, rl, after_mul) {
                                     let used_next = matches!(out.get(at + 2), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVX" | "MOVW") && a.starts_with(&format!("A, @{}", rl)))
                                         || out[at + 2..].iter().any(|x| matches!(x, Line::Ins(o, a) if o == "ADDL" && a == &format!("A, {}", rl)));
                                     if used_next {
@@ -4441,6 +4447,7 @@ impl<'a> Gen<'a> {
                 self.use_reg(r);
             }
         }
+        out.retain(|l| !matches!(l, Line::Raw(m) if m == SYM_LATE));
         out
     }
 
@@ -4745,6 +4752,14 @@ impl<'a> Gen<'a> {
         if a.ty.is_float() || b.ty.is_float() {
             self.float_compare(op, a, b, when, target);
             return;
+        }
+        // (far data: a variable compared with a helper-indexed element:
+        // the element's symbol added after the variable's bank, marked for
+        // set_banks)
+        if self.m.far_data && calls_helper(b) && !calls_helper(a) && std::env::var("NOSYMLATE").is_err()
+            && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Sym(_, _, Space::Far)))
+        {
+            self.out.push(Line::Raw(SYM_LATE.into()));
         }
         let ty = &a.ty;
         let sz = ty.size(&self.m);
