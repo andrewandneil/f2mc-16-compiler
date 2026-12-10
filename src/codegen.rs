@@ -2292,9 +2292,12 @@ impl<'a> Gen<'a> {
         let mut body = if self.level() >= 1 { crate::opt::peephole(body) } else { body };
         if !self.reg_vars.is_empty() || fb_done {
             let mut vars: std::collections::HashSet<u8> = self.reg_vars.values().copied().collect();
-            for (k, r) in &self.reg_vars {
-                if unsafe { &**k }.borrow().ty.size(&self.m) == 4 {
-                    vars.insert(r + 1);
+            // (a long local's pair: both words)
+            for n in [0u8, 2, 4, 6] {
+                let t = format!("VL{}", n);
+                if body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&t))) {
+                    vars.insert(n);
+                    vars.insert(n + 1);
                 }
             }
             if fb_done {
