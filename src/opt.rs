@@ -1583,6 +1583,80 @@ fn used_labels(body: &[Line]) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// A block of line markers and a jump, reached only by one jump and not
+/// fallen into: put in that jump's place, its markers with it.
+fn move_jump_block(mut body: Vec<Line>) -> Vec<Line> {
+    let mut i = 0;
+    while i < body.len() {
+        let Line::Label(n) = &body[i] else { i += 1; continue };
+        if !n.starts_with("L_") || i == 0 {
+            i += 1;
+            continue;
+        }
+        // not fallen into
+        let before = body[..i].iter().rev().find(|l| !matches!(l, Line::Dbg(_)));
+        if !matches!(before, Some(Line::Br(o, a, _)) if (o == "BRA" || o == "BRA16") && a.is_empty()) && !matches!(before, Some(Line::Ins(o, _)) if matches!(o.as_str(), "RET" | "RETP" | "JMP" | "JMPP")) {
+            i += 1;
+            continue;
+        }
+        // the labels, the markers, the jump, the markers after
+        let mut j = i;
+        let mut labels = vec![];
+        while let Some(Line::Label(m)) = body.get(j) {
+            labels.push(m.clone());
+            j += 1;
+        }
+        let k0 = j;
+        while matches!(body.get(j), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+            j += 1;
+        }
+        let Some(Line::Br(o, a, t)) = body.get(j) else { i += 1; continue };
+        if o != "BRA" || !a.is_empty() || labels.contains(t) || j == k0 {
+            i += 1;
+            continue;
+        }
+        let mut e = j + 1;
+        while matches!(body.get(e), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+            e += 1;
+        }
+        if !matches!(body.get(e), Some(Line::Label(_)) | None) {
+            i += 1;
+            continue;
+        }
+        // its one jump
+        let refs: Vec<usize> = body.iter().enumerate().filter(|(_, l)| match l {
+            Line::Br(_, _, x) => labels.contains(x),
+            Line::Ins(_, a) => labels.iter().any(|lb| a.contains(lb.as_str())),
+            _ => false,
+        }).map(|(k, _)| k).collect();
+        let uncond: Vec<usize> = refs.iter().copied().filter(|&k| matches!(&body[k], Line::Br(o, a, _) if (o == "BRA" || o == "BRA16") && a.is_empty())).collect();
+        let others_cond = refs.iter().all(|&k| uncond.contains(&k) || matches!(&body[k], Line::Br(o, _, _) if o != "BRA" && o != "BRA16"));
+        if uncond.len() != 1 || !matches!(&body[uncond[0]], Line::Br(o, _, _) if o == "BRA") || (uncond[0] >= i && uncond[0] < e) || !(refs.len() == 1 || std::env::var("NOMOVJBC").is_err() && others_cond) {
+            i += 1;
+            continue;
+        }
+        let keep_orig = refs.len() > 1;
+        let r = uncond[0];
+        // (the end of an arm's straight code)
+        if !matches!(body[..r].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, _)) if !o.starts_with('.')) {
+            i += 1;
+            continue;
+        }
+        let block: Vec<Line> = body[k0..e].to_vec();
+        if keep_orig {
+            let grow = block.len() - 1;
+            body.splice(r..r + 1, block);
+            i = if r < i { e + grow } else { e };
+            continue;
+        }
+        body.drain(i..e);
+        let r = if r > i { r - (e - i) } else { r };
+        body.splice(r..r + 1, block);
+        i = 0;
+    }
+    body
+}
+
 /// A jump to a jump: to where that one goes. Then a block no one jumps
 /// to, after a jump, dropped with its line markers.
 fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
@@ -1849,6 +1923,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(4, &body);
     let body = merge_bits(body);
     ptrace(5, &body);
+    let body = if std::env::var("NOMOVJB").is_err() { move_jump_block(body) } else { body };
     let body = if std::env::var("NOTHR0").is_err() { thread_jumps(body) } else { body };
     ptrace(6, &body);
     let body = merge_labels(body);
