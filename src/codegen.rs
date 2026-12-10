@@ -13960,6 +13960,13 @@ impl<'a> Gen<'a> {
             self.rt = saved;
             return;
         }
+        if let Some(Mem::Rv(r)) = self.mem_operand(x).filter(|m| std::env::var("NOPOSTINCRV").is_err() && self.level() >= 1 && !pre && sz <= 2 && step == 1 && matches!(m, Mem::Rv(_))) {
+            // x++ on a register local: read, then stepped in place
+            self.use_reg(r as usize);
+            self.emit("MOVW", &format!("A, VW{}", r));
+            self.emit(if inc { "INCW" } else { "DECW" }, &format!("VW{}", r));
+            return;
+        }
         if let Some(m) = self.mem_operand(x).filter(|m| std::env::var("NOPOSTINCG").is_err() && self.level() >= 1 && !pre && sz <= 2 && step == 1 && matches!(m, Mem::Sym(..))) {
             // x++ on a global: read, then stepped in place
             self.load_mem(&m, &x.ty);
