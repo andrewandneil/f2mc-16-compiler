@@ -5124,7 +5124,18 @@ impl<'a> Gen<'a> {
             }
             return;
         }
-        if word(self, b) && self.is_simple(a) && self.mem_operand(b).is_none() && ptr_disp(b).is_some() {
+        // (far data: the other side read through a far global pointer: the
+        // variable kept in a register first, below)
+        let via_gptr = self.m.far_data && std::env::var("NOFARAG").is_err() && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Sym(_, _, Space::Far))) && {
+            let mut g = false;
+            crate::ast::walk_expr(b, &mut |x| {
+                if let ExprKind::Deref(p) = &x.kind {
+                    g |= matches!(&strip_casts(split_disp(p).0).kind, ExprKind::Var(v) if v.borrow().global);
+                }
+            });
+            g
+        };
+        if word(self, b) && self.is_simple(a) && self.mem_operand(b).is_none() && ptr_disp(b).is_some() && !via_gptr {
             // the other operand's address in a register first
             if let Some(m) = self.reg_address(b) {
                 self.ev(a);
@@ -5141,7 +5152,7 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
-        if word(self, a) && const_of(b).is_none() && !self.value_cmp {
+        if word(self, a) && const_of(b).is_none() && !self.value_cmp && !via_gptr {
             if let Some(m) = self.mem_operand(a) {
                 self.ev(b);
                 self.emit("CMPW", &format!("A, {}", m.fmt()));
@@ -5149,7 +5160,7 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
-        if word(self, b) && matches!(b.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && self.is_simple(a) {
+        if word(self, b) && matches!(b.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && self.is_simple(a) && !via_gptr {
             let m = self.read_operand(b);
             if let Mem::RegL(0xff, d) = m {
                 self.far_read(d, &b.ty);
@@ -5202,15 +5213,31 @@ impl<'a> Gen<'a> {
             return;
         }
         let far_a = self.m.far_data && !self.value_cmp && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Sym(_, _, Space::Far))) && !self.is_simple(b) && !locals_only(b) && !has_call(b) && {
+            // (a dereference only of a far global pointer)
             let mut d = false;
-            crate::ast::walk_expr(b, &mut |x| d |= matches!(x.kind, ExprKind::Deref(_)));
+            crate::ast::walk_expr(b, &mut |x| {
+                if let ExprKind::Deref(p) = &x.kind {
+                    let g = std::env::var("NOFARAG").is_err() && matches!(&strip_casts(split_disp(p).0).kind, ExprKind::Var(v) if v.borrow().global);
+                    d |= !g;
+                }
+            });
             !d
         };
         if !self.is_simple(a) && !self.is_simple(b) || far_a {
             // both computed: the first kept in a register
             // (far data: a far variable against a computed value too)
-            self.ev(a);
-            let r = self.to_reg();
+            let r = match self.mem_operand(strip_casts(a)) {
+                Some(m @ Mem::Sym(_, _, Space::Far)) if via_gptr && strip_casts(a).ty.size(&self.m) == 2 => {
+                    let r = self.rt;
+                    self.use_reg(r);
+                    self.emit("MOVW", &format!("RW{}, {}", r, m.fmt()));
+                    r
+                }
+                _ => {
+                    self.ev(a);
+                    self.to_reg()
+                }
+            };
             self.bump(1);
             self.ev(b);
             self.unbump(1);
@@ -7827,6 +7854,23 @@ impl<'a> Gen<'a> {
         }
         let (pa, da) = ptr_disp(sa)?;
         let (pb, db) = ptr_disp(sb)?;
+        // far data: both pointers in memory: RL0 and RL2 (each loaded)
+        if pa.ty.is_far_ptr(&self.m) && pb.ty.is_far_ptr(&self.m) && self.m.far_data && self.rt == 0 && std::env::var("NOFARPP").is_err() {
+            let ma = self.mem_operand(pa)?;
+            let mb = self.mem_operand(pb)?;
+            if !(-128..=127).contains(&da) || !(-128..=127).contains(&db) {
+                return None;
+            }
+            self.emit("MOVL", &format!("A, {}", ma.fmt()));
+            self.use_reg(0);
+            self.use_reg(1);
+            self.emit("MOVL", "RL0, A");
+            self.emit("MOVL", &format!("A, {}", mb.fmt()));
+            self.use_reg(4);
+            self.use_reg(5);
+            self.emit("MOVL", "RL2, A");
+            return Some((Mem::RegL(0, da), Mem::RegL(2, db)));
+        }
         if pa.ty.is_far_ptr(&self.m) || pb.ty.is_far_ptr(&self.m) {
             return None;
         }
@@ -8416,6 +8460,27 @@ impl<'a> Gen<'a> {
         if ty.is_struct() {
             self.struct_copy(l, r);
             return;
+        }
+        // far data: a long stored at a computed far address from a far
+        // global: the address in RL0, the value, then the bank from RW1
+        if op.is_none() && self.m.far_data && self.rt == 0 && sz == 4 && !want && !ty.is_float() && std::env::var("NOFARLST").is_err() {
+            if let (Some((base, d)), Some(Mem::Sym(_, _, Space::Far))) = (ptr_disp(l).filter(|_| !matches!(l.kind, ExprKind::Member(_, _, _, Some(_)))), self.mem_operand(strip_casts(r))) {
+                if base.ty.is_far_ptr(&self.m) && self.mem_operand(base).is_none() && !has_call(base) && strip_casts(r).ty.size(&self.m) == 4 && (0..=127).contains(&d) {
+                    self.ev(base);
+                    self.use_reg(0);
+                    self.use_reg(1);
+                    self.emit("MOVL", "RL0, A");
+                    self.ev(r);
+                    self.use_reg(4);
+                    self.use_reg(5);
+                    self.emit("MOVL", "RL2, A");
+                    self.emit("MOVW", "A, RW1");
+                    self.emit("MOV", "ADB, A");
+                    self.emit("MOVL", "A, RL2");
+                    self.store_mem(&Mem::Adb(0, d), &ty);
+                    return;
+                }
+            }
         }
         // far data: an element stored from another, both addressed through
         // helpers (not yet as the original: it spills to the frame): the
@@ -12237,6 +12302,15 @@ impl<'a> Gen<'a> {
             return;
         }
         let m = self.rmw_address(x);
+        // (through a far address register: loaded, stepped, stored)
+        if matches!(m, Mem::RegL(..)) && sz <= 2 && std::env::var("NORLINC").is_err() {
+            let ty = x.ty.unqual();
+            self.load_mem(&m, &ty);
+            self.load_const(step as i64, 2, false);
+            self.emit(if inc { "ADDW" } else { "SUBW" }, "A");
+            self.store_mem(&m, &ty);
+            return;
+        }
         if step != 1 {
             self.load_const(step as i64, 2, false);
             self.emit(if inc { "ADDW" } else { "SUBW" }, &format!("{}, A", m.fmt()));
