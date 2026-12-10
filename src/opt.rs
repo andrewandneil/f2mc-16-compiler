@@ -2667,7 +2667,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     each_expr(body, &mut |e| {
         if let ExprKind::Assign(None, l, r) = &e.kind {
             if let (ExprKind::Var(v), ExprKind::Call(_, args)) = (&l.kind, &strip_casts(r).kind) {
-                if args.iter().any(|a| a.ty.is_struct()) || std::env::var("NOCALLKEEP").is_err() && l.ty.size(&Default::default()) == 1 {
+                if args.iter().any(|a| a.ty.is_struct()) || std::env::var("NOCALLKEEP").is_err() && (l.ty.size(&Default::default()) == 1 || std::env::var("NOCALLKEEPW").is_err() && l.ty.size(&Default::default()) == 2 && strip_casts(r).ty.size(&Default::default()) == 2) {
                     dead.remove(&vkey(v));
                 }
             }
