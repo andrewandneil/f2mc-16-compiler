@@ -4685,6 +4685,28 @@ impl<'a> Gen<'a> {
         let mut uns = !ty.is_signed() || ty.is_ptr();
         // the condition to branch on
         let op = if when { op } else { negate(op) };
+        // (optimized: both read where they are, through a register's
+        // index: loaded in turn)
+        let direct = |g: &mut Self, x: &Expr| {
+            let x = strip_casts(x);
+            if x.ty.size(&g.m) != 1 {
+                return false;
+            }
+            let ExprKind::Deref(p) = &x.kind else { return false };
+            let ExprKind::Bin(BinOp::Add, u, v) = &p.kind else { return false };
+            let glob = |e: &Expr| matches!(&e.kind, ExprKind::Addr(y) if matches!(&y.kind, ExprKind::Var(w) if { let w = w.borrow(); (w.global || matches!(w.storage, Storage::Extern | Storage::Static)) && w.ty.q & Q_FAR == 0 }));
+            let (base, idx) = if glob(u) { (u, v) } else if glob(v) { (v, u) } else { return false };
+            let _ = base;
+            matches!(&strip_casts(idx).kind, ExprKind::Var(_)) && matches!(g.mem_operand(strip_casts(idx)), Some(Mem::Rv(_)))
+        };
+        if self.level() >= 1 && sz <= 2 && std::env::var("NOCMPIX").is_err() && direct(self, a) && direct(self, b) {
+            if std::env::var("DBGCMPIX").is_ok() { eprintln!("cmpix"); }
+            self.ev(a);
+            self.ev(b);
+            self.emit("CMPW", "A");
+            self.br(branch_op(op, uns), target);
+            return;
+        }
         // optimized: a local (in a register, or in A) compared with a
         // file-level word: the local in A, against the word
         if self.level() >= 1 && sz == 2 && std::env::var("NOCMPAV").is_err() && strip_casts(b).ty.size(&self.m) == 2 && strip_casts(a).ty.size(&self.m) == 2 {
