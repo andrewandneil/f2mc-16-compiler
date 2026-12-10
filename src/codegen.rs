@@ -3274,7 +3274,13 @@ impl<'a> Gen<'a> {
                     // marked (the labels made one)
                     let after_case = self.level() >= 1 && std::env::var("NOCASEM").is_err()
                         && matches!(self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(p)) if self.f.as_ref().unwrap().case_labels.values().any(|c| c == p));
-                    if !after_case {
+                    // (after a jump and a line of its own already: not marked)
+                    let n = self.out.len();
+                    let after_jl = self.level() >= 1 && std::env::var("NOCASEDBL").is_err() && n >= 3
+                        && matches!(&self.out[n - 1], Line::Br(o, ..) if o == "BRA")
+                        && matches!(&self.out[n - 2], Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE"))
+                        && matches!(&self.out[n - 3], Line::Br(o, ..) if o == "BRA");
+                    if !after_case && !after_jl {
                         self.line(line);
                     }
                     self.label(&l);
