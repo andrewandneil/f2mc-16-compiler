@@ -340,6 +340,8 @@ pub struct Gen<'a> {
     strings: Vec<String>,
     /// (code put back past every line marker in a row)
     before_all: Option<u32>,
+    /// (storing into a bit-field)
+    in_bf_store: bool,
     static_labels: HashMap<u32, String>,
     dbg: Dbg,
     dbg_on: bool,
@@ -438,6 +440,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
         helpers: vec![],
         strings: vec![],
             before_all: None,
+            in_bf_store: false,
         static_labels: HashMap::new(),
         dbg: Dbg::new(),
         dbg_on: cfg.debug,
@@ -6214,6 +6217,20 @@ impl<'a> Gen<'a> {
 
     fn ev_in(&mut self, e: &Expr) {
         self.param_movea(e);
+        // (optimized: a signed byte register local as an unsigned byte: its
+        // word, the high byte cleared)
+        if self.level() >= 1 && self.in_bf_store && std::env::var("NOSBZEXT").is_err() {
+            if let ExprKind::Cast(x, _) = &e.kind {
+                if e.ty.size(&self.m) == 1 && !e.ty.is_signed() && x.ty.size(&self.m) == 1 && x.ty.is_signed() && matches!(x.kind, ExprKind::Var(_)) {
+                    if let Some(Mem::Rv(r)) = self.mem_operand(x) {
+                        self.use_reg(r as usize);
+                        self.emit("MOVW", &format!("A, {}", Mem::Rv(r).fmt()));
+                        self.emit0("ZEXT");
+                        return;
+                    }
+                }
+            }
+        }
         if self.float_ev(e) {
             return;
         }
@@ -12099,6 +12116,12 @@ impl<'a> Gen<'a> {
     }
 
     fn store_bitfield(&mut self, l: &Expr, op: Option<BinOp>, r: &Expr) {
+        let save = std::mem::replace(&mut self.in_bf_store, true);
+        self.store_bitfield_in(l, op, r);
+        self.in_bf_store = save;
+    }
+
+    fn store_bitfield_in(&mut self, l: &Expr, op: Option<BinOp>, r: &Expr) {
         let used1 = self.f.as_ref().map_or(false, |f| f.used[1]);
         self.field_store = true;
         let f = self.field_access(l);
