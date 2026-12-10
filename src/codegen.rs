@@ -147,6 +147,9 @@ struct Fn {
     /// ?: temporaries: used so far, and their sizes
     temp_next: usize,
     temp_sizes: Vec<u32>,
+    /// far copies through helper-computed addresses: the frame below
+    /// which their long temporaries lie, and how many
+    copy_temps: (i32, usize),
     /// frame offsets of the discarded-struct temporaries, in source order
     stemp_offs: Vec<i32>,
     stemp_next: usize,
@@ -1990,6 +1993,11 @@ impl<'a> Gen<'a> {
         if frame % 2 != 0 {
             frame += 1;
         }
+        // far copies through helper-computed addresses: long temporaries
+        // after the locals, shared by all of them
+        let ncopy = if self.m.far_data { copy_temp_count(&f.body, &self.m) } else { 0 };
+        let copy_temps = (frame, ncopy);
+        frame += 4 * ncopy as i32;
         let mut stemp_offs = vec![];
         let mut ctemp_offs: HashMap<*const Expr, i32> = HashMap::new();
         for (i, (c, _)) in stys.iter().enumerate() {
@@ -2045,6 +2053,7 @@ impl<'a> Gen<'a> {
         self.f = Some(Fn {
             case_labels,
             temp_next: 0,
+            copy_temps,
             temp_sizes: temps.clone(),
             stemp_offs,
             stemp_next: 0,
@@ -6727,6 +6736,34 @@ impl<'a> Gen<'a> {
                         self.call_helper(h);
                         return;
                     }
+                    // (far data: an element read at a helper-computed
+                    // address times a constant: the address (RL0), the
+                    // constant (RL2), then the element)
+                    if self.m.far_data && self.rt == 0 && const_of(b).is_some() && std::env::var("NOMULADDR").is_err() {
+                        if let ExprKind::Cast(inner, _) = &a.kind {
+                            let so = strip_casts(a);
+                            if inner.ty.size(&self.m) <= 2 && so.ty.size(&self.m) <= 2 && matches!(so.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && calls_helper(so) && !has_call(so) {
+                                let m = self.address_operand(so);
+                                if let Mem::RegL(0, _) = m {
+                                    let tm = self.taken_mask;
+                                    self.taken_mask |= 0x03;
+                                    self.ev(b);
+                                    self.use_reg(4);
+                                    self.use_reg(5);
+                                    self.emit("MOVL", "RL2, A");
+                                    self.load_mem(&m, &so.ty);
+                                    self.taken_mask = tm;
+                                    self.emit0(if inner.ty.is_signed() { "EXTW" } else { "ZEXTW" });
+                                    let h = if ty.is_signed() { "MULL" } else { "MULUL" };
+                                    self.helper(h);
+                                    let c = self.call_op();
+                                    self.emit(c, h);
+                                    return;
+                                }
+                                self.emit("???", "mul address");
+                            }
+                        }
+                    }
                     // a computed operand first (into RL2), the constant last
                     let mut core = a;
                     while let ExprKind::Cast(x, _) = &core.kind {
@@ -7358,6 +7395,37 @@ impl<'a> Gen<'a> {
                     // read from another far element whose index calls one
                     // too: x in RL0, the element's address in RL2, the
                     // symbol added, then the column
+                    // ((&sym + (row + col)) + y, the row calling a helper,
+                    // the column shifted: row (RL0), y (RL3), the column,
+                    // then the row, symbol and y added)
+                    if op == BinOp::Add && self.rt == 0 && self.m.far_data && std::env::var("NOROWCOLY").is_err() && !calls_helper(b) && !has_call(b) && const_of(b).is_none() {
+                        if let ExprKind::Bin(BinOp::Add, p0, q0) = &peel_member0(a).kind {
+                            let (p, q) = if self.sym_address(p0).is_some() { (p0, q0) } else { (q0, p0) };
+                            if let (Some(sym), ExprKind::Bin(BinOp::Add, row, col)) = (self.sym_address(p), &strip_casts(q).kind) {
+                                let shifted = needs_r0(col) || matches!(&strip_casts(col).kind, ExprKind::Bin(BinOp::Mul, _, k) if matches!(const_of(k), Some(c) if c > 8 && c & (c - 1) == 0));
+                                if calls_helper(row) && !has_call(row) && !calls_helper(col) && !has_call(col) && shifted {
+                                    self.ev(row);
+                                    self.use_reg(0);
+                                    self.use_reg(1);
+                                    self.emit("MOVL", "RL0, A");
+                                    self.rt = 4;
+                                    self.ev(b);
+                                    self.use_reg(6);
+                                    self.use_reg(7);
+                                    self.emit("MOVL", "RL3, A");
+                                    let tm = self.taken_mask;
+                                    self.taken_mask |= 0xc0;
+                                    self.ev(col);
+                                    self.taken_mask = tm;
+                                    self.rt = 0;
+                                    self.emit("ADDL", "A, RL0");
+                                    self.emit("ADDL", &format!("A, #{}", sym));
+                                    self.emit("ADDL", "A, RL3");
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     // ((&sym + x) + y, x calling a helper: x in RL0, y in
                     // RL2, then the symbol and both added)
                     if op == BinOp::Add && self.rt == 0 && self.m.far_data && std::env::var("NOSYMXY").is_err() && !calls_helper(b) && !has_call(b) && const_of(b).is_none() && !self.is_simple(b)
@@ -8636,6 +8704,16 @@ impl<'a> Gen<'a> {
                     self.emit("MOVL", "RL0, A");
                     self.load_mem(&Mem::RegL(0, rd), &rty);
                     self.store_mem(&Mem::RegL(3, 0), &ty);
+                    return;
+                }
+            }
+        }
+        // far data: an element copied from another, both addressed through
+        // helpers: the parts in frame temporaries and registers
+        if std::env::var("DBGFC").is_ok() && op.is_none() && self.m.far_data { eprintln!("FC rt={} want={} {} = {} -> {} {:?}", self.rt, want, shape(l), shape(r), far_copy(l, r, &self.m).is_some(), match (&l.kind, &strip_casts(r).kind) { (ExprKind::Deref(a), ExprKind::Deref(b)) => (a.ty.size(&self.m), b.ty.size(&self.m), copy_addr(split_disp(a).0).is_some(), copy_addr(split_disp(b).0).is_some(), l.ty.size(&self.m), strip_casts(r).ty.size(&self.m)), _ => (0,0,false,false,0,0) }); }
+        if op.is_none() && self.m.far_data && self.rt == 0 && !want && std::env::var("NOFARCOPY").is_err() {
+            if let Some((da, sa)) = far_copy(l, r, &self.m) {
+                if self.far_copy_emit(&da, &sa, &ty) {
                     return;
                 }
             }
@@ -11729,6 +11807,123 @@ impl<'a> Gen<'a> {
     /// Two far byte elements with computed indices: both indices first
     /// (RL0, RL2), then each made its address (the first also kept in RL3
     /// for `copy`).
+    /// The frame temporary at index k.
+    fn temp_at(&self, k: usize) -> Mem {
+        let f = self.f.as_ref().unwrap();
+        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(2);
+        Mem::Frame(-(off.max(2) as i32))
+    }
+
+    /// An address sum's operands, added in the original's order.
+    fn add_ops(&mut self, ops: &[String]) {
+        for (i, o) in ops.iter().enumerate() {
+            self.emit(if i == 0 { "MOVL" } else { "ADDL" }, &format!("A, {}", o));
+        }
+    }
+
+    fn far_copy_emit(&mut self, d: &(CopyAddr, i32), s: &(CopyAddr, i32), ty: &Ty) -> bool {
+        let n = match (&d.0, &s.0) {
+            (CopyAddr::C { .. }, CopyAddr::C { .. }) => 0,
+            (CopyAddr::B { .. }, CopyAddr::B { .. }) => 3,
+            (CopyAddr::A { .. }, CopyAddr::A { .. }) => 2,
+            _ => return false,
+        };
+        let (fb, nt) = self.f.as_ref().unwrap().copy_temps;
+        if n > nt {
+            return false;
+        }
+        let t: Vec<Mem> = (0..n).map(|i| Mem::Frame(-(fb + 4 * (nt - i) as i32))).collect();
+        let sym = |g: &mut Self, e: &Expr| g.sym_address(e).map(|x| format!("#{}", x));
+        let tm = self.taken_mask;
+        match (&d.0, &s.0) {
+            (CopyAddr::C { sym: ds, y: dy }, CopyAddr::C { sym: ss, y: sy }) => {
+                let (Some(dsn), Some(ssn)) = (sym(self, ds), sym(self, ss)) else { return false };
+                self.ev(dy);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.taken_mask |= 0x03;
+                self.ev(sy);
+                self.use_reg(4);
+                self.use_reg(5);
+                self.emit("MOVL", "RL2, A");
+                self.taken_mask = tm;
+                self.add_ops(&[dsn, "RL0".into()]);
+                self.emit("MOVL", "RL0, A");
+                self.add_ops(&[ssn, "RL2".into()]);
+                self.emit("MOVL", "RL2, A");
+                self.load_mem(&Mem::RegL(2, s.1), ty);
+                self.store_mem(&Mem::RegL(0, d.1), ty);
+            }
+            (CopyAddr::A { sym: ds, row: dr, y: dy, sym_first: df }, CopyAddr::A { sym: ss, row: sr, y: sy, sym_first: sf }) => {
+                let (Some(dsn), Some(ssn)) = (sym(self, ds), sym(self, ss)) else { return false };
+                self.ev(dr);
+                self.emit("MOVL", &format!("{}, A", t[0].fmt()));
+                self.ev(dy);
+                self.use_reg(6);
+                self.use_reg(7);
+                self.emit("MOVL", "RL3, A");
+                self.taken_mask |= 0xc0;
+                self.ev(sr);
+                self.use_reg(4);
+                self.use_reg(5);
+                self.emit("MOVL", "RL2, A");
+                self.taken_mask |= 0x30;
+                self.ev(sy);
+                self.emit("MOVL", &format!("{}, A", t[1].fmt()));
+                self.taken_mask = tm;
+                let dops = if *df { vec![dsn, t[0].fmt(), "RL3".into()] } else { vec![t[0].fmt(), "RL3".into(), dsn] };
+                self.add_ops(&dops);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                let sops = if *sf { vec![ssn, "RL2".into(), t[1].fmt()] } else { vec!["RL2".into(), t[1].fmt(), ssn] };
+                self.add_ops(&sops);
+                self.emit("MOVL", "RL2, A");
+                self.load_mem(&Mem::RegL(2, s.1), ty);
+                self.store_mem(&Mem::RegL(0, d.1), ty);
+            }
+            (CopyAddr::B { sym: ds, row: dr, col: dc, sh: dsh, y: dy }, CopyAddr::B { sym: ss, row: sr, col: sc, sh: ssh, y: sy }) => {
+                let (Some(dsn), Some(ssn)) = (sym(self, ds), sym(self, ss)) else { return false };
+                self.ev(dr);
+                self.emit("MOVL", &format!("{}, A", t[0].fmt()));
+                self.ev(dc);
+                self.use_reg(6);
+                self.use_reg(7);
+                self.emit("MOVL", "RL3, A");
+                self.taken_mask |= 0xc0;
+                self.ev(dy);
+                self.emit("MOVL", &format!("{}, A", t[1].fmt()));
+                self.ev(sr);
+                self.emit("MOVL", &format!("{}, A", t[2].fmt()));
+                self.ev(sy);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.emit("MOVL", "A, RL3");
+                self.shift_n("LSLL", *dsh);
+                for o in [t[0].fmt(), dsn, t[1].fmt()] {
+                    self.emit("ADDL", &format!("A, {}", o));
+                }
+                self.taken_mask = tm;
+                self.emit("MOVL", "RL3, A");
+                self.taken_mask |= 0x03 | 0xc0;
+                self.ev(sc);
+                self.taken_mask = tm;
+                self.shift_n("LSLL", *ssh);
+                for o in [t[2].fmt(), ssn, "RL0".into()] {
+                    self.emit("ADDL", &format!("A, {}", o));
+                }
+                self.emit("MOVL", "RL0, A");
+                self.load_mem(&Mem::RegL(0, s.1), ty);
+                self.store_mem(&Mem::RegL(3, d.1), ty);
+            }
+            _ => return false,
+        }
+        self.taken_mask = tm;
+        true
+    }
+
     /// Far data: `&sym + x + col` with x calling a helper and the column
     /// a power-of-two multiple of a byte read at a far address that calls
     /// one too: (symbol or none, x, the byte's address, its type, shift).
@@ -14601,4 +14796,104 @@ fn peel_member0(e: &Expr) -> &Expr {
         }
     }
     e
+}
+
+/// A far element's address in a copy, by its parts.
+enum CopyAddr<'e> {
+    /// (&sym + row) + y, or &sym + (row + y)
+    A { sym: &'e Expr, row: &'e Expr, y: &'e Expr, sym_first: bool },
+    /// &sym + y
+    C { sym: &'e Expr, y: &'e Expr },
+    /// (&sym + (row + col << sh)) + y
+    B { sym: &'e Expr, row: &'e Expr, col: &'e Expr, sh: u32, y: &'e Expr },
+}
+
+fn is_sym_addr(e: &Expr) -> bool {
+    matches!(&strip_ptr_casts(e).kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_)))
+}
+
+/// Casts (explicit too) between pointers of one size taken off.
+fn strip_ptr_casts(e: &Expr) -> &Expr {
+    let mut e = strip_casts(e);
+    while let ExprKind::Cast(x, _) = &e.kind {
+        if !(e.ty.is_ptr() && (x.ty.is_ptr() || x.ty.is_array())) {
+            break;
+        }
+        e = strip_casts(x);
+    }
+    e
+}
+
+fn copy_addr<'e>(p: &'e Expr) -> Option<CopyAddr<'e>> {
+    let leaf = |x: &Expr| !calls_helper(x) && !has_call(x) && const_of(x).is_none();
+    let row = |x: &Expr| calls_helper(x) && !has_call(x);
+    let ExprKind::Bin(BinOp::Add, a, b) = &peel_member0(p).kind else { return None };
+    if is_sym_addr(a) && leaf(b) && !needs_r0(b) && !matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::Mul, ..)) {
+        return Some(CopyAddr::C { sym: a, y: b });
+    }
+    // &sym + (row + y)
+    if is_sym_addr(a) {
+        if let ExprKind::Bin(BinOp::Add, r, y) = &strip_casts(b).kind {
+            if row(r) && leaf(y) {
+                return Some(CopyAddr::A { sym: strip_casts(a), row: r, y, sym_first: false });
+            }
+        }
+        return None;
+    }
+    if !leaf(b) {
+        return None;
+    }
+    let ExprKind::Bin(BinOp::Add, s, q) = &peel_member0(a).kind else { return None };
+    if !is_sym_addr(s) {
+        return None;
+    }
+    if let ExprKind::Bin(BinOp::Add, r, c) = &strip_casts(q).kind {
+        if let ExprKind::Bin(BinOp::Mul, cn, k) = &strip_casts(c).kind {
+            if let Some(k) = const_of(k).filter(|k| *k > 8 && k & (k - 1) == 0) {
+                if row(r) && leaf(cn) {
+                    return Some(CopyAddr::B { sym: strip_casts(s), row: r, col: cn, sh: k.trailing_zeros(), y: b });
+                }
+            }
+        }
+        return None;
+    }
+    if row(q) {
+        return Some(CopyAddr::A { sym: strip_casts(s), row: q, y: b, sym_first: true });
+    }
+    None
+}
+
+/// Far data: `*p = *q`, bytes or words, both addresses computed with a
+/// helper, as their parts and displacements.
+fn far_copy<'e>(l: &'e Expr, r: &'e Expr, m: &Model) -> Option<((CopyAddr<'e>, i32), (CopyAddr<'e>, i32))> {
+    let (ExprKind::Deref(lp), ExprKind::Deref(rp)) = (&l.kind, &strip_casts(r).kind) else { return None };
+    if l.ty.size(m) > 2 || strip_casts(r).ty.size(m) != l.ty.size(m) || lp.ty.size(m) != 4 || rp.ty.size(m) != 4 {
+        return None;
+    }
+    if !matches!(l.kind, ExprKind::Deref(_)) || l.ty.is_struct() {
+        return None;
+    }
+    let (lb, ld) = split_disp(lp);
+    let (rb, rd) = split_disp(rp);
+    if !(0..=127).contains(&ld) || !(0..=127).contains(&rd) {
+        return None;
+    }
+    let (da, sa) = (copy_addr(lb)?, copy_addr(rb)?);
+    match (&da, &sa) {
+        (CopyAddr::A { .. }, CopyAddr::A { .. }) | (CopyAddr::B { .. }, CopyAddr::B { .. }) | (CopyAddr::C { .. }, CopyAddr::C { .. }) => Some(((da, ld), (sa, rd))),
+        _ => None,
+    }
+}
+
+/// Far data: the long temporaries the function's far copies take.
+fn copy_temp_count(body: &Stmt, m: &Model) -> usize {
+    let mut n = 0;
+    crate::ast::walk_stmt(body, &mut |e| {
+        if let ExprKind::Assign(None, l, r) = &e.kind {
+            if let Some((d, _)) = far_copy(l, r, m) {
+                n = n.max(match d.0 { CopyAddr::B { .. } => 3, CopyAddr::C { .. } => 0, _ => 2 });
+            }
+        }
+    });
+    n
 }
