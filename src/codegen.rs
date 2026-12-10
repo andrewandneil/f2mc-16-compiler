@@ -2666,11 +2666,42 @@ impl<'a> Gen<'a> {
                 self.line(*line);
                 let mut cs = vec![];
                 switch_case_stmts(body, &mut cs);
+                // optimized: a case next to the default (no code between)
+                // not tested
+                let mut with_def: std::collections::HashSet<*const Stmt> = Default::default();
+                if self.level() >= 1 && std::env::var("NOCASEDEF").is_err() {
+                    // (a label is parsed with its statement: `case a:
+                    // default: s` nested)
+                    fn run<'a>(s: &'a Stmt, out: &mut Vec<&'a Stmt>) {
+                        if let Stmt::Block(v, u32::MAX, _) = s {
+                            if let Some(l @ (Stmt::Case(..) | Stmt::Default(_))) = v.first() {
+                                out.push(l);
+                                if let Some(n) = v.get(1) {
+                                    run(n, out);
+                                }
+                            }
+                        }
+                    }
+                    if let Stmt::Block(v, ..) = &**body {
+                        for x in v {
+                            let mut r = vec![];
+                            run(x, &mut r);
+                            if r.len() > 1 && r.iter().any(|y| matches!(y, Stmt::Default(_))) {
+                                for y in r {
+                                    if matches!(y, Stmt::Case(..)) {
+                                        with_def.insert(y as *const Stmt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let f = self.f.as_ref().unwrap();
                 let labels: Vec<(i64, String)> = cs
                     .iter()
                     .filter_map(|(p, v)| v.map(|v| (v, f.case_labels.get(p).cloned().unwrap_or_default())))
                     .collect();
+                let with_def_v: Vec<i64> = cs.iter().filter(|(p, _)| with_def.contains(p)).filter_map(|(_, v)| *v).collect();
                 let ldef: Option<String> = cs.iter().find(|(_, v)| v.is_none()).and_then(|(p, _)| f.case_labels.get(p).cloned());
                 let lnodef = self.new_label();
                 if let Some(k) = const_of(e) {
@@ -2718,6 +2749,9 @@ impl<'a> Gen<'a> {
                     let table = n >= 6 && vals[vals.len() - 1].0 - vals[0].0 + 1 < 2 * n;
                     if n < 6 && !table && std::env::var("SWSORT").is_err() {
                         vals = labels.clone();
+                    }
+                    if !table {
+                        vals.retain(|x| !with_def_v.contains(&x.0));
                     }
                     self.switch_opt(e, &vals, &dt);
                     self.switch_line = None;
