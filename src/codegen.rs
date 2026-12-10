@@ -5343,7 +5343,7 @@ impl<'a> Gen<'a> {
             }
             // a constant beyond 16 bits: in the instruction
             let wide = const_of(b).map_or(false, |k| !(-32768..=65535).contains(&(k as i32 as i64)));
-            if let Some(mb) = self.mem_operand(a).filter(|_| !wide) {
+            if let Some(mb) = self.mem_operand(a).filter(|m| !wide && !(std::env::var("NOCMPLRV").is_err() && matches!(m, Mem::RvL(_)) && const_of(b).is_some())) {
                 self.ev(b);
                 self.emit("CMPL", &format!("A, {}", mb.fmt()));
                 self.br(branch_op(swap(op), uns), target);
