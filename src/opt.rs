@@ -4170,7 +4170,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             if *r == 0 && sw0.contains(&k) {
                 continue;
             }
-            if *r <= 1 && RESV01.with(|c| c.get()) {
+            if *r <= 1 && RESV01.with(|c| c.get()) && !(std::env::var("NODEADRV01").is_err() && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.uses.contains(&k))) {
                 continue;
             }
             if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && inter.contains(&(k, *o))) {
