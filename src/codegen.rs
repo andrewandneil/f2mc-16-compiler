@@ -4250,7 +4250,13 @@ impl<'a> Gen<'a> {
                         }
                         if cur.as_ref() != Some(&key) && far && long && store_a && (out.len() > at || ret_a) && keep_a {
                             // a long value kept in RL0 across the bank load
-                            out.push(ins("MOVL", "RL0, A"));
+                            // (not again when just stored from there)
+                            let n = out.len();
+                            let again = n >= 2 && matches!(&out[n - 2], Line::Ins(o, a) if o == "MOVL" && a == "A, RL0")
+                                && matches!(&out[n - 1], Line::Ins(o, a) if o == "MOVL" && a.ends_with(", A") && !a.starts_with("RL"));
+                            if !again {
+                                out.push(ins("MOVL", "RL0, A"));
+                            }
                             out.extend(bank(&sym));
                             out.push(ins("MOVL", "A, RL0"));
                             regs_used = [true, true];
@@ -4914,6 +4920,35 @@ impl<'a> Gen<'a> {
                 self.emit("CMPL", &format!("A, #{}", k as i32));
                 self.br(branch_op(op, uns), target);
                 return;
+            }
+            // far data: a widened word through a far pointer in memory
+            // against a value using R0: the pointer in RL0, the value in
+            // RL2, then the word
+            if self.m.far_data && self.rt == 0 && needs_r0(b) && !has_call(b) && std::env::var("NOFARW0").is_err() {
+                if let ExprKind::Cast(inner, _) = &a.kind {
+                    let isz = inner.ty.size(&self.m);
+                    if isz == 2 {
+                        if let Some((pb, pd)) = ptr_disp(strip_casts(inner)).filter(|(_, d)| (0..=127).contains(d)) {
+                            if let Some(pm) = self.mem_operand(pb).filter(|_| pb.ty.is_far_ptr(&self.m)) {
+                                self.emit("MOVL", &format!("A, {}", pm.fmt()));
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                self.rt = 4;
+                                self.ev(b);
+                                self.rt = 0;
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                self.load_mem(&Mem::RegL(0, pd), &inner.ty);
+                                self.emit0(if inner.ty.is_signed() { "EXTW" } else { "ZEXTW" });
+                                self.emit("CMPL", "A, RL2");
+                                self.br(branch_op(op, uns), target);
+                                return;
+                            }
+                        }
+                    }
+                }
             }
             // both computed: the first kept in a long register
             self.ev(a);
@@ -7103,6 +7138,13 @@ impl<'a> Gen<'a> {
                 }
                 if sz == 4 {
                     if let Some(sym) = self.sym_address(a).filter(|_| op == BinOp::Add) {
+                        // (a constant offset: in the immediate)
+                        if let Some(k) = const_of(b).filter(|_| self.m.far_data && std::env::var("NOSYMK").is_err()) {
+                            let k = k as i32;
+                            let imm = if k == 0 { sym } else if k > 0 { format!("{}+{}", sym, k) } else { format!("{}{}", sym, k) };
+                            self.emit("MOVL", &format!("A, #{}", imm));
+                            return;
+                        }
                         self.ev(b);
                         self.emit(&format!("{}L", ins), &format!("A, #{}", sym));
                         return;
@@ -9131,6 +9173,18 @@ impl<'a> Gen<'a> {
                     }
                     if want && sz <= 2 {
                         self.store_value(&m, &ty, r);
+                        return;
+                    }
+                    // (far data: an address constant kept in RL0)
+                    if want && sz == 4 && self.m.far_data && self.rt == 0 && r.ty.is_ptr() && std::env::var("NOFARKA").is_err()
+                        && matches!(strip_casts(r).kind, ExprKind::Addr(_) | ExprKind::Bin(BinOp::Add, ..)) && (self.const_address(strip_casts(r)).is_some() || self.sym_address(strip_casts(r)).is_some())
+                    {
+                        self.ev(r);
+                        self.use_reg(0);
+                        self.use_reg(1);
+                        self.emit("MOVL", "RL0, A");
+                        self.emit("MOVL", "A, RL0");
+                        self.store_mem(&m, &ty);
                         return;
                     }
                     self.store_to(&m, &ty, r);
