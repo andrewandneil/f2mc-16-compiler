@@ -1324,7 +1324,10 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 // (a store merged at a join just before: not kept)
                 let joined = std::env::var("NOSWJOIN").is_err() && {
                     let mut it = out.iter().rev().filter(|l| !matches!(l, Line::Dbg(_)));
-                    matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", r)) && matches!(it.next(), Some(Line::Label(_)))
+                    matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", r)) && (std::env::var("NOJOINANY").is_err() && out.iter().any(|x| is_line(x)) && {
+                        let p = out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).unwrap();
+                        out[..p].iter().any(|x| is_line(x))
+                    } || matches!(it.next(), Some(Line::Label(_))))
                 };
                 let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue && !joined;
                 let prev = if crosses_line { None } else { prev };
@@ -2609,6 +2612,10 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     ROW_ONCE.with(|m| m.borrow_mut().clear());
     COPY_DEAD.with(|m| m.borrow_mut().clear());
     COPY_LINES.with(|m| m.borrow_mut().clear());
+    FOLDED.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOCMPDFOLD").is_err() {
+        fold_compound(body, &cands);
+    }
     let mut av = Avail::new();
     propagate(body, &mut av, &cands);
     let mut n = std::collections::HashMap::new();
@@ -2860,6 +2867,65 @@ fn stmt_first_leaf(s: &Stmt) -> Option<&Expr> {
     }
 }
 
+thread_local! {
+    static FOLDED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
+/// `x = r; x op= k;`: one store, `x = r op k`, at the second statement.
+fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
+    match s {
+        Stmt::Block(v, ..) => {
+            for k in 0..v.len() {
+                if k + 1 < v.len() {
+                    let hit = match (&v[k], &v[k + 1]) {
+                        (Stmt::Expr(e1), Stmt::Expr(e2)) => match (&e1.kind, &e2.kind) {
+                            (ExprKind::Assign(None, l1, _), ExprKind::Assign(Some(op), l2, c)) => matches!((&l1.kind, &l2.kind), (ExprKind::Var(a), ExprKind::Var(b)) if vkey(a) == vkey(b) && cands.contains(&vkey(a)))
+                                && const_val(c).is_some()
+                                && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub)
+                                && l1.ty.is_integer() && l1.ty.size(&Default::default()) <= 2,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if hit {
+                        let (Stmt::Expr(e1), Stmt::Expr(e2)) = (v[k].clone(), v[k + 1].clone()) else { unreachable!() };
+                        let (ExprKind::Assign(None, l1, r1), ExprKind::Assign(Some(op), _, c)) = (e1.kind, e2.kind) else { unreachable!() };
+                        let t = l1.ty.clone();
+                        let mut a = *r1;
+                        if a.ty.size(&Default::default()) != t.size(&Default::default()) || a.ty.is_signed() != t.is_signed() {
+                            a = Expr { kind: ExprKind::Cast(Box::new(a), true), ty: t.unqual(), line: e2.line };
+                        }
+                        let bt = if t.size(&Default::default()) == 1 { Ty::int() } else { t.unqual() };
+                        if a.ty.size(&Default::default()) != bt.size(&Default::default()) {
+                            a = Expr { kind: ExprKind::Cast(Box::new(a), true), ty: bt.clone(), line: e2.line };
+                        }
+                        let mut c = *c;
+                        if c.ty.size(&Default::default()) != bt.size(&Default::default()) || c.ty.is_signed() != bt.is_signed() {
+                            c = Expr { kind: ExprKind::Cast(Box::new(c), true), ty: bt.clone(), line: e2.line };
+                        }
+                        let mut val = Expr { kind: ExprKind::Bin(op, Box::new(a), Box::new(c)), ty: bt.clone(), line: e2.line };
+                        if bt.size(&Default::default()) != t.size(&Default::default()) {
+                            val = Expr { kind: ExprKind::Cast(Box::new(val), true), ty: t.unqual(), line: e2.line };
+                        }
+                        v[k] = Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: e1.ty.clone(), line: e1.line });
+                        FOLDED.with(|m| m.borrow_mut().insert(e2.line));
+                        v[k + 1] = Stmt::Expr(Expr { kind: ExprKind::Assign(None, l1, Box::new(val)), ty: e2.ty.clone(), line: e2.line });
+                    }
+                }
+                fold_compound(&mut v[k], cands);
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            fold_compound(a, cands);
+            if let Some(b) = b {
+                fold_compound(b, cands);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => fold_compound(b, cands),
+        _ => {}
+    }
+}
+
 fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collections::HashMap<VKey, usize>, in_a: &mut std::collections::HashSet<VKey>) {
     match s {
         Stmt::Block(v, ..) => {
@@ -2949,7 +3015,9 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                 if std::env::var("DBGFWD").ok().as_deref() == Some(&*x.borrow().name) {
                                     eprintln!("FWD cand={} n={:?} tree={} next={}", cands.contains(&key), n.get(&key), tree, match &v[j] { Stmt::Expr(e) => sx(e), Stmt::Switch(e, ..) => format!("switch {}", sx(e)), _ => "other".into() });
                                 }
-                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead) && x.borrow().ty.size(&Default::default()) <= 2 && !tree {
+                                // (a compound assignment folded: not carried in A)
+                                let sw_val = std::env::var("NOFOLDKEEP").is_err() && FOLDED.with(|m| m.borrow().contains(&e.line));
+                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead) && x.borrow().ty.size(&Default::default()) <= 2 && !tree && !sw_val {
                                     if let Some(u) = stmt_first_leaf(&v[j]) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
                                             if copied_dead {
