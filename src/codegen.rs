@@ -3428,7 +3428,12 @@ impl<'a> Gen<'a> {
         self.label(&lbody);
         // (a step: its label taken before the body's)
         let o3_few = o3_skip && std::env::var("NOO3FEW").is_err();
-        let pre = if step.is_some() && !o3_few { Some(self.new_label()) } else { None };
+        // (a body that is one if, its arm ending in a return: no step label)
+        let ret_if = std::env::var("NORETIFPRE").is_err() && {
+            let one = match body { Stmt::Block(v, ..) => { let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(); if w.len() == 1 { Some(w[0]) } else { None } } s => Some(s) };
+            matches!(one, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Return(..)))))
+        };
+        let pre = if step.is_some() && !o3_few && !ret_if { Some(self.new_label()) } else { None };
         self.push_loop(pre);
         // (-O 3: a break leaves for the loop's own end)
         if let Some((_, pe)) = &guard_names {
