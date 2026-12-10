@@ -13,6 +13,8 @@ use std::rc::Rc;
 
 /// A mark for set_banks (removed there): a symbol added after a bank.
 const SYM_LATE: &str = "\u{1}symlate";
+/// A mark for set_banks (removed there): the next bank loaded here.
+const BANK_HERE: &str = "\u{1}bankhere";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
@@ -4329,6 +4331,12 @@ impl<'a> Gen<'a> {
                                     }) => f,
                                 _ => at,
                             };
+                            // (a variable compared with a value read through
+                            // a far pointer: its bank first, at the mark)
+                            let at = match out[..at].iter().rposition(|x| matches!(x, Line::Label(_) | Line::Br(..) | Line::Raw(_)) ) {
+                                Some(k) if matches!(&out[k], Line::Raw(m) if m == BANK_HERE) && !out[k..at].iter().any(|x| matches!(x, Line::Ins(_, a) if a.contains("ADB"))) => k,
+                                _ => at,
+                            };
                             keep_a = true;
                             later = true;
                             for (k, b) in bank(&sym).into_iter().enumerate() {
@@ -4447,7 +4455,7 @@ impl<'a> Gen<'a> {
                 self.use_reg(r);
             }
         }
-        out.retain(|l| !matches!(l, Line::Raw(m) if m == SYM_LATE));
+        out.retain(|l| !matches!(l, Line::Raw(m) if m == SYM_LATE || m == BANK_HERE));
         out
     }
 
@@ -4761,6 +4769,13 @@ impl<'a> Gen<'a> {
         {
             self.out.push(Line::Raw(SYM_LATE.into()));
         }
+        if self.m.far_data && std::env::var("NOBANKHERE").is_err() && strip_casts(b).ty.size(&self.m) <= 2
+            && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Sym(_, _, Space::Far)))
+            && matches!(ptr_disp(strip_casts(b)), Some((p, _)) if p.ty.is_far_ptr(&self.m) && self.mem_operand(p).is_some())
+            && !matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, Some(_)))
+        {
+            self.out.push(Line::Raw(BANK_HERE.into()));
+        }
         let ty = &a.ty;
         let sz = ty.size(&self.m);
         let mut uns = !ty.is_signed() || ty.is_ptr();
@@ -4894,11 +4909,16 @@ impl<'a> Gen<'a> {
             }
             if self.mem_operand(b).is_none() && ptr_disp(b).map_or(false, |(pb, _)| self.mem_operand(pb).is_some()) && !matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, Some(_))) {
                 // through a pointer: the other value first, then the pointer
+                let n0 = self.out.len();
                 self.ev(a);
                 if let Some(mb) = self.reg_address(b) {
                     self.emit("CMPL", &format!("A, {}", mb.fmt()));
                     self.br(branch_op(op, uns), target);
                     return;
+                }
+                // (not so: taken back)
+                if std::env::var("NOCMPLBACK").is_err() {
+                    self.out.truncate(n0);
                 }
             }
             if self.mem_operand(b).is_none() && self.is_simple(a) && ptr_disp(b).is_some() && !matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, Some(_))) {
@@ -5202,7 +5222,10 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        if let Some((ma, mb)) = self.ptr_pair(a, b) {
+        // (far data: a word at a pointer itself: read and kept first)
+        let far_word0 = self.m.far_data && std::env::var("NOFARW0PP").is_err() && strip_casts(a).ty.size(&self.m) == 2
+            && matches!(ptr_disp(strip_casts(a)), Some((p, 0)) if p.ty.is_far_ptr(&self.m));
+        if let Some((ma, mb)) = if far_word0 { None } else { self.ptr_pair(a, b) } {
             // both through pointers: the pointers first
             let (sa, sb) = (strip_casts(a), strip_casts(b));
             if sa.ty.size(&self.m) == 2 && sb.ty.size(&self.m) == 2 {
@@ -9668,6 +9691,40 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                // (far data: a long read through a far pointer, stored at
+                // a computed far address: the address in RL0, the value in
+                // RL2, the bank set again from RW1)
+                if let Mem::Adb(0, d) = m {
+                    let n = self.out.len();
+                    let sr = strip_casts(r);
+                    if self.rt == 0 && sz == 4 && !want && n >= 3 && std::env::var("NOFARLPTR").is_err()
+                        && matches!(&self.out[n - 3], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A")
+                        && matches!(&self.out[n - 2], Line::Ins(o, _) if o == "SWAPW")
+                        && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A")
+                        && sr.ty.size(&self.m) == 4 && !calls_helper(sr) && !has_call(sr)
+                        && matches!(ptr_disp(sr), Some((p, _)) if p.ty.is_far_ptr(&self.m))
+                        && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_)))
+                    {
+                        self.out.truncate(n - 3);
+                        self.use_reg(0);
+                        self.use_reg(1);
+                        self.emit("MOVL", "RL0, A");
+                        self.rt = 4;
+                        let tm = self.taken_mask;
+                        self.taken_mask |= 0x03;
+                        self.ev(sr);
+                        self.taken_mask = tm;
+                        self.rt = 0;
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.emit("MOVW", "A, RW1");
+                        self.emit("MOV", "ADB, A");
+                        self.emit("MOVL", "A, RL2");
+                        self.store_mem(&Mem::Adb(0, d), &ty);
+                        return;
+                    }
+                }
                 let saved = self.rt;
                 if let Mem::Reg(k, _) = m {
                     self.rt = self.rt.max(k as usize + 1);
@@ -11178,6 +11235,15 @@ impl<'a> Gen<'a> {
             if sz == 1 && r.ty.size(&self.m) == 1 && x.ty.size(&self.m) >= 2 && const_of(x).is_none() {
                 let imp = Expr { kind: ExprKind::Cast(x.clone(), true), ty: r.ty.clone(), line: r.line };
                 self.store_to(m, ty, &imp);
+                return;
+            }
+        }
+        // (a signed byte given a constant beyond its range: the constant
+        // as written, sign-extended)
+        if sz == 1 && ty.is_signed() && std::env::var("NOMOVX255").is_err() {
+            if let Some(c) = const_of(r).filter(|c| (-128..0).contains(c)) {
+                self.emit("MOVX", &format!("A, #{}", c as u8));
+                self.store_mem(m, ty);
                 return;
             }
         }
