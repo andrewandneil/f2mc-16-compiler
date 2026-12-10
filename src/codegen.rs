@@ -1717,6 +1717,7 @@ impl<'a> Gen<'a> {
             if std::env::var("DBGA").is_ok() {
                 eprintln!("FUNC {}", f.var.borrow().name);
             }
+            crate::opt::OPT_LEVEL.with(|l| l.set(self.level()));
             let mut body = crate::opt::optimize(f.body.clone());
             if std::env::var("DUMPG").is_ok() {
                 crate::opt::dump_globals(&f.var.borrow().name, &body);
@@ -2395,7 +2396,25 @@ impl<'a> Gen<'a> {
                         self.inf_sync(st);
                     }
                     self.else_if = if matches!(**b, Stmt::If(..)) { was_else + 1 } else { 0 };
+                    // (an else-if whose test always passes: the else reached
+                    // at its own first label)
+                    let implied = matches!(&**b, Stmt::If(c2, _, None, l2) if *l2 == crate::opt::NOLINE && matches!(c2.kind, ExprKind::Const(1)));
+                    let n_in = self.label_n;
                     self.stmt_t(b, tail && matches!(**b, Stmt::Return(..)));
+                    if implied && std::env::var("NOIMPLLAB").is_err() {
+                        let to = format!("L_{}", n_in);
+                        let has = self.out.iter().any(|l| matches!(l, Line::Label(n) if *n == to));
+                        let mut out = std::mem::take(&mut self.out);
+                        out.retain(|l| !(has && matches!(l, Line::Label(n) if *n == lelse)));
+                        for l in out.iter_mut() {
+                            match l {
+                                Line::Label(n) if *n == lelse => *n = to.clone(),
+                                Line::Br(_, _, t) if *t == lelse => *t = to.clone(),
+                                _ => {}
+                            }
+                        }
+                        self.out = out;
+                    }
                     self.else_if = 0;
                     if let Stmt::Block(_, e, _) = **b {
                         self.inf_sync(e);

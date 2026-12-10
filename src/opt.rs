@@ -6,6 +6,9 @@ use crate::codegen::Line;
 
 /// Statement-level rewrites of a function's body.
 pub fn optimize(mut body: Stmt) -> Stmt {
+    if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
+        stmts(&mut body, &mut implied_elif);
+    }
     stmts(&mut body, &mut |s| {
         if let Stmt::Expr(e) = s {
             chain_const(e);
@@ -4526,5 +4529,106 @@ pub fn dump_globals(fname: &str, body: &Stmt) {
     }
     for (n, x, c) in w {
         eprintln!("GW {} _{} {} {}", fname, n, x, c);
+    }
+}
+
+thread_local! {
+    /// the optimization level the function is made at
+    pub static OPT_LEVEL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A test's variable and the constants it passes for (inclusive bounds;
+/// `ne`: all but one).
+struct Range {
+    key: VKey,
+    lo: i64,
+    hi: i64,
+    ne: Option<i64>,
+}
+
+fn test_range(e: &Expr, negate: bool) -> Option<Range> {
+    let e = strip_casts(e);
+    let (op, x, k) = match &e.kind {
+        ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) => {
+            if let Some(k) = const_val(b) {
+                (*op, a.as_ref(), k)
+            } else if let Some(k) = const_val(a) {
+                let f = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    o => *o,
+                };
+                (f, b.as_ref(), k)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
+    {
+        let vb = v.borrow();
+        if vb.ty.q & Q_VOLATILE != 0 || vb.addr_taken || !vb.ty.is_integer() {
+            return None;
+        }
+    }
+    let op = if negate {
+        match op {
+            BinOp::Lt => BinOp::Ge,
+            BinOp::Le => BinOp::Gt,
+            BinOp::Gt => BinOp::Le,
+            BinOp::Ge => BinOp::Lt,
+            BinOp::Eq => BinOp::Ne,
+            _ => BinOp::Eq,
+        }
+    } else {
+        op
+    };
+    let (lo, hi, ne) = match op {
+        BinOp::Lt => (i64::MIN, k - 1, None),
+        BinOp::Le => (i64::MIN, k, None),
+        BinOp::Gt => (k + 1, i64::MAX, None),
+        BinOp::Ge => (k, i64::MAX, None),
+        BinOp::Eq => (k, k, None),
+        _ => (i64::MIN, i64::MAX, Some(k)),
+    };
+    Some(Range { key: vkey(v), lo, hi, ne })
+}
+
+/// Optimized (-O 3): `if (a) X else if (b) Y` where a's failing makes b
+/// pass: `if (a) X else Y`.
+fn implied_elif(s: &mut Stmt) {
+    let Stmt::If(c1, _, Some(b), _) = s else { return };
+    let Some(r1) = test_range(c1, true) else { return };
+    if r1.ne.is_some() {
+        return;
+    }
+    let inner = match b.as_mut() {
+        Stmt::If(..) => b.as_mut(),
+        _ => return,
+    };
+    let Stmt::If(c2, y, e2, l2) = inner else { return };
+    let Some(r2) = test_range(c2, false) else { return };
+    if r2.key != r1.key {
+        return;
+    }
+    let holds = match r2.ne {
+        Some(k) => k < r1.lo || k > r1.hi,
+        None => r2.lo <= r1.lo && r1.hi <= r2.hi,
+    };
+    if holds {
+        if std::env::var("IMPLDROP").is_ok() {
+            let y = std::mem::replace(y.as_mut(), Stmt::Empty(0));
+            **b = y;
+            return;
+        }
+        // (its labels still given: the test always passing)
+        let line = c2.line;
+        *c2 = Expr { kind: ExprKind::Const(1), ty: Ty::int(), line };
+        *e2 = None;
+        *l2 = NOLINE;
+        let _ = y;
     }
 }
