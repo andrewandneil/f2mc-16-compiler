@@ -1793,36 +1793,68 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
     out
 }
 
+fn ptrace(k: usize, body: &[Line]) {
+    if let Ok(n) = std::env::var("PTRACE") {
+        let c = body.iter().filter(|l| format!("{:?}", l).contains(&n)).count();
+        eprintln!("PT {} {}", k, c);
+    }
+}
+
 pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     if std::env::var("NOPEEP").is_ok() {
         return body;
     }
+    if std::env::var("DUMPPRE").is_ok() {
+        for l in &body {
+            eprintln!("PRE {:?}", l);
+        }
+    }
     let body = if std::env::var("NOIXDIST").is_err() { index_distribute(body) } else { body };
+    ptrace(1, &body);
     let body = drop_reload(body);
+    ptrace(2, &body);
     let body = reuse_stored_byte(body);
+    ptrace(3, &body);
     let body = drop_unused_labels(body);
+    ptrace(4, &body);
     let body = merge_bits(body);
+    ptrace(5, &body);
     let body = if std::env::var("NOTHR0").is_err() { thread_jumps(body) } else { body };
+    ptrace(6, &body);
     let body = merge_labels(body);
+    ptrace(7, &body);
     let body = invert_over(body);
+    ptrace(8, &body);
     let body = thread_jumps(body);
+    ptrace(9, &body);
     let mut body = drop_jump_next(body);
+    ptrace(10, &body);
     loop {
         let n = body.len();
         body = drop_jump_next(body);
+    ptrace(11, &body);
         if body.len() == n {
             break;
         }
     }
     let body = drop_empty_blocks(body);
+    ptrace(12, &body);
     let body = drop_after_jump(body);
+    ptrace(13, &body);
     let body = merge_labels(body);
+    ptrace(14, &body);
     let body = if std::env::var("NODUL2").is_err() { drop_unused_labels(body) } else { body };
+    ptrace(15, &body);
     let body = if std::env::var("NOINV2").is_err() { invert_over(body) } else { body };
+    ptrace(16, &body);
     let body = if std::env::var("NOXJUMP").is_err() { drop_reload(cross_jump(body)) } else { body };
+    ptrace(17, &body);
     let body = if std::env::var("NORSBX").is_err() { reuse_stored_byte(body) } else { body };
+    ptrace(18, &body);
     let body = if std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
+    ptrace(19, &body);
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
+    ptrace(20, &body);
     drop_unused_labels(body)
 }
 
@@ -2284,6 +2316,19 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
         }
         Stmt::If(c, a, b, _) => {
             subst(c, av);
+            // (a local's constant value, the local set in neither arm:
+            // known after the statement too)
+            let keep: Vec<(VKey, Expr, Vec<VKey>, bool)> = if OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOIFKEEPK").is_err() {
+                let mut vars = vec![];
+                let mut mem = false;
+                each_expr(a, &mut |e| writes(e, &mut vars, &mut mem));
+                if let Some(b) = b {
+                    each_expr(b, &mut |e| writes(e, &mut vars, &mut mem));
+                }
+                av.map.iter().filter(|x| x.2.is_empty() && !x.3 && const_val(&x.1).is_some() && !vars.contains(&x.0)).cloned().collect()
+            } else {
+                vec![]
+            };
             av.clear();
             propagate(a, av, cands);
             av.clear();
@@ -2291,6 +2336,7 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
                 propagate(b, av, cands);
                 av.clear();
             }
+            av.map = keep;
         }
         Stmt::Return(Some(e), _) => {
             subst(e, av);
