@@ -2049,14 +2049,17 @@ pub fn candidates(locals: &[VarRef]) -> std::collections::HashSet<VKey> {
 struct Avail {
     /// local -> its value (an expression to read again), what it reads
     map: Vec<(VKey, Expr, Vec<VKey>, bool)>,
+    /// (-O 1) constants carried past an if: the line that set each
+    crossed: Vec<(VKey, u32)>,
 }
 
 impl Avail {
     fn new() -> Self {
-        Avail { map: vec![] }
+        Avail { map: vec![], crossed: vec![] }
     }
     fn clear(&mut self) {
         self.map.clear();
+        self.crossed.clear();
     }
     fn get(&self, k: VKey) -> Option<&Expr> {
         self.map.iter().find(|x| x.0 == k).map(|x| &x.1)
@@ -2064,6 +2067,7 @@ impl Avail {
     /// v written: its value and every value reading it forgotten
     fn kill_var(&mut self, k: VKey) {
         self.map.retain(|x| x.0 != k && !x.2.contains(&k));
+        self.crossed.retain(|x| x.0 != k);
     }
     /// memory written (calls, stores through pointers)
     fn kill_mem(&mut self) {
@@ -2124,6 +2128,11 @@ fn subst(e: &mut Expr, av: &Avail) {
     match &mut e.kind {
         ExprKind::Var(v) => {
             if let Some(x) = av.get(vkey(v)) {
+                if let Some(&(k, ln)) = av.crossed.iter().find(|c| c.0 == vkey(v)) {
+                    CROSS_K.with(|m| {
+                        m.borrow_mut().entry(k).or_insert(ln);
+                    });
+                }
                 let ty = e.ty.clone();
                 let line = e.line;
                 *e = x.clone();
@@ -2247,6 +2256,10 @@ fn update(e: &Expr, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
     }
 }
 
+fn av_crossed_line(c: &[(VKey, u32)], k: VKey) -> Option<u32> {
+    c.iter().find(|x| x.0 == k).map(|x| x.1)
+}
+
 fn has_branch(e: &Expr) -> bool {
     let mut b = false;
     walk_expr(e, &mut |x| b |= matches!(x.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..)));
@@ -2276,6 +2289,15 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
                                 let line = e.line;
                                 let kc = Expr { kind: ExprKind::Const(n), ty: ty.clone(), line };
                                 *e = Expr { kind: ExprKind::Assign(None, x.clone(), Box::new(kc)), ty, line };
+                                if let Some(&(_, ln)) = av.crossed.iter().find(|c| c.0 == k) {
+                                    CROSS_K.with(|m| {
+                                        m.borrow_mut().entry(k).or_insert(ln);
+                                    });
+                                    update(e, av, cands);
+                                    av.crossed.retain(|c| c.0 != k);
+                                    av.crossed.push((k, ln));
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2316,9 +2338,11 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
         }
         Stmt::If(c, a, b, _) => {
             subst(c, av);
+            let before = av.crossed.clone();
             // (a local's constant value, the local set in neither arm:
             // known after the statement too)
-            let keep: Vec<(VKey, Expr, Vec<VKey>, bool)> = if OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOIFKEEPK").is_err() {
+            let lv1 = OPT_LEVEL.with(|l| l.get()) == 1 && std::env::var("NOIFKEEP1").is_err();
+            let keep: Vec<(VKey, Expr, Vec<VKey>, bool)> = if (OPT_LEVEL.with(|l| l.get()) >= 2 || lv1) && std::env::var("NOIFKEEPK").is_err() {
                 let mut vars = vec![];
                 let mut mem = false;
                 each_expr(a, &mut |e| writes(e, &mut vars, &mut mem));
@@ -2336,7 +2360,9 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
                 propagate(b, av, cands);
                 av.clear();
             }
+            let crossed: Vec<(VKey, u32)> = if lv1 { keep.iter().map(|x| (x.0, av_crossed_line(&before, x.0).unwrap_or(x.1.line))).collect() } else { vec![] };
             av.map = keep;
+            av.crossed = crossed;
         }
         Stmt::Return(Some(e), _) => {
             subst(e, av);
@@ -2541,8 +2567,14 @@ fn drop_dead(s: &mut Stmt, dead: &std::collections::HashSet<VKey>) {
 
 /// Locals: values propagated, dead stores dropped. Returns the locals
 /// that no longer need a place.
+thread_local! {
+    /// (-O 1) a local's constant carried past an if: the line setting it
+    static CROSS_K: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
+}
+
 pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<VKey>, std::collections::HashSet<VKey>, std::collections::HashSet<VKey>) {
     let cands = candidates(locals);
+    CROSS_K.with(|m| m.borrow_mut().clear());
     let mut av = Avail::new();
     propagate(body, &mut av, &cands);
     let mut n = std::collections::HashMap::new();
@@ -2634,6 +2666,24 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             }
         }
     });
+    // (-O 1: one read only through a constant carried past an if: the
+    // store setting it kept)
+    let cross: std::collections::HashMap<VKey, u32> = CROSS_K.with(|m| m.borrow().clone());
+    for k in cross.keys() {
+        if dead.contains(k) && !in_a.contains(k) {
+            let mut had = false;
+            each_expr(body, &mut |e| {
+                if let ExprKind::Assign(None, l, r) = &e.kind {
+                    if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == *k) && r.line == cross[k] && const_val(r).is_some() {
+                        had = true;
+                    }
+                }
+            });
+            if had {
+                dead.remove(k);
+            }
+        }
+    }
     dead.extend(in_a.iter().copied());
     drop_dead(body, &dead);
     // (a dead local set inside an expression: its value used as it is)
@@ -2661,7 +2711,8 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             let e = unsafe { &*e };
             if let ExprKind::Assign(None, l, r) = &e.kind {
                 if let ExprKind::Var(v) = &strip_casts(l).kind {
-                    if cands.contains(&vkey(v)) && !fl.live_out[k].contains(&vkey(v)) && !side_effects(r) {
+                    let kept = cross.get(&vkey(v)).map_or(false, |&ln| r.line == ln && const_val(r).is_some() && !dead.contains(&vkey(v)));
+                    if cands.contains(&vkey(v)) && !fl.live_out[k].contains(&vkey(v)) && !side_effects(r) && !kept {
                         gone.insert(e as *const Expr);
                     }
                 }
@@ -3332,10 +3383,16 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     // interference: a variable written while another is live
     let mut inter: std::collections::HashSet<(VKey, VKey)> = Default::default();
     let mut across_call: std::collections::HashSet<VKey> = Default::default();
+    // (a local never read: its stores live nowhere)
+    let unread_ok = std::env::var("NOUNREADINT").is_err();
+    let read: std::collections::HashSet<VKey> = fl.nodes.iter().flat_map(|n| n.uses.iter().copied()).collect();
     for (k, n) in fl.nodes.iter().enumerate() {
         let out = &fl.live_out[k];
         for d in &n.defs {
             for o in out {
+                if unread_ok && !read.contains(d) && live.iter().any(|v| vkey(v) == *o && v.borrow().name.starts_with(".cse")) && !fl.nodes[..=k].iter().any(|n| n.defs.contains(o)) {
+                    continue;
+                }
                 if o != d {
                     inter.insert((*d, *o));
                     inter.insert((*o, *d));
@@ -3391,10 +3448,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         inter.retain(|(x, y)| !csb.contains(x) && !csb.contains(y));
         if std::env::var("NOCSBALL").is_err() {
             // (no register shared with a variable of the function)
+            let unread = |o: VKey| std::env::var("CSBUNREAD").is_ok() && !fl.nodes.iter().any(|n| n.uses.contains(&o));
             for k in &csb {
                 for v in live.iter() {
                     let o = vkey(v);
-                    if !csb.contains(&o) {
+                    if !csb.contains(&o) && !unread(o) {
                         inter.insert((*k, o));
                         inter.insert((o, *k));
                     }
@@ -3456,6 +3514,19 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             false
         });
     });
+    if std::env::var("DBGINT").is_ok() {
+        for a in live.iter() {
+            for b in live.iter() {
+                if inter.contains(&(vkey(a), vkey(b))) {
+                    eprintln!("INT {} {}", a.borrow().name, b.borrow().name);
+                }
+            }
+        }
+        for (i, n) in fl.nodes.iter().enumerate() {
+            let nm = |k: &VKey| live.iter().find(|v| vkey(v) == *k).map(|v| v.borrow().name.to_string()).unwrap_or("?".into());
+            eprintln!("NODE {} defs={:?} uses={:?} out={:?}", i, n.defs.iter().map(nm).collect::<Vec<_>>(), n.uses.iter().map(nm).collect::<Vec<_>>(), fl.live_out[i].iter().map(nm).collect::<Vec<_>>());
+        }
+    }
     let mut order: Vec<(usize, &VarRef)> = live.iter().enumerate().map(|(i, v)| (i, *v)).collect();
     order.sort_by(|a, b| {
         let mul = std::env::var("CSEMUL").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(3);
