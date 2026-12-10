@@ -1426,7 +1426,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let r = &a[3..];
                 let thru = std::env::var("NORLCMP").is_err();
                 let skip = |x: &Line| match x {
-                    Line::Ins(o, p) => matches!(o.as_str(), "CMPW" | "CMP") && p.starts_with("A, #"),
+                    Line::Ins(o, p) => matches!(o.as_str(), "CMPW" | "CMP") && (p.starts_with("A, #") || std::env::var("NORLCMPM").is_err() && p.starts_with("A, ")),
                     Line::Br(o, p, _) => o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"),
                     _ => false,
                 };

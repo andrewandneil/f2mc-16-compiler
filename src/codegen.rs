@@ -5178,7 +5178,7 @@ impl<'a> Gen<'a> {
                     let held = match &am {
                         Some(m @ Mem::Rv(_)) => {
                             let st = format!("{}, A", m.fmt());
-                            matches!(self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, x)) if o == "MOVW" && *x == st)
+                            matches!(self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, x)) if o == "MOVW" && *x == st) || std::env::var("NOCMPRV2").is_err()
                         }
                         Some(Mem::InA) => true,
                         // (or in a register: loaded)
