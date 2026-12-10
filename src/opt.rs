@@ -23,6 +23,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOGCP").is_err() {
         gconst_prop(&mut body);
     }
+    if std::env::var("NOGDSE").is_err() {
+        global_dse(&mut body);
+    }
     if std::env::var("NOCONDT").is_err() {
         stmts(&mut body, &mut cond_temp);
     }
@@ -37,6 +40,84 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         sink_stores(&mut body, &uses, false);
     }
     body
+}
+
+/// A store to a global overwritten on every way on before anything could
+/// read it (a read, a call, a read through a pointer, the function's end):
+/// gone.
+fn global_dse(body: &mut Stmt) {
+    fn is_g(v: &VarRef) -> bool {
+        let b = v.borrow();
+        !b.ty.is_func() && !b.ty.is_array() && !b.ty.is_struct() && !b.ty.is_float()
+            && (b.global || matches!(b.storage, Storage::Extern | Storage::Static))
+            && b.ty.q & (Q_VOLATILE | Q_IO) == 0
+    }
+    // (a read through a pointer, or any asm: could read anything)
+    fn mem_read(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Assign(_, l, r) => mem_read(r) || match &strip_casts(l).kind {
+                ExprKind::Deref(x) => mem_read(x),
+                ExprKind::Member(x, ..) => mem_read(x),
+                _ => false,
+            } || matches!(e.kind, ExprKind::Assign(Some(_), ..)) && !matches!(strip_casts(l).kind, ExprKind::Var(_)),
+            ExprKind::Deref(x) => !matches!(strip_casts(x).kind, ExprKind::Addr(_)) || mem_read(x),
+            ExprKind::Builtin(..) => true,
+            _ => {
+                let mut r = false;
+                match &e.kind {
+                    ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => r = mem_read(a) || mem_read(b),
+                    ExprKind::Cond(a, b, c) => r = mem_read(a) || mem_read(b) || mem_read(c),
+                    ExprKind::Un(_, x) | ExprKind::Cast(x, _) | ExprKind::Member(x, ..) | ExprKind::Addr(x) | ExprKind::IncDec(_, _, x) => r = mem_read(x),
+                    ExprKind::Call(..) => r = true,
+                    _ => {}
+                }
+                r
+            }
+        }
+    }
+    let fl = flow(body);
+    let n = fl.nodes.len();
+    let mut gone: std::collections::HashSet<*const Expr> = Default::default();
+    for k in 0..n {
+        let Some(e) = fl.nodes[k].expr else { continue };
+        let e = unsafe { &*e };
+        let ExprKind::Assign(None, l, r) = &e.kind else { continue };
+        let ExprKind::Var(g) = &strip_casts(l).kind else { continue };
+        if !is_g(g) || side_effects(r) {
+            continue;
+        }
+        let gk = vkey(g);
+        // (every way on: written again before it could be read)
+        let mut seen = vec![false; n];
+        let mut stack: Vec<usize> = fl.nodes[k].succ.clone();
+        let mut dead = !stack.is_empty();
+        while let Some(j) = stack.pop() {
+            if seen[j] {
+                continue;
+            }
+            seen[j] = true;
+            let nd = &fl.nodes[j];
+            let reads = nd.uses.contains(&gk) || nd.call || nd.expr.map_or(false, |x| mem_read(unsafe { &*x }));
+            if reads {
+                dead = false;
+                break;
+            }
+            if nd.defs.contains(&gk) {
+                continue;
+            }
+            if nd.succ.is_empty() || fl.fin.contains(&j) {
+                dead = false;
+                break;
+            }
+            stack.extend(nd.succ.iter().copied());
+        }
+        if dead {
+            gone.insert(e as *const Expr);
+        }
+    }
+    if !gone.is_empty() {
+        drop_stores(body, &gone);
+    }
 }
 
 /// A local set once, to a constant, by a statement of the function's own
@@ -168,6 +249,21 @@ fn gconst_prop(s: &mut Stmt) {
             _ => None,
         }
     }
+    // (an element of a named array: that array's)
+    fn arr_root(e: &Expr) -> Option<&VarRef> {
+        fn base(x: &Expr) -> Option<&VarRef> {
+            match &strip_casts(x).kind {
+                ExprKind::Addr(y) => root(y),
+                ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) => if strip_casts(a).ty.is_ptr() { base(a) } else if strip_casts(b).ty.is_ptr() { base(b) } else { None },
+                _ => None,
+            }
+        }
+        match &strip_casts(e).kind {
+            ExprKind::Deref(x) if std::env::var("NOGCARR").is_err() => base(x),
+            ExprKind::Member(x, ..) => arr_root(x),
+            _ => None,
+        }
+    }
     fn replace(e: &mut Expr, known: &[(VarRef, i64)], ok: bool) {
         walk_mut(e, &mut |x| {
             match &mut x.kind {
@@ -208,6 +304,19 @@ fn gconst_prop(s: &mut Stmt) {
                     Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
                         let mut call = false;
                         crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)) || matches!(&y.kind, ExprKind::Builtin(n, _) if n.contains("asm")));
+                        // (a known global stepped: set to the next value)
+                        if !call && std::env::var("NOGCINC").is_err() {
+                            if let ExprKind::IncDec(inc, _, x) = &e.kind {
+                                if let ExprKind::Var(g) = &x.kind {
+                                    if let Some((_, k)) = known.iter().find(|(h, _)| Rc::ptr_eq(h, g)) {
+                                        let k = if *inc { k + 1 } else { k - 1 };
+                                        let (ty, line) = (x.ty.clone(), e.line);
+                                        let l = (**x).clone();
+                                        *e = Expr { kind: ExprKind::Assign(None, Box::new(l), Box::new(konst(k, &ty))), ty, line };
+                                    }
+                                }
+                            }
+                        }
                         if !known.is_empty() {
                             replace(e, &known, !call);
                             if std::env::var("NOGCFOLD").is_err() {
@@ -221,7 +330,7 @@ fn gconst_prop(s: &mut Stmt) {
                         let mut all = false;
                         let mut gone: Vec<VarRef> = vec![];
                         crate::ast::walk_expr(e, &mut |y| match &y.kind {
-                            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => match root(l) {
+                            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => match root(l).or_else(|| if matches!(y.kind, ExprKind::Addr(_)) { None } else { arr_root(l) }) {
                                 Some(r) => gone.push(r.clone()),
                                 None => all = true,
                             },
@@ -1043,6 +1152,24 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) {
                     continue;
+                }
+            }
+            // (a long just stored to a symbol: A holds it)
+            if op == "MOVL" && a.starts_with("A, _") && std::env::var("NORLL").is_err() {
+                let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
+                if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) {
+                    continue;
+                }
+            }
+            // (a byte just read and kept in a register: A holds it)
+            if op == "MOV" && a.starts_with("A, _") && std::env::var("NORLB").is_err() {
+                let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                if let (Some(Line::Ins(o1, p1)), Some(Line::Ins(o2, p2))) = (it.next(), it.next()) {
+                    let next = body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_)));
+                    let cb = !matches!(next, Some(Line::Br(o, ..)) if matches!(o.as_str(), "BNE" | "BEQ" | "BNE16" | "BEQ16"));
+                    if o1 == "MOVW" && (p1.starts_with("RW") || p1.starts_with("VW")) && p1.ends_with(", A") && o2 == "MOV" && p2 == a && !cb {
+                        continue;
+                    }
                 }
             }
             if op == "MOVW" && (a.starts_with("A, VW") || a == "A, RW0") {
@@ -2716,12 +2843,14 @@ fn has_default(s: &Stmt) -> bool {
 pub struct Flow {
     pub nodes: Vec<Node>,
     pub live_out: Vec<std::collections::HashSet<VKey>>,
+    /// (the nodes falling off the function's end)
+    pub fin: Vec<usize>,
 }
 
 pub fn flow(body: &Stmt) -> Flow {
     let mut g = Cfg::default();
     let entry = g.node(None, &[]);
-    let _ = g.stmt(body, vec![entry]);
+    let fin = g.stmt(body, vec![entry]);
     for (p, l) in std::mem::take(&mut g.gotos) {
         if let Some(&n) = g.labels.get(&l) {
             g.nodes[p].succ.push(n);
@@ -2749,7 +2878,7 @@ pub fn flow(body: &Stmt) -> Flow {
             break;
         }
     }
-    Flow { nodes: g.nodes, live_out }
+    Flow { nodes: g.nodes, live_out, fin }
 }
 
 /// Registers for the locals still needing a place.

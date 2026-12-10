@@ -10437,7 +10437,9 @@ impl<'a> Gen<'a> {
         }
         // (a chain's value of its own, returned as a byte: extended)
         if let ExprKind::Cast(x, _) = &e.kind {
-            if matches!(&x.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv") && e.ty.size(&self.m) == 1 {
+            // (or a word held in A)
+            let held = std::env::var("NORETA").is_err() && x.ty.size(&self.m) == 2 && matches!(&x.kind, ExprKind::Var(v) if self.in_a.contains(&std::rc::Rc::as_ptr(v)));
+            if (held || matches!(&x.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv")) && e.ty.size(&self.m) == 1 {
                 self.ev(x);
                 self.emit0(if e.ty.is_signed() { "EXT" } else { "ZEXT" });
                 return;
