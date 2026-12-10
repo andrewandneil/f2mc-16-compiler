@@ -1515,8 +1515,28 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
             if m == 0 {
                 continue;
             }
-            let moved: Vec<Line> = tails[0][..m].iter().rev().map(|&k| body[k].clone()).collect();
+            let mut moved: Vec<Line> = tails[0][..m].iter().rev().map(|&k| body[k].clone()).collect();
             let mut gone: Vec<usize> = tails.iter().flat_map(|t| t[..m].iter().copied()).collect();
+            // (a register reloaded on some paths, just stored from A on the
+            // others: the reload merged too)
+            if std::env::var("NOXJRELOAD").is_err() {
+                let at_m: Vec<Option<&Line>> = tails.iter().map(|t| t.get(m).map(|&k| &body[k])).collect();
+                let reg = at_m.iter().find_map(|l| match l { Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, RW") || o == "MOVW" && a.starts_with("A, VW") => Some(a[3..].to_string()), _ => None });
+                if let Some(r) = reg {
+                    let load = format!("A, {}", r);
+                    let store = format!("{}, A", r);
+                    let ok = at_m.iter().all(|l| matches!(l, Some(Line::Ins(o, a)) if o == "MOVW" && (*a == load || *a == store)))
+                        && at_m.iter().any(|l| matches!(l, Some(Line::Ins(_, a)) if *a == store));
+                    if ok {
+                        moved.insert(0, Line::Ins("MOVW".into(), load.clone()));
+                        for t in &tails {
+                            if matches!(&body[t[m]], Line::Ins(_, a) if *a == load) {
+                                gone.push(t[m]);
+                            }
+                        }
+                    }
+                }
+            }
             gone.sort();
             // after the label's first line marker
             let mut at = i + 1;
