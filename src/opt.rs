@@ -2763,6 +2763,8 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         ExprKind::Assign(None, l, r) if matches!(strip_casts(l).kind, ExprKind::Var(_)) => first_leaf(r),
         // (an element of a frame array at a constant place: stored after)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLEL").is_err() && const_place(l) => first_leaf(r),
+        // (a call's last argument: pushed first)
+        ExprKind::Call(_, args) if std::env::var("NOFLCALL").is_err() && args.last().map_or(false, |a| !a.ty.is_struct() && a.ty.size(&Default::default()) <= 2) => first_leaf(args.last().unwrap()),
         // (a global's element at a constant place)
         ExprKind::Assign(None, l, r) if std::env::var("NOGFLEL").is_err() && gconst_place(l) => first_leaf(r),
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLAR").is_err() && const_val(b).is_some() => first_leaf(a),
