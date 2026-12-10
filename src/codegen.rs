@@ -6172,6 +6172,18 @@ impl<'a> Gen<'a> {
                         }
                         None => self.fold_disp(disp),
                     };
+                    // (a pointer read through a far pointer: the
+                    // displacement added to it there)
+                    let disp = match self.out.last() {
+                        Some(Line::Ins(o, a)) if disp > 0 && self.rt == 0 && o == "MOVL" && a.starts_with("A, ADB:@RW") && std::env::var("NOADBADDD").is_err() => {
+                            let a = a.clone();
+                            self.out.pop();
+                            self.load_const(disp as i64, 4, false);
+                            self.emit("ADDL", &a);
+                            0
+                        }
+                        _ => disp,
+                    };
                     if self.f16 && load_only {
                         return Mem::RegL(0xff, disp);
                     }
@@ -6324,6 +6336,22 @@ impl<'a> Gen<'a> {
                         self.adb_long = saved;
                         if fold && std::mem::take(&mut self.far_member_used) {
                             return m;
+                        }
+                        // (a pointer read through a far pointer: the
+                        // member's offset added to it there)
+                        let n = self.out.len();
+                        if let Mem::RegL(r, 0) = m {
+                            if *off > 0 && n >= 2 && std::env::var("NOADBADDD").is_err()
+                                && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOVL" && *a == format!("RL{}, A", r))
+                                && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "MOVL" && a.starts_with("A, ADB:@RW"))
+                            {
+                                let mv = self.out.pop().unwrap();
+                                let Some(Line::Ins(_, a)) = self.out.pop() else { unreachable!() };
+                                self.load_const(*off as i64, 4, false);
+                                self.emit("ADDL", &a);
+                                self.out.push(mv);
+                                return Mem::RegL(r, 0);
+                            }
                         }
                         m
                     }
