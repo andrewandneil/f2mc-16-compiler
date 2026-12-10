@@ -195,6 +195,8 @@ pub struct Gen<'a> {
     value_cmp: bool,
     /// a long member is accessed: a far struct reached through ADB
     adb_long: bool,
+    /// far data: an indexed operation done as near, to be made far
+    far_ix: bool,
     /// calls returning a struct already made (their temporaries filled)
     ctemp_made: Vec<*const Expr>,
     /// the INIT section's lines (initialized variables)
@@ -355,6 +357,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             cond_other: None,
             value_cmp: false,
             adb_long: false,
+            far_ix: false,
             ctemp_made: vec![],
             incdec_prefix: false,
             init_res: vec![],
@@ -10504,6 +10507,54 @@ impl<'a> Gen<'a> {
     /// sym[i] op= r: the index in a register, the element's address in the
     /// next, the element loaded, operated on in A, and stored.
     fn indexed_rmw(&mut self, bop: BinOp, l: &Expr, r: &Expr) -> bool {
+        // far data: a far symbol's element: done as near, then its
+        // addresses made far: the index in RL0, the element's address in
+        // RL2 to store and in RL0 to load
+        if self.m.far_data && self.rt == 0 && !self.far_ix && std::env::var("NOFARIXRMW").is_err() {
+            if let Some((sym, _, _)) = far_indexed(l, &self.m) {
+                if l.ty.size(&self.m) <= 2 {
+                    let n0 = self.out.len();
+                    self.far_ix = true;
+                    let done = self.indexed_rmw(bop, l, r);
+                    self.far_ix = false;
+                    if !done {
+                        self.out.truncate(n0);
+                        return false;
+                    }
+                    let body: Vec<Line> = self.out.drain(n0..).collect();
+                    let is = |l: &Line, o: &str, a: &str| matches!(l, Line::Ins(x, y) if x == o && y == a);
+                    let i = body.iter().position(|l| is(l, "MOVW", "RW0, A"));
+                    let ok = i.map_or(false, |i| i + 2 < body.len()
+                        && is(&body[i + 1], "MOVEA", &format!("RW1, @RW0+{}", sym))
+                        && matches!(&body[i + 2], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with(&format!("A, @RW0+{}", sym))));
+                    let last = body.iter().rposition(|l| matches!(l, Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("@RW1") && a.ends_with(", A")));
+                    if !ok || last.is_none() || body.iter().filter(|l| matches!(l, Line::Ins(_, a) if a.contains("RW1") || a.contains("@RW0"))).count() != 3 {
+                        self.out.extend(body);
+                        self.out.truncate(n0);
+                        return false;
+                    }
+                    let (i, last) = (i.unwrap(), last.unwrap());
+                    let (lop, larg) = match &body[i + 2] { Line::Ins(o, a) => (o.clone(), a.clone()), _ => unreachable!() };
+                    let d = larg[format!("A, @RW0+{}", sym).len()..].to_string();
+                    let (sop, sarg) = match &body[last] { Line::Ins(o, a) => (o.clone(), a.clone()), _ => unreachable!() };
+                    let sd = sarg["@RW1".len()..sarg.len() - 3].to_string();
+                    let mut out: Vec<Line> = body[..i].to_vec();
+                    for (o, a) in [("MOVL", "RL0, A".to_string()), ("MOVL", "A, RL0".into()), ("ADDL", format!("A, #{}", sym)), ("MOVL", "RL2, A".into()),
+                        ("MOVL", format!("A, #{}", sym)), ("ADDL", "A, RL0".into()), ("MOVL", "RL0, A".into())] {
+                        out.push(Line::Ins(o.into(), a));
+                    }
+                    out.push(Line::Ins(lop, format!("A, @RL0{}", d)));
+                    out.extend(body[i + 3..last].iter().cloned());
+                    out.push(Line::Ins(sop, format!("@RL2{}, A", sd)));
+                    out.extend(body[last + 1..].iter().cloned());
+                    for r in [0, 1, 4, 5] {
+                        self.use_reg(r);
+                    }
+                    self.out.extend(out);
+                    return true;
+                }
+            }
+        }
         // the address register is held while the operand is computed
         let tm = self.taken_mask;
         let ir1 = self.ix_r1.take();
@@ -10521,6 +10572,10 @@ impl<'a> Gen<'a> {
             return false;
         }
         let Some((base, off, disp)) = self.ix_base(l) else { return false };
+        // (far data: not through a near address; see indexed_rmw)
+        if self.m.far_data && matches!(base, IxBase::Sym(_)) && !self.far_ix {
+            return false;
+        }
         let ptr = matches!(base, IxBase::Ptr(_));
         let ty = l.ty.clone();
         let sz = ty.size(&self.m);
