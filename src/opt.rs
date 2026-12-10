@@ -1321,7 +1321,12 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 // (a switch's first read of its value: kept)
                 // (unless the value was stored in the prologue)
                 let in_prologue = std::env::var("NORLPRO").is_err() && !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(..))) && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)) && !matches!(out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, @RW3+")));
-                let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue;
+                // (a store merged at a join just before: not kept)
+                let joined = std::env::var("NOSWJOIN").is_err() && {
+                    let mut it = out.iter().rev().filter(|l| !matches!(l, Line::Dbg(_)));
+                    matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", r)) && matches!(it.next(), Some(Line::Label(_)))
+                };
+                let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue && !joined;
                 let prev = if crosses_line { None } else { prev };
                 // (after a label reached only by one branch on a compare of
                 // A, the code before it ending in a jump: A as at the branch)
