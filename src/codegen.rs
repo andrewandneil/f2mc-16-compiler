@@ -4313,10 +4313,14 @@ impl<'a> Gen<'a> {
                                     && matches!(&out[f - 1], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL"))
                                     // (not when the row is added to again
                                     // before the access)
+                                    && (std::env::var("NOEARLYL").is_ok() || op != "MOVL")
                                     && (std::env::var("NOROWAGAIN").is_ok() || !match &out[f - 1] {
                                         Line::Ins(_, a) => {
+                                            // (unless the element is read
+                                            // there before the access)
                                             let rl = a[..3].to_string();
                                             out[f..at].iter().any(|x| matches!(x, Line::Ins(o, y) if o == "ADDL" && *y == format!("A, {}", rl)))
+                                                && !out[f..].iter().any(|x| matches!(x, Line::Ins(o, y) if o.starts_with("MOV") && y.starts_with(&format!("A, @{}", rl))))
                                         }
                                         _ => false,
                                     }) => f,
