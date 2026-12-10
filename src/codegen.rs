@@ -5969,7 +5969,7 @@ impl<'a> Gen<'a> {
                     if self.f16 && load_only {
                         return Mem::RegL(0xff, disp);
                     }
-                    if self.rt == 0 && (e.ty.size(&self.m) == 4 && !e.ty.is_struct() || self.adb_long) {
+                    if self.rt == 0 && (e.ty.size(&self.m) == 4 && !e.ty.is_struct() || self.adb_long || !(-128..=127).contains(&disp) && std::env::var("NOADBDISP").is_err()) {
                         // a long: the bank in ADB, the offset in RW0
                         self.use_reg(0);
                         self.emit("MOVW", "RW0, A");
@@ -13643,7 +13643,27 @@ pub fn split_disp(p: &Expr) -> (&Expr, i32) {
             if let ExprKind::Addr(m) = &x.kind {
                 if let ExprKind::Member(_, _, _, None) = &m.kind {
                     if let Some((q, d)) = ptr_disp(m) {
+                        // (far: a constant inside folded too)
+                        if q.ty.q & Q_FAR != 0 || std::env::var("SPLITREC").is_ok() {
+                            let (q2, d2) = split_disp(q);
+                            return (q2, d + d2);
+                        }
                         return (q, d);
+                    }
+                }
+            }
+        }
+    }
+    // (far: &(*(q + k)).m: q, displaced by k and the member)
+    if let ExprKind::Addr(m) = &p.kind {
+        if p.ty.q & Q_FAR != 0 || p.ty.is_far_ptr(&Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() }) {
+            if let ExprKind::Member(_, _, _, None) = &m.kind {
+                if std::env::var("NOFARMD").is_err() {
+                    if let Some((q, d)) = ptr_disp(m) {
+                        let (q2, d2) = split_disp(q);
+                        if d + d2 != 0 {
+                            return (q2, d + d2);
+                        }
                     }
                 }
             }
@@ -13652,6 +13672,10 @@ pub fn split_disp(p: &Expr) -> (&Expr, i32) {
     if let ExprKind::Bin(BinOp::Add, a, b) = &p.kind {
         if a.ty.is_ptr() {
             if let Some(k) = const_of(b) {
+                let (a2, k2) = split_disp(a);
+                if k2 != 0 && !std::ptr::eq(a2, a.as_ref()) && a.ty.is_far_ptr(&Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() }) && std::env::var("NOFARMD").is_err() {
+                    return (a2, k as i32 + k2);
+                }
                 return (a, k as i32);
             }
             if let ExprKind::Bin(BinOp::Mul, x, y) = &b.kind {
