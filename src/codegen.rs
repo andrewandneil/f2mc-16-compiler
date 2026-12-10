@@ -2087,6 +2087,13 @@ impl<'a> Gen<'a> {
         if !exit.is_empty() {
             self.label(&exit);
         }
+        // (-O 3: the labels an unrolled loop takes after the function's)
+        if self.in_late && std::env::var("NOUNRES").is_err() && has_unrollable(&f.body) {
+            let n = std::env::var("UNRES").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(46);
+            for _ in 0..n {
+                let _ = self.new_label();
+            }
+        }
         let body: Vec<Line> = self.out.drain(body_start..).collect();
         let body = self.set_banks(body);
         let mut body = if self.level() >= 1 { crate::opt::peephole(body) } else { body };
@@ -14066,4 +14073,61 @@ fn replace_label(t: &str, from: &str, to: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// -O 3: a loop the original unrolls eight times: `while (v > 0) { ...; v--; }`,
+/// `v` an unsigned word local the rest of the body leaves alone, with no
+/// calls, loops or jumps in it.
+fn unrollable(s: &Stmt) -> bool {
+    let Stmt::While(c, body, ..) = s else { return false };
+    let ExprKind::Bin(BinOp::Gt, a, k) = &strip_casts(c).kind else { return false };
+    if const_of(strip_casts(k)) != Some(0) {
+        return false;
+    }
+    let ExprKind::Var(v) = &strip_casts(a).kind else { return false };
+    {
+        let b = v.borrow();
+        if b.global || !matches!(b.storage, Storage::Auto | Storage::Register) || b.addr_taken || b.ty.is_signed() || !b.ty.is_scalar() || b.ty.is_ptr() || b.ty.is_float() {
+            return false;
+        }
+        if !matches!(b.ty.as_base(), Some(Base::UInt | Base::UShort)) {
+            return false;
+        }
+    }
+    let Stmt::Block(v_st, ..) = &**body else { return false };
+    let Some((last, rest)) = v_st.split_last() else { return false };
+    let Stmt::Expr(e) = last else { return false };
+    if !matches!(&e.kind, ExprKind::IncDec(false, _, x) if matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v))) {
+        return false;
+    }
+    let mut ok = true;
+    for st in rest {
+        ok &= plain_body(st, v);
+    }
+    ok
+}
+
+fn plain_body(s: &Stmt, v: &VarRef) -> bool {
+    let e_ok = |e: &Expr| {
+        let mut ok = !has_call(e);
+        crate::ast::walk_expr(e, &mut |x| ok &= !matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)));
+        ok
+    };
+    match s {
+        Stmt::Expr(e) => e_ok(e),
+        Stmt::Block(b, ..) => b.iter().all(|x| plain_body(x, v)),
+        Stmt::If(c, a, b, _) => e_ok(c) && plain_body(a, v) && b.as_ref().map_or(true, |b| plain_body(b, v)),
+        Stmt::Empty(_) => true,
+        _ => false,
+    }
+}
+
+fn has_unrollable(s: &Stmt) -> bool {
+    match s {
+        _ if unrollable(s) => true,
+        Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => has_unrollable(b),
+        Stmt::Block(v, ..) => v.iter().any(has_unrollable),
+        Stmt::If(_, a, b, _) => has_unrollable(a) || b.as_ref().map_or(false, |b| has_unrollable(b)),
+        _ => false,
+    }
 }
