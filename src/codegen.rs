@@ -7014,6 +7014,28 @@ impl<'a> Gen<'a> {
 
     fn binop(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
         let sz = ty.size(&self.m);
+        // optimized: a computed value and a local in a register (a byte one
+        // held as a word): the value, then the register added
+        if self.level() >= 1 && sz == 2 && op == BinOp::Add && std::env::var("NORVADD").is_err() {
+            let rv = |g: &mut Self, x: &Expr| -> Option<u8> {
+                let sx = strip_casts(x);
+                if !matches!(sx.kind, ExprKind::Var(_)) || sx.ty.size(&g.m) == 1 && sx.ty.is_signed() && x.ty.size(&g.m) == 2 {
+                    return None;
+                }
+                if let Some(Mem::Rv(r)) = g.mem_operand(sx) { Some(r) } else { None }
+            };
+            let pick = match (rv(self, a), rv(self, b)) {
+                (Some(r), None) if !self.is_simple(b) => Some((r, b)),
+                (None, Some(r)) if !self.is_simple(a) => Some((r, a)),
+                _ => None,
+            };
+            if let Some((r, other)) = pick {
+                self.ev(other);
+                self.use_reg(r as usize);
+                self.emit("ADDW", &format!("A, {}", Mem::Rv(r).fmt()));
+                return;
+            }
+        }
         if self.m.far_data && sz == 2 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && !self.is_simple(b) && locals_only(b) {
             // far data: a far variable on the left of a computed right side:
             // its bank first
