@@ -2062,6 +2062,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = invert_over(body);
     ptrace(8, &body);
     let body = thread_jumps(body);
+    let body = if std::env::var("NOSAMETEST").is_err() { same_test(body) } else { body };
     ptrace(9, &body);
     let mut body = drop_jump_next(body);
     ptrace(10, &body);
@@ -6322,4 +6323,64 @@ thread_local! {
     /// The tests of ifs given an else by sink_to_else, in the order made
     /// (their late labels numbered so).
     pub static SINK_ORDER: std::cell::RefCell<Vec<u32>> = Default::default();
+}
+
+/// A conditional branch to a label whose code makes the same test again
+/// and branches the same way: straight to that branch's target.
+fn same_test(mut body: Vec<Line>) -> Vec<Line> {
+    let pos: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.clone(), i)) } else { None }).collect();
+    for i in 0..body.len() {
+        let Line::Br(op, pre, x) = &body[i] else { continue };
+        if !pre.is_empty() || op == "BRA" || op.starts_with("BB") || op.starts_with("CB") || op.starts_with("CW") || op.starts_with("DB") {
+            continue;
+        }
+        // (the test: the instructions back to a label, branch or line)
+        let mut seq: Vec<&Line> = vec![];
+        let mut k = i;
+        while k > 0 {
+            k -= 1;
+            match &body[k] {
+                Line::Ins(..) => seq.push(&body[k]),
+                Line::Dbg(_) => {}
+                _ => break,
+            }
+            if seq.len() == 3 {
+                break;
+            }
+        }
+        if !matches!(seq.first(), Some(Line::Ins(o, _)) if o.starts_with("CMP")) {
+            continue;
+        }
+        seq.reverse();
+        let Some(&t) = pos.get(x) else { continue };
+        let mut j = t;
+        while j < body.len() && matches!(body[j], Line::Label(_) | Line::Dbg(_)) {
+            j += 1;
+        }
+        let mut ok = true;
+        for q in &seq {
+            while j < body.len() && matches!(body[j], Line::Dbg(_)) {
+                j += 1;
+            }
+            if body.get(j) != Some(*q) {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        while j < body.len() && matches!(body[j], Line::Dbg(_)) {
+            j += 1;
+        }
+        if !ok {
+            continue;
+        }
+        if let Some(Line::Br(op2, pre2, y)) = body.get(j) {
+            if op2 == op && pre2.is_empty() && y != x {
+                let y = y.clone();
+                let op = op.clone();
+                body[i] = Line::Br(op, String::new(), y);
+            }
+        }
+    }
+    body
 }
