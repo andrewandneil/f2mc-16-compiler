@@ -2573,6 +2573,10 @@ fn drop_dead(s: &mut Stmt, dead: &std::collections::HashSet<VKey>) {
 /// Locals: values propagated, dead stores dropped. Returns the locals
 /// that no longer need a place.
 thread_local! {
+    /// the lines of the reads of those
+    pub static COPY_LINES: std::cell::RefCell<std::collections::HashMap<u32, u32>> = Default::default();
+    /// a local left in A past a copy into a local never read
+    pub static COPY_DEAD: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a local left in A read again only through a far table row kept in RL2
     pub static ROW_ONCE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// (-O 1) a local's constant carried past an if: the line setting it
@@ -2583,6 +2587,8 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     let cands = candidates(locals);
     CROSS_K.with(|m| m.borrow_mut().clear());
     ROW_ONCE.with(|m| m.borrow_mut().clear());
+    COPY_DEAD.with(|m| m.borrow_mut().clear());
+    COPY_LINES.with(|m| m.borrow_mut().clear());
     let mut av = Avail::new();
     propagate(body, &mut av, &cands);
     let mut n = std::collections::HashMap::new();
@@ -2649,8 +2655,10 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                     if ROW_ONCE.with(|m| m.borrow().contains(&vkey(v))) && !done_row.insert(vkey(v)) {
                         return false;
                     }
-                    if let Some(r) = subst.get(&vkey(v)) {
+                    let vk = vkey(v);
+                    if let Some(r) = subst.get(&vk) {
                         let line = x.line;
+                        let dline = r.line & !SUBST_MARK;
                         *x = r.clone();
                         let c = strip_casts(x);
                         let dmode = std::env::var("SUBD").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1);
@@ -2658,9 +2666,13 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                             ExprKind::Deref(a) => dmode == 1 || dmode == 2 && !matches!(strip_casts(a).kind, ExprKind::Var(_) | ExprKind::Addr(_)),
                             _ => false,
                         };
-                        let bf = std::env::var("NOSUBBF").is_err() && matches!(c.kind, ExprKind::Member(_, _, _, Some(_)));
+                        let bf = std::env::var("NOSUBBF").is_err() && matches!(c.kind, ExprKind::Member(_, _, _, Some(_)))
+                            || COPY_DEAD.with(|m| m.borrow().contains(&vk));
                         let computed = (!matches!(c.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(_)) || deref_computed || bf) && std::env::var("NOSUBM").is_err();
                         x.line = line | if computed { SUBST_MARK } else { 0 };
+                        if computed && COPY_DEAD.with(|m| m.borrow().contains(&vk)) {
+                            COPY_LINES.with(|m| m.borrow_mut().insert(line & !SUBST_MARK, dline));
+                        }
                         if computed {
                             if let ExprKind::Cast(z, _) = &mut x.kind {
                                 if z.ty.size(&Default::default()) == 1 {
@@ -2884,9 +2896,27 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     }
                                     seen == cnt && cnt > 1 && prods.iter().all(|p| *p == prods[0])
                                 };
-                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once) && x.borrow().ty.size(&Default::default()) <= 2 && !tree {
+                                // (a copy into a local never read, then the read: past it)
+                                let mut copied_dead = false;
+                                if std::env::var("NOFWDCOPY").is_err() && j + 1 < v.len() && n.get(&key).copied() == Some(2) {
+                                    if let Stmt::Expr(e2) = &v[j] {
+                                        if let ExprKind::Assign(None, l2, r2) = &e2.kind {
+                                            if matches!((&strip_casts(l2).kind, &strip_casts(r2).kind), (ExprKind::Var(y), ExprKind::Var(z)) if vkey(z) == key && cands.contains(&vkey(y)) && n.get(&vkey(y)).copied().unwrap_or(0) == 0) {
+                                                copied_dead = true;
+                                                j += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                if std::env::var("DBGFWD").ok().as_deref() == Some(&*x.borrow().name) {
+                                    eprintln!("FWD cand={} n={:?} tree={} next={}", cands.contains(&key), n.get(&key), tree, match &v[j] { Stmt::Expr(e) => sx(e), Stmt::Switch(e, ..) => format!("switch {}", sx(e)), _ => "other".into() });
+                                }
+                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead) && x.borrow().ty.size(&Default::default()) <= 2 && !tree {
                                     if let Some(u) = stmt_first_leaf(&v[j]) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
+                                            if copied_dead {
+                                                COPY_DEAD.with(|m| m.borrow_mut().insert(key));
+                                            }
                                             if row_once && n.get(&key).copied() != Some(1) {
                                                 ROW_ONCE.with(|m| m.borrow_mut().insert(key));
                                             }

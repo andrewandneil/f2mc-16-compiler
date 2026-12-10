@@ -338,6 +338,8 @@ pub struct Gen<'a> {
     f: Option<Fn>,
     helpers: Vec<String>,
     strings: Vec<String>,
+    /// (code put back past every line marker in a row)
+    before_all: Option<u32>,
     static_labels: HashMap<u32, String>,
     dbg: Dbg,
     dbg_on: bool,
@@ -435,6 +437,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
         f: None,
         helpers: vec![],
         strings: vec![],
+            before_all: None,
         static_labels: HashMap::new(),
         dbg: Dbg::new(),
         dbg_on: cfg.debug,
@@ -6136,7 +6139,10 @@ impl<'a> Gen<'a> {
         // optimized: a value put in a variable's place is computed at its
         // own statement, before the line of the one reading it
         if e.line & crate::opt::SUBST_MARK != 0 && e.line != crate::opt::SUNK && self.level() >= 1 {
+            let all = if std::env::var("NOBLALL").is_err() { crate::opt::COPY_LINES.with(|m| m.borrow().get(&(e.line & !crate::opt::SUBST_MARK)).copied()) } else { None };
+            let save = std::mem::replace(&mut self.before_all, all);
             self.before_line(|g| g.ev_in(e));
+            self.before_all = save;
             return;
         }
         self.ev_in(e)
@@ -6153,6 +6159,13 @@ impl<'a> Gen<'a> {
                     let mut k = i;
                     if k > 0 && matches!(&self.out[k - 1], Line::Dbg(d) if d.starts_with('\u{3}')) {
                         k -= 1;
+                    }
+                    // (past every line marker in a row)
+                    if let Some(dl) = self.before_all {
+                        let own = format!("._LINE\t0, {}", dl);
+                        while k > 0 && matches!(&self.out[k - 1], Line::Dbg(d) if d.contains("._LINE") && !d.ends_with(&own)) {
+                            k -= 1;
+                        }
                     }
                     let moved: Vec<Line> = self.out.drain(k..start).collect();
                     self.out.extend(moved);
