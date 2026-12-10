@@ -3916,7 +3916,17 @@ impl<'a> Gen<'a> {
                 }
                 matches!(y.kind, ExprKind::Var(_))
             };
-            self.byte_op(lead) || mem_ref(lead) || bit && !all_bits && nops >= 3 && top_right && std::env::var("NOBITL").is_err() || bf3 || var_last
+            // (a chain led by a call's value: no)
+            let call_first = std::env::var("NOBITCALL").is_err() && self.roots.last().map_or(false, |&r| {
+                let mut x = strip_casts(unsafe { &*r });
+                while let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) = &x.kind {
+                    x = strip_casts(l);
+                }
+                let mut f = false;
+                crate::ast::walk_expr(x, &mut |y| f |= matches!(y.kind, ExprKind::Call(..)));
+                f
+            });
+            self.byte_op(lead) || mem_ref(lead) || bit && !all_bits && nops >= 3 && top_right && !call_first && std::env::var("NOBITL").is_err() || bf3 || var_last
         };
         // (after a bit test's branch: the line again)
         let after_bb = std::env::var("NORLBB2").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o == "BBS" || o == "BBC");
