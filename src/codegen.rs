@@ -4274,7 +4274,16 @@ impl<'a> Gen<'a> {
                             let at = match first_sink {
                                 Some(f) if f >= start && f < at && at == saved && f >= 2 && f >= adb_floor
                                     && matches!(&out[f - 2], Line::Ins(o, a) if o == "ADDL" && a.starts_with("A, #_"))
-                                    && matches!(&out[f - 1], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL")) => f,
+                                    && matches!(&out[f - 1], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL"))
+                                    // (not when the row is added to again
+                                    // before the access)
+                                    && (std::env::var("NOROWAGAIN").is_ok() || !match &out[f - 1] {
+                                        Line::Ins(_, a) => {
+                                            let rl = a[..3].to_string();
+                                            out[f..at].iter().any(|x| matches!(x, Line::Ins(o, y) if o == "ADDL" && *y == format!("A, {}", rl)))
+                                        }
+                                        _ => false,
+                                    }) => f,
                                 _ => at,
                             };
                             keep_a = true;
@@ -5223,6 +5232,31 @@ impl<'a> Gen<'a> {
             });
             !d
         };
+        // far data: two bytes at computed far addresses: the addresses
+        // (RL0, RL2), then the right one's byte, then the left one's
+        {
+            let (sa, sb) = (strip_casts(a), strip_casts(b));
+            let fd = |g: &mut Self, x: &Expr| x.ty.size(&g.m) == 1 && matches!(x.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && ptr_disp(x).map_or(false, |(p, _)| p.ty.is_far_ptr(&g.m)) && g.mem_operand(x).is_none() && !has_call(x);
+            if self.m.far_data && self.rt == 0 && !self.value_cmp && fd(self, sa) && fd(self, sb) && std::env::var("NOFARBB").is_err() {
+                let ma = self.read_operand(sa);
+                if matches!(ma, Mem::RegL(0, _)) {
+                    self.rt = 4;
+                    let mb = self.read_operand(sb);
+                    self.rt = 0;
+                    if matches!(mb, Mem::RegL(2, _)) {
+                        self.load_mem(&mb, &sb.ty);
+                        self.load_mem(&ma, &sa.ty);
+                        self.emit("CMPW", "A");
+                        self.br(branch_op(swap(op), uns), target);
+                        return;
+                    }
+                    self.emit("???", "far byte pair");
+                    return;
+                }
+                self.emit("???", "far byte pair (left)");
+                return;
+            }
+        }
         if !self.is_simple(a) && !self.is_simple(b) || far_a {
             // both computed: the first kept in a register
             // (far data: a far variable against a computed value too)
@@ -12700,7 +12734,7 @@ impl<'a> Gen<'a> {
                     let _ = g;
                     f
                 };
-                let ok = cands.len() == 1 && !has_call(cands[0].1 .1) && (pow2(cands[0].1 .1).is_none() || other_far(self, cands[0].0) && !cands[0].1 .0.starts_with('\u{5}'));
+                let ok = cands.len() == 1 && (args.len() > 1 || std::env::var("PREIDX1").is_ok()) && !has_call(cands[0].1 .1) && (pow2(cands[0].1 .1).is_none() || other_far(self, cands[0].0) && !cands[0].1 .0.starts_with('\u{5}'));
                 if ok {
                     let (ap, (sym, idx, d, val)) = (cands[0].0, cands[0].1.clone());
                     let r = if args.iter().any(|a| a.ty.is_struct()) { 4 } else { 0 };
