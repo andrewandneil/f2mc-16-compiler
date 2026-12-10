@@ -6168,6 +6168,15 @@ impl<'a> Gen<'a> {
                         self.emit("MOVL", "RL0, A");
                         return Mem::RegL(0, disp);
                     }
+                    // (a long with RW0 taken: the bank in ADB, the offset
+                    // in RW4)
+                    if self.rt == 4 && (e.ty.size(&self.m) == 4 && !e.ty.is_struct() || self.adb_long) && (-128..=127).contains(&disp) && std::env::var("NOADBRW4").is_err() {
+                        self.use_reg(4);
+                        self.emit("MOVW", "RW4, A");
+                        self.emit0("SWAPW");
+                        self.emit("MOV", "ADB, A");
+                        return Mem::Adb(4, disp);
+                    }
                     self.emit("MOVL", "RL2, A");
                     return Mem::RegL(2, disp);
                 }
@@ -9446,6 +9455,42 @@ impl<'a> Gen<'a> {
                 // x[i] = (y = v): the index of x kept in a register, the
                 // inner assignment, the symbol added, then v again
                 if let ExprKind::Assign(None, l2, r2) = &strip_casts(r).kind {
+                    // (far data: the offset kept in RL0; a long stored
+                    // through ADB)
+                    if self.m.far_data && self.rt == 0 && sz <= 4 && const_of(r2).is_some() && std::env::var("NOFARCHAIN").is_err() {
+                        if let Some((sym, off, disp)) = self.sym_offset(l) {
+                            if (0..=127).contains(&disp) {
+                                self.ev(off);
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                self.rt = 4;
+                                let tm = self.taken_mask;
+                                self.taken_mask |= 0x03;
+                                self.assign(None, l2, r2, false);
+                                self.taken_mask = tm;
+                                self.rt = 0;
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit("ADDL", "A, RL0");
+                                let mut v = (**r2).clone();
+                                if v.ty.size(&self.m) != sz {
+                                    let line = v.line;
+                                    v = Expr { kind: ExprKind::Cast(Box::new(v), true), ty: ty.clone(), line };
+                                }
+                                if sz == 4 {
+                                    self.emit("MOVW", "RW0, A");
+                                    self.emit0("SWAPW");
+                                    self.emit("MOV", "ADB, A");
+                                    self.ev(&v);
+                                    self.store_mem(&Mem::Adb(0, disp), &ty);
+                                } else {
+                                    self.emit("MOVL", "RL0, A");
+                                    self.store_to(&Mem::RegL(0, disp), &ty, &v);
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if let Some((sym, off, disp)) = self.sym_offset(l) {
                         if sz <= 4 {
                             self.ev(off);
