@@ -52,14 +52,18 @@ fn global_dse(body: &mut Stmt) {
             && (b.global || matches!(b.storage, Storage::Extern | Storage::Static))
             && b.ty.q & (Q_VOLATILE | Q_IO) == 0
     }
+    // (a store's target: only its address computed)
+    fn target(l: &Expr) -> bool {
+        match &strip_casts(l).kind {
+            ExprKind::Deref(x) => mem_read(x),
+            ExprKind::Member(x, ..) => target(x),
+            _ => false,
+        }
+    }
     // (a read through a pointer, or any asm: could read anything)
     fn mem_read(e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Assign(_, l, r) => mem_read(r) || match &strip_casts(l).kind {
-                ExprKind::Deref(x) => mem_read(x),
-                ExprKind::Member(x, ..) => mem_read(x),
-                _ => false,
-            } || matches!(e.kind, ExprKind::Assign(Some(_), ..)) && !matches!(strip_casts(l).kind, ExprKind::Var(_)),
+            ExprKind::Assign(_, l, r) => mem_read(r) || target(l) || matches!(e.kind, ExprKind::Assign(Some(_), ..)) && !matches!(strip_casts(l).kind, ExprKind::Var(_)),
             ExprKind::Deref(x) => !matches!(strip_casts(x).kind, ExprKind::Addr(_)) || mem_read(x),
             ExprKind::Builtin(..) => true,
             _ => {
@@ -296,14 +300,44 @@ fn gconst_prop(s: &mut Stmt) {
             }
         });
     }
+    // (a global's value read from the local it was set from)
+    fn replace_copy(e: &mut Expr, copies: &[(VarRef, VarRef)]) {
+        walk_mut(e, &mut |x| {
+            match &mut x.kind {
+                ExprKind::Assign(_, l, r) => {
+                    if !matches!(strip_casts(l).kind, ExprKind::Var(_)) {
+                        replace_copy(l, copies);
+                    }
+                    replace_copy(r, copies);
+                    true
+                }
+                ExprKind::IncDec(..) | ExprKind::Addr(_) => true,
+                ExprKind::Var(v) => {
+                    if let Some((_, l)) = copies.iter().find(|(g, _)| Rc::ptr_eq(g, v)) {
+                        if std::env::var("DBGGFWD").is_ok() {
+                            eprintln!("GCOPY {} <- {} line {}", v.borrow().name, l.borrow().name, x.line);
+                        }
+                        x.kind = ExprKind::Var(l.clone());
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+    }
     match s {
         Stmt::Block(v, ..) => {
             let mut known: Vec<(VarRef, i64)> = vec![];
+            let mut copies: Vec<(VarRef, VarRef)> = vec![];
+            let fwd = std::env::var("NOGFWD").is_err();
             for x in v.iter_mut() {
                 match x {
                     Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
                         let mut call = false;
                         crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)) || matches!(&y.kind, ExprKind::Builtin(n, _) if n.contains("asm")));
+                        if fwd && !copies.is_empty() && !call {
+                            replace_copy(e, &copies);
+                        }
                         // (a known global stepped: set to the next value)
                         if !call && std::env::var("NOGCINC").is_err() {
                             if let ExprKind::IncDec(inc, _, x) = &e.kind {
@@ -340,6 +374,22 @@ fn gconst_prop(s: &mut Stmt) {
                             known.clear();
                         }
                         known.retain(|(g, _)| !gone.iter().any(|x| Rc::ptr_eq(x, g)));
+                        if call || all {
+                            copies.clear();
+                        }
+                        copies.retain(|(g, l)| !gone.iter().any(|x| Rc::ptr_eq(x, g) || Rc::ptr_eq(x, l)));
+                        if fwd {
+                            if let ExprKind::Assign(None, l, r) = &e.kind {
+                                if let (ExprKind::Var(g), ExprKind::Var(lv)) = (&strip_casts(l).kind, &strip_casts(r).kind) {
+                                    let lb = lv.borrow();
+                                    let local = !lb.global && !matches!(lb.storage, Storage::Extern | Storage::Static) && !lb.addr_taken && !lb.ty.is_float() && lb.ty.size(&Default::default()) == g.borrow().ty.size(&Default::default()) && lb.ty.is_signed() == g.borrow().ty.is_signed();
+                                    drop(lb);
+                                    if is_g(g) && local {
+                                        copies.push((g.clone(), lv.clone()));
+                                    }
+                                }
+                            }
+                        }
                         if let ExprKind::Assign(None, l, r) = &e.kind {
                             if let (ExprKind::Var(g), Some(k)) = (&strip_casts(l).kind, const_val(r)) {
                                 if is_g(g) {
@@ -364,7 +414,17 @@ fn gconst_prop(s: &mut Stmt) {
                                 replace(c, &known, !call);
                             }
                         }
+                        if fwd && !copies.is_empty() && std::env::var("NOGFWDIF").is_err() {
+                            if let Stmt::If(c, ..) | Stmt::Switch(c, ..) = other {
+                                let mut call = false;
+                                crate::ast::walk_expr(c, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)));
+                                if !call {
+                                    replace_copy(c, &copies);
+                                }
+                            }
+                        }
                         known.clear();
+                        copies.clear();
                         gconst_prop(other);
                     }
                 }

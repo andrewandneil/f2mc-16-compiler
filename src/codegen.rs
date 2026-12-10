@@ -8733,6 +8733,21 @@ impl<'a> Gen<'a> {
                     ExprKind::Bin(o @ (BinOp::Add | BinOp::Sub), x, c) if masked(x) => const_of(c).map(|k| (*o, strip_casts(x), k)),
                     _ => None,
                 };
+                // (a shifted byte plus a byte in memory: the byte added)
+                if std::env::var("NORVBSA").is_err() {
+                    if let ExprKind::Bin(BinOp::Add, x, y) = &strip_casts(r).kind {
+                        if matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::Shl, z, c) if byte_source(z).1 && const_of(c).is_some()) && byte_source(y).1 && !has_call(r) {
+                            let yb = byte_source(y).0;
+                            if let Some(ym) = self.mem_operand(yb).filter(|x| !matches!(x, Mem::Rv(_) | Mem::InA | Mem::InAx)) {
+                                self.ev(x);
+                                self.emit("ADD", &format!("A, {}", ym.fmt()));
+                                self.rv_narrow = false;
+                                self.store_mem(&m, &l.ty);
+                                return;
+                            }
+                        }
+                    }
+                }
                 if let Some((o, x, k)) = byte_add {
                     if !l.ty.is_signed() && (0..=15).contains(&k) {
                         self.ev(x);
