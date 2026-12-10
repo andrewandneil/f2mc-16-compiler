@@ -3412,7 +3412,7 @@ pub fn high_index(body: Vec<Line>) -> Vec<Line> {
 // ------------------------------------------------- common addresses
 
 /// Each subexpression, children first stopping where `f` says so.
-fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
+pub(crate) fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     if f(e) {
         return;
     }

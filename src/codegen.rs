@@ -313,6 +313,8 @@ pub struct Gen<'a> {
     in_late: bool,
     /// loops made whose first test is known to pass
     known_loops: u32,
+    /// placeholder labels of guarded loops so far
+    guard_ph: u32,
     m: Model,
     out: Vec<Line>,
     label_n: u32,
@@ -357,6 +359,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             late_ph: 0,
             in_late: false,
             known_loops: 0,
+            guard_ph: 0,
             rw0_skip: false,
             reuse_ok: false,
             free_mask: 0,
@@ -2896,14 +2899,30 @@ impl<'a> Gen<'a> {
     /// Optimized: a loop with its test at the bottom (entered through a
     /// branch to the test unless the first test is known to pass).
     fn rotated_loop(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
-        let [_ltrue, lend, ltop, lbody] = match self.loop_pre.pop_front() {
-            Some(l) => l,
-            None => [self.new_label(), self.new_label(), self.new_label(), self.new_label()],
-        };
         let always = match c {
             None => true,
             Some(c) => const_of(strip_casts(c)).map_or(false, |k| k != 0),
         };
+        // (-O 3, a loop entered past a test of its own: two labels first,
+        // the others after its body's)
+        let guarded = self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
+            && !init.map_or(false, |i| first_test_passes(i, c.unwrap()))
+            && init.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
+                let mut hit = false;
+                crate::ast::walk_expr(c.unwrap(), &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)));
+                hit
+            })));
+        let [_ltrue, lend, ltop, lbody] = match self.loop_pre.pop_front() {
+            Some(l) => l,
+            None if guarded => {
+                self.guard_ph += 2;
+                let a = self.new_label();
+                let b = self.new_label();
+                [a, format!("L_{}", GUARD_BASE + self.guard_ph - 1), format!("L_{}", GUARD_BASE + self.guard_ph), b]
+            }
+            None => [self.new_label(), self.new_label(), self.new_label(), self.new_label()],
+        };
+        let guard_names = if guarded { Some((ltop.clone(), lend.clone())) } else { None };
         // (not when another local set before the loop is read in or after it)
         let lv = init.and_then(|i| match &i.kind {
             ExprKind::Assign(None, l, _) => match &strip_casts(l).kind {
@@ -2977,10 +2996,52 @@ impl<'a> Gen<'a> {
         if known || always && std::env::var("KNOWNALWAYS").is_ok() {
             self.known_loops += 1;
         }
-        let o3_skip = o3 && known;
+        // (-O 3, the first test not known: tested with the starting value
+        // substituted, the loop entered at its body)
+        let guard: Option<Expr> = if o3 && !always && !known && std::env::var("NOO3GUARD").is_err() {
+            init.and_then(|i| match &strip_casts(i).kind {
+                ExprKind::Assign(None, l, r) => match &strip_casts(l).kind {
+                    ExprKind::Var(v) => {
+                        let mut g = c.unwrap().clone();
+                        let mut hit = false;
+                        crate::opt::walk_mut(&mut g, &mut |x| {
+                            if matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) {
+                                let ty = x.ty.clone();
+                                *x = (**r).clone();
+                                if x.ty.size(&Model::default()) != ty.size(&Model::default()) || x.ty.is_signed() != ty.is_signed() {
+                                    *x = Expr { kind: ExprKind::Cast(Box::new(x.clone()), true), ty, line: x.line };
+                                }
+                                hit = true;
+                                return true;
+                            }
+                            false
+                        });
+                        // (a constant put on the right)
+                        if let ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) = &g.kind {
+                            if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("NOGSWAP").is_err() {
+                                let f = match op {
+                                    BinOp::Lt => BinOp::Gt,
+                                    BinOp::Le => BinOp::Ge,
+                                    BinOp::Gt => BinOp::Lt,
+                                    BinOp::Ge => BinOp::Le,
+                                    o => *o,
+                                };
+                                g = Expr { kind: ExprKind::Bin(f, b.clone(), a.clone()), ty: g.ty.clone(), line: g.line };
+                            }
+                        }
+                        if hit { Some(g) } else { None }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let o3_skip = o3 && (known || guard.is_some());
         let skip_first = always || o3_skip || !other_live && blk_first && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
-        let (lend, lbody) = if o3_skip && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
+        let (lend, lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
         if std::env::var("DBGLOOP").is_ok() {
             let last = match body { Stmt::Block(v, ..) => match v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) { Some(Stmt::If(_, _, None, _)) => "if", Some(Stmt::If(..)) => "ifelse", Some(Stmt::Expr(_)) => "expr", Some(Stmt::For(..)) => "for", Some(Stmt::Switch(..)) => "switch", Some(_) => "other", None => "empty" }, Stmt::If(..) => "if1", _ => "single" };
             let pass = init.map_or(false, |i| c.map_or(false, |c| first_test_passes(i, c)));
@@ -2994,6 +3055,9 @@ impl<'a> Gen<'a> {
         let at_bra = self.out.len();
         if !skip_first {
             self.br("BRA", &ltop);
+        }
+        if let Some(g) = &guard {
+            self.cond_with(g, false, &lend, &lbody);
         }
         if o3_skip {
             self.line(cline);
@@ -3034,6 +3098,31 @@ impl<'a> Gen<'a> {
                 }
             }
             bend
+        };
+        // (a guarded loop's last labels numbered now)
+        let (ltop, lend) = match &guard_names {
+            Some((pt, pe)) => {
+                let n = std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2);
+                let mut names = vec![];
+                for _ in 0..n {
+                    names.push(self.new_label());
+                }
+                let (nt, ne) = (names[0].clone(), names[names.len() - 1].clone());
+                for l in self.out.iter_mut() {
+                    match l {
+                        Line::Label(x) | Line::Br(_, _, x) => {
+                            if x == pt {
+                                *x = nt.clone();
+                            } else if x == pe {
+                                *x = ne.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (nt, ne)
+            }
+            None => (ltop, lend),
         };
         self.label(&ltop);
         if !o3_skip {
@@ -13862,6 +13951,8 @@ fn collect_loops(s: &Stmt, out: &mut Vec<()>) {
 
 /// Placeholder numbers of labels given in the late pass.
 const LATE_BASE: u32 = 70000;
+/// Placeholder numbers of a guarded loop's labels given after its body.
+const GUARD_BASE: u32 = 80000;
 
 /// `from` (a whole label name) replaced by `to`.
 fn replace_label(t: &str, from: &str, to: &str) -> String {
