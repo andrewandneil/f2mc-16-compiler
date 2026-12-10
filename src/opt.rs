@@ -4421,7 +4421,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     };
     for r in &temps {
         if words(*r).iter().all(|w| !vars.contains(w)) {
-            let segs = if matches!(r, Reg::B(_)) || matches!(r, Reg::W(_)) && std::env::var("NOSEGW").is_err() { segments(r) } else { None };
+            let segs = if matches!(r, Reg::B(_)) || matches!(r, Reg::W(_)) && std::env::var("NOSEGW").is_err() || matches!(r, Reg::L(_)) && std::env::var("NOLSEGH").is_err() { segments(r) } else { None };
             for w in words(*r) {
                 match &segs {
                     Some(v) => v.iter().for_each(|sp| held.push((w, *sp))),
