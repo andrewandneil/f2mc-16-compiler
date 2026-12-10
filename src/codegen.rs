@@ -5232,6 +5232,41 @@ impl<'a> Gen<'a> {
             });
             !d
         };
+        // far data: p[i] against a byte of a helper-indexed row and
+        // column: i (RL0), the row (RL3) and the column's element (RL2),
+        // p added to i, then the rest
+        {
+            let (sa, sb) = (strip_casts(a), strip_casts(b));
+            if self.m.far_data && self.rt == 0 && !self.value_cmp && sa.ty.size(&self.m) == 1 && sb.ty.size(&self.m) == 1 && std::env::var("NOHHCMP").is_err() {
+                if let (ExprKind::Deref(ap), Some((bb, bd))) = (&sa.kind, ptr_disp(sb).filter(|_| !matches!(sb.kind, ExprKind::Member(_, _, _, Some(_))))) {
+                    if let ExprKind::Bin(BinOp::Add, pp, ii) = &ap.kind {
+                        if let (Some(pm), Some(h)) = (self.mem_operand(pp).filter(|_| pp.ty.is_far_ptr(&self.m)), self.hh_parts(bb)) {
+                            if const_of(ii).is_none() && !has_call(ii) && !calls_helper(ii) {
+                                self.ev(ii);
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                self.rt = 4;
+                                self.hh_emit(&h, 3, &mut |g| {
+                                    let rt = std::mem::replace(&mut g.rt, 0);
+                                    g.emit("MOVL", &format!("A, {}", pm.fmt()));
+                                    g.emit("ADDL", "A, RL0");
+                                    g.emit("MOVL", "RL0, A");
+                                    g.rt = rt;
+                                });
+                                self.rt = 0;
+                                self.emit("MOVL", "RL2, A");
+                                self.load_mem(&Mem::RegL(2, bd), &sb.ty);
+                                self.load_mem(&Mem::RegL(0, 0), &sa.ty);
+                                self.emit("CMPW", "A");
+                                self.br(branch_op(swap(op), uns), target);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // far data: two bytes at computed far addresses: the addresses
         // (RL0, RL2), then the right one's byte, then the left one's
         {
@@ -7265,45 +7300,31 @@ impl<'a> Gen<'a> {
                     // read from another far element whose index calls one
                     // too: x in RL0, the element's address in RL2, the
                     // symbol added, then the column
-                    if op == BinOp::Add && self.rt <= 4 && self.m.far_data && helper(a) && helper(b) && std::env::var("NOROWHH").is_err() {
-                        let (s, x): (Option<String>, &Expr) = match &strip_casts(a).kind {
-                            ExprKind::Bin(BinOp::Add, p, q) if self.sym_address(p).is_some() => (self.sym_address(p), q),
-                            ExprKind::Bin(BinOp::Add, p, q) if self.sym_address(q).is_some() => (self.sym_address(q), p),
-                            ExprKind::Bin(BinOp::Mul, ..) => (None, a),
-                            _ => (None, b),
-                        };
-                        if let (false, ExprKind::Bin(BinOp::Mul, ix, k)) = (std::ptr::eq(x, b), &strip_casts(b).kind) {
-                            let kk = const_of(k).filter(|c| *c > 1 && c & (c - 1) == 0);
-                            let inner = strip_casts(ix);
-                            if let (Some(c), ExprKind::Deref(addr)) = (kk, &inner.kind) {
-                                if inner.ty.size(&self.m) == 1 && addr.ty.size(&self.m) == 4 {
-                                    // (the row in RL0, or RL3 when RL0 is taken)
-                                    let rr = if self.rt == 0 { 0 } else { 3 };
-                                    let rt0 = self.rt;
-                                    self.ev(x);
-                                    self.use_reg(rr * 2);
-                                    self.use_reg(rr * 2 + 1);
-                                    self.emit("MOVL", &format!("RL{}, A", rr));
-                                    if rr == 0 {
-                                        self.rt = 4;
-                                    }
-                                    self.ev(addr);
-                                    self.rt = rt0;
-                                    self.use_reg(4);
-                                    self.use_reg(5);
-                                    self.emit("MOVL", "RL2, A");
-                                    if let Some(s) = &s {
-                                        self.emit("MOVL", &format!("A, #{}", s));
-                                        self.emit("ADDL", &format!("A, RL{}", rr));
-                                        self.emit("MOVL", &format!("RL{}, A", rr));
-                                    }
-                                    self.load_mem(&Mem::RegL(2, 0), &inner.ty);
-                                    self.emit0("EXTW");
-                                    self.shift_n("LSLL", c.trailing_zeros());
-                                    self.emit("ADDL", &format!("A, RL{}", rr));
+                    // (&sym + (row + column) + k: k in RL3 once the column's
+                    // element is addressed, the symbol and k added last)
+                    if op == BinOp::Add && self.rt == 0 && self.m.far_data && std::env::var("NOROWHH").is_err() && !calls_helper(b) && !has_call(b) && const_of(b).is_none() {
+                        if let ExprKind::Bin(BinOp::Add, p0, q0) = &peel_member0(a).kind {
+                            let (p, q) = if self.sym_address(p0).is_some() { (p0, q0) } else { (q0, p0) };
+                            if let (Some(sym), Some(h)) = (self.sym_address(p), self.hh_parts(q)) {
+                                if h.0.is_none() {
+                                    self.hh_emit(&h, 0, &mut |g| {
+                                        g.ev(b);
+                                        g.use_reg(6);
+                                        g.use_reg(7);
+                                        g.emit("MOVL", "RL3, A");
+                                    });
+                                    self.emit("ADDL", &format!("A, #{}", sym));
+                                    self.emit("ADDL", "A, RL3");
                                     return;
                                 }
                             }
+                        }
+                    }
+                    if op == BinOp::Add && self.rt <= 4 && self.m.far_data && std::env::var("NOROWHH").is_err() {
+                        if let Some(h) = self.hh_parts(whole) {
+                            let rr = if self.rt == 0 { 0 } else { 3 };
+                            self.hh_emit(&h, rr, &mut |_| {});
+                            return;
                         }
                     }
                     let (a, b) = if helper(a) && !helper(b) && op != BinOp::Sub || arow { (b, a) } else { (a, b) };
@@ -8516,6 +8537,26 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // far data: through a pointer in memory, from a byte of a
+        // helper-indexed row and column: the row and the column's element,
+        // then the pointer (RL3), then the rest
+        if op.is_none() && self.m.far_data && self.rt == 0 && sz == 1 && !want && std::env::var("NOHHST").is_err() {
+            if let (ExprKind::Deref(lp), Some((rb, rd))) = (&l.kind, ptr_disp(strip_casts(r)).filter(|_| strip_casts(r).ty.size(&self.m) == 1 && !matches!(strip_casts(r).kind, ExprKind::Member(_, _, _, Some(_))))) {
+                if let (Some(lm), Some(h)) = (self.mem_operand(lp).filter(|_| lp.ty.is_far_ptr(&self.m)), self.hh_parts(rb)) {
+                    let rty = strip_casts(r).ty.clone();
+                    self.hh_emit(&h, 0, &mut |g| {
+                        g.emit("MOVL", &format!("A, {}", lm.fmt()));
+                        g.use_reg(6);
+                        g.use_reg(7);
+                        g.emit("MOVL", "RL3, A");
+                    });
+                    self.emit("MOVL", "RL0, A");
+                    self.load_mem(&Mem::RegL(0, rd), &rty);
+                    self.store_mem(&Mem::RegL(3, 0), &ty);
+                    return;
+                }
+            }
+        }
         // far data: an element stored from another, both addressed through
         // helpers (not yet as the original: it spills to the frame): the
         // value pushed, the address, then the store
@@ -9585,8 +9626,30 @@ impl<'a> Gen<'a> {
                                 return;
                             }
                             BinOp::And | BinOp::Or | BinOp::Xor => {
+                                // (far: the address in RL0, the bank set from
+                                // RW1 again before the store)
+                                let n = self.out.len();
+                                let rl0 = matches!(m, Mem::Adb(0, _)) && n >= 3 && std::env::var("NOADBRL0").is_err()
+                                    && matches!(&self.out[n - 3], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A")
+                                    && matches!(&self.out[n - 2], Line::Ins(o, _) if o == "SWAPW")
+                                    && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A");
+                                if rl0 {
+                                    self.out.truncate(n - 3);
+                                    self.use_reg(1);
+                                    self.emit("MOVL", "RL0, A");
+                                    self.emit("MOVW", "A, RW1");
+                                    self.emit("MOV", "ADB, A");
+                                }
                                 self.load_mem(&m, &ty);
                                 self.long_bit_const(bop, k as u32);
+                                if rl0 {
+                                    self.use_reg(4);
+                                    self.use_reg(5);
+                                    self.emit("MOVL", "RL2, A");
+                                    self.emit("MOVW", "A, RW1");
+                                    self.emit("MOV", "ADB, A");
+                                    self.emit("MOVL", "A, RL2");
+                                }
                                 self.store_mem(&m, &ty);
                                 return;
                             }
@@ -11570,6 +11633,63 @@ impl<'a> Gen<'a> {
     /// Two far byte elements with computed indices: both indices first
     /// (RL0, RL2), then each made its address (the first also kept in RL3
     /// for `copy`).
+    /// Far data: `&sym + x + col` with x calling a helper and the column
+    /// a power-of-two multiple of a byte read at a far address that calls
+    /// one too: (symbol or none, x, the byte's address, its type, shift).
+    fn hh_parts<'e>(&mut self, e: &'e Expr) -> Option<(Option<String>, &'e Expr, &'e Expr, Ty, u32)> {
+        let e = peel_member0(e);
+        let ExprKind::Bin(BinOp::Add, a, b) = &e.kind else { return None };
+        if !calls_helper(a) || !calls_helper(b) {
+            return None;
+        }
+        let (s, x): (Option<String>, &Expr) = match &strip_casts(a).kind {
+            ExprKind::Bin(BinOp::Add, p, q) if self.sym_address(p).is_some() => (self.sym_address(p), q),
+            ExprKind::Bin(BinOp::Add, p, q) if self.sym_address(q).is_some() => (self.sym_address(q), p),
+            ExprKind::Bin(BinOp::Mul, ..) => (None, a),
+            _ => return None,
+        };
+        let ExprKind::Bin(BinOp::Mul, ix, k) = &strip_casts(b).kind else { return None };
+        let c = const_of(k).filter(|c| *c > 1 && c & (c - 1) == 0)?;
+        let inner = strip_casts(ix);
+        let ExprKind::Deref(addr) = &inner.kind else { return None };
+        if inner.ty.size(&self.m) != 1 || addr.ty.size(&self.m) != 4 {
+            return None;
+        }
+        Some((s, x, addr, inner.ty.clone(), c.trailing_zeros()))
+    }
+
+    /// The address `hh_parts` described, in A: x in RL`rr`, the byte's
+    /// address in RL2, then `mid`, the symbol added, then the column.
+    fn hh_emit(&mut self, h: &(Option<String>, &Expr, &Expr, Ty, u32), rr: u32, mid: &mut dyn FnMut(&mut Self)) {
+        let (s, x, addr, ity, sh) = h;
+        let rt0 = self.rt;
+        self.ev(x);
+        self.use_reg((rr * 2) as usize);
+        self.use_reg((rr * 2 + 1) as usize);
+        self.emit("MOVL", &format!("RL{}, A", rr));
+        if rr == 0 {
+            self.rt = 4;
+        }
+        self.ev(addr);
+        self.rt = rt0;
+        self.use_reg(4);
+        self.use_reg(5);
+        self.emit("MOVL", "RL2, A");
+        let tm = self.taken_mask;
+        self.taken_mask |= 0x30 | (3 << (rr * 2));
+        mid(self);
+        self.taken_mask = tm;
+        if let Some(s) = s {
+            self.emit("MOVL", &format!("A, #{}", s));
+            self.emit("ADDL", &format!("A, RL{}", rr));
+            self.emit("MOVL", &format!("RL{}, A", rr));
+        }
+        self.load_mem(&Mem::RegL(2, 0), ity);
+        self.emit0("EXTW");
+        self.shift_n("LSLL", *sh);
+        self.emit("ADDL", &format!("A, RL{}", rr));
+    }
+
     fn far_pair(&mut self, a: &Expr, b: &Expr, copy: bool) -> Option<(Mem, Mem, Ty, Ty)> {
         self.far_pair_s(a, b, copy, false)
     }
@@ -14370,4 +14490,16 @@ fn has_unrollable(s: &Stmt) -> bool {
         Stmt::If(_, a, b, _) => has_unrollable(a) || b.as_ref().map_or(false, |b| has_unrollable(b)),
         _ => false,
     }
+}
+
+/// `&(*q).m` with m at offset 0 (and casts): q.
+fn peel_member0(e: &Expr) -> &Expr {
+    let mut e = strip_casts(e);
+    while let ExprKind::Addr(m) = &e.kind {
+        match (&m.kind, ptr_disp(m)) {
+            (ExprKind::Member(_, _, 0, None), Some((q, 0))) => e = strip_casts(q),
+            _ => break,
+        }
+    }
+    e
 }
