@@ -5310,6 +5310,33 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 plain += extra;
             }
         }
+        // (a far table's rows indexed by it: the row kept, it read once)
+        if std::env::var("NOFBPARAM").is_err() && RESV01.with(|c| c.get()) {
+            let mut occ = 0usize;
+            let is_far = |x: &Expr| matches!(&x.kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.is_array() && b.ty.q & Q_FAR != 0 });
+            each_expr(body, &mut |e| {
+                let mut best = 0usize;
+                crate::ast::walk_expr(e, &mut |x| {
+                    if matches!(x.kind, ExprKind::Bin(BinOp::Add, ..)) && x.ty.is_ptr() {
+                        let mut far = false;
+                        let mut n = 0usize;
+                        crate::ast::walk_expr(x, &mut |y| {
+                            far |= is_far(y);
+                            if matches!(&y.kind, ExprKind::Var(v) if vkey(v) == k) {
+                                n += 1;
+                            }
+                        });
+                        if far {
+                            best = best.max(n);
+                        }
+                    }
+                });
+                occ += best;
+            });
+            if occ > 0 && occ <= plain {
+                plain = plain - occ + 1;
+            }
+        }
         if std::env::var("DBGP").is_ok() {
             eprintln!("PARAM {} written={} plain={} casts={}", p.borrow().name, written, plain, casts.len());
         }
