@@ -8147,6 +8147,15 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                if op == BinOp::Sub && sz <= 2 && const_of(a).is_some() && self.level() >= 1 && std::env::var("NOKSUBRV").is_err() {
+                    // (optimized: k - a local in a register: k, less the register)
+                    let bs = strip_casts(b);
+                    if let (Some(Mem::Rv(r)), true) = (self.mem_operand(bs), bs.ty.size(&self.m) == 2 || !bs.ty.is_signed()) {
+                        self.ev(a);
+                        self.emit("SUBW", &format!("A, VW{}", r));
+                        return;
+                    }
+                }
                 if op == BinOp::Sub && sz <= 2 && const_of(a).is_some() {
                     // k - x: x first, then k, and the difference negated
                     self.ev(b);

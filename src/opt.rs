@@ -4914,6 +4914,8 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     // (counted as written: before stores are merged)
     let fl = flow(pre);
     let mut w: Vec<(VarRef, u64, bool)> = vec![];
+    // (each global's references at a computed index)
+    let mut ixcnt: std::collections::HashMap<VKey, u64> = Default::default();
     let is_g = |v: &VarRef| {
         let b = v.borrow();
         !b.ty.is_func() && (b.global || matches!(b.storage, Storage::Extern | Storage::Static))
@@ -4949,6 +4951,16 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                         if let ExprKind::Var(v) = &y.kind {
                             if is_g(v) && const_val(strip_casts(i)).is_none() && !p.ty.is_ptr() == false {
                                 if std::env::var("GVIX").is_ok() { rec(&mut w, v, 0, true); }
+                                // (by a local: @RWn+sym)
+                                let mut ii = strip_casts(i);
+                                if let ExprKind::Bin(BinOp::Add | BinOp::Sub, a2, k2) = &ii.kind {
+                                    if const_val(strip_casts(k2)).is_some() {
+                                        ii = strip_casts(a2);
+                                    }
+                                }
+                                if matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
+                                    *ixcnt.entry(vkey(v)).or_insert(0) += f;
+                                }
                             }
                         }
                     }
@@ -5012,7 +5024,9 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let ptr_ok = b.ty.is_ptr() && written.contains(&gk) && std::env::var("NOGPTR").is_err();
         let plain = elem.as_ref().map_or(false, |t| !t.is_struct() && !t.is_array() && (!t.is_ptr() || ptr_ok) && !t.is_float() && t.size(&Default::default()) <= 4)
             && !b.ty.is_struct() && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0;
-        if bad || !plain || wt < std::env::var("GWT").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(5) || skip.contains(&gk) {
+        // (an array reached only at computed indexes: by the index register)
+        let only_ix = std::env::var("NOGIXALL").is_err() && ixcnt.get(&gk).copied() == Some(wt);
+        if bad || only_ix || !plain || wt < std::env::var("GWT").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(5) || skip.contains(&gk) {
             continue;
         }
         let pty = Ty::ptr(b.ty.clone());
