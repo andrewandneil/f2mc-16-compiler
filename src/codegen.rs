@@ -5096,7 +5096,8 @@ impl<'a> Gen<'a> {
         let popped = matches!(last, Some(Line::Ins(op, a)) if (op == "POPW" && a == "AH") || op == "ADDSP")
             && n >= 2
             && after_call(self.out.get(n - 2));
-        if popped || after_call(last) {
+        let stepped = std::env::var("NOINCFL").is_err() && matches!(last, Some(Line::Ins(op, a)) if matches!(op.as_str(), "INC" | "DEC" | "INCW" | "DECW") && a != "A");
+        if popped || after_call(last) || stepped {
             {
                 if sz == 4 {
                     self.emit("ORW", "A");
