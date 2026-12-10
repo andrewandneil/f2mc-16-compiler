@@ -3187,7 +3187,7 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                     let hit = match (&v[k], &v[k + 1]) {
                         (Stmt::Expr(e1), Stmt::Expr(e2)) => match (&e1.kind, &e2.kind) {
                             (ExprKind::Assign(None, l1, _), ExprKind::Assign(Some(op), l2, c)) => matches!((&l1.kind, &l2.kind), (ExprKind::Var(a), ExprKind::Var(b)) if vkey(a) == vkey(b) && cands.contains(&vkey(a)))
-                                && const_val(c).is_some()
+                                && (const_val(c).is_some() || std::env::var("NOFOLDK").is_err() && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add) && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if const_val(r1).is_some()) && pure_read(c) && !matches!(&l1.kind, ExprKind::Var(a) if mentions(c, vkey(a))))
                                 && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub)
                                 && l1.ty.is_integer() && l1.ty.size(&Default::default()) <= 2,
                             _ => false,
@@ -3210,12 +3210,17 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                         if c.ty.size(&Default::default()) != bt.size(&Default::default()) || c.ty.is_signed() != bt.is_signed() {
                             c = Expr { kind: ExprKind::Cast(Box::new(c), true), ty: bt.clone(), line: e2.line };
                         }
+                        // (a constant first, the value second: the value, then the constant)
+                        let swapped = const_val(&a).is_some() && const_val(&c).is_none();
+                        let (a, c) = if swapped { (c, Expr { kind: ExprKind::Const(const_val(&a).unwrap()), ty: bt.clone(), line: e2.line }) } else { (a, c) };
                         let mut val = Expr { kind: ExprKind::Bin(op, Box::new(a), Box::new(c)), ty: bt.clone(), line: e2.line };
                         if bt.size(&Default::default()) != t.size(&Default::default()) {
                             val = Expr { kind: ExprKind::Cast(Box::new(val), true), ty: t.unqual(), line: e2.line };
                         }
                         v[k] = Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: e1.ty.clone(), line: e1.line });
-                        FOLDED.with(|m| m.borrow_mut().insert(e2.line));
+                        if !swapped {
+                            FOLDED.with(|m| m.borrow_mut().insert(e2.line));
+                        }
                         v[k + 1] = Stmt::Expr(Expr { kind: ExprKind::Assign(None, l1, Box::new(val)), ty: e2.ty.clone(), line: e2.line });
                     }
                 }
