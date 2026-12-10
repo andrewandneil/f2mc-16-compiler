@@ -3522,7 +3522,7 @@ impl<'a> Gen<'a> {
             if let (Some(top), Some(b)) = (top, first_ins(&self.out, at_body + 1)) {
                 let body_first = self.out[at_body + 1..b].iter().all(|l| matches!(l, Line::Dbg(_)));
                 if let Some(t) = first_ins(&self.out, top + 1) {
-                    let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && a.starts_with("A, #"));
+                    let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && (a.starts_with("A, #") || std::env::var("NOKEEPAVW").is_err() && self.level() >= 1 && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
                     let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #"));
                     if body_first && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) {
                         // (-O 3: A holding the variable from its setting)
