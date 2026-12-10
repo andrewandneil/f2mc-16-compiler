@@ -10,7 +10,7 @@ F2MC-16 Family SOFTUNE C Compiler V30L10.
 The goal is **as close to 1:1 parity with the original as possible**. Given the
 same C source and the same options, it should produce the same `.asm` byte for
 byte. That includes debug directives (`._LINE`, `._SYMBOL`, `._BTYPE`, …),
-label numbering, register allocation and the optimizer's choices. The
+label numbering, register allocation and the optimiser's choices. The
 reference is the original V30L10 `FCC907S.EXE` running under Wine. Rules are
 worked out by comparing our output with the original's.
 
@@ -36,13 +36,13 @@ corpus of 35 C files (1659 functions) of real firmware. The corpus is not part
 of this repository.
 
 - **Exact** means byte-identical output.
-- **Normalized** means identical once `L_n` labels are renumbered within each
+- **Normalised** means identical once `L_n` labels are renumbered within each
   function.
 
 Base flags are `-cpu MB90F549G -model MEDIUM -g`, plus the option in the first
 column.
 
-| Mode / option | Exact functions | Normalized | Status |
+| Mode / option | Exact functions | Normalised | Status |
 |---|---|---|---|
 | default (`-O 0`) | 1659 / 1659 | 1659 / 1659 | parity (35/35 files) |
 | no `-g` | 1659 / 1659 | 1659 / 1659 | parity |
@@ -53,7 +53,7 @@ column.
 | `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 | 1659 / 1659 | parity |
 | `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 | 1659 / 1659 | parity |
 | `-INF LINENO`, `-INF SRCIN` | 1656 / 1659 | 1656 / 1659 | near parity |
-| **`-O 1`** (optimizer) | 1141 / 1659 | 1165 / 1659 | in progress (69%) |
+| **`-O 1`** (optimiser) | 1141 / 1659 | 1165 / 1659 | in progress (69%) |
 | `-K SIZE` | 1114 / 1659 | 1139 / 1659 | in progress (67%) |
 | `-O 3` | 698 / 1659 | 1098 / 1659 | in progress (42%) |
 | `-O 4` | 699 / 1659 | 1099 / 1659 | in progress (42%) |
@@ -62,10 +62,10 @@ column.
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
 
-### Optimizer status
+### Optimiser status
 
-The non-optimizing code generator covers everything the corpus uses. Current
-work is on the optimizer (`-O 1` and up).
+The non-optimising code generator covers everything the corpus uses. Current
+work is on the optimiser (`-O 1` and up).
 
 Done so far:
 
@@ -82,7 +82,7 @@ Remaining gaps:
 - register allocation: which local gets which register, and when a parameter
   or global address is promoted to a register
 - hoisting of `__far` table addresses, which needs long register variables
-- the loop optimizations of the higher levels
+- the loop optimisations of the higher levels
 
 Other known gaps:
 
@@ -98,7 +98,7 @@ Other known gaps:
 | `src/pp.rs` | preprocessor |
 | `src/lex.rs`, `src/parse.rs`, `src/ast.rs` | C front end and semantic analysis |
 | `src/codegen.rs` | code generation, debug-symbol walk, branch relaxation |
-| `src/opt.rs` | optimizer: CSE, register allocation, jump threading, peephole |
+| `src/opt.rs` | optimiser: CSE, register allocation, jump threading, peephole |
 | `src/dbg.rs` | `._BTYPE` / `._SYMBOL` / `._TYPED` debug records |
 | `src/size.rs`, `src/sizes.tsv` | instruction sizes (measured from FASM907S listings), for the `BRA`/`BRA16` choice |
 | `tools/softune.sh` | runs the original tools under Wine (`SOFTUNE=~/opt/softune907`) |
