@@ -5785,6 +5785,15 @@ impl<'a> Gen<'a> {
             self.br(branch_op(op, uns), target);
             return;
         }
+        // (two bytes, signed: as written)
+        let sbyte = |e: &Expr| matches!(&e.kind, ExprKind::Cast(x, _) if x.ty.size(&Model::default()) == 1) && const_of(e).is_none();
+        if std::env::var("NOSBYTECMP").is_err() && self.level() >= 1 && sbyte(a) && sbyte(b) && self.is_simple(a) && self.is_simple(b) {
+            self.ev(a);
+            self.ev(b);
+            self.emit("CMPW", "A");
+            self.br(branch_op(op, uns), target);
+            return;
+        }
         self.ev(b);
         self.ev(a);
         self.emit("CMPW", "A");
