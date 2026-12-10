@@ -3598,7 +3598,8 @@ impl<'a> Gen<'a> {
                     self.emit("SUBW", &format!("A, #{}", lo));
                 }
                 self.emit("CMPW", &format!("A, #{}", range));
-            } else if byte && range <= 255 {
+            } else if byte && range <= 255 && !(std::env::var("NOSWRVW").is_err() && matches!(&se.kind, ExprKind::Var(v) if self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)))) {
+                // (a byte local in a register: held as a word)
                 self.emit("CMP", &format!("A, #{}", range));
             } else {
                 self.emit("CMPW", &format!("A, #{}", range));
