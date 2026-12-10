@@ -2668,34 +2668,7 @@ impl<'a> Gen<'a> {
                 switch_case_stmts(body, &mut cs);
                 // optimized: a case next to the default (no code between)
                 // not tested
-                let mut with_def: std::collections::HashSet<*const Stmt> = Default::default();
-                if self.level() >= 1 && std::env::var("NOCASEDEF").is_err() {
-                    // (a label is parsed with its statement: `case a:
-                    // default: s` nested)
-                    fn run<'a>(s: &'a Stmt, out: &mut Vec<&'a Stmt>) {
-                        if let Stmt::Block(v, u32::MAX, _) = s {
-                            if let Some(l @ (Stmt::Case(..) | Stmt::Default(_))) = v.first() {
-                                out.push(l);
-                                if let Some(n) = v.get(1) {
-                                    run(n, out);
-                                }
-                            }
-                        }
-                    }
-                    if let Stmt::Block(v, ..) = &**body {
-                        for x in v {
-                            let mut r = vec![];
-                            run(x, &mut r);
-                            if r.len() > 1 && r.iter().any(|y| matches!(y, Stmt::Default(_))) {
-                                for y in r {
-                                    if matches!(y, Stmt::Case(..)) {
-                                        with_def.insert(y as *const Stmt);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let with_def: std::collections::HashSet<*const Stmt> = if self.level() >= 1 { crate::opt::untested_cases(body) } else { Default::default() };
                 let f = self.f.as_ref().unwrap();
                 let labels: Vec<(i64, String)> = cs
                     .iter()

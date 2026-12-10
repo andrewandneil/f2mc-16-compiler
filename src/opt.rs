@@ -4420,7 +4420,9 @@ fn switch_reads_of(s: &Stmt, k: VKey) -> usize {
                 if n >= 2 {
                     let table = n >= 6 && v[v.len() - 1] - v[0] + 1 < 2 * n;
                     if !table {
-                        own = (n - 1) as usize;
+                        let drop = if std::env::var("NOUNTR").is_err() { untested_values(b) } else { vec![] };
+                        let m = v.iter().filter(|x| !drop.contains(x)).count() as i64;
+                        own = (m - 1).max(0) as usize;
                     }
                 }
             }
@@ -4446,13 +4448,16 @@ fn count_cases(s: &Stmt) -> u64 {
 fn switch_reads(s: &Stmt, out: &mut Vec<(VarRef, u64)>) {
     match s {
         Stmt::Switch(e, b, _) => {
-            let n = count_cases(b);
+            let mut n = count_cases(b);
+            if (2..6).contains(&n) && std::env::var("NOUNTR").is_err() {
+                n -= untested_cases(b).len() as u64;
+            }
             let mut x = strip_casts(e);
             if let ExprKind::IncDec(_, _, y) = &x.kind {
                 x = strip_casts(y);
             }
             if let ExprKind::Var(v) = &x.kind {
-                if (2..6).contains(&n) {
+                if (1..6).contains(&n) && n >= 2 {
                     out.push((v.clone(), n - 1));
                 }
             }
@@ -4757,4 +4762,60 @@ fn sink_to_else(s: &mut Stmt) {
         }
         i = j + 1;
     }
+}
+
+/// Optimized: the cases of a switch body not compared (when no jump table
+/// is made): one sharing the default's label, or a break just before the
+/// default's break.
+pub fn untested_cases(body: &Stmt) -> std::collections::HashSet<*const Stmt> {
+    let mut with_def: std::collections::HashSet<*const Stmt> = Default::default();
+    if std::env::var("NOCASEDEF").is_ok() {
+        return with_def;
+    }
+    // (a label is parsed with its statement: `case a: default: s` nested;
+    // the labels of a run, and whether its statement is a break)
+    fn run<'a>(s: &'a Stmt, out: &mut Vec<&'a Stmt>) -> bool {
+        if let Stmt::Block(v, u32::MAX, _) = s {
+            if let Some(l @ (Stmt::Case(..) | Stmt::Default(_))) = v.first() {
+                out.push(l);
+                return match v.get(1) {
+                    Some(n) => run(n, out),
+                    None => false,
+                };
+            }
+        }
+        matches!(s, Stmt::Break(..))
+    }
+    if let Stmt::Block(v, ..) = body {
+        let runs: Vec<(Vec<&Stmt>, bool)> = v
+            .iter()
+            .map(|x| {
+                let mut r = vec![];
+                let b = run(x, &mut r);
+                (r, b)
+            })
+            .filter(|(r, _)| !r.is_empty())
+            .collect();
+        let is_def = |r: &Vec<&Stmt>| r.iter().any(|y| matches!(y, Stmt::Default(_)));
+        for (i, (r, b)) in runs.iter().enumerate() {
+            let with = r.len() > 1 && is_def(r);
+            let to_end = *b && matches!(runs.get(i + 1), Some((n, true)) if is_def(n)) && std::env::var("NOCASEBRK").is_err();
+            if with || to_end {
+                for y in r {
+                    if matches!(y, Stmt::Case(..)) {
+                        with_def.insert(*y as *const Stmt);
+                    }
+                }
+            }
+        }
+    }
+    with_def
+}
+
+/// The values of the cases a switch body compares (when no jump table).
+fn untested_values(body: &Stmt) -> Vec<i64> {
+    untested_cases(body).iter().map(|p| match unsafe { &**p } {
+        Stmt::Case(k, _) => *k,
+        _ => 0,
+    }).collect()
 }
