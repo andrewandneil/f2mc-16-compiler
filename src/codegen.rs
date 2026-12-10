@@ -1822,6 +1822,15 @@ impl<'a> Gen<'a> {
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
+                    if std::env::var("DBGB2").is_ok() {
+                        if let Stmt::Block(v, ..) = &b2 {
+                            for x in v.iter().take(4) {
+                                if let Stmt::Expr(e) = x {
+                                    eprintln!("B2 {}", crate::opt::sx(e));
+                                }
+                            }
+                        }
+                    }
                 } else {
                     crate::opt::CSEB_USES.with(|m| m.borrow_mut().clear());
                     crate::opt::CSB_HI.with(|m| m.borrow_mut().clear());
@@ -7225,7 +7234,9 @@ impl<'a> Gen<'a> {
                     while let ExprKind::Cast(x, _) = &core.kind {
                         core = x;
                     }
-                    let (x, y) = if const_of(b).is_some() && !self.is_simple(core) { (a, b) } else { (b, a) };
+                    // (a value left in A: first too)
+                    let held = std::env::var("NOFLMUL").is_err() && matches!(self.mem_operand(strip_casts(core)), Some(Mem::InA));
+                    let (x, y) = if const_of(b).is_some() && (!self.is_simple(core) || held) { (a, b) } else { (b, a) };
                     if calls_helper(y) && !calls_helper(x) && self.rt == 0 {
                         // an operand that calls a helper: first, kept in RL0
                         self.ev(y);

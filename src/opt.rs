@@ -2024,7 +2024,7 @@ fn loop_exit_jump(mut body: Vec<Line>) -> Vec<Line> {
 
 type VKey = *const std::cell::RefCell<Var>;
 
-fn vkey(v: &VarRef) -> VKey {
+pub fn vkey(v: &VarRef) -> VKey {
     Rc::as_ptr(v)
 }
 
@@ -2568,6 +2568,8 @@ fn drop_dead(s: &mut Stmt, dead: &std::collections::HashSet<VKey>) {
 /// Locals: values propagated, dead stores dropped. Returns the locals
 /// that no longer need a place.
 thread_local! {
+    /// a local left in A read again only through a far table row kept in RL2
+    pub static ROW_ONCE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// (-O 1) a local's constant carried past an if: the line setting it
     static CROSS_K: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
 }
@@ -2575,6 +2577,7 @@ thread_local! {
 pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<VKey>, std::collections::HashSet<VKey>, std::collections::HashSet<VKey>) {
     let cands = candidates(locals);
     CROSS_K.with(|m| m.borrow_mut().clear());
+    ROW_ONCE.with(|m| m.borrow_mut().clear());
     let mut av = Avail::new();
     propagate(body, &mut av, &cands);
     let mut n = std::collections::HashMap::new();
@@ -2634,9 +2637,13 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         }
     });
     if !subst.is_empty() {
+        let mut done_row: std::collections::HashSet<VKey> = Default::default();
         stmt_exprs_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
                 if let ExprKind::Var(v) = &x.kind {
+                    if ROW_ONCE.with(|m| m.borrow().contains(&vkey(v))) && !done_row.insert(vkey(v)) {
+                        return false;
+                    }
                     if let Some(r) = subst.get(&vkey(v)) {
                         let line = x.line;
                         *x = r.clone();
@@ -2646,7 +2653,8 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                             ExprKind::Deref(a) => dmode == 1 || dmode == 2 && !matches!(strip_casts(a).kind, ExprKind::Var(_) | ExprKind::Addr(_)),
                             _ => false,
                         };
-                        let computed = (!matches!(c.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(_)) || deref_computed) && std::env::var("NOSUBM").is_err();
+                        let bf = std::env::var("NOSUBBF").is_err() && matches!(c.kind, ExprKind::Member(_, _, _, Some(_)));
+                        let computed = (!matches!(c.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(_)) || deref_computed || bf) && std::env::var("NOSUBM").is_err();
                         x.line = line | if computed { SUBST_MARK } else { 0 };
                         if computed {
                             if let ExprKind::Cast(z, _) = &mut x.kind {
@@ -2751,6 +2759,24 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         // (an element of a frame array at a constant place: stored after)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLEL").is_err() && const_place(l) => first_leaf(r),
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLAR").is_err() && const_val(b).is_some() => first_leaf(a),
+        // (a far table's element by a long product: the index first)
+        ExprKind::Assign(None, l, r) if std::env::var("NOFLMUL").is_err() && matches!(&strip_casts(l).kind, ExprKind::Member(x, _, _, Some(_)) if matches!(&strip_casts(x).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))) => first_leaf(r),
+        ExprKind::Deref(p) if std::env::var("NOFLMUL").is_err() && p.ty.q & 0 == 0 && matches!(&p.ty.kind, crate::ast::TyKind::Ptr(..)) => {
+            // &table + (index * k) (+ constant)
+            let mut q = strip_casts(p);
+            if let ExprKind::Bin(BinOp::Add, a, b) = &q.kind {
+                if const_val(b).is_some() {
+                    q = strip_casts(a);
+                }
+            }
+            match &q.kind {
+                ExprKind::Bin(BinOp::Add, a, b) if matches!(strip_casts(a).kind, ExprKind::Addr(_)) => match &strip_casts(b).kind {
+                    ExprKind::Bin(BinOp::Mul, x, k) if matches!(const_val(k), Some(c) if c > 0 && c & (c - 1) != 0) && strip_casts(b).ty.size(&Default::default()) == 4 => first_leaf(x),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -2803,9 +2829,42 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                         j += 1;
                                     }
                                 }
-                                if cands.contains(&key) && n.get(&key).copied() == Some(1) && x.borrow().ty.size(&Default::default()) <= 2 && !tree {
+                                // (read only as one far table's row, the product kept for the
+                                // statements after: read once)
+                                let row_once = std::env::var("NOFLMUL").is_err() && {
+                                    let cnt = n.get(&key).copied().unwrap_or(0);
+                                    let mut prods: Vec<String> = vec![];
+                                    let mut seen = 0usize;
+                                    let mut i = j;
+                                    while i < v.len() && seen < cnt {
+                                        let Stmt::Expr(e2) = &v[i] else { break };
+                                        let mut here = 0usize;
+                                        let mut all = 0usize;
+                                        walk_expr(e2, &mut |y| {
+                                            if let ExprKind::Bin(BinOp::Mul, a2, k2) = &y.kind {
+                                                if matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key) && matches!(const_val(k2), Some(c) if c > 0 && c & (c - 1) != 0) && y.ty.size(&Default::default()) == 4 {
+                                                    here += 1;
+                                                    prods.push(sx(y));
+                                                }
+                                            }
+                                            if matches!(&y.kind, ExprKind::Var(z) if vkey(z) == key) {
+                                                all += 1;
+                                            }
+                                        });
+                                        if all == 0 || here != all {
+                                            break;
+                                        }
+                                        seen += all;
+                                        i += 1;
+                                    }
+                                    seen == cnt && cnt > 1 && prods.iter().all(|p| *p == prods[0])
+                                };
+                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once) && x.borrow().ty.size(&Default::default()) <= 2 && !tree {
                                     if let Some(u) = stmt_first_leaf(&v[j]) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
+                                            if row_once && n.get(&key).copied() != Some(1) {
+                                                ROW_ONCE.with(|m| m.borrow_mut().insert(key));
+                                            }
                                             in_a.insert(key);
                                         }
                                     }
@@ -5571,4 +5630,21 @@ fn untested_values(body: &Stmt) -> Vec<i64> {
         Stmt::Case(k, _) => *k,
         _ => 0,
     }).collect()
+}
+
+/// (debugging) an expression in short.
+pub fn sx(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Var(v) => v.borrow().name.to_string(),
+        ExprKind::Const(c) => format!("{}", c),
+        ExprKind::Cast(x, _) => format!("({}){}", e.ty.size(&Default::default()), sx(x)),
+        ExprKind::Bin(op, a, b) => format!("({:?} {} {})", op, sx(a), sx(b)),
+        ExprKind::Un(op, a) => format!("({:?} {})", op, sx(a)),
+        ExprKind::Assign(op, a, b) => format!("(= {:?} {} {})", op, sx(a), sx(b)),
+        ExprKind::Deref(a) => format!("*{}", sx(a)),
+        ExprKind::Addr(a) => format!("&{}", sx(a)),
+        ExprKind::Member(a, n, _, _) => format!("{}.{}", sx(a), n),
+        ExprKind::Call(f, args) => format!("{}({})", sx(f), args.iter().map(sx).collect::<Vec<_>>().join(", ")),
+        _ => format!("{:?}", std::mem::discriminant(&e.kind)),
+    }
 }
