@@ -4248,7 +4248,9 @@ impl<'a> Gen<'a> {
                             cur = Some(key);
                             continue;
                         }
-                        if cur.as_ref() != Some(&key) && far && long && store_a && (out.len() > at || ret_a) && keep_a {
+                        // (a long just read through a far pointer: kept too)
+                        let via_ptr = std::env::var("NOVIAPTR").is_err() && matches!(out.last(), Some(Line::Ins(o, a)) if o == "MOVL" && a.starts_with("A, ADB:@RW"));
+                        if cur.as_ref() != Some(&key) && far && long && store_a && ((out.len() > at || ret_a) && keep_a || via_ptr) {
                             // a long value kept in RL0 across the bank load
                             // (not again when just stored from there)
                             let n = out.len();
@@ -4265,6 +4267,20 @@ impl<'a> Gen<'a> {
                             // far data: the value in A kept across the bank load
                             // (a bit field's mask after it)
                             let mask = if op == "MOVB" && matches!(out.last(), Some(Line::Ins(o, a)) if o == "AND" && a.starts_with("A, #")) { out.pop() } else { None };
+                            // (a value just reloaded from a register: the
+                            // bank before the reload)
+                            let n = out.len();
+                            if mask.is_none() && n >= 2 && std::env::var("NOBNKRW").is_err()
+                                && matches!(&out[n - 1], Line::Ins(o, a) if o == "MOVW" && a.starts_with("A, RW"))
+                                && matches!(&out[n - 2], Line::Ins(o, a) if (o == "MOVW" || o == "MOV") && a.ends_with(", A") && !a.starts_with("RW"))
+                            {
+                                for (k, b) in bank(&sym).into_iter().enumerate() {
+                                    out.insert(n - 1 + k, b);
+                                }
+                                out.push(l.clone());
+                                cur = Some(key);
+                                continue;
+                            }
                             out.extend(bank(&sym));
                             out.push(Line::Ins("SWAPW".into(), String::new()));
                             out.extend(mask);
@@ -9483,8 +9499,9 @@ impl<'a> Gen<'a> {
                     self.rt = self.rt.max(k as usize + 1);
                 }
                 if let Mem::RegL(0, _) = m {
-                    // (the far destination holds RW0:RW1)
-                    self.rt = self.rt.max(2);
+                    // (the far destination holds RW0:RW1; a value kept for
+                    // a chain in RW4)
+                    self.rt = self.rt.max(if (want || matches!(r.kind, ExprKind::Assign(..))) && self.m.far_data && std::env::var("NOFARRW4").is_err() { 4 } else { 2 });
                 }
                 if want && sz <= 2 {
                     self.store_value(&m, &ty, r);
