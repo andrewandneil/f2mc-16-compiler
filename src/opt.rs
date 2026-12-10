@@ -2763,6 +2763,8 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         ExprKind::Assign(None, l, r) if matches!(strip_casts(l).kind, ExprKind::Var(_)) => first_leaf(r),
         // (an element of a frame array at a constant place: stored after)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLEL").is_err() && const_place(l) => first_leaf(r),
+        // (a global's element at a constant place)
+        ExprKind::Assign(None, l, r) if std::env::var("NOGFLEL").is_err() && gconst_place(l) => first_leaf(r),
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLAR").is_err() && const_val(b).is_some() => first_leaf(a),
         // (a far table's element by a long product: the index first)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLMUL").is_err() && matches!(&strip_casts(l).kind, ExprKind::Member(x, _, _, Some(_)) if matches!(&strip_casts(x).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))) => first_leaf(r),
@@ -2783,6 +2785,22 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
             }
         }
         _ => None,
+    }
+}
+
+/// A non-volatile global's element at a constant place.
+fn gconst_place(e: &Expr) -> bool {
+    if e.ty.q & Q_VOLATILE != 0 {
+        return false;
+    }
+    let g = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO) == 0 });
+    match &strip_casts(e).kind {
+        ExprKind::Member(x, _, _, None) => g(x) || gconst_place(x),
+        ExprKind::Deref(x) => match &strip_casts(x).kind {
+            ExprKind::Bin(BinOp::Add, a, b) => const_val(b).is_some() && matches!(&strip_casts(a).kind, ExprKind::Addr(y) if g(y) || gconst_place(y)),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
