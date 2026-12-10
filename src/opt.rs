@@ -1053,13 +1053,19 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     Line::Br(o, p, _) => o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"),
                     _ => false,
                 };
+                // (a bit test's branch: A unchanged)
+                let bitb = std::env::var("NORLBB").is_err();
+                let skip = |x: &Line| skip(x) || bitb && matches!(x, Line::Br(o, _, _) if o.starts_with("BB"));
                 // (through a compare with a constant and its branch: A unchanged)
                 let pi = out.iter().rposition(|x| !matches!(x, Line::Dbg(_)) && !(thru && skip(x)));
                 let cmp_between = pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Ins(o, _) if o.starts_with("CMP"))));
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
-                let prev = if cmp_between { pi.map(|p| &out[p]) } else { prev };
+                let bb_between = bitb && pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Br(o, _, _) if o.starts_with("BB"))));
+                let prev = if cmp_between || bb_between { pi.map(|p| &out[p]) } else { prev };
                 // (a switch's first read of its value: kept)
-                let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err();
+                // (unless the value was stored in the prologue)
+                let in_prologue = std::env::var("NORLPRO").is_err() && !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(..))) && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)) && !matches!(out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, @RW3+")));
+                let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue;
                 let prev = if crosses_line { None } else { prev };
                 // (after a label reached only by one branch on a compare of
                 // A, the code before it ending in a jump: A as at the branch)
@@ -1083,6 +1089,11 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                                     ok = true;
                                     break;
                                 }
+                                // (or its zero tested on loading)
+                                Line::Ins(o, p) if !seen_cmp && o == "MOVW" && *p == format!("A, {}", r) && std::env::var("NORLZ").is_err() => {
+                                    ok = true;
+                                    break;
+                                }
                                 _ => break,
                             }
                         }
@@ -1093,12 +1104,14 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         }
                     }
                 }
-                if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", r)) {
+                let ld = std::env::var("NORLLD").is_err() && !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, _)) if o.starts_with("CMP"));
+                if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && (*p == format!("{}, A", r) || ld && cmp_between && *p == format!("A, {}", r))) {
                     let next = body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_)));
                     let reads_ah = matches!(next, Some(Line::Ins(o, n)) if n == "A" && o != "PUSHW" || n.starts_with("A, ") && matches!(o.as_str(), "CMPW" | "CMP"));
                     let reads_ah = reads_ah && !matches!(next, Some(Line::Ins(o, n)) if o == "CMPW" && n != "A");
                     // (a store to a global symbol: the reload kept)
-                    let reads_ah = reads_ah || std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && n.starts_with('_') && n.ends_with(", A"));
+                    let was_load = matches!(prev, Some(Line::Ins(_, p)) if p.starts_with("A, ")) && std::env::var("NORLLDG").is_err();
+                    let reads_ah = reads_ah || !was_load && std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && n.starts_with('_') && n.ends_with(", A"));
                     if !reads_ah {
                         continue;
                     }
@@ -1538,6 +1551,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = if std::env::var("NODUL2").is_err() { drop_unused_labels(body) } else { body };
     let body = if std::env::var("NOINV2").is_err() { invert_over(body) } else { body };
     let body = if std::env::var("NOXJUMP").is_err() { drop_reload(cross_jump(body)) } else { body };
+    let body = if std::env::var("NORSBX").is_err() { reuse_stored_byte(body) } else { body };
     let body = if std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
     drop_unused_labels(body)
@@ -4282,6 +4296,9 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
             } else {
                 plain += extra;
             }
+        }
+        if std::env::var("DBGP").is_ok() {
+            eprintln!("PARAM {} written={} plain={} casts={}", p.borrow().name, written, plain, casts.len());
         }
         let narrow = plain == 0 && casts.len() >= 3 && casts.iter().all(|t| t.size(&Default::default()) == casts[0].size(&Default::default()) && t.is_signed() == casts[0].is_signed());
         let wmin = std::env::var("PWMIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1);
