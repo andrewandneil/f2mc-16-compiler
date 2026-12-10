@@ -2064,7 +2064,21 @@ impl<'a> Gen<'a> {
             // a function first declared implicitly keeps `int` for this
             self.exit_label();
         }
-        let exit = self.f.as_ref().unwrap().exit.clone();
+        let mut exit = self.f.as_ref().unwrap().exit.clone();
+        if exit == format!("L_{}", EXIT_PH) {
+            let l = self.new_label();
+            for x in self.out[body_start..].iter_mut() {
+                match x {
+                    Line::Label(n) | Line::Br(_, _, n) if *n == exit => *n = l.clone(),
+                    _ => {}
+                }
+            }
+            if self.last_exit == exit {
+                self.last_exit = l.clone();
+            }
+            self.f.as_mut().unwrap().exit = l.clone();
+            exit = l;
+        }
         if !exit.is_empty() {
             self.label(&exit);
         }
@@ -2930,7 +2944,8 @@ impl<'a> Gen<'a> {
 
     fn exit_label(&mut self) -> String {
         if self.f.as_ref().unwrap().exit.is_empty() {
-            let l = self.new_label();
+            // (-O 3, the late pass: numbered at the function's end)
+            let l = if self.in_late && std::env::var("NOLATEEXIT").is_err() { format!("L_{}", EXIT_PH) } else { self.new_label() };
             self.f.as_mut().unwrap().exit = l;
         }
         self.f.as_ref().unwrap().exit.clone()
@@ -2946,7 +2961,8 @@ impl<'a> Gen<'a> {
         };
         // (-O 3, a loop entered past a test of its own: two labels first,
         // the others after its body's)
-        let guarded = self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
+        let known_pass = self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOKNLAB").is_err() && !always && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        let guarded = known_pass || self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
             && !init.map_or(false, |i| first_test_passes(i, c.unwrap()))
             && init.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
                 let mut hit = false;
@@ -3109,6 +3125,12 @@ impl<'a> Gen<'a> {
         let o3_few = o3_skip && std::env::var("NOO3FEW").is_err();
         let pre = if step.is_some() && !o3_few { Some(self.new_label()) } else { None };
         self.push_loop(pre);
+        // (-O 3: a break leaves for the loop's own end)
+        if let Some((_, pe)) = &guard_names {
+            if std::env::var("NOO3BRK").is_err() {
+                *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(pe.clone());
+            }
+        }
         if let Stmt::Empty(l) = *body {
             self.line(l);
         }
@@ -3143,7 +3165,11 @@ impl<'a> Gen<'a> {
         // (a guarded loop's last labels numbered now)
         let (ltop, lend) = match &guard_names {
             Some((pt, pe)) => {
-                let n = std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2);
+                let n = if known_pass {
+                    std::env::var("KNOWNN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + (brk.is_some() && std::env::var("NOKNBRK").is_err()) as u32
+                } else {
+                    std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2)
+                };
                 let mut names = vec![];
                 for _ in 0..n {
                     names.push(self.new_label());
@@ -3218,7 +3244,9 @@ impl<'a> Gen<'a> {
         }
         self.label(&lend);
         if let Some(l) = lbrk {
-            self.label(&l);
+            if !matches!(&guard_names, Some((_, pe)) if *pe == l) {
+                self.label(&l);
+            }
         }
         if let Some(bl) = brk {
             let k = self.out.len();
@@ -13994,6 +14022,8 @@ fn collect_loops(s: &Stmt, out: &mut Vec<()>) {
 const LATE_BASE: u32 = 70000;
 /// Placeholder numbers of a guarded loop's labels given after its body.
 const GUARD_BASE: u32 = 80000;
+/// The placeholder number of a late function's exit label.
+const EXIT_PH: u32 = 99000;
 
 /// `from` (a whole label name) replaced by `to`.
 fn replace_label(t: &str, from: &str, to: &str) -> String {
