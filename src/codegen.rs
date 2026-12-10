@@ -2417,7 +2417,8 @@ impl<'a> Gen<'a> {
             pro.push(Line::Ins("MOV".into(), format!("RP, #{}", n)));
         }
         // (optimized: no frame link when nothing is in a frame)
-        let no_link = self.level() >= 1 && fs.frame == 0 && !fs.ret_struct
+        // (or a frame holding only locals never referenced)
+        let no_link = self.level() >= 1 && (fs.frame == 0 || std::env::var("NOUNREFLINK").is_err()) && !fs.ret_struct
             && !body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains("RW3")));
         if !no_link {
             pro.push(Line::Ins("LINK".into(), format!("#{}", fs.frame)));
