@@ -1105,7 +1105,9 @@ impl<'a> Gen<'a> {
                 }
                 self.out.clear();
                 self.in_late = true;
+                crate::opt::IN_LATE.with(|l| l.set(true));
                 self.func(f);
+                crate::opt::IN_LATE.with(|l| l.set(false));
                 self.in_late = false;
                 let mut lines = std::mem::take(&mut self.out);
                 if !self.dbg_on {
@@ -1751,6 +1753,9 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &Func) {
+        // (statements are keyed by address: none kept from another body)
+        self.if_mid.clear();
+        self.if_post.clear();
         self.gscalar_regs.clear();
         self.sw_regs.clear();
         let mut calls = false;
@@ -2244,6 +2249,7 @@ impl<'a> Gen<'a> {
                 && (stmt_has_loop(a) || b.as_ref().map_or(false, |b| stmt_has_loop(b)) || std::env::var("NOIFPOSTALL").is_err() && self.in_late)
             {
                 self.if_post.insert(p);
+                self.if_mid.remove(&p);
                 let n0 = self.label_n;
                 let start = self.out.len();
                 self.stmt_t(s, tail);

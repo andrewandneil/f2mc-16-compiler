@@ -1463,7 +1463,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = if std::env::var("NODUL2").is_err() { drop_unused_labels(body) } else { body };
     let body = if std::env::var("NOINV2").is_err() { invert_over(body) } else { body };
     let body = if std::env::var("NOXJUMP").is_err() { drop_reload(cross_jump(body)) } else { body };
-    let body = if std::env::var("NOLOOPX").is_err() { loop_exit_jump(body) } else { body };
+    let body = if std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
     drop_unused_labels(body)
 }
@@ -4572,6 +4572,8 @@ pub fn dump_globals(fname: &str, body: &Stmt) {
 thread_local! {
     /// the optimization level the function is made at
     pub static OPT_LEVEL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// a function made in the -O 3 late pass
+    pub static IN_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A test's variable and the constants it passes for (inclusive bounds;
