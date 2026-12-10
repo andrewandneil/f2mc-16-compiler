@@ -3832,8 +3832,28 @@ impl<'a> Gen<'a> {
         };
         // (after a bit test's branch: the line again)
         let after_bb = std::env::var("NORLBB2").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o == "BBS" || o == "BBC");
-        let lead_mem = lead_mem || after_bb;
+        // (any operand after an earlier bit test in the chain: the line again)
+        let after_bit = std::env::var("NORLCHAIN").is_err() && self.roots.last().map_or(false, |&r| {
+            fn leaves<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+                match &strip_casts(e).kind {
+                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) => {
+                        leaves(l, out);
+                        leaves(r, out);
+                    }
+                    _ => out.push(e),
+                }
+            }
+            let mut v = vec![];
+            leaves(unsafe { &*r }, &mut v);
+            let bi = v.iter().position(|x| std::ptr::eq(*x, b) || std::ptr::eq(strip_casts(x), strip_casts(b)));
+            bi.map_or(false, |bi| bi >= 1 && RELINED.with(|m| m.borrow().contains(&(v[bi - 1] as *const Expr as usize)) || m.borrow().contains(&(strip_casts(v[bi - 1]) as *const Expr as usize))))
+        });
+        let lead_mem = lead_mem || after_bb || after_bit;
         if self.level() >= 1 && (mode == 2 || mode == 1 && self.extra_at.iter().any(|&(q, _)| q == p) || mode == 3 && lead_mem) {
+            RELINED.with(|m| {
+                m.borrow_mut().insert(b as *const Expr as usize);
+                m.borrow_mut().insert(strip_casts(b) as *const Expr as usize);
+            });
             // optimized: the statement's line again at the second operand
             let last = self.out.iter().rev().find_map(|l| match l {
                 Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE\t0, ") => d.trim_start_matches('\u{0}')[10..].parse::<u32>().ok(),
@@ -3896,6 +3916,7 @@ impl<'a> Gen<'a> {
             self.owner.clear();
             self.roots.clear();
             self.extra_at.clear();
+            RELINED.with(|m| m.borrow_mut().clear());
         }
         let root = !self.spine_child && matches!(e.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..));
         let spare = self.reserve(e);
@@ -15896,4 +15917,9 @@ fn copy_temp_count(body: &Stmt, m: &Model) -> (usize, usize) {
         }
     });
     (w, n)
+}
+
+thread_local! {
+    /// (the operands of a chain given their statement's line again)
+    static RELINED: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default();
 }
