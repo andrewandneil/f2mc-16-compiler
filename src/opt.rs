@@ -4234,8 +4234,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let mut out: std::collections::HashMap<VKey, u8> = Default::default();
     let mut longs: std::collections::HashSet<VKey> = Default::default();
     let mut has_long = std::env::var("NOLONGRV").is_err() && live.iter().any(|v| v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some());
+    let mut has_far = false;
     if std::env::var("NOFARNO45").is_err() && !has_long && !RESV01.with(|c| c.get()) {
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| has_long |= x.ty.is_ptr() && x.ty.size(&Default::default()) == 4));
+        has_far = has_long && std::env::var("NOFAR012").is_err();
     }
     for (_, v) in order {
         let k = vkey(v);
@@ -4262,7 +4264,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             || std::env::var("NOLOWALL").is_err() && live.iter().any(|x| indexing.contains(&vkey(x)) && (std::env::var("NOCSBLOW").is_ok() || &*x.borrow().name != ".csb"));
         let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if deref0.contains(&k) { &[0, 1, 2] } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") || indexing.contains(&k) || leaf_only || std::env::var("NOLOOPLOW").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) || std::env::var("NOLONGNO45").is_err() && has_long { &[0, 1, 2, 6, 7] } else { &[4, 5, 0, 1, 2, 6, 7] };
         // (a long in RL0: the others only in RW0..RW2)
-        let l012 = std::env::var("NOLONG012").is_err() && !longs.is_empty() && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
+        let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
             if l012 && *r > 2 {
                 continue;
