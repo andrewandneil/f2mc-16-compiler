@@ -18264,6 +18264,10 @@ fn adb0_mode(c: &Expr, then: &Stmt) -> Option<char> {
             _ => v.push(e),
         }
     }
+    // (not for an || chain)
+    if std::env::var("NOADB0OR").is_err() && matches!(c.kind, ExprKind::Bin(BinOp::LOr, ..)) {
+        return None;
+    }
     let mut ps = Vec::new();
     parts(c, &mut ps);
     let evs: Vec<Vec<u8>> = ps.iter().map(|p| { let mut v = Vec::new(); adb_events(p, &mut v); v }).collect();
