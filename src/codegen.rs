@@ -7739,7 +7739,10 @@ impl<'a> Gen<'a> {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
                             // MOVEA, the offset as the displacement)
-                            if d != 0 && std::env::var("NOIXMEMB").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                            if d != 0 && std::env::var("NOIXMEMB").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && {
+                                let plain = format!("@VW{}+{}", r, sym);
+                                !self.out.iter().any(|l| matches!(l, Line::Ins(_, a) if a.ends_with(&plain) || a.contains(&format!("{},", plain))))
+                            }) {
                                 let t = self.rt;
                                 self.use_reg(t);
                                 self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
