@@ -367,6 +367,8 @@ pub struct Gen<'a> {
     /// a loop body's last if, left by a break: its false branch to the step
     cont_tail: Option<*const Stmt>,
     empty_if: bool,
+    /// (inside a chain decided whole by known conditions)
+    kc_in: bool,
     /// placeholder labels of guarded loops so far
     guard_ph: u32,
     m: Model,
@@ -432,6 +434,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pre_at: None,
             cont_tail: None,
             empty_if: false,
+            kc_in: false,
             guard_ph: 0,
             rw0_skip: false,
             reuse_ok: false,
@@ -2850,6 +2853,28 @@ impl<'a> Gen<'a> {
 
     /// `tail`: the statement is the last thing before the function's exit.
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
+        // (a chain of tests decided whole by known conditions: one label
+        // more taken after, as for its tests)
+        if let Stmt::If(c, _, _, line) = s {
+            if matches!(c.kind, ExprKind::Const(_)) && !self.kc_in && crate::opt::KC_FOLDED.with(|m| m.borrow().contains(line)) {
+                let n: usize = std::env::var("KCFL").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
+                let pre = std::env::var("KCFPRE").is_ok();
+                if pre {
+                    for _ in 0..n {
+                        self.new_label();
+                    }
+                }
+                self.kc_in = true;
+                self.stmt_t(s, tail);
+                self.kc_in = false;
+                if !pre {
+                    for _ in 0..n {
+                        self.new_label();
+                    }
+                }
+                return;
+            }
+        }
         if self.pre_at == Some(s as *const Stmt) {
             self.pre_at = None;
             if matches!(self.f.as_ref().unwrap().conts.last(), Some(None)) {
@@ -3210,7 +3235,7 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            Stmt::If(c, a, b, line) if std::env::var("NOLITIF").is_err() && self.level() >= 1 && matches!(c.kind, ExprKind::Const(_)) && *line != crate::opt::NOLINE => {
+            Stmt::If(c, a, b, line) if std::env::var("NOLITIF").is_err() && self.level() >= 1 && matches!(c.kind, ExprKind::Const(_)) && *line != crate::opt::NOLINE && !crate::opt::KC_FOLDED.with(|m| m.borrow().contains(line)) => {
                 // (a constant test: the live arm only, the test's line after
                 // the arm's first branch, or after the arm)
                 let ExprKind::Const(v) = c.kind else { unreachable!() };

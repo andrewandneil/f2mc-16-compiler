@@ -6,6 +6,7 @@ use crate::codegen::Line;
 
 /// Statement-level rewrites of a function's body.
 pub fn optimize(mut body: Stmt) -> Stmt {
+    KC_FOLDED.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
         stmts(&mut body, &mut implied_elif);
     }
@@ -8818,6 +8819,11 @@ struct Range {
 }
 
 thread_local! {
+    /// the lines of ifs whose chain of tests known conditions decided whole
+    pub static KC_FOLDED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
+thread_local! {
     /// (known conditions: a global whose address is taken tested too, any
     /// write through memory forgetting all)
     static KC_ADDR: std::cell::Cell<bool> = std::cell::Cell::new(false);
@@ -9060,7 +9066,15 @@ fn kc_sub(e: &mut Expr, f: &Facts, top: bool) -> usize {
             f2.fresh.clear();
             f2.learn(a, and);
             n += kc_sub(b, &f2, false);
-            let _ = &b;
+            // (the second part decided against: the whole, the first part
+            // having no effect)
+            if std::env::var("NOKCAND0").is_err() && const_val(strip_casts(b)).map(|k| (k != 0) != and) == Some(true) {
+                let pure = { let mut v = vec![]; let mut m = false; kc_writes(a, &mut v, &mut m); !m && v.is_empty() };
+                if pure {
+                    let line = e.line;
+                    *e = Expr { kind: ExprKind::Const((!and) as i64), ty: Ty::int(), line };
+                }
+            }
         }
         ExprKind::Un(UnOp::LNot, x) => n += kc_sub(x, f, false),
         _ if !top => {
@@ -9092,8 +9106,23 @@ fn known_conds(s: &mut Stmt, f: &mut Facts) {
             }
         }
         Stmt::If(c, a, b, l) => {
+            let was_and = matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..));
+            let mut cvars = vec![];
+            crate::ast::walk_expr(c, &mut |x| {
+                if let ExprKind::Var(v) = &x.kind {
+                    cvars.push(vkey(v));
+                }
+            });
             if std::env::var("NOKCSUB").is_err() {
                 kc_sub(c, f, true);
+            }
+            // (a chain decided whole: what was known of its variables
+            // forgotten)
+            if was_and && matches!(c.kind, ExprKind::Const(_)) && std::env::var("NOKCANDK").is_err() {
+                for v in &cvars {
+                    f.kill(*v);
+                }
+                KC_FOLDED.with(|m| m.borrow_mut().insert(*l));
             }
             let mut vars = vec![];
             let mut mem = false;
