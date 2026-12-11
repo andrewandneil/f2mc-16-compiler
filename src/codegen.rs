@@ -4207,6 +4207,14 @@ impl<'a> Gen<'a> {
         if self.float_cond(e, when, target) {
             return;
         }
+        // (optimized: a temporary's set ahead of the test)
+        if let ExprKind::Comma(a, b) = &e.kind {
+            if self.level() >= 1 && std::env::var("NOCOMMACOND").is_err() && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.'))) {
+                self.effect(a);
+                self.cond_inner(b, when, target);
+                return;
+            }
+        }
         let other = self.cond_other.take();
         match &e.kind {
             ExprKind::Bin(BinOp::LAnd, a, b) => {

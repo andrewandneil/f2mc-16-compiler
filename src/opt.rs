@@ -5114,18 +5114,18 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     fn run(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) {
         let mut i = 0;
         while i < v.len() {
-            if !matches!(v[i], Stmt::Expr(_)) {
+            if sx_ref(&v[i]).is_none() {
                 i += 1;
                 continue;
             }
             let mut j = i;
-            while j < v.len() && matches!(v[j], Stmt::Expr(_)) {
+            while j < v.len() && sx_ref(&v[j]).is_some() {
                 j += 1;
             }
             // the run v[i..j]: each key's statements, up to a write of its variable
             let mut done: Vec<(VKey, i64)> = vec![];
             for a in i..j {
-                let Stmt::Expr(e) = &v[a] else { continue };
+                let Some(e) = sx_ref(&v[a]) else { continue };
                 let mut keys: Vec<((VKey, i64), Expr)> = vec![];
                 crate::ast::walk_expr(e, &mut |x| {
                     if let Some(k) = key_of(x) {
@@ -5143,7 +5143,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     let mut n = 0;
                     let mut last = a;
                     for b in a..j {
-                        let Stmt::Expr(e) = &v[b] else { break };
+                        let Some(e) = sx_ref(&v[b]) else { break };
                         let mut c = 0;
                         crate::ast::walk_expr(e, &mut |y| c += (key_of(y) == Some(k)) as usize);
                         n += c;
@@ -5181,7 +5181,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                     for b in a..=last {
-                        if let Stmt::Expr(e) = &mut v[b] {
+                        if let Some(e) = sx_mut(&mut v[b]) {
                             walk_mut(e, &mut |y| {
                                 if key_of(y) == Some(k) {
                                     let line = y.line;
@@ -5193,7 +5193,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                             });
                         }
                     }
-                    if let Stmt::Expr(e) = &mut v[a] {
+                    if let Some(e) = sx_mut(&mut v[a]) {
                         let line = e.line;
                         let ty = e.ty.clone();
                         let old = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
@@ -5204,7 +5204,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     let tk = vkey(&tv);
                     let mut lastp: Option<(VKey, u32)> = None;
                     for b in a..=last {
-                        if let Stmt::Expr(e) = &v[b] {
+                        if let Some(e) = sx_ref(&v[b]) {
                             crate::ast::walk_expr(e, &mut |y| {
                                 if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == tk) {
                                     // (not the set's own target)
@@ -6568,4 +6568,40 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
     }
     go(body, &mut out);
     out
+}
+
+/// An if leaving by a jump only (no else): its test as a plain statement.
+fn jump_if(s: &Stmt) -> bool {
+    let Stmt::If(_, a, None, _) = s else { return false };
+    if std::env::var("NOCSBIF").is_ok() {
+        return false;
+    }
+    let one = match &**a {
+        Stmt::Block(v, ..) => {
+            let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+            if w.len() == 1 { Some(w[0]) } else { None }
+        }
+        s => Some(s),
+    };
+    matches!(one, Some(Stmt::Return(None, _) | Stmt::Return(Some(_), _))) && !matches!(one, Some(Stmt::Return(Some(e), _)) if !matches!(strip_casts(e).kind, ExprKind::Const(_) | ExprKind::Var(_)))
+}
+
+fn sx_ref(s: &Stmt) -> Option<&Expr> {
+    match s {
+        Stmt::Expr(e) => Some(e),
+        Stmt::If(c, ..) if jump_if(s) => Some(c),
+        _ => None,
+    }
+}
+
+fn sx_mut(s: &mut Stmt) -> Option<&mut Expr> {
+    if jump_if(s) {
+        if let Stmt::If(c, ..) = s {
+            return Some(c);
+        }
+    }
+    match s {
+        Stmt::Expr(e) => Some(e),
+        _ => None,
+    }
 }
