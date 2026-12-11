@@ -6529,8 +6529,21 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
             let mut ok = true;
             let mut chosen = vec![];
             if std::env::var("DBGSEG").is_ok() { eprintln!("SEG {:?} {:?} held={:?}", r, segs, held); }
+            // (a local's register, the local first set after the setting,
+            // nothing jumping back from within the local's extent)
+            let seg_unborn = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
+                if std::env::var("NOSEGUB").is_ok() || w == 0 || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                    return false;
+                }
+                let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if o == "MOVW" && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
+                    return false;
+                }
+                let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                !body.iter().enumerate().any(|(j, l)| j > vs.0 && j <= vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= sp.1 && ti < j)))
+            };
             for &sp in &segs {
-                match [0u8, 1, 4, 5, 6, 7, 2].iter().find(|w| free(&held, **w, sp)) {
+                match [0u8, 1, 4, 5, 6, 7, 2].iter().find(|w| free(&held, **w, sp) || **w >= 4 && seg_unborn(&held, **w, sp)) {
                     Some(w) => {
                         held.push((*w, sp));
                         chosen.push((sp, Reg::W(*w)));

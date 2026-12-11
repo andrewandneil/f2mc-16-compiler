@@ -3461,6 +3461,11 @@ impl<'a> Gen<'a> {
                 if lead {
                     self.lead_fail = Some("L_LEADPH".to_string());
                 }
+                if self.m.far_data && !self.f16 && std::env::var("NOADB0").is_err() {
+                    if let Some(m) = adb0_mode(c, a) {
+                        self.out.push(Line::Dbg(format!("\u{0}adb0{}", m)));
+                    }
+                }
                 self.cond_with(c, false, &lelse, &lthen);
                 self.lead_fail = None;
                 // (the dropped lead test's label still taken)
@@ -5514,6 +5519,7 @@ impl<'a> Gen<'a> {
             }
             Some((op, a, false))
         };
+        let mut need0 = false;
         let mut op_rw0 = false;
         let mut op_reg = "RW0";
         let mut adb_floor = 0usize;
@@ -5533,8 +5539,9 @@ impl<'a> Gen<'a> {
         let mut idx_rl: u8 = 0;
         // A holds a computed value (not only loads)
         // (a constant widened is still a constant)
+        let iord = std::env::var("NOIORD").is_err() && self.m.far_data;
         let computed = |v: &[Line]| v.iter().enumerate().any(|(i, l)| match l {
-            Line::Ins(o, a) => !(matches!(o.as_str(), "MOV" | "MOVW" | "MOVX" | "MOVN" | "MOVL" | "MOVZ") && a.starts_with("A, "))
+            Line::Ins(o, a) => !(matches!(o.as_str(), "MOV" | "MOVW" | "MOVX" | "MOVN" | "MOVL" | "MOVZ") && a.starts_with("A, ") && !(a.starts_with("A, I:") && iord))
                 && !(matches!(o.as_str(), "EXTW" | "ZEXTW") && i > 0 && matches!(&v[i - 1], Line::Ins(_, x) if x.starts_with("A, #"))),
             _ => false,
         });
@@ -5576,6 +5583,38 @@ impl<'a> Gen<'a> {
                     l
                 }
             };
+            // (far data: ADB to bank 0 before an I/O test)
+            let adb0_at = match &l {
+                Line::Dbg(d) if d == "\u{0}adb0A" => Some(true),
+                Line::Dbg(d) if d == "\u{0}adb0B" => {
+                    need0 = true;
+                    None
+                }
+                Line::Ins(_, a) | Line::Br(_, a, _) if need0 && a.contains("I:_") => {
+                    need0 = false;
+                    Some(false)
+                }
+                _ => None,
+            };
+            if adb0_at.is_some() {
+                if let Some(at) = adb0_insert(&mut out, &io_syms) {
+                    for x in [&mut start, &mut saved, &mut adb_floor, &mut reg_saved] {
+                        if *x >= at {
+                            *x += 2;
+                        }
+                    }
+                    if let Some(f) = first_sink.as_mut() {
+                        if *f >= at {
+                            *f += 2;
+                        }
+                    }
+                    cur = Some("\u{0}0".to_string());
+                    start_cur = start_cur.clone();
+                }
+            }
+            if matches!(&l, Line::Dbg(d) if d.starts_with("\u{0}adb0")) {
+                continue;
+            }
             match &l {
                 Line::Label(x) => {
                     // (a label nothing jumps to is dropped later)
@@ -5860,6 +5899,27 @@ impl<'a> Gen<'a> {
                                 Some(k) if matches!(&out[k], Line::Raw(m) if m == BANK_HERE) && !out[k..at].iter().any(|x| matches!(x, Line::Ins(_, a) if a.contains("ADB"))) => k,
                                 _ => at,
                             };
+                            // (far data: bank 0 as early as it can go)
+                            let at = if key == "\u{0}0" && at == start && far && !self.f16 && std::env::var("NOIOHOIST").is_err() {
+                                match adb0_point(&out, at, &io_syms) {
+                                    Some(pt) if pt < at => {
+                                        for x in [&mut start, &mut saved, &mut adb_floor, &mut reg_saved] {
+                                            if *x >= pt {
+                                                *x += 2;
+                                            }
+                                        }
+                                        if let Some(f) = first_sink.as_mut() {
+                                            if *f >= pt {
+                                                *f += 2;
+                                            }
+                                        }
+                                        pt
+                                    }
+                                    _ => at,
+                                }
+                            } else {
+                                at
+                            };
                             keep_a = true;
                             later = true;
                             for (k, b) in bank(&sym).into_iter().enumerate() {
@@ -5921,7 +5981,7 @@ impl<'a> Gen<'a> {
                     }
                     let st_idx = far && args.starts_with("@RL") && args.ends_with(", A") && idx_rl & (1 << (args.as_bytes()[3] - b'0')) != 0;
                     // (an I/O bit set or cleared forgets it too)
-                    if op == "MOV" && args == "ADB, A" || st_idx || far && (matches!(op, "SETB" | "CLRB" | "BBS" | "BBC") && args.starts_with("I:") || op == "MOVB" && args.contains("I:")) {
+                    if op == "MOV" && args == "ADB, A" || st_idx || far && (matches!(op, "SETB" | "CLRB" | "BBS" | "BBC") && args.starts_with("I:") || op == "MOVB" && args.contains("I:") || matches!(op, "MOV" | "MOVW") && args.starts_with("I:") && args.ends_with(", A") && std::env::var("NOIOSTF").is_err()) {
                         // (far data: a store through a 32-bit pointer
                         // forgets the bank)
                         cur = None;
@@ -10317,6 +10377,15 @@ impl<'a> Gen<'a> {
                 self.emit("ADDW", &format!("A, #{}+{}", sym, d));
                 self.emit("MOVW", &format!("VW{}, A", t));
                 return Some(Mem::Vp(t, 0));
+            }
+            // (the row just set, still in A, a member's offset, a value
+            // not constant: the symbol and offset added to it)
+            if !last && !same_row && d != 0 && const_of(r).is_none() && std::env::var("NOCSBOFFB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && *a == format!("VW{}, A", t)) {
+                self.emit("ADDW", &format!("A, #{}+{}", sym, d));
+                let sc = if t == 4 { 5 } else { 4 };
+                self.use_reg(sc as usize);
+                self.emit("MOVW", &format!("RW{}, A", sc));
+                return Some(Mem::Reg(sc, 0));
             }
             self.emit("MOVW", &format!("A, #{}", sym));
             if last {
@@ -18077,4 +18146,193 @@ fn ret_same_local(body: &Stmt) -> bool {
         same &= matches!(e, Some(e) if matches!(&strip_casts(e).kind, ExprKind::Var(y) if Rc::ptr_eq(x, y)));
     });
     same && n >= 2
+}
+
+// ---------------------------------------------------------------- far data: ADB for I/O tests
+// (far data: an if whose test ends in I/O reads (or reads nothing from
+// memory) and whose then arm starts with an I/O access has ADB set to bank
+// 0 before the test; 0 an I/O access, 1 other data, 2 a call)
+fn adb_events(e: &Expr, ev: &mut Vec<u8>) {
+    match &e.kind {
+        ExprKind::Var(v) => {
+            let b = v.borrow();
+            if (b.global || b.label.is_some()) && !b.ty.is_func() {
+                ev.push(if b.ty.q & crate::ast::Q_IO != 0 { 0 } else { 1 });
+            }
+        }
+        ExprKind::Call(f, args) => {
+            for a in args.iter().rev() {
+                adb_events(a, ev);
+            }
+            if !matches!(f.kind, ExprKind::Var(_)) {
+                adb_events(f, ev);
+            }
+            ev.push(2);
+        }
+        ExprKind::Assign(op, l, r) => {
+            if op.is_some() {
+                adb_events(l, ev);
+            }
+            adb_events(r, ev);
+            adb_events(l, ev);
+        }
+        ExprKind::Bin(_, x, y) | ExprKind::Comma(x, y) => {
+            adb_events(x, ev);
+            adb_events(y, ev);
+        }
+        ExprKind::Cond(c, x, y) => {
+            adb_events(c, ev);
+            adb_events(x, ev);
+            adb_events(y, ev);
+        }
+        // (a datum's address: its bank's data)
+        ExprKind::Addr(x) => {
+            let mut v = Vec::new();
+            adb_events(x, &mut v);
+            ev.extend(v.into_iter().map(|e| if e == 0 { 0 } else { 1 }));
+        }
+        // (3: through a pointer of no data's address)
+        ExprKind::Deref(x) => {
+            let n = ev.len();
+            adb_events(x, ev);
+            if !ev[n..].contains(&1) {
+                ev.push(3);
+            }
+        }
+        ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Member(x, ..) => adb_events(x, ev),
+        ExprKind::Builtin(_, args) => {
+            for a in args {
+                adb_events(a, ev);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// the first data event of a statement: Ok(None) when it has none
+fn adb_first(s: &Stmt) -> Result<Option<u8>, ()> {
+    let of = |e: &Expr| {
+        let mut v = Vec::new();
+        adb_events(e, &mut v);
+        v.first().copied()
+    };
+    match s {
+        Stmt::Expr(e) if of(e) == Some(3) => Err(()),
+        Stmt::Expr(e) => Ok(of(e)),
+        Stmt::Block(v, ..) => {
+            for x in v {
+                match adb_first(x) {
+                    Ok(None) => continue,
+                    r => return r,
+                }
+            }
+            Ok(None)
+        }
+        Stmt::If(c, ..) => of(c).map(Some).ok_or(()),
+        Stmt::Return(Some(e), _) => Ok(of(e)),
+        Stmt::Empty(_) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// 'A': ADB set at the test's start (as early as it can go); 'B': before
+/// the test's first I/O access after its last other data; None: neither
+fn adb0_mode(c: &Expr, then: &Stmt) -> Option<char> {
+    let io_first = adb_first(then) == Ok(Some(0));
+    fn parts<'a>(e: &'a Expr, v: &mut Vec<&'a Expr>) {
+        match &e.kind {
+            ExprKind::Bin(BinOp::LAnd | BinOp::LOr, x, y) => {
+                parts(x, v);
+                parts(y, v);
+            }
+            _ => v.push(e),
+        }
+    }
+    let mut ps = Vec::new();
+    parts(c, &mut ps);
+    let evs: Vec<Vec<u8>> = ps.iter().map(|p| { let mut v = Vec::new(); adb_events(p, &mut v); v }).collect();
+    let z = |x: &u8| *x == 0 || *x == 3;
+    if std::env::var("DBGADB0").is_ok() {
+        eprintln!("adb0 {:?} io_first {}", evs, io_first);
+    }
+    // (a test of two or more I/O parts: whatever the arm starts with)
+    match evs.iter().rposition(|e| !e.iter().all(z)) {
+        None if evs.iter().any(|e| e.contains(&0)) && (io_first || evs.len() >= 3 && std::env::var("NOADB0MULTI").is_err()) => Some('A'),
+        Some(k) if k + 1 < evs.len() && io_first && evs[k + 1..].iter().all(|e| e.contains(&0) && e.iter().all(z)) => Some('B'),
+        _ => None,
+    }
+}
+
+/// far data: ADB set to bank 0 as early as it can go before the end of
+/// `out`, unless known to be 0 there: the index of the two lines put in
+fn adb0_insert(out: &mut Vec<Line>, io: &[String]) -> Option<usize> {
+    let ins = adb0_point(out, out.len(), io)?;
+    out.insert(ins, Line::Ins("MOVN".into(), "A, #0".into()));
+    out.insert(ins + 1, Line::Ins("MOV".into(), "ADB, A".into()));
+    Some(ins)
+}
+
+/// far data: the earliest point before `p` bank 0 can be set (None: known
+/// to be set there already)
+fn adb0_point(out: &[Line], p: usize, io: &[String]) -> Option<usize> {
+    let opa = |l: &Line| -> Option<(String, String)> {
+        match l {
+            Line::Ins(o, a) => Some((o.clone(), a.clone())),
+            Line::Br(o, a, _) => Some((o.clone(), a.clone())),
+            _ => None,
+        }
+    };
+    let mut j = p;
+    while j > 0 {
+        match &out[j - 1] {
+            Line::Label(_) | Line::Br(..) => break,
+            Line::Ins(o, a) if a.contains("ADB") || o.starts_with("CALL") => break,
+            _ => j -= 1,
+        }
+    }
+    // (the bank there)
+    let mut k = j;
+    let zero = loop {
+        if k == 0 {
+            break false;
+        }
+        match &out[k - 1] {
+            Line::Label(_) => break false,
+            l => {
+                if let Some((o, a)) = opa(l) {
+                    if o.starts_with("CALL") {
+                        break false;
+                    }
+                    if o == "MOV" && a == "ADB, A" {
+                        break k >= 2 && matches!(&out[k - 2], Line::Ins(o2, a2) if o2 == "MOVN" && a2 == "A, #0");
+                    }
+                    if let Some(q) = a.find("ADB:") {
+                        let s: String = a[q + 4..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                        break io.iter().any(|x| *x == s);
+                    }
+                }
+                k -= 1;
+            }
+        }
+    };
+    if zero {
+        return None;
+    }
+    let mut ins = j;
+    while ins < p && matches!(out[ins], Line::Dbg(_)) {
+        ins += 1;
+    }
+    // (after an access in A's statement: at the next statement's start)
+    if ins == j && j > 0 && j < p && matches!(&out[j - 1], Line::Ins(..)) {
+        match out[j..p].iter().position(|l| matches!(l, Line::Dbg(d) if d.starts_with("._LINE"))) {
+            Some(q) => {
+                ins = j + q;
+                while ins < p && matches!(out[ins], Line::Dbg(_)) {
+                    ins += 1;
+                }
+            }
+            None => ins = p,
+        }
+    }
+    Some(ins)
 }
