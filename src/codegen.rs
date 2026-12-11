@@ -10420,7 +10420,7 @@ impl<'a> Gen<'a> {
                     if let ExprKind::Bin(bop, a, b) = &strip_casts(r).kind {
                         if matches!(bop, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && sz <= 2 && !want {
                             let (a, b) = (strip_casts(a), strip_casts(b));
-                            let o1 = self.level() >= 1 && sz == 1 && matches!(m, Mem::Sym(..)) && !self.m.far_data;
+                            let o1 = self.level() >= 1 && sz == 1 && (matches!(m, Mem::Sym(..)) || std::env::var("NOADDG").is_err() && { let f = m.fmt(); f.starts_with("@RW") || f.starts_with("@VW") }) && !self.m.far_data;
                             // (one more or less: INC, DEC)
                             if matches!(bop, BinOp::Add | BinOp::Sub) && same_lvalue(a, l) && const_of(b) == Some(1) {
                                 self.emit(&format!("{}{}", if *bop == BinOp::Add { "INC" } else { "DEC" }, if sz == 1 { "" } else { "W" }), &m.fmt());
