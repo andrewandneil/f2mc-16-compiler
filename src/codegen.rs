@@ -8103,6 +8103,12 @@ impl<'a> Gen<'a> {
                     return;
                 }
             }
+            // (a kept temporary's word narrowed for a byte argument: extended)
+            if self.narrow_loads && std::env::var("NOCZXCSE").is_err() && self.level() >= 1 && !to.is_signed() && matches!(&x.kind, ExprKind::Var(v) if &*v.borrow().name == ".ct") {
+                self.ev(x);
+                self.emit0("ZEXT");
+                return;
+            }
             if self.narrow_loads && narrow_source(x) {
                 // a byte read of the word
                 if let Some(m) = self.mem_operand(x) {
