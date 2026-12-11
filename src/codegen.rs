@@ -9739,6 +9739,66 @@ impl<'a> Gen<'a> {
     }
 
     fn assign_in(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (level 4: `v = k + x + v` just after v was set from A: from A,
+        // the others added, the constant last)
+        if op.is_none() && !want && self.level() >= 4 && std::env::var("NOASUMA").is_err() {
+            if let Some(lm @ (Mem::Rv(_) | Mem::RvL(_))) = self.mem_operand(l) {
+                let sz = l.ty.size(&self.m);
+                let held = format!("{}, A", lm.fmt());
+                let just = matches!(self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if (o == "MOVL" && sz == 4 || o == "MOVW" && sz == 2) && *a == held);
+                // (the statement setting it read no register local)
+                let clean = {
+                    let mut ok = true;
+                    let mut skip_store = true;
+                    let mut lead = true;
+                    for x in self.out.iter().rev() {
+                        if lead && matches!(x, Line::Dbg(_)) {
+                            continue;
+                        }
+                        lead = false;
+                        match x {
+                            Line::Dbg(d) if d.contains("._LINE") => break,
+                            Line::Label(_) | Line::Br(..) => break,
+                            Line::Ins(_, a) => {
+                                if skip_store { skip_store = false; continue; }
+                                if a.contains("VW") || a.contains("VL") { ok = false; }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ok
+                };
+                if just && clean && r.ty.size(&self.m) == sz {
+                    fn terms<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+                        match &strip_casts(e).kind {
+                            ExprKind::Bin(BinOp::Add, a, b) => {
+                                terms(a, out);
+                                terms(b, out);
+                            }
+                            _ => out.push(e),
+                        }
+                    }
+                    let mut ts = vec![];
+                    terms(r, &mut ts);
+                    let selfs: Vec<_> = ts.iter().filter(|t| same_lvalue(strip_casts(t), l)).collect();
+                    let ks: Vec<i64> = ts.iter().filter_map(|t| const_of(t)).collect();
+                    let others: Vec<&Expr> = ts.iter().filter(|t| !same_lvalue(strip_casts(t), l) && const_of(t).is_none()).copied().collect();
+                    let ok = selfs.len() == 1 && ks.len() == 1 && others.iter().all(|t| strip_casts(t).ty.size(&self.m) == sz && matches!(self.mem_operand(strip_casts(t)), Some(Mem::Sym(..))));
+                    if ok && !others.is_empty() {
+                        let (add, sfx) = if sz == 4 { ("ADDL", "") } else { ("ADDW", "") };
+                        let _ = sfx;
+                        for t in &others {
+                            let m = self.mem_operand(strip_casts(t)).unwrap();
+                            self.emit(add, &format!("A, {}", m.fmt()));
+                        }
+                        let k = ks[0];
+                        if sz == 4 { self.emit("ADDL", &format!("A, #{}", k as i32)); } else { self.emit("ADDW", &format!("A, #{}", k as i16)); }
+                        self.store_mem(&lm, &l.ty);
+                        return;
+                    }
+                }
+            }
+        }
         // (a test's conditional through its temporary: each arm's value
         // left in A, stored at the join)
         if let (None, ExprKind::Var(v), ExprKind::Cond(c, a, b)) = (op, &l.kind, &strip_casts(r).kind) {
