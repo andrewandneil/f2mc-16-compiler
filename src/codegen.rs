@@ -7018,6 +7018,18 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                // (a row's element, (&g + X) + Y: the indexes summed, the
+                // array's address added last)
+                if nb.is_none() && std::env::var("NONESTIX").is_err() && self.level() >= 1 {
+                    if let ExprKind::Bin(BinOp::Add, x, y) = &base.kind {
+                        if let ExprKind::Bin(BinOp::Add, s, o) = &x.kind {
+                            if matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && const_of(o).is_none() && !o.ty.is_ptr() && const_of(y).is_none() && !y.ty.is_ptr() && o.ty.size(&self.m) == 2 && y.ty.size(&self.m) == 2 {
+                                let sum = Expr { kind: ExprKind::Bin(BinOp::Add, o.clone(), y.clone()), ty: o.ty.clone(), line: base.line };
+                                nb = Some(Expr { kind: ExprKind::Bin(BinOp::Add, s.clone(), Box::new(sum)), ty: base.ty.clone(), line: base.line });
+                            }
+                        }
+                    }
+                }
                 match &nb {
                     Some(b) => self.ev(b),
                     None => self.ev(base),
