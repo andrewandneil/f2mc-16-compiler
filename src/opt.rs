@@ -5369,6 +5369,57 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                 }
             }
         }
+        // (a value set inside a node's expression: live with what the
+        // expression reads after)
+        if let (Some(e), false) = (n.expr, std::env::var("NOINNERDEF").is_ok()) {
+            let e: &Expr = unsafe { &*e };
+            fn order(e: &Expr, ev: &mut Vec<(bool, VKey)>) {
+                match &e.kind {
+                    ExprKind::Var(v) => ev.push((false, vkey(v))),
+                    ExprKind::Assign(op, l, r) => {
+                        if let ExprKind::Var(v) = &strip_casts(l).kind {
+                            if op.is_some() {
+                                ev.push((false, vkey(v)));
+                            }
+                            order(r, ev);
+                            ev.push((true, vkey(v)));
+                        } else {
+                            order(l, ev);
+                            order(r, ev);
+                        }
+                    }
+                    ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => {
+                        order(a, ev);
+                        order(b, ev);
+                    }
+                    ExprKind::Un(_, a) | ExprKind::IncDec(_, _, a) | ExprKind::Cast(a, _) | ExprKind::Deref(a) | ExprKind::Addr(a) | ExprKind::Member(a, ..) => order(a, ev),
+                    ExprKind::Cond(a, b, c) => {
+                        order(a, ev);
+                        order(b, ev);
+                        order(c, ev);
+                    }
+                    ExprKind::Call(g, args) => {
+                        order(g, ev);
+                        args.iter().for_each(|x| order(x, ev));
+                    }
+                    ExprKind::Builtin(_, args) => args.iter().for_each(|x| order(x, ev)),
+                    _ => {}
+                }
+            }
+            let mut ev = vec![];
+            order(e, &mut ev);
+            for (i, (isdef, d)) in ev.iter().enumerate() {
+                if !*isdef || !n.defs.contains(d) || !live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".cse2") {
+                    continue;
+                }
+                for (_, o) in &ev[i + 1..] {
+                    if o != d {
+                        inter.insert((*d, *o));
+                        inter.insert((*o, *d));
+                    }
+                }
+            }
+        }
         if n.call {
             for o in out {
                 if !n.defs.contains(o) {
@@ -9983,6 +10034,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             if std::env::var("NOPINCT").is_err() {
                 pinc_then_test(v, out);
             }
+            if std::env::var("NOCSEIF2").is_err() {
+                if2(v, out);
+            }
         }
         match s {
             Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
@@ -10018,6 +10072,141 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
+        }
+    }
+    // (`if (..E..) X; if (..E..)`, E a global masked by a constant, read
+    // where each test always reads, X not writing it: E kept from the first)
+    fn if2(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) {
+        fn always<'a>(e: &'a Expr, acc: &mut Vec<&'a Expr>) {
+            match &e.kind {
+                ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) => always(a, acc),
+                ExprKind::Un(UnOp::LNot, a) => always(a, acc),
+                ExprKind::Cond(c, _, _) => always(c, acc),
+                ExprKind::Bin(_, a, b) => {
+                    acc.push(e);
+                    always(a, acc);
+                    always(b, acc);
+                }
+                ExprKind::Cast(a, _) | ExprKind::Un(_, a) => {
+                    acc.push(e);
+                    always(a, acc);
+                }
+                _ => {}
+            }
+        }
+        fn gvar(x: &Expr) -> Option<String> {
+            match &strip_casts(x).kind {
+                ExprKind::Var(g) => {
+                    let b = g.borrow();
+                    ((b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && !b.ty.is_array() && b.ty.is_integer()).then(|| b.name.to_string())
+                }
+                _ => None,
+            }
+        }
+        let is_e = |x: &Expr| matches!(&x.kind, ExprKind::Bin(BinOp::And, a, c) if gvar(a).is_some() && const_val(strip_casts(c)).is_some());
+        // (what an arm writes: globals by name; None for a call or a store through memory)
+        fn arm_writes(s: &Stmt) -> Option<Vec<String>> {
+            let mut w = vec![];
+            let mut bad = false;
+            let mut f = |e: &Expr| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                ExprKind::Call(..) | ExprKind::Builtin(..) => bad = true,
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+                    let mut y = strip_casts(l);
+                    while let ExprKind::Member(z, ..) = &y.kind {
+                        y = strip_casts(z);
+                    }
+                    match &y.kind {
+                        ExprKind::Var(g) => w.push(g.borrow().name.to_string()),
+                        _ => bad = true,
+                    }
+                }
+                _ => {}
+            });
+            fn each(s: &Stmt, f: &mut dyn FnMut(&Expr), bad: &mut bool) {
+                match s {
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| each(x, f, bad)),
+                    Stmt::Expr(e) => f(e),
+                    Stmt::Empty(_) => {}
+                    Stmt::If(c, a, b, _) => {
+                        f(c);
+                        each(a, f, bad);
+                        if let Some(b) = b {
+                            each(b, f, bad);
+                        }
+                    }
+                    _ => *bad = true,
+                }
+            }
+            let mut bad2 = false;
+            each(s, &mut f, &mut bad2);
+            (!bad && !bad2).then_some(w)
+        }
+        for k in 0..v.len().saturating_sub(1) {
+            let (l1, l2) = v.split_at_mut(k + 1);
+            let (Stmt::If(c1, a1, None, _), Stmt::If(c2, ..)) = (&mut l1[k], &mut l2[0]) else { continue };
+            let mut acc1 = vec![];
+            always(c1, &mut acc1);
+            let mut acc2 = vec![];
+            always(c2, &mut acc2);
+            let Some(e) = acc1.iter().find(|x| is_e(x) && acc2.iter().any(|y| sx(y) == sx(x))).map(|x| (*x).clone()) else { continue };
+            let g = gvar(match &e.kind { ExprKind::Bin(_, a, _) => a, _ => unreachable!() }).unwrap();
+            match arm_writes(a1) {
+                Some(w) if !w.contains(&g) => {}
+                _ => continue,
+            }
+            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                name: ".cse2".into(),
+                ty: e.ty.clone(),
+                storage: Storage::Auto,
+                global: false,
+                defined: true,
+                has_init: false,
+                offset: 0,
+                param: false,
+                id: 0,
+                used: true,
+                label: None,
+                line: 0,
+                file: 0,
+                init: None,
+                addr_taken: false,
+                ord: 0,
+                referenced: true,
+                implicit: false,
+                implicit_read: 0,
+            }));
+            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: e.ty.clone(), line: e.line };
+            let key = sx(&e);
+            let mut set = false;
+            walk_mut(c1, &mut |y| {
+                if !set && sx(y) == key {
+                    let line = y.line;
+                    *y = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(y.clone())), ty: y.ty.clone(), line };
+                    set = true;
+                    return true;
+                }
+                false
+            });
+            // (in the second test: only where it always reads)
+            fn first_part(e: &mut Expr) -> &mut Expr {
+                match e.kind {
+                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) => {
+                        let ExprKind::Bin(_, a, _) = &mut e.kind else { unreachable!() };
+                        first_part(a)
+                    }
+                    _ => e,
+                }
+            }
+            walk_mut(first_part(c2), &mut |y| {
+                if sx(y) == key {
+                    let line = y.line;
+                    *y = tvar.clone();
+                    y.line = line;
+                    return true;
+                }
+                false
+            });
+            out.push(tv);
         }
     }
     // (`g = *p++;` with g and p globals, then an if testing g: the value

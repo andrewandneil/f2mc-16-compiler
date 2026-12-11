@@ -9826,6 +9826,17 @@ impl<'a> Gen<'a> {
                     self.rt -= skip + skip4;
                     self.rw0_skip = was;
                     self.free_mask = fm;
+                    // (the right a value set into a register variable: the
+                    // left back in A, the variable its operand)
+                    if std::env::var("NOASGRV").is_err() && self.level() >= 1 {
+                        if let ExprKind::Assign(None, v, _) = &strip_casts(b).kind {
+                            if let Some(m @ Mem::Rv(_)) = self.mem_operand(strip_casts(v)).filter(|_| matches!(&strip_casts(v).kind, ExprKind::Var(x) if &*x.borrow().name == ".cse2")) {
+                                self.emit("MOVW", &format!("A, RW{}", r));
+                                self.emit(&format!("{}W", ins), &format!("A, {}", m.fmt()));
+                                return;
+                            }
+                        }
+                    }
                     self.emit(&format!("{}W", ins), &format!("A, RW{}", r));
                     if op == BinOp::Sub {
                         self.emit("NEGW", "A");
