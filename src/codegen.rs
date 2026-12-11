@@ -3820,7 +3820,22 @@ impl<'a> Gen<'a> {
                     Line::Ins(o, a) if !o.starts_with("CMP") && !o.starts_with("PUSH") && !o.starts_with("POP") && !(std::env::var("NOBLKINC").is_err() && (o == "INCW" || o == "DECW")) => {
                         let dest = a.split(", ").next().unwrap_or("");
                         let dest = if std::env::var("NOBLKDIR").is_err() { dest.strip_prefix("S:").unwrap_or(dest) } else { dest };
-                        if (self.scalars.contains(dest) || self.gscalar_regs.iter().any(|r| dest == format!("@RW{}", r) || dest == format!("@VW{}", r))) && std::env::var("NOBLKMEM").is_err() {
+                        let gmem = |x: &str| {
+                            let x = x.strip_prefix("S:").unwrap_or(x);
+                            self.scalars.contains(x) || self.gscalar_regs.iter().any(|r| x == format!("@RW{}", r) || x == format!("@VW{}", r))
+                        };
+                        // (any read of a global, or a store but of a call's
+                        // result; NOBLKRD: stores only)
+                        let rd = if std::env::var("NOBLKRD").is_ok() { None } else { Some(std::env::var("BLKRD").unwrap_or_else(|_| "3".into())) };
+                        if let Some(rd) = rd {
+                            // (a global read in the same block)
+                            let src = a.split(", ").nth(1).unwrap_or("");
+                            // (a call's result stored as it is: not)
+                            let after_call = matches!(self.out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o2, _)) if o2 == "CALLP" || o2 == "CALL" || o2 == "ADDSP");
+                            if gmem(src) || (rd == "2" || rd == "3" && !after_call) && gmem(dest) {
+                                return false;
+                            }
+                        } else if (self.scalars.contains(dest) || self.gscalar_regs.iter().any(|r| dest == format!("@RW{}", r) || dest == format!("@VW{}", r))) && std::env::var("NOBLKMEM").is_err() {
                             return false;
                         }
                         if std::env::var("BLKANY").is_ok() && !a.starts_with("CCR") {
