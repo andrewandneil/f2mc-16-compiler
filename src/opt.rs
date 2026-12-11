@@ -1474,6 +1474,9 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let in_prologue = in_prologue || std::env::var("NOSWPRO").is_err() && cmp_between && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, q) if o == "MOVW" && *q == format!("{}, A", r)) && !out[..p].iter().any(|x| is_line(x)));
                 let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue && !joined;
                 let prev = if crosses_line { None } else { prev };
+                // (a switch's value stored, then compared: read again for
+                // the next compare)
+                let prev = if std::env::var("NOSWSTCMP").is_err() && swk && cmp_between && !in_prologue && matches!(prev, Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r)) { None } else { prev };
                 // (after a label reached only by one branch on a compare of
                 // A, the code before it ending in a jump: A as at the branch)
                 if let Some(Line::Label(lab)) = prev.filter(|_| std::env::var("NORLLAB").is_err() && !swk) {
