@@ -2559,6 +2559,40 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
                     }
                 }
             }
+            // (a local of known constant value combined with a constant:
+            // set to the result)
+            if std::env::var("NOCMPDK").is_err() {
+                if let ExprKind::Assign(Some(op), x, r) = &e.kind {
+                    if let (ExprKind::Var(v), Some(rc)) = (&x.kind, const_val(strip_casts(r))) {
+                        let k = vkey(v);
+                        let ty = x.ty.clone();
+                        let sz = ty.size(&Default::default());
+                        if let (Some(c), true) = (av.get(k).and_then(const_val), sz <= 2 && !ty.is_ptr() && ty.is_integer()) {
+                            let n = match op {
+                                BinOp::Or => Some(c | rc),
+                                BinOp::And => Some(c & rc),
+                                BinOp::Xor => Some(c ^ rc),
+                                BinOp::Add => Some(c.wrapping_add(rc)),
+                                BinOp::Sub => Some(c.wrapping_sub(rc)),
+                                _ => None,
+                            };
+                            if let Some(n) = n {
+                                let n = match (sz, ty.is_signed()) {
+                                    (1, false) => n & 0xff,
+                                    (1, true) => n as i8 as i64,
+                                    (2, false) => n & 0xffff,
+                                    _ => n as i16 as i64,
+                                };
+                                let line = e.line;
+                                let kc = Expr { kind: ExprKind::Const(n), ty: ty.clone(), line };
+                                *e = Expr { kind: ExprKind::Assign(None, x.clone(), Box::new(kc)), ty, line };
+                                update(e, av, cands);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             subst(e, av);
             if has_branch(e) {
                 let mut vars = vec![];
