@@ -8663,8 +8663,39 @@ impl<'a> Gen<'a> {
                 let op = if self.m.far_data { "MOVL" } else { "MOVW" };
                 self.emit(op, &format!("A, #LS_{}", k));
             }
-            ExprKind::Deref(p) => self.ev(p),
+            ExprKind::Deref(p) => {
+                // (an element at a kept index register: its address made
+                // in one)
+                if std::env::var("NOAOFRV").is_err() && self.level() >= 1 && !p.ty.is_far_ptr(&self.m) {
+                    let (b, d) = split_disp(p);
+                    if let ExprKind::Bin(BinOp::Add, sa, ia) = &b.kind {
+                        if let (Some(sym), Some(Mem::Rv(r))) = (self.sym_address(sa), self.mem_operand(strip_casts(ia)).filter(|_| strip_casts(ia).ty.size(&self.m) == 2)) {
+                            self.use_reg(r as usize);
+                            self.emit("MOVEA", &format!("A, @{}+{}", Mem::Rv(r).fmt(), fmt_sym_off(&sym, d as i64)));
+                            return;
+                        }
+                    }
+                }
+                self.ev(p)
+            }
+            ExprKind::Member(b, _, off, _) if std::env::var("NOAOFRV").is_err() && self.level() >= 1 && matches!(&b.kind, ExprKind::Deref(p) if !p.ty.is_far_ptr(&self.m) && matches!(&split_disp(p).0.kind, ExprKind::Bin(BinOp::Add, sa, ia) if self.sym_address(sa).is_some() && matches!(self.mem_operand(strip_casts(ia)), Some(Mem::Rv(_))) && strip_casts(ia).ty.size(&self.m) == 2)) => {
+                let ExprKind::Deref(p) = &b.kind else { unreachable!() };
+                let (bb, d) = split_disp(p);
+                let ExprKind::Bin(_, sa, ia) = &bb.kind else { unreachable!() };
+                let sym = self.sym_address(sa).unwrap();
+                let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(ia)) else { unreachable!() };
+                self.use_reg(r as usize);
+                self.emit("MOVEA", &format!("A, @{}+{}", Mem::Rv(r).fmt(), fmt_sym_off(&sym, d as i64 + *off as i64)));
+            }
             ExprKind::Member(b, _, off, _) => {
+                // (an element at a kept index register: its address made
+                // in one)
+                if std::env::var("NOAOFRV").is_err() && self.level() >= 1 && !x.ty.is_far_ptr(&self.m) {
+                    if let Some(m @ Mem::Ix(..)) = self.mem_operand(x).filter(|m| { let f = m.fmt(); f.starts_with("@VW") && f.contains("+_") }) {
+                        self.emit("MOVEA", &format!("A, {}", m.fmt()));
+                        return;
+                    }
+                }
                 self.address_of(b);
                 if *off != 0 {
                     self.load_const(*off as i64, 2, false);

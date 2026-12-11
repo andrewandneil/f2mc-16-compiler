@@ -7024,6 +7024,10 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 } else {
                     *a = rename(a, &map);
                 }
+            } else if std::env::var("NOFIXV").is_err() && reg_tokens(a).iter().any(|t| matches!(t.2, Reg::V(_))) {
+                // (a local's register in a block copy: still named)
+                let mv: std::collections::HashMap<Reg, Reg> = map.iter().filter(|(f, _)| matches!(f, Reg::V(_))).map(|(f, t)| (*f, *t)).collect();
+                *a = rename(a, &mv);
             }
             if vlate {
                 vl(a);
