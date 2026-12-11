@@ -5550,8 +5550,9 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(src)), ty: ty.clone(), line: 0 };
         if let Stmt::Block(v, ..) = &mut b2 {
             if !narrow {
-                // on entry, ahead of the first line
-                v.insert(0, Stmt::Expr(set));
+                // on entry, ahead of the first line (in the parameters' order)
+                let at = if std::env::var("NOPARAMORD").is_err() { promoted.len().min(v.len()) } else { 0 };
+                v.insert(at, Stmt::Expr(set));
                 *body = b2;
                 promoted.push((vkey(&tv), k));
                 out.push(tv);
