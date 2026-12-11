@@ -6555,6 +6555,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         match s {
             Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
             Stmt::If(c, a, b, _) => {
+                if let Some(b) = b {
+                    try_else_step(c, b, out);
+                }
                 try_if(c, a, out);
                 go(a, out);
                 if let Some(b) = b {
@@ -6564,6 +6567,81 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
+    }
+    // (a global's field compared with a constant, the else arm stepping it
+    // first: its value kept from the test)
+    fn try_else_step(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>) {
+        if std::env::var("NOCSEIFF").is_ok() {
+            return;
+        }
+        let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r) = &strip_casts(c).kind else { return };
+        if const_val(strip_casts(r)).is_none() {
+            return;
+        }
+        let f = strip_casts(l).clone();
+        if !is_bitfield(&f) || f.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+            return;
+        }
+        let mut gl = false;
+        crate::ast::walk_expr(&f, &mut |x| gl |= matches!(&x.kind, ExprKind::Var(v) if { let vb = v.borrow(); (vb.global || matches!(vb.storage, Storage::Extern | Storage::Static)) && vb.ty.q & (Q_VOLATILE | Q_IO) == 0 }));
+        if !gl {
+            return;
+        }
+        let key = sx(&f);
+        let first = match b {
+            Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
+            s => Some(s),
+        };
+        let Some(Stmt::Expr(e1)) = first else { return };
+        let step: i64 = match &e1.kind {
+            ExprKind::IncDec(inc, _, x) if sx(strip_casts(x)) == key => if *inc { 1 } else { -1 },
+            _ => return,
+        };
+        let ty = f.ty.unqual();
+        let t = Var {
+            name: ".ct".into(),
+            ty: ty.clone(),
+            storage: Storage::Auto,
+            global: false,
+            defined: true,
+            has_init: false,
+            offset: 0,
+            param: false,
+            id: 0,
+            used: true,
+            label: None,
+            line: 0,
+            file: 0,
+            init: None,
+            addr_taken: false,
+            ord: 0,
+            referenced: true,
+            implicit: false,
+            implicit_read: 0,
+        };
+        let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
+        let mut done = false;
+        walk_mut(c, &mut |x| {
+            if !done && sx(strip_casts(x)) == key && !matches!(x.kind, ExprKind::Cast(..)) {
+                let line = x.line;
+                *x = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
+                done = true;
+                return true;
+            }
+            false
+        });
+        if !done {
+            return;
+        }
+        let line = e1.line;
+        let it = Ty::int();
+        let tv_int = Expr { kind: ExprKind::Cast(Box::new(Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line }), true), ty: it.clone(), line };
+        let k = Expr { kind: ExprKind::Const(step.abs()), ty: it.clone(), line };
+        let sum = Expr { kind: ExprKind::Bin(if step > 0 { BinOp::Add } else { BinOp::Sub }, Box::new(tv_int), Box::new(k)), ty: it.clone(), line };
+        let rhs = Expr { kind: ExprKind::Cast(Box::new(sum), true), ty: f.ty.clone(), line };
+        *e1 = Expr { kind: ExprKind::Assign(None, Box::new(f.clone()), Box::new(rhs)), ty: f.ty.clone(), line };
+        out.push(tv);
     }
     fn try_if(c: &mut Expr, a: &mut Stmt, out: &mut Vec<VarRef>) {
         // (a plain test: no calls, no stores)
