@@ -9739,6 +9739,22 @@ impl<'a> Gen<'a> {
     }
 
     fn assign_in(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a stepped byte's new value, kept to be tested and stored: a
+        // byte's step)
+        if op.is_none() && matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".sk") {
+            if let ExprKind::Bin(o @ (BinOp::Add | BinOp::Sub), g, k) = &strip_casts(r).kind {
+                if let (Some(m), Some(k)) = (self.mem_operand(strip_casts(g)), const_of(k)) {
+                    if strip_casts(g).ty.size(&self.m) == 1 && !strip_casts(g).ty.is_signed() && (0..=15).contains(&k) {
+                        self.load_mem(&m, &strip_casts(g).ty);
+                        self.emit(if *o == BinOp::Add { "ADD" } else { "SUB" }, &format!("A, #{}", k));
+                        if let Some(lm) = self.mem_operand(l) {
+                            self.store_mem(&lm, &l.ty);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         // (level 4: `v = k + x + v` just after v was set from A: from A,
         // the others added, the constant last)
         if op.is_none() && !want && self.level() >= 4 && std::env::var("NOASUMA").is_err() {

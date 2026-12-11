@@ -65,6 +65,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOFDEC").is_err() {
         field_dec(&mut body);
     }
+    if std::env::var("NOSINKST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 {
+        sink_store(&mut body);
+    }
     if std::env::var("NOCONDTST").is_err() {
         cond_in_test(&mut body);
     }
@@ -609,7 +612,7 @@ pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     each_expr(body, &mut |e| {
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Var(v) = &x.kind {
-                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct" | ".lh" | ".fd") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
+                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct" | ".lh" | ".fd" | ".sk") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
                     out.push(v.clone());
                 }
             }
@@ -949,6 +952,58 @@ fn field_dec(s: &mut Stmt) {
         }
         Stmt::Block(v, ..) => v.iter_mut().for_each(field_dec),
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => field_dec(b),
+        _ => {}
+    }
+}
+
+/// Level 4: `if ((g op= k) == c) g = d;`: the new value made in a
+/// temporary and tested, then either stored (`else g = t;`).
+fn sink_store(s: &mut Stmt) {
+    match s {
+        Stmt::If(c, a, b, ln) if b.is_none() => {
+            let one = match &**a {
+                Stmt::Block(v, ..) => {
+                    let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+                    if w.len() == 1 { Some(w[0].clone()) } else { None }
+                }
+                x => Some(x.clone()),
+            };
+            let mut done = false;
+            if let ExprKind::Bin(cop @ (BinOp::Eq | BinOp::Ne), l, k2) = &c.kind {
+                if let (ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub)), g, k), Some(_)) = (&strip_casts(l).kind, const_val(k2)) {
+                    let g_ok = matches!(&strip_casts(g).kind, ExprKind::Var(v) if v.borrow().global) && const_val(k).is_some();
+                    let arm_ok = matches!(&one, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, x, r) if crate::codegen::same_lvalue(strip_casts(x), strip_casts(g)) && const_val(r).is_some()));
+                    if g_ok && arm_ok {
+                        let mut t = atemp(&g.ty);
+                        if let ExprKind::Var(x) = &t.kind {
+                            x.borrow_mut().name = ".sk".into();
+                        }
+                        let line = l.line;
+                        t.line = line;
+                        let gty = g.ty.clone();
+                        let val = Expr { kind: ExprKind::Bin(*op, g.clone(), k.clone()), ty: gty.clone(), line };
+                        let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(val)), ty: gty.clone(), line };
+                        let cty = c.ty.clone();
+                        let cline = c.line;
+                        let newc = Expr { kind: ExprKind::Bin(*cop, Box::new(set), k2.clone()), ty: cty, line: cline };
+                        let store = Expr { kind: ExprKind::Assign(None, g.clone(), Box::new(t.clone())), ty: gty, line: *ln };
+                        *c = newc;
+                        SINK_ORDER.with(|m| m.borrow_mut().push(cline));
+                        *b = Some(Box::new(Stmt::Block(vec![Stmt::Expr(store)], *ln, LATE_ELSE)));
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                sink_store(a);
+            }
+        }
+        Stmt::If(_, a, Some(b), _) => {
+            sink_store(a);
+            sink_store(b);
+        }
+        Stmt::Block(v, ..) => v.iter_mut().for_each(sink_store),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => sink_store(b),
         _ => {}
     }
 }
