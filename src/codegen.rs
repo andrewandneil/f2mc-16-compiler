@@ -1836,7 +1836,11 @@ impl<'a> Gen<'a> {
                 eprintln!("FUNC {}", f.var.borrow().name);
             }
             crate::opt::OPT_LEVEL.with(|l| l.set(self.level()));
-            let mut body = crate::opt::optimize(f.body.clone());
+            let mut b0 = f.body.clone();
+            if std::env::var("NOFOLDCOMMA").is_err() {
+                crate::opt::fold_commas(&mut b0);
+            }
+            let mut body = crate::opt::optimize(b0);
             if std::env::var("DUMPG").is_ok() {
                 crate::opt::dump_globals(&f.var.borrow().name, &body);
             }

@@ -4823,6 +4823,51 @@ pub fn high_index(body: Vec<Line>) -> Vec<Line> {
 // ------------------------------------------------- common addresses
 
 /// Each subexpression, children first stopping where `f` says so.
+/// A comma whose left side is a constant: its right side (and what that
+/// leaves constant, folded).
+pub fn fold_commas(body: &mut Stmt) {
+    fn go(e: &mut Expr) -> bool {
+        let mut hit = false;
+        match &mut e.kind {
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+                hit |= go(a);
+                hit |= go(b);
+            }
+            ExprKind::Cond(a, b, c) => {
+                hit |= go(a);
+                hit |= go(b);
+                hit |= go(c);
+            }
+            ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => hit |= go(x),
+            ExprKind::Call(g, args) => {
+                hit |= go(g);
+                for a in args {
+                    hit |= go(a);
+                }
+            }
+            _ => {}
+        }
+        if let ExprKind::Comma(a, b) = &e.kind {
+            if matches!(a.kind, ExprKind::Const(_)) {
+                let (ty, line) = (e.ty.clone(), e.line);
+                let mut b = (**b).clone();
+                b.ty = ty;
+                b.line = line;
+                *e = b;
+                return true;
+            }
+        }
+        if hit && matches!(e.kind, ExprKind::Bin(..) | ExprKind::Cast(..) | ExprKind::Un(..)) {
+            let x = std::mem::replace(e, konst(0, &Ty::int()));
+            *e = crate::parse::fold_expr(x);
+        }
+        hit
+    }
+    stmt_exprs_mut(body, &mut |e| {
+        go(e);
+    });
+}
+
 pub(crate) fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     if f(e) {
         return;
