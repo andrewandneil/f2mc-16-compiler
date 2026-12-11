@@ -16320,13 +16320,62 @@ fn relax(lines: Vec<Line>, opt: bool) -> Vec<Line> {
     let fused_dec: std::collections::HashSet<usize> = fuse.iter().filter(|(b, _)| !long[**b]).map(|(_, f)| f.0).collect();
     let fused_load: std::collections::HashSet<usize> = fuse.keys().filter(|b| !long[**b]).map(|b| b - 1).collect();
     let mut out = Vec::with_capacity(lines.len());
+    let lines_ref = lines.clone();
+    let out_next = |v: &Vec<Line>, k: usize| v.get(k + 1).cloned();
+    let mut pend_label: Option<String> = None;
+    let mut skip: std::collections::HashSet<usize> = Default::default();
     for (k, mut l) in lines.into_iter().enumerate() {
+        if skip.contains(&k) {
+            continue;
+        }
         if fused_dec.contains(&k) || fused_load.contains(&k) {
             continue;
         }
         if let (Some((_, op, x)), false) = (fuse.get(&k), long[k]) {
             if let Line::Br(_, _, t) = &l {
                 out.push(Line::Br(op.clone(), format!("{}, ", x), t.clone()));
+                continue;
+            }
+        }
+        // (a branch inverted over a jump, far: as it was, short, over the
+        // long jump)
+        if long[k] {
+            if let (Line::Br(op, pre, t), Some(Line::Dbg(d))) = (&l, out_next(&lines_ref, k)) {
+                if let Some(rest) = d.strip_prefix("\u{0}inv\t") {
+                    let mut it = rest.splitn(2, '\t');
+                    let l1 = it.next().unwrap_or("").to_string();
+                    let ls = it.next().unwrap_or("");
+                    if let Some(orig) = crate::opt::invert(op) {
+                        out.push(Line::Br(orig.into(), pre.clone(), l1.clone()));
+                        for x in ls.split('\u{1}').filter(|x| !x.is_empty()) {
+                            out.push(Line::Dbg(x.to_string()));
+                        }
+                        out.push(Line::Br("BRA16".into(), String::new(), t.clone()));
+                        // (the line markers kept after it: given already)
+                        let mut j = k + 2;
+                        while let Some(Line::Dbg(x)) = lines_ref.get(j) {
+                            if ls.split('\u{1}').any(|y| y == x) {
+                                skip.insert(j);
+                            }
+                            j += 1;
+                        }
+                        pend_label = Some(l1);
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(l1) = pend_label.take() {
+            // (after the marker: the label, unless it is there already)
+            let mut j = k;
+            while matches!(lines_ref.get(j), Some(Line::Dbg(_))) {
+                j += 1;
+            }
+            if !matches!(lines_ref.get(j), Some(Line::Label(n)) if *n == l1) {
+                out.push(Line::Label(l1.clone()));
+            }
+            // (the marker itself: dropped)
+            if matches!(&l, Line::Dbg(d) if d.starts_with("\u{0}inv\t")) {
                 continue;
             }
         }

@@ -1392,7 +1392,18 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         j += 1;
                     }
                     if matches!(body.get(j), Some(Line::Label(n)) if n == l1) {
+                        // (a load's truth, the last of a chain whose operand before
+                        // goes to the same place)
+                        let mut rv = out.iter().rev().filter(|l| !matches!(l, Line::Dbg(_)));
+                        let after_load = matches!(rv.next(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVX") && a.starts_with("A, "))
+                            && matches!(rv.next(), Some(Line::Br(_, _, t)) if t == l2)
+                            && body[i + 1..k].iter().any(is_line);
                         out.push(Line::Br(inv.into(), pre.clone(), l2.clone()));
+                        // (put back as it was if the branch turns out far)
+                        if std::env::var("NOINVFAR").is_err() && !op.starts_with('C') && after_load {
+                            let ls: Vec<String> = body[i + 1..k].iter().filter_map(|l| if let Line::Dbg(d) = l { Some(d.clone()) } else { None }).collect();
+                            out.push(Line::Dbg(format!("\u{0}inv\t{}\t{}", l1, ls.join("\u{1}"))));
+                        }
                         let at = body.iter().position(|l| matches!(l, Line::Label(n) if n == l2));
                         let next = at.and_then(|p| body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_))));
                         for l in &body[i + 1..k] {
