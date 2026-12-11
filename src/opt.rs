@@ -1993,6 +1993,23 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         }
         false
     }).collect();
+    // (labels reaching their jump past another label)
+    let thru_label: std::collections::HashSet<String> = (0..body.len()).filter_map(|i| match &body[i] {
+        Line::Label(n) => {
+            let mut j = i + 1;
+            let mut lab = false;
+            while let Some(l) = body.get(j) {
+                match l {
+                    Line::Dbg(_) => {}
+                    Line::Label(_) => lab = true,
+                    _ => break,
+                }
+                j += 1;
+            }
+            (lab && matches!(body.get(j), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty())).then(|| n.clone())
+        }
+        _ => None,
+    }).collect();
     // (a field's value compared: as a bit test's branch)
     let field_cmp: Vec<bool> = (0..body.len()).map(|i| {
         std::env::var("NOTHRFLD").is_err() && i >= 4 && matches!(&body[i], Line::Br(o, a, _) if a.is_empty() && (o == "BNE" || o == "BEQ"))
@@ -2007,7 +2024,7 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
     }).collect();
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {
-            *t = if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
+            *t = if field_cmp[i] && std::env::var("NOFLDNOTHR").is_err() && thru_label.contains(t.as_str()) { t.clone() } else if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
             if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
