@@ -2890,6 +2890,31 @@ fn ptrace(k: usize, body: &[Line]) {
     }
 }
 
+/// A field's value merged from two loads at a join: masked as a word.
+fn tail_andw(mut body: Vec<Line>) -> Vec<Line> {
+    let prev_ins = |b: &[Line], i: usize| (0..i).rev().find(|&j| !matches!(b[j], Line::Dbg(_))).map(|j| b[j].clone());
+    let is_load = |l: Option<Line>| matches!(l, Some(Line::Ins(o, a)) if (o == "MOV" || o == "MOVW") && a.starts_with("A, ") && a != "A, #0");
+    for i in 0..body.len() {
+        let Line::Label(l) = &body[i] else { continue };
+        let l = l.clone();
+        let Some(k) = (i + 1..body.len()).find(|&j| !matches!(body[j], Line::Dbg(_))) else { continue };
+        if !matches!(&body[k], Line::Ins(o, a) if o == "AND" && a.starts_with("A, #")) || !matches!(body.get(k + 1), Some(Line::Ins(o, a)) if o == "ORW" && a.starts_with("A, RW")) {
+            continue;
+        }
+        if !is_load(prev_ins(&body, i)) {
+            continue;
+        }
+        let jumps: Vec<usize> = (0..body.len()).filter(|&j| matches!(&body[j], Line::Br(o, _, t) if o == "BRA" && *t == l)).collect();
+        if jumps.is_empty() || !jumps.iter().all(|&j| is_load(prev_ins(&body, j))) {
+            continue;
+        }
+        if let Line::Ins(o, _) = &mut body[k] {
+            *o = "ANDW".into();
+        }
+    }
+    body
+}
+
 pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     if std::env::var("NOPEEP").is_ok() {
         return body;
@@ -2989,6 +3014,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let lxfirst = std::env::var("NOLXFIRST").is_err() && std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err());
     let body = if lxfirst { loop_exit_jump(body) } else { body };
     let body = if std::env::var("NOXJUMP").is_err() { drop_reload(cross_jump(body)) } else { body };
+    let body = if std::env::var("NOTAILANDW").is_err() { tail_andw(body) } else { body };
     ptrace(17, &body);
     let body = if std::env::var("NORSBX").is_err() { reuse_stored_byte(body) } else { body };
     ptrace(18, &body);
@@ -5544,6 +5570,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         }
     }
     let mut order: Vec<(usize, &VarRef)> = live.iter().enumerate().map(|(i, v)| (i, *v)).collect();
+    let jpreds = { let mut p = vec![0usize; fl.nodes.len()]; for n in &fl.nodes { for s in &n.succ { p[*s] += 1; } } p };
+    let joinv = |k: VKey| (0..fl.nodes.len()).any(|i| jpreds[i] >= 2 && (fl.nodes[i].uses.contains(&k) || fl.live_out[i].contains(&k)));
+    let tiedj = std::env::var("NOTIEDJ").is_err();
     order.sort_by(|a, b| {
         let fl5 = |v: &VarRef, o: &VarRef| faddr.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && w.get(&vkey(o)).copied().unwrap_or(0) <= fth;
         if fl5(a.1, b.1) { return std::cmp::Ordering::Greater; }
@@ -5632,7 +5661,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let pst = |v: &VarRef| psacr(v) || std::env::var("NOLVTIE").is_err() && &*v.borrow().name == ".lv";
             let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
             if pst(a.1) && nl(b.1) { std::cmp::Ordering::Greater } else if pst(b.1) && nl(a.1) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }
-        }).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
+        }).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && (!tiedj || joinv(vkey(a.1)) != joinv(vkey(b.1))) && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
             // (named locals still tied: the one first referenced later
             // first, as probed)
             if std::env::var("NOTIEFIRST").is_ok() || a.1.borrow().name.starts_with('.') || b.1.borrow().name.starts_with('.') {
@@ -5687,6 +5716,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let k = vkey(v);
         let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
+            continue;
+        }
+        if is_long && LROW_T.with(|m| m.borrow().contains(&k)) && !LROW_H.with(|c| c.get()) && !across_call.contains(&k) && std::env::var("NOLROWRL2").is_err() {
+            out.insert(k, 4);
+            longs.insert(k);
             continue;
         }
         if is_long {
@@ -6193,7 +6227,8 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         if std::env::var("NOVDEAD").is_ok() || !vars.contains(&w) || w < 4 || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
                             return false;
                         }
-                        let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                        let vlast = span.get(&Reg::V(w)).map(|x| *x).or_else(|| if std::env::var("NOLSEGDEAD").is_err() { let vl = format!("VL{}", w & !1); body.iter().rposition(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vl))).map(|i| (i, i)) } else { None });
+                        let Some(vs) = vlast else { return false };
                         if vs.1 >= sp.0 {
                             return false;
                         }
@@ -6223,31 +6258,6 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     // (set afresh in each statement of straight code: each
                     // setting given the first long free there)
                     let flat = segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))));
-                    if segs.len() > 1 && flat && std::env::var("NOLSEG").is_err() {
-                        let mut chosen = vec![];
-                        let mut hl = held.clone();
-                        for s in &segs {
-                            match [0u8, 2, 3].iter().find(|l| free(&hl, 2 * **l, *s) && free(&hl, 2 * **l + 1, *s)) {
-                                Some(l) => {
-                                    hl.push((2 * *l, *s));
-                                    hl.push((2 * *l + 1, *s));
-                                    chosen.push((*s, Reg::L(*l)));
-                                }
-                                None => break,
-                            }
-                        }
-                        if chosen.len() == segs.len() && chosen.iter().any(|c| c.1 != chosen[0].1) {
-                            held = hl;
-                            split.insert(*r);
-                            let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
-                            for (sp, t) in chosen {
-                                for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
-                                    posmap.entry(i).or_default().push((*r, t));
-                                }
-                            }
-                            continue;
-                        }
-                    }
                     // (a local's register, that local dead before it,
                     // nothing jumping back into its span)
                     let ldead = |w: u8, sp: (usize, usize)| -> bool {
@@ -6272,6 +6282,43 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         };
                         !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1 && !set_first(ti + 1))))
                     };
+                    let lsd = std::env::var("NOLSEGDEAD").is_err();
+                    // (a long local's pair, its last read before the setting,
+                    // nothing jumping back over it)
+                    let ldl = |w: u8, s: (usize, usize)| -> bool {
+                        let vl = format!("VL{}", w & !1);
+                        let Some(last) = body.iter().rposition(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vl))) else { return false };
+                        if last >= s.0 || held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) {
+                            return false;
+                        }
+                        let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                        !body.iter().enumerate().any(|(j, l)| j > last && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= last)))
+                    };
+                    if segs.len() > 1 && flat && std::env::var("NOLSEG").is_err() {
+                        let mut chosen = vec![];
+                        let mut hl = held.clone();
+                        for s in &segs {
+                            match [0u8, 2, 3].iter().find(|l| (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s))) {
+                                Some(l) => {
+                                    hl.push((2 * *l, *s));
+                                    hl.push((2 * *l + 1, *s));
+                                    chosen.push((*s, Reg::L(*l)));
+                                }
+                                None => break,
+                            }
+                        }
+                        if chosen.len() == segs.len() && chosen.iter().any(|c| c.1 != chosen[0].1) {
+                            held = hl;
+                            split.insert(*r);
+                            let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
+                            for (sp, t) in chosen {
+                                for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
+                                    posmap.entry(i).or_default().push((*r, t));
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let ok = |w: u8, s: (usize, usize)| free(&held, w, s) || ldead(w, s) || !vars.contains(&w) && w != 3 && !held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) ;
                     let t = [0u8, 2, 3].iter().find(|l| segs.iter().all(|s| ok(2 * **l, *s) && ok(2 * **l + 1, *s))).map(|l| Reg::L(*l));
                     if let (Some(t), true) = (t, segs.len() > 1) {
@@ -6304,11 +6351,15 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     let mut used: std::collections::BTreeSet<u8> = Default::default();
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
-            for n in [0u8, 2, 4, 6] {
+            let vlate = std::env::var("NOVLLATE").is_err();
+            let vl = |a: &mut String| for n in [0u8, 2, 4, 6] {
                 let t = format!("VL{}", n);
                 if a.contains(&t) {
                     *a = a.replace(&t, &format!("RL{}", n / 2));
                 }
+            };
+            if !vlate {
+                vl(a);
             }
             if !fixed[i] {
                 if let Some(ov) = posmap.get(&i) {
@@ -6320,6 +6371,9 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 } else {
                     *a = rename(a, &map);
                 }
+            }
+            if vlate {
+                vl(a);
             }
             for (_, _, r) in reg_tokens(a) {
                 used.extend(words(r));
@@ -7076,6 +7130,195 @@ thread_local! {
 /// statements, v not set between: kept in a temporary set at its first use.
 /// A long division or remainder of a variable by a constant, in one
 /// statement and again in the next: made once, into a temporary.
+/// A far table's row offset (long products of unwritten locals by
+/// constants) repeated in a run of statements: worked out once, kept.
+thread_local! {
+    pub static LROW_T: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    pub static LROW_H: std::cell::Cell<bool> = Default::default();
+}
+
+pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
+    LROW_T.with(|m| m.borrow_mut().clear());
+    LROW_H.with(|c| c.set(false));
+    let mut out = vec![];
+    if std::env::var("NOLROW").is_ok() {
+        return out;
+    }
+    // (a long product of a plain local by a constant, a power of two:
+    // no helper's operand in RL2)
+    fn term(x: &Expr) -> Option<VKey> {
+        let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
+        if x.ty.size(&Default::default()) != 4 || !const_val(strip_casts(c)).is_some_and(|k| k > 0 && k & (k - 1) == 0 || std::env::var("NOLROWP2").is_ok() || std::env::var("NOLROWH").is_err()) {
+            return None;
+        }
+        let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+        let b = v.borrow();
+        if b.global || b.storage == Storage::Static || b.addr_taken || b.ty.q & Q_VOLATILE != 0 || b.name.starts_with('.') && &*b.name != ".cse" {
+            return None;
+        }
+        Some(vkey(v))
+    }
+    // (a pointer plus its terms: the terms' keys and variables)
+    fn chain(x: &Expr) -> Option<(String, Vec<VKey>)> {
+        if !x.ty.is_ptr() {
+            return None;
+        }
+        let mut ts = vec![];
+        let mut y = x;
+        while let ExprKind::Bin(BinOp::Add, a, b) = &y.kind {
+            let Some(k) = term(b) else { break };
+            ts.push((sx(b), k));
+            y = a;
+        }
+        if ts.is_empty() || term(y).is_some() || !matches!(strip_casts(y).kind, ExprKind::Addr(_) | ExprKind::Var(_)) {
+            return None;
+        }
+        ts.reverse();
+        let key = ts.iter().map(|t| t.0.clone()).collect::<Vec<_>>().join("+");
+        Some((key, ts.into_iter().map(|t| t.1).collect()))
+    }
+    fn writes(e: &Expr, ks: &[VKey]) -> bool {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                if matches!(&strip_casts(l).kind, ExprKind::Var(v) if ks.contains(&vkey(v))) {
+                    w = true;
+                }
+            }
+        });
+        w
+    }
+    fn count(e: &Expr, key: &str) -> usize {
+        let mut n = 0;
+        crate::ast::walk_expr(e, &mut |x| {
+            if let Some((k, _)) = chain(x) {
+                n += (k == key) as usize;
+            }
+        });
+        n
+    }
+    // (nothing using RL2 for a helper: long products, quotients, floats)
+    let mut helper = false;
+    each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+        let l4 = x.ty.size(&Default::default()) == 4;
+        helper |= x.ty.is_float() || l4 && match &x.kind {
+            ExprKind::Bin(BinOp::Div | BinOp::Mod, ..) | ExprKind::Assign(Some(BinOp::Div | BinOp::Mod | BinOp::Mul), ..) => true,
+            ExprKind::Bin(BinOp::Mul, _, c) => !const_val(strip_casts(c)).is_some_and(|k| k > 0 && k & (k - 1) == 0),
+            _ => false,
+        };
+    }));
+    if helper && std::env::var("NOLROWP2").is_err() {
+        if std::env::var("NOLROWH").is_ok() {
+            return out;
+        }
+        LROW_H.with(|c| c.set(true));
+    }
+    // (a row with a constant column added: left to the row's own keeping)
+    let mut bad: std::collections::HashSet<String> = Default::default();
+    each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+        if let ExprKind::Bin(BinOp::Add, a, c) = &x.kind {
+            if const_val(strip_casts(c)).is_some() {
+                if let Some((k, _)) = chain(a) {
+                    bad.insert(k);
+                }
+            }
+        }
+    }));
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>, bad: &std::collections::HashSet<String>) {
+        match s {
+            Stmt::Block(v, ..) => {
+                for i in 0..v.len() {
+                    walk(&mut v[i], out, bad);
+                }
+                let mut i = 0;
+                while i < v.len() {
+                    let Stmt::Expr(e1) = &v[i] else { i += 1; continue };
+                    // (the longest chain first: the whole row)
+                    let mut best: Option<(String, Vec<VKey>)> = None;
+                    crate::ast::walk_expr(e1, &mut |x| {
+                        if let Some(c) = chain(x) {
+                            if best.as_ref().map_or(true, |b| c.1.len() > b.1.len()) {
+                                best = Some(c);
+                            }
+                        }
+                    });
+                    let Some((key, ks)) = best else { i += 1; continue };
+                    if bad.contains(&key) {
+                        i += 1;
+                        continue;
+                    }
+                    if writes(e1, &ks) {
+                        i += 1;
+                        continue;
+                    }
+                    let mut last = i;
+                    for b in i + 1..v.len() {
+                        let Stmt::Expr(e) = &v[b] else { break };
+                        if count(e, &key) > 0 {
+                            last = b;
+                        }
+                        if writes(e, &ks) {
+                            break;
+                        }
+                    }
+                    if last == i {
+                        i += 1;
+                        continue;
+                    }
+                    let lty = { let mut t = None; crate::ast::walk_expr(e1, &mut |x| if t.is_none() { if let Some((k, _)) = chain(x) { if k == key { if let ExprKind::Bin(_, _, b) = &x.kind { t = Some(b.ty.clone()); } } } }); t.unwrap() };
+                    let mut t = atemp(&lty);
+                    if let ExprKind::Var(x) = &t.kind { x.borrow_mut().name = ".lc".into(); }
+                    let mut first = true;
+                    for b in i..=last {
+                        let Stmt::Expr(e) = &mut v[b] else { continue };
+                        walk_mut(e, &mut |x| {
+                            let Some((k, _)) = chain(x) else { return false };
+                            if k != key {
+                                return false;
+                            }
+                            // (split: the pointer, the sum of the terms)
+                            let mut terms = vec![];
+                            let mut y = x.clone();
+                            while let ExprKind::Bin(BinOp::Add, a, b) = y.kind.clone() {
+                                if term(&b).is_none() { break; }
+                                terms.push(*b);
+                                y = *a;
+                            }
+                            terms.reverse();
+                            let line = x.line;
+                            let off = if first {
+                                first = false;
+                                let mut sum = terms[0].clone();
+                                for z in &terms[1..] {
+                                    sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(sum), Box::new(z.clone())), ty: lty.clone(), line };
+                                }
+                                t.line = line;
+                                Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(sum)), ty: lty.clone(), line }
+                            } else {
+                                let mut z = t.clone();
+                                z.line = line;
+                                z
+                            };
+                            *x = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(y), Box::new(off)), ty: x.ty.clone(), line };
+                            true
+                        });
+                    }
+                    if let ExprKind::Var(x) = &t.kind { LROW_T.with(|m| m.borrow_mut().insert(vkey(x))); out.push(x.clone()); }
+                    i = last + 1;
+                }
+            }
+            Stmt::If(_, a, b, _) => {
+                walk(a, out, bad);
+                if let Some(b) = b { walk(b, out, bad); }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out, bad),
+            _ => {}
+        }
+    }
+    walk(body, &mut out, &bad);
+    out
+}
+
 pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
     let mut out = vec![];
     if std::env::var("NOLCSE").is_ok() {

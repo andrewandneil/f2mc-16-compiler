@@ -1933,6 +1933,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
+                    tmps.extend(crate::opt::cse_lrow(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
                             for x in v.iter().take(4) {
