@@ -9642,6 +9642,35 @@ impl<'a> Gen<'a> {
     }
 
     fn assign_in(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a test's conditional through its temporary: each arm's value
+        // left in A, stored at the join)
+        if let (None, ExprKind::Var(v), ExprKind::Cond(c, a, b)) = (op, &l.kind, &strip_casts(r).kind) {
+            if &*v.borrow().name == ".ct" {
+                if let Some(m) = self.mem_operand(l) {
+                    let lelse = self.new_label();
+                    let lend = self.new_label();
+                    self.label_n += 1;
+                    let arm_line = self.arm_line();
+                    self.cond(c, false, &lelse);
+                    if let Some(n) = arm_line {
+                        self.line(n);
+                    }
+                    self.ev_narrow(a, &l.ty);
+                    self.br("BRA", &lend);
+                    self.label(&lelse);
+                    if let Some(n) = arm_line {
+                        self.line(n);
+                    }
+                    self.ev_narrow(b, &l.ty);
+                    self.label(&lend);
+                    if let Some(n) = arm_line {
+                        self.line(n);
+                    }
+                    self.store_mem(&m, &l.ty);
+                    return;
+                }
+            }
+        }
         if op.is_none() && self.mem_operand(strip_casts(r)).is_some() {
             self.param_movea(r);
         }

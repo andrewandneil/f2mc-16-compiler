@@ -42,6 +42,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOCONDT").is_err() {
         stmts(&mut body, &mut cond_temp);
     }
+    if std::env::var("NOCONDTST").is_err() {
+        cond_in_test(&mut body);
+    }
     if std::env::var("NOLCONST").is_err() {
         local_const(&mut body);
     }
@@ -583,7 +586,7 @@ pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     each_expr(body, &mut |e| {
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Var(v) = &x.kind {
-                if matches!(&*v.borrow().name, ".lv" | ".pa") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
+                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
                     out.push(v.clone());
                 }
             }
@@ -647,6 +650,44 @@ fn if_to_value(s: &mut Stmt) {
 /// `l = c ? a : b` not made as two stores (converted, or stored other
 /// than to a variable): the value set in a temporary of its own (a register
 /// one), then stored.
+/// `if (a && (c ? x : y))`: the conditional's value through a temporary
+/// (a register), set at its join.
+fn cond_in_test(s: &mut Stmt) {
+    fn leaf(e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) => {
+                leaf(a);
+                leaf(b);
+            }
+            ExprKind::Un(UnOp::LNot, a) => leaf(a),
+            ExprKind::Cond(..) if e.ty.is_integer() && e.ty.size(&Default::default()) <= 2 => {
+                let mut t = atemp(&e.ty);
+                if let ExprKind::Var(x) = &t.kind {
+                    x.borrow_mut().name = ".ct".into();
+                }
+                t.line = e.line;
+                let c = e.clone();
+                e.kind = ExprKind::Assign(None, Box::new(t), Box::new(c));
+            }
+            _ => {}
+        }
+    }
+    match s {
+        Stmt::If(c, a, b, _) => {
+            if matches!(c.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) {
+                leaf(c);
+            }
+            cond_in_test(a);
+            if let Some(b) = b {
+                cond_in_test(b);
+            }
+        }
+        Stmt::Block(v, ..) => v.iter_mut().for_each(cond_in_test),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => cond_in_test(b),
+        _ => {}
+    }
+}
+
 fn cond_temp(s: &mut Stmt) {
     let Stmt::Expr(e) = s else { return };
     let line = e.line;
@@ -1227,6 +1268,15 @@ fn noinv_after(body: &[Line], i: usize) -> bool {
     false
 }
 
+/// A field's value compared (shifted down, compared with a constant): its
+/// branch's label kept as a bit test's is.
+fn field_cmp_at(body: &[Line], i: usize) -> bool {
+    std::env::var("NOFLDKEEP").is_err() && i >= 3
+        && matches!(&body[i - 1], Line::Ins(o, a) if o == "CMPW" && a == "A")
+        && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
+        && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && a == "A, R0")
+}
+
 fn merge_labels(body: Vec<Line>) -> Vec<Line> {
     // (a label only bit branches reach: kept)
     let mut bit_only: std::collections::HashMap<String, bool> = Default::default();
@@ -1246,7 +1296,7 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
         for (i, l) in body.iter().enumerate() {
             if let Line::Br(o, _, t) = l {
                 // (a field's bits tested: AND with a mask, then the branch)
-                let field = fld && matches!(o.as_str(), "BNE" | "BEQ") && noinv_after(&body, i);
+                let field = fld && matches!(o.as_str(), "BNE" | "BEQ") && (noinv_after(&body, i) || field_cmp_at(&body, i));
                 if o.starts_with("BB") || field {
                     bit_any.insert(t.clone());
                 }
@@ -1325,7 +1375,7 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
         i += 1;
     }
     let fld = std::env::var("NOFLDBR").is_err();
-    let field_at: Vec<bool> = (0..out.len()).map(|i| fld && matches!(&out[i], Line::Br(o, ..) if matches!(o.as_str(), "BNE" | "BEQ")) && noinv_after(&out, i)).collect();
+    let field_at: Vec<bool> = (0..out.len()).map(|i| fld && matches!(&out[i], Line::Br(o, ..) if matches!(o.as_str(), "BNE" | "BEQ")) && (noinv_after(&out, i) || field_cmp_at(&out, i))).collect();
     for (i, l) in out.iter_mut().enumerate() {
         match l {
             Line::Br(o, _, t) => {
@@ -3106,7 +3156,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     dead.extend(in_a.iter().copied());
     // (an address put aside: kept)
     for l in locals {
-        if &*l.borrow().name == ".pa" {
+        if matches!(&*l.borrow().name, ".pa" | ".ct") {
             dead.remove(&vkey(l));
         }
     }
