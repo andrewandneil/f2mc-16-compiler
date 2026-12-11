@@ -3354,7 +3354,7 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     case_vals(b, &mut cs);
                                     cs.sort();
                                     let nn = cs.len() as i64;
-                                    (nn >= 6 || std::env::var("SWLINKEEP").is_ok() && nn >= std::env::var("SWLKN").ok().and_then(|x| x.parse().ok()).unwrap_or(2)) && !(nn >= 6 && cs[cs.len() - 1] - cs[0] + 1 < 2 * nn)
+                                    (nn >= 6 || std::env::var("NOSWLINKEEP").is_err() && nn >= std::env::var("SWLKN").ok().and_then(|x| x.parse().ok()).unwrap_or(2)) && !(nn >= 6 && cs[cs.len() - 1] - cs[0] + 1 < 2 * nn)
                                 });
                                 // (past stores of a nonzero constant to a global byte: A untouched)
                                 let mut j = k + 1;
@@ -4267,6 +4267,16 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                 }
             }
             i += 1;
+        }
+    }
+    // (at equal weight: a local a switch tests before a parameter's stand-in)
+    if std::env::var("NOSWTIE").is_err() {
+        let swl = |v: &VarRef| !v.borrow().name.starts_with('.') && switch_reads_of(body, vkey(v)) > 0;
+        for i in 1..order.len() {
+            let (a, b) = (order[i - 1].1, order[i].1);
+            if swl(b) && &*a.borrow().name == ".cse" && w.get(&vkey(a)) == w.get(&vkey(b)) {
+                order.swap(i - 1, i);
+            }
         }
     }
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
