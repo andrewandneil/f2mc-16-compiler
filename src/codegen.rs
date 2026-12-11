@@ -293,6 +293,9 @@ pub struct Gen<'a> {
     elb_pend: Option<u32>,
     /// the statement being made is the last of its block
     last_stmt: bool,
+    /// a known-false test's line left at its arm's end (moved past the jump)
+    kf_tail: Option<usize>,
+    last_real: bool,
     /// An indexed element's index: a register variable used as it is.
     ix_var: Option<u8>,
     /// Optimized: each kept local's first setting line and last reading line.
@@ -349,6 +352,9 @@ pub struct Gen<'a> {
     /// loops whose first test is made (by their bodies)
     tail_loops: std::collections::HashSet<*const Stmt>,
     ret_known: std::collections::HashMap<*const Stmt, i64>,
+    /// every return gives the same local: loaded once, at the exit
+    ret_same: bool,
+    ret_same_e: Option<Expr>,
     loop_first: Option<*const Stmt>,
     this_loop: Option<*const Stmt>,
     /// the late labels' count before this function
@@ -358,6 +364,8 @@ pub struct Gen<'a> {
     /// loops made whose first test is known to pass
     known_loops: u32,
     pre_at: Option<*const Stmt>,
+    /// a loop body's last if, left by a break: its false branch to the step
+    cont_tail: Option<*const Stmt>,
     empty_if: bool,
     /// placeholder labels of guarded loops so far
     guard_ph: u32,
@@ -414,12 +422,15 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             brk_mid: false,
             tail_loops: Default::default(),
             ret_known: Default::default(),
+            ret_same: false,
+            ret_same_e: None,
             loop_first: None,
             this_loop: None,
             late_ph0: 0,
             in_late: false,
             known_loops: 0,
             pre_at: None,
+            cont_tail: None,
             empty_if: false,
             guard_ph: 0,
             rw0_skip: false,
@@ -457,6 +468,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             else_if: 0,
             elb_pend: None,
             last_stmt: false,
+            kf_tail: None,
+            last_real: false,
             rv_narrow: false,
             far_member_off: None,
             far_member_used: false,
@@ -1934,6 +1947,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
+                    tmps.extend(crate::opt::cse_lbf(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
                             for x in v.iter().take(if std::env::var("DBGB2").as_deref() == Ok("all") { 999 } else { 4 }) {
@@ -2335,6 +2349,8 @@ impl<'a> Gen<'a> {
         if self.level() >= 1 && std::env::var("NORETK").is_err() {
             self.ret_known = ret_known_consts(&f.body);
         }
+        self.ret_same_e = None;
+        self.ret_same = self.level() >= 1 && std::env::var("NORETSAME").is_err() && ret_same_local(&f.body);
         self.stmt_t(&f.body, true);
         // the closing line only when control can reach the end
         let ends_with_return = !stmt_falls(&f.body);
@@ -2376,6 +2392,11 @@ impl<'a> Gen<'a> {
         }
         if !exit.is_empty() && !exit_done {
             self.label(&exit);
+        }
+        // (every return the same local: loaded here)
+        if let Some(e) = self.ret_same_e.take() {
+            self.line(f.close_line);
+            self.ret_value(&e);
         }
         // (-O 3: the labels an unrolled loop takes after the function's)
         if self.in_late && std::env::var("NOUNRES").is_err() && has_unrollable(&f.body) {
@@ -2961,6 +2982,12 @@ impl<'a> Gen<'a> {
                 }
                 return;
             }
+            Stmt::Return(Some(e), line) if tail && self.ret_same => {
+                self.exit_label();
+                self.line(*line);
+                self.ret_same_e = Some(e.clone());
+                return;
+            }
             Stmt::Return(e, line) if tail => {
                 // the exit label is numbered after a ?: value's labels
                 if !e.as_ref().map_or(false, |e| matches!(strip_casts(e).kind, ExprKind::Cond(..))) {
@@ -3074,6 +3101,7 @@ impl<'a> Gen<'a> {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
+                    self.last_real = v[k + 1..].iter().all(|x| matches!(x, Stmt::Empty(_)));
                     self.stmt(s);
                 }
                 if *st != 0 {
@@ -3132,9 +3160,21 @@ impl<'a> Gen<'a> {
                 for _ in 0..nl {
                     self.new_label();
                 }
-                self.stmt(b.as_ref().unwrap());
-                if *line != crate::opt::NOLINE {
+                let pos = std::env::var("NOIFKPOS").is_err() && matches!(b.as_deref(), Some(Stmt::If(..)));
+                // (first in an arm: no line; last: after the arm's jump;
+                // else before)
+                let first = pos && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_) | Line::Label(_))), Some(Line::Br(o, ..)) if o != "BRA");
+                let last = pos && self.last_real;
+                let bef = pos && !first && !last;
+                if bef && *line != crate::opt::NOLINE {
                     self.line(*line);
+                }
+                self.stmt(b.as_ref().unwrap());
+                if !bef && !first && *line != crate::opt::NOLINE {
+                    self.line(*line);
+                    if last && matches!(self.out.last(), Some(Line::Dbg(_))) {
+                        self.kf_tail = Some(self.out.len() - 1);
+                    }
                 }
                 let _ = a;
             }
@@ -3344,6 +3384,18 @@ impl<'a> Gen<'a> {
                 } else {
                     (self.new_label(), None)
                 };
+                // (a loop body's last if left by a break: false to the step)
+                let tailc = b.is_none() && self.cont_tail == Some(s as *const Stmt);
+                let lelse = if tailc {
+                    self.cont_tail = None;
+                    let f = self.f.as_mut().unwrap();
+                    if matches!(f.conts.last(), Some(None)) {
+                        *f.conts.last_mut().unwrap() = Some("L_CONTPH".to_string());
+                    }
+                    f.conts.last().cloned().flatten().unwrap_or(lelse)
+                } else {
+                    lelse
+                };
                 self.cond_with(c, false, &lelse, &lthen);
                 if !keepj {
                     self.label(&lthen);
@@ -3398,6 +3450,12 @@ impl<'a> Gen<'a> {
                         self.new_label();
                     }
                     self.br("BRA", &lend);
+                    if let Some(i) = self.kf_tail.take() {
+                        let n = self.out.len();
+                        if i + 2 == n && matches!(self.out[i], Line::Dbg(_)) && matches!(self.out[n - 1], Line::Br(..)) {
+                            self.out.swap(i, n - 1);
+                        }
+                    }
                     self.label(&lelse);
                     if let Stmt::Block(_, _, st) = **b {
                         if st != crate::opt::LATE_ELSE {
@@ -3475,7 +3533,10 @@ impl<'a> Gen<'a> {
                                 _ => None,
                             }
                         }
-                        if let Some((e, true)) = close(b).map(|(e, bf)| (e, bf || a_bf)) {
+                        // (not when the chain's last arm has just given it)
+                        let b_ifelse = matches!(&**b, Stmt::If(_, a2, None, _) if matches!(&**a2, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, _, Some(_), _)))));
+                        let given = |out: &[Line], e: u32| std::env::var("NOELIFDUP").is_err() && was_else == 0 && b_ifelse && matches!(out.iter().rev().find(|l| !matches!(l, Line::Label(_))), Some(Line::Dbg(d)) if d.contains('\u{7}') && d.ends_with(&format!(", {}", e)));
+                        if let Some((e, true)) = close(b).map(|(e, bf)| (e, bf || a_bf)).filter(|(e, _)| !given(&self.out, *e)) {
                             let k = self.out.len();
                             self.line(e);
                             for l in self.out[k..].iter_mut() {
@@ -3489,7 +3550,9 @@ impl<'a> Gen<'a> {
                         }
                     }
                 } else {
-                    self.label(&lelse);
+                    if !tailc {
+                        self.label(&lelse);
+                    }
                     if std::env::var("DBGCL").is_ok() {
                         if let Stmt::Block(_, e, _) = **a {
                             let k = match &strip_casts(c).kind {
@@ -3898,6 +3961,15 @@ impl<'a> Gen<'a> {
                     self.br("BRA", &l);
                 }
             }
+            Stmt::Return(e, line) if self.ret_same && e.is_some() => {
+                // (its jump not inverted over)
+                if std::env::var("NORSNOINV").is_err() {
+                    self.out.push(Line::Dbg("\u{0}noinv".into()));
+                }
+                self.line(*line);
+                let l = self.exit_label();
+                self.br("BRA", &l);
+            }
             Stmt::Return(e, line) => {
                 self.line(*line);
                 if let Some(e) = e {
@@ -3919,6 +3991,11 @@ impl<'a> Gen<'a> {
                 self.br("BRA", &l);
             }
             // (a dropped case's place: its number taken, nothing made)
+            Stmt::Label(n, _) if &**n == "\u{0}take2" => {
+                for _ in 0..2 {
+                    self.new_label();
+                }
+            }
             Stmt::Label(n, _) if n.starts_with('\u{0}') => {}
             Stmt::Label(n, line) => {
                 let l = self.user_label(n);
@@ -4155,6 +4232,9 @@ impl<'a> Gen<'a> {
         }
         // (made as entered past the test, the jump to it put back)
         let copied = copied && skip_first && !always;
+        if !skip_first && std::env::var("NOENTRYKEEP").is_err() {
+            self.out.push(Line::Dbg("\u{0}entry".into()));
+        }
         let at_bra = self.out.len();
         if !skip_first {
             self.br("BRA", &ltop);
@@ -4227,14 +4307,42 @@ impl<'a> Gen<'a> {
         if let Stmt::Empty(l) = *body {
             self.line(l);
         }
+        let ct = if std::env::var("NOCONTTAIL").is_err() && self.level() >= 1 && !self.loops_late() && step.is_some() && lazy_at.is_none() {
+            fn exits(s: &Stmt) -> bool {
+                match s {
+                    Stmt::Break(_) => true,
+                    Stmt::Block(v, ..) => v.iter().any(exits),
+                    Stmt::If(_, a, b, _) => exits(a) || b.as_ref().map_or(false, |b| exits(b)),
+                    _ => false,
+                }
+            }
+            match body {
+                Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).filter(|x| matches!(x, Stmt::If(_, a, None, _) if exits(a) && !matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..) | Stmt::Continue(..) | Stmt::Goto(..)))))).map(|x| x as *const Stmt),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let saved_ct = std::mem::replace(&mut self.cont_tail, ct);
         let saved_pre = std::mem::replace(&mut self.pre_at, lazy_at);
         let saved_first = self.loop_first;
         self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
         self.stmt(body);
+        self.cont_tail = saved_ct;
         self.loop_first = saved_first;
         self.pre_at = saved_pre;
         let (lcont, cont_used, lbrk, brk) = self.pop_loop();
         let lcont = match lcont {
+            Some(l) if l == "L_CONTPH" => {
+                let n = self.new_label();
+                for x in self.out.iter_mut() {
+                    match x {
+                        Line::Label(t) | Line::Br(_, _, t) if t == "L_CONTPH" => *t = n.clone(),
+                        _ => {}
+                    }
+                }
+                n
+            }
             Some(l) => l,
             None if step.is_some() => self.new_label(),
             None => String::new(),
@@ -4252,6 +4360,14 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
+        }
+        // (the body's last if's false branch led here)
+        if !cont_used && !lcont.is_empty() && ct.is_some() && self.out[at_body..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == lcont)) {
+            // (not merged with a label just before it)
+            if std::env::var("NOCTKEEP").is_err() {
+                self.out.push(Line::Dbg("\u{0}keep".into()));
+            }
+            self.label(&lcont);
         }
         self.line(bend);
         let x = if cont_used {
@@ -7489,6 +7605,10 @@ impl<'a> Gen<'a> {
         if n >= 2 {
             if let (Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&self.out[n - 2], &self.out[n - 1]) {
                 if o1 == "MOVL" && a1.starts_with("A, #_") && !a1[4..].contains(['+', '-']) && o2 == "ADDL" && (a2.starts_with("A, VL") || a2.starts_with("A, RL")) {
+                    // (in a loop: kept)
+                    if std::env::var("NOLROWAL").is_err() && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) {
+                        return disp;
+                    }
                     let sym = a1[3..].to_string();
                     let r = a2[3..].to_string();
                     self.out[n - 2] = Line::Ins("MOVL".into(), format!("A, {}", r));
@@ -10259,6 +10379,12 @@ impl<'a> Gen<'a> {
                     }
                     self.ev_narrow(a, &l.ty);
                     self.br("BRA", &lend);
+                    if let Some(i) = self.kf_tail.take() {
+                        let n = self.out.len();
+                        if i + 2 == n && matches!(self.out[i], Line::Dbg(_)) && matches!(self.out[n - 1], Line::Br(..)) {
+                            self.out.swap(i, n - 1);
+                        }
+                    }
                     self.label(&lelse);
                     if let Some(n) = arm_line {
                         self.line(n);
@@ -17643,4 +17769,34 @@ fn ret_known_consts(body: &Stmt) -> std::collections::HashMap<*const Stmt, i64> 
         out.insert(s as *const Stmt, k);
     });
     out
+}
+
+/// Every return of the body gives the same local (two or more, the last
+/// statement one of them).
+fn ret_same_local(body: &Stmt) -> bool {
+    let Stmt::Block(v, ..) = body else { return false };
+    let Some(Stmt::Return(Some(last), _)) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) else { return false };
+    let ExprKind::Var(x) = &strip_casts(last).kind else { return false };
+    {
+        let xb = x.borrow();
+        if xb.global || xb.addr_taken || xb.ty.q & Q_VOLATILE != 0 || matches!(xb.storage, Storage::Static | Storage::Extern) || !xb.ty.is_integer() {
+            return false;
+        }
+    }
+    let mut n = 0;
+    let mut same = true;
+    fn rets(s: &Stmt, f: &mut dyn FnMut(&Option<Expr>)) {
+        match s {
+            Stmt::Return(e, _) => f(e),
+            Stmt::Block(v, ..) => v.iter().for_each(|x| rets(x, f)),
+            Stmt::If(_, a, b, _) => { rets(a, f); if let Some(b) = b { rets(b, f); } }
+            Stmt::Switch(_, b, _) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => rets(b, f),
+            _ => {}
+        }
+    }
+    rets(body, &mut |e| {
+        n += 1;
+        same &= matches!(e, Some(e) if matches!(&strip_casts(e).kind, ExprKind::Var(y) if Rc::ptr_eq(x, y)));
+    });
+    same && n >= 2
 }
