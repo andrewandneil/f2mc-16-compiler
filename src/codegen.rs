@@ -16860,6 +16860,35 @@ fn drop_jumps_to_next(lines: Vec<Line>, ends: &std::collections::HashSet<String>
 }
 
 fn relax(lines: Vec<Line>, opt: bool) -> Vec<Line> {
+    let out = relax0(lines, opt);
+    if !out.iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with("\u{0}rlcw\t"))) {
+        return out;
+    }
+    // (a reload after a label reached by a compare-and-branch: gone when
+    // that branch was made far, A still holding the value)
+    let mut res: Vec<Line> = Vec::with_capacity(out.len());
+    let mut drop_next = false;
+    for l in out.iter() {
+        if let Line::Dbg(d) = l {
+            if let Some(lab) = d.strip_prefix("\u{0}rlcw\t") {
+                drop_next = !out.iter().any(|x| matches!(x, Line::Br(o, _, t) if t == lab && o.starts_with("CWB")));
+                continue;
+            }
+        }
+        if drop_next {
+            if let Line::Ins(o, a) = l {
+                drop_next = false;
+                if o == "MOVW" && a.starts_with("A, ") {
+                    continue;
+                }
+            }
+        }
+        res.push(l.clone());
+    }
+    res
+}
+
+fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
     let lines = if opt && std::env::var("NOREGCOPY").is_err() { crate::opt::reg_copy(lines) } else { lines };
     // (an inverted compare-branch: compare, then BEQ; never CBEQ)
     let lines: Vec<Line> = lines

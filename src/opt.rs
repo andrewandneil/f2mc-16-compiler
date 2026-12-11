@@ -2192,9 +2192,12 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     let refs: Vec<usize> = out.iter().enumerate().filter(|(_, x)| matches!(x, Line::Br(_, _, t) if t == lab)).map(|(k, _)| k).collect();
                     if jumps_away && refs.len() == 1 && !body[i + 1..].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == lab)) {
                         let bi = refs[0];
-                        let conditional = matches!(&out[bi], Line::Br(o, p, _) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
+                        // (a compare-and-branch: the reload marked, dropped
+                        // only if the branch turns out far)
+                        let cwb = std::env::var("NORLCW").is_err() && matches!(&out[bi], Line::Br(o, p, _) if o.starts_with("CWB") && p.starts_with("A, #"));
+                        let conditional = cwb || matches!(&out[bi], Line::Br(o, p, _) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
                         let mut k = bi;
-                        let mut seen_cmp = false;
+                        let mut seen_cmp = cwb;
                         let mut ok = false;
                         while conditional && k > 0 {
                             k -= 1;
@@ -2223,6 +2226,11 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         // (the load testing the value for the branch after it: kept)
                         let zt = std::env::var("NORLLABZT").is_err() && matches!(next, Some(Line::Br(o, p, _)) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
                         if ok && !zt && (!keep || std::env::var("KEEPRLLAB").is_err()) {
+                            if cwb {
+                                out.push(Line::Dbg(format!("\u{0}rlcw\t{}", lab)));
+                                out.push(l.clone());
+                                continue;
+                            }
                             a_at.insert(lab.clone(), r.to_string());
                             continue;
                         }
