@@ -9270,6 +9270,17 @@ impl<'a> Gen<'a> {
                                 self.emit("ADDW", &format!("A, {}", m.fmt()));
                                 return;
                             }
+                            // (a byte in memory: the address first, in a register)
+                            if std::env::var("NOFRBYTE").is_err() && self.level() >= 1 && sb.ty.size(&self.m) == 1 && !sb.ty.is_signed() && matches!(self.mem_operand(sb), Some(m) if !matches!(m, Mem::Rv(_))) {
+                                let r = self.rt;
+                                self.use_reg(r);
+                                self.emit("MOVEA", &format!("RW{}, {}", r, Mem::Frame(o).fmt()));
+                                self.bump(1);
+                                self.ev(b);
+                                self.unbump(1);
+                                self.emit("ADDW", &format!("A, RW{}", r));
+                                return;
+                            }
                             self.ev(b);
                             let r = self.to_reg();
                             self.emit("MOVEA", &format!("A, {}", Mem::Frame(o).fmt()));
