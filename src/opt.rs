@@ -2102,6 +2102,27 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 // (a switch's value stored, then compared: read again for
                 // the next compare)
                 let prev = if std::env::var("NOSWSTCMP").is_err() && swk && cmp_between && !in_prologue && matches!(prev, Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r)) { None } else { prev };
+                // (a switch's value at a label reached only by one branch on
+                // its compare right after the value was stored: A holds it)
+                if let Some(Line::Label(lab)) = prev.filter(|_| std::env::var("NOSWLABST").is_err() && swk) {
+                    let li = out.iter().rposition(|x| matches!(x, Line::Label(y) if y == lab)).unwrap();
+                    let before = out[..li].iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
+                    let jumps_away = matches!(before, Some(Line::Br(o, _, _)) if o == "BRA" || o == "BRA16");
+                    let refs: Vec<usize> = out.iter().enumerate().filter(|(_, x)| matches!(x, Line::Br(_, _, t) if t == lab)).map(|(k, _)| k).collect();
+                    if jumps_away && refs.len() == 1 && !body[i + 1..].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == lab)) {
+                        let bi = refs[0];
+                        let conditional = matches!(&out[bi], Line::Br(o, p, _) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
+                        let mut it = out[..bi].iter().enumerate().rev().filter(|(_, x)| !matches!(x, Line::Dbg(_)));
+                        let ok = conditional && matches!(it.next(), Some((_, Line::Ins(o, p))) if o == "CMPW" && p.starts_with("A, #")) && matches!(it.next(), Some((k, Line::Ins(o, p))) if o == "MOVW" && (*p == format!("{}, A", r) || *p == format!("A, {}", r)) ) && {
+                            // (on the switch's first path: no label since its value was stored)
+                            let st = out[..bi].iter().rposition(|x| matches!(x, Line::Ins(o, p) if o == "MOVW" && *p == format!("{}, A", r)));
+                            st.map_or(false, |s0| !out[s0..bi].iter().any(|x| matches!(x, Line::Label(_))))
+                        };
+                        if ok {
+                            continue;
+                        }
+                    }
+                }
                 // (after a label reached only by one branch on a compare of
                 // A, the code before it ending in a jump: A as at the branch)
                 if let Some(Line::Label(lab)) = prev.filter(|_| std::env::var("NORLLAB").is_err() && !swk) {
