@@ -14536,6 +14536,15 @@ impl<'a> Gen<'a> {
             }
         }
         if let Some(m) = self.mem_operand(x) {
+            // (a signed byte in a register: stepped in A, extended again)
+            if let (Mem::Rv(r), true) = (&m, step == 1 && sz == 1 && x.ty.is_signed() && self.level() >= 1 && std::env::var("NOSCHINC").is_err()) {
+                self.emit("MOVW", &format!("A, VW{}", r));
+                self.emit("MOVN", "A, #1");
+                self.emit(if inc { "ADDW" } else { "SUBW" }, "A");
+                self.emit0("EXT");
+                self.emit("MOVW", &format!("VW{}, A", r));
+                return;
+            }
             // (a local in a register: a word)
             let sz = if matches!(m, Mem::Rv(_)) { 2 } else { sz };
             if step == 1 {

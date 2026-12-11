@@ -854,6 +854,11 @@ fn loop_hoist(s: &mut Stmt) {
                 if st.bad || st.clob && !st.term || st.n == 0 {
                     continue;
                 }
+                // (a global's read: not past any call or store to memory,
+                // even one leaving the loop)
+                if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHLDEXIT").is_err() && stmt_clobbers(b, v, true) {
+                    continue;
+                }
                 let mut t = atemp(&m.ty);
                 if let ExprKind::Var(x) = &t.kind {
                     x.borrow_mut().name = ".lh".into();
