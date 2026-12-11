@@ -4115,6 +4115,33 @@ impl Cfg {
                     }
                 }
             }
+            // (a common value set first in a test, through its first
+            // operands: not live before)
+            if std::env::var("NOCDLAND").is_err() {
+                let mut x = e;
+                let mut logic = false;
+                loop {
+                    match &x.kind {
+                        ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) => {
+                            logic = true;
+                            x = a
+                        }
+                        ExprKind::Cast(a, _) => x = a,
+                        ExprKind::Comma(a, _) => {
+                            if let ExprKind::Assign(None, l, r) = &a.kind {
+                                if let ExprKind::Var(t) = &l.kind {
+                                    let tk = vkey(t);
+                                    if logic && t.borrow().name.starts_with(".cse") && !mentions(r, tk) {
+                                        n.uses.retain(|u| *u != tk);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
         }
         let k = self.nodes.len();
         self.nodes.push(n);
@@ -6788,8 +6815,12 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                 return;
             }
             if is_bitfield(x) {
+                // (a scalar index inside the field's address: counted)
+                let bfidx = std::env::var("NOBFIDX").is_err();
                 crate::ast::walk_expr(x, &mut |y| {
-                    inside.insert(y as *const Expr);
+                    if !(bfidx && matches!(&y.kind, ExprKind::Var(v) if { let b = v.borrow(); b.ty.is_scalar() && !b.ty.is_ptr() })) {
+                        inside.insert(y as *const Expr);
+                    }
                 });
                 return;
             }
@@ -6929,9 +6960,14 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: pty.clone(), line: 0 };
         let deref = Expr { kind: ExprKind::Deref(Box::new(tvar.clone())), ty: gty.clone(), line: 0 };
+        // (a scalar index inside a field's address: replaced too)
+        let bfidx = std::env::var("NOBFIDX").is_err() && { let b = g.borrow(); b.ty.is_scalar() && !b.ty.is_ptr() };
         stmt_exprs_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
-                if is_bitfield(x) {
+                if is_bitfield(x) && !bfidx {
+                    return true;
+                }
+                if is_bitfield(x) && matches!(&x.kind, ExprKind::Member(b, ..) if matches!(&strip_casts(b).kind, ExprKind::Var(v) if Rc::ptr_eq(v, &g))) {
                     return true;
                 }
                 if let ExprKind::Addr(y) = &x.kind {
