@@ -2905,6 +2905,64 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
+            Stmt::If(c, a, b, line) if std::env::var("NOLITIF").is_err() && self.level() >= 1 && matches!(c.kind, ExprKind::Const(_)) && *line != crate::opt::NOLINE => {
+                // (a constant test: the live arm only, the test's line after
+                // the arm's first branch, or after the arm)
+                let ExprKind::Const(v) = c.kind else { unreachable!() };
+                let n: usize = std::env::var("LITN").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                for _ in 0..n {
+                    self.new_label();
+                }
+                let (live, dead) = if v != 0 { (Some(&**a), b.as_deref()) } else { (b.as_deref(), Some(&**a)) };
+                if let (Some(d), true) = (dead, std::env::var("LITDEADF").is_ok()) {
+                    let at = self.out.len();
+                    self.stmt(d);
+                    self.out.truncate(at);
+                }
+                // (an else-if live: the else's label first)
+                let elif_live = b.is_some() && matches!(live, Some(Stmt::If(..)));
+                let lend = if elif_live { Some(self.new_label()) } else { None };
+                let at = self.out.len();
+                if let Some(l) = live {
+                    self.stmt(l);
+                }
+                if let (Some(d), true) = (dead, std::env::var("LITDEAD").is_ok()) {
+                    let at = self.out.len();
+                    self.stmt(d);
+                    self.out.truncate(at);
+                }
+                // (an else's label after)
+                if b.is_some() && !elif_live {
+                    self.new_label();
+                }
+                if let Some(l) = &lend {
+                    // (the else-if's own end: the chain's)
+                    let last = self.out.iter().rposition(|x| !matches!(x, Line::Dbg(_)));
+                    if let Some(Line::Label(x)) = last.filter(|&p| p >= at).map(|p| self.out[p].clone()) {
+                        for y in self.out[at..].iter_mut() {
+                            match y {
+                                Line::Label(n) | Line::Br(_, _, n) if *n == x => *n = l.clone(),
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        self.label(l);
+                    }
+                }
+                // (not the line already current)
+                let cur = self.out.iter().rev().find_map(|l| if let Line::Dbg(d) = l { d.trim_start_matches(|c: char| c < ' ').strip_prefix("._LINE\t0, ").and_then(|x| x.parse::<u32>().ok()) } else { None });
+                if *line != crate::opt::NOLINE && (cur != Some(*line) || std::env::var("LITCUR").is_err()) {
+                    let k = self.out.len();
+                    self.line(*line);
+                    if let Some(p) = self.out[at..k].iter().position(|l| matches!(l, Line::Br(..))) {
+                        let ln: Vec<Line> = self.out.drain(k..).collect();
+                        let p = at + p + 1;
+                        for (j, l) in ln.into_iter().enumerate() {
+                            self.out.insert(p + j, l);
+                        }
+                    }
+                }
+            }
             Stmt::If(c, a, _b, _line) if std::env::var("NOIFKLIT").is_err() && self.level() >= 1 && {
                 // (a test constant as written, or by a local's constant: not a
                 // global's value read as one)
@@ -3077,7 +3135,8 @@ impl<'a> Gen<'a> {
                     self.else_if = if matches!(**b, Stmt::If(..)) { was_else + 1 } else { 0 };
                     // (an else-if whose test always passes: the else reached
                     // at its own first label)
-                    let implied = matches!(&**b, Stmt::If(c2, _, None, l2) if *l2 == crate::opt::NOLINE && matches!(c2.kind, ExprKind::Const(1)));
+                    let imp = |x: &Stmt| matches!(x, Stmt::If(c2, _, None, l2) if *l2 == crate::opt::NOLINE && matches!(c2.kind, ExprKind::Const(1)));
+                    let implied = imp(b) || std::env::var("NOIMPLBLK").is_err() && matches!(&**b, Stmt::Block(v, ..) if { let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(); w.len() == 1 && imp(w[0]) });
                     let n_in = self.label_n;
                     self.stmt_t(b, tail && matches!(**b, Stmt::Return(..)));
                     if implied && std::env::var("NOIMPLLAB").is_err() {

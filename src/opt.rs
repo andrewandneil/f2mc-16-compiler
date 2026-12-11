@@ -9,6 +9,13 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
         stmts(&mut body, &mut implied_elif);
     }
+    if OPT_LEVEL.with(|l| l.get()) >= 3 && (std::env::var("NOKNOWNC").is_err() || std::env::var("DBGKC").is_ok()) {
+        let mut has_goto = false;
+        stmts(&mut body, &mut |s| has_goto |= matches!(s, Stmt::Goto(..) | Stmt::Label(..)));
+        if !has_goto {
+            known_conds(&mut body, &mut Facts::default());
+        }
+    }
     SINK_ORDER.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOSINKELSE").is_err() {
         stmts(&mut body, &mut sink_to_else);
@@ -6378,6 +6385,246 @@ fn test_range(e: &Expr, negate: bool) -> Option<Range> {
         _ => (i64::MIN, i64::MAX, Some(k)),
     };
     Some(Range { key: vkey(v), lo, hi, ne })
+}
+
+/// A global's test and the values it holds when the test is `truth`.
+fn fact_of(e: &Expr, truth: bool) -> Option<Range> {
+    let e = strip_casts(e);
+    let gv = |x: &Expr| -> Option<VKey> {
+        let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
+        let b = v.borrow();
+        if !(b.global || matches!(b.storage, Storage::Extern | Storage::Static)) || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || b.addr_taken || !b.ty.is_integer() {
+            return None;
+        }
+        Some(vkey(v))
+    };
+    match &e.kind {
+        ExprKind::Var(_) => {
+            let key = gv(e)?;
+            Some(if truth { Range { key, lo: i64::MIN, hi: i64::MAX, ne: Some(0) } } else { Range { key, lo: 0, hi: 0, ne: None } })
+        }
+        ExprKind::Un(UnOp::LNot, x) => fact_of(x, !truth),
+        _ => {
+            let r = test_range(e, !truth)?;
+            let ExprKind::Bin(_, a, b) = &e.kind else { return None };
+            let x = if const_val(b).is_some() { a } else { b };
+            gv(x)?;
+            Some(r)
+        }
+    }
+}
+
+/// Every value `f` allows also allowed by `r`.
+fn range_in(f: &Range, r: &Range) -> bool {
+    match (f.ne, r.ne) {
+        (_, Some(k)) => f.ne == Some(k) || f.ne.is_none() && (k < f.lo || k > f.hi),
+        (None, None) => r.lo <= f.lo && f.hi <= r.hi,
+        (Some(_), None) => false,
+    }
+}
+
+#[derive(Clone, Default)]
+struct Facts {
+    /// the globals just learned: nothing run since
+    fresh: Vec<VKey>,
+    /// a global's values where known
+    ranges: Vec<Range>,
+    /// tests known as they are: (text, value, globals read)
+    exact: Vec<(String, bool, Vec<VKey>)>,
+}
+
+impl Clone for Range {
+    fn clone(&self) -> Self {
+        Range { key: self.key, lo: self.lo, hi: self.hi, ne: self.ne }
+    }
+}
+
+impl Facts {
+    fn known(&self, c: &Expr) -> Option<bool> {
+        if let (Some(rt), Some(rf)) = (fact_of(c, true), fact_of(c, false)) {
+            for f in self.ranges.iter().filter(|f| f.key == rt.key) {
+                if range_in(f, &rt) {
+                    return Some(true);
+                }
+                if range_in(f, &rf) {
+                    return Some(false);
+                }
+            }
+        }
+        let t = sx(strip_casts(c));
+        self.exact.iter().find(|x| x.0 == t).map(|x| x.1)
+    }
+    fn learn(&mut self, c: &Expr, truth: bool) {
+        let c = strip_casts(c);
+        crate::ast::walk_expr(c, &mut |x| {
+            if let ExprKind::Var(v) = &x.kind {
+                self.fresh.push(vkey(v));
+            }
+        });
+        match &c.kind {
+            ExprKind::Bin(op @ (BinOp::LAnd | BinOp::LOr), a, b) => {
+                // (every part of a chain decided its way: each as it is)
+                if (*op == BinOp::LAnd) == truth {
+                    for x in [a, b] {
+                        if std::env::var("KCNORM").is_ok() {
+                            self.learn(x, truth);
+                        } else {
+                            self.learn_exact(x, truth);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(r) = fact_of(c, truth) {
+                    self.ranges.retain(|f| f.key != r.key);
+                    self.ranges.push(r);
+                }
+            }
+        }
+    }
+    fn learn_exact(&mut self, c: &Expr, truth: bool) {
+        let c = strip_casts(c);
+        if let ExprKind::Bin(op @ (BinOp::LAnd | BinOp::LOr), a, b) = &c.kind {
+            if (*op == BinOp::LAnd) == truth {
+                self.learn_exact(a, truth);
+                self.learn_exact(b, truth);
+            }
+            return;
+        }
+        if fact_of(c, truth).is_none() {
+            return;
+        }
+        let mut g = vec![];
+        crate::ast::walk_expr(c, &mut |x| {
+            if let ExprKind::Var(v) = &x.kind {
+                g.push(vkey(v));
+            }
+        });
+        self.exact.push((sx(c), truth, g));
+    }
+    fn kill(&mut self, k: VKey) {
+        self.ranges.retain(|f| f.key != k);
+        self.exact.retain(|x| !x.2.contains(&k));
+    }
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.exact.clear();
+    }
+    /// what a piece of code writes forgotten
+    fn kill_stmt(&mut self, s: &Stmt) {
+        let mut vars = vec![];
+        let mut mem = false;
+        each_expr(s, &mut |e| kc_writes(e, &mut vars, &mut mem));
+        if mem {
+            self.clear();
+        }
+        for v in vars {
+            self.kill(v);
+        }
+    }
+}
+
+/// What an expression writes, a member of a named variable as that variable.
+fn kc_writes(e: &Expr, vars: &mut Vec<VKey>, mem: &mut bool) {
+    walk_expr(e, &mut |x| match &x.kind {
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+            let mut b = strip_casts(l);
+            while let ExprKind::Member(y, _, _, _) = &b.kind {
+                b = strip_casts(y);
+            }
+            match &b.kind {
+                ExprKind::Var(v) if !v.borrow().ty.is_ptr() => vars.push(vkey(v)),
+                _ => *mem = true,
+            }
+        }
+        ExprKind::Addr(_) | ExprKind::Call(..) | ExprKind::Builtin(..) => *mem = true,
+        _ => {}
+    });
+}
+
+/// Optimized (-O 3): a global's test whose outcome earlier tests decide
+/// (nothing written between): made a constant.
+fn known_conds(s: &mut Stmt, f: &mut Facts) {
+    match s {
+        Stmt::Block(v, ..) => {
+            for x in v.iter_mut() {
+                known_conds(x, f);
+                if !matches!(x, Stmt::Empty(_)) {
+                    f.fresh.clear();
+                }
+            }
+        }
+        Stmt::If(c, a, b, l) => {
+            let mut vars = vec![];
+            let mut mem = false;
+            kc_writes(c, &mut vars, &mut mem);
+            if !mem && vars.is_empty() {
+                // (a variable's own truth known, no else: tested still)
+                let bare = matches!(strip_casts(c).kind, ExprKind::Var(_));
+                // (one right after the test that told: left to the jumps,
+                // or a compare always passing made as an implied else-if)
+                let mut fresh = false;
+                crate::ast::walk_expr(c, &mut |x| {
+                    if let ExprKind::Var(v) = &x.kind {
+                        fresh |= f.fresh.contains(&vkey(v));
+                    }
+                });
+                let fresh = fresh && std::env::var("NOKCFRESH").is_err();
+                let cmp = test_range(c, false).is_some();
+                if fresh && cmp && f.known(c) == Some(true) && std::env::var("NOKCIMPL").is_err() {
+                    let line = c.line;
+                    if std::env::var("NOKNOWNC").is_err() {
+                        *c = Expr { kind: ExprKind::Const(1), ty: Ty::int(), line };
+                        *b = None;
+                        *l = NOLINE;
+                    }
+                }
+                if let Some(t) = f.known(c).filter(|t| !(*t && bare && b.is_none()) && !fresh) {
+                    if std::env::var("DBGKC").is_ok() {
+                        eprintln!("KC {} {} line {}", sx(c), t, c.line);
+                    }
+                    if std::env::var("NOKNOWNC").is_err() {
+                        let line = c.line;
+                        let orig = c.clone();
+                        *c = Expr { kind: ExprKind::Const(t as i64), ty: Ty::int(), line };
+                        let _ = orig;
+                    }
+                }
+            }
+            let orig = c.clone();
+            if mem {
+                f.clear();
+            }
+            for v in vars {
+                f.kill(v);
+            }
+            let mut ft = f.clone();
+            ft.fresh.clear();
+            ft.learn(&orig, true);
+            known_conds(a, &mut ft);
+            if let Some(b) = b {
+                let mut fe = f.clone();
+                fe.fresh.clear();
+                fe.learn(&orig, false);
+                known_conds(b, &mut fe);
+            }
+            f.kill_stmt(a);
+            if let Some(b) = b {
+                f.kill_stmt(b);
+            }
+        }
+        Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => {
+            // (entered again: what it writes forgotten first)
+            f.kill_stmt(s);
+            let mut fi = f.clone();
+            match s {
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => known_conds(b, &mut fi),
+                _ => {}
+            }
+        }
+        Stmt::Goto(..) | Stmt::Label(..) => f.clear(),
+        _ => f.kill_stmt(s),
+    }
 }
 
 /// Optimized (-O 3): `if (a) X else if (b) Y` where a's failing makes b
