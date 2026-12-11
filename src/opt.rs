@@ -1938,6 +1938,11 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
             && matches!(&body[i - 1], Line::Ins(o, a) if o == "CMPW" && a == "A")
             && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
             && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && a == "A, R0")
+        // (or a low field's truth: its bits masked)
+        || std::env::var("NOFLDAND").is_err() && i >= 3 && matches!(&body[i], Line::Br(o, a, _) if a.is_empty() && (o == "BNE" || o == "BEQ"))
+            && matches!(&body[i - 1], Line::Ins(o, a) if o == "ANDW" && a == "A")
+            && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
+            && matches!(&body[i - 3], Line::Ins(o, a) if o == "MOV" && a.starts_with("A, _"))
     }).collect();
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {

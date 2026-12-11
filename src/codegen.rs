@@ -3225,7 +3225,7 @@ impl<'a> Gen<'a> {
                     // (an else-if whose arm ends in an if of its own: the
                     // chain's closing line after its end too)
                     // (or the first of the chain, its arm's last if over a bit field)
-                    let a_bf = std::env::var("NOELIFBF").is_err() && was_else == 0 && matches!(**b, Stmt::If(..)) && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(c2, _, None, _)) if matches!(c2.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && { let mut bf = false; crate::ast::walk_expr(c2, &mut |x| bf |= is_bitfield(x)); bf }));
+                    let a_bf = std::env::var("NOELIFBF").is_err() && was_else == 0 && matches!(**b, Stmt::If(..)) && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(c2, _, None, _)) if matches!(c2.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && { let mut bf = false; crate::ast::walk_expr(c2, &mut |x| bf |= if std::env::var("NOABF1").is_err() { matches!(x.kind, ExprKind::Member(_, _, _, Some((_, 1)))) } else { is_bitfield(x) }); bf }));
                     if std::env::var("NOELIFEND").is_err() && (was_else >= 1 || a_bf) && self.level() >= 1 && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(_, _, None, _)))) {
                         fn close(s: &Stmt) -> Option<(u32, bool)> {
                             match s {
