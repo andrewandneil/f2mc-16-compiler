@@ -12242,6 +12242,9 @@ fn jump_if(s: &Stmt) -> bool {
         }
         s => Some(s),
     };
+    if std::env::var("NOJIFCONT").is_err() && matches!(one, Some(Stmt::Continue(_))) || std::env::var("JIFBRK").is_ok() && matches!(one, Some(Stmt::Break(_))) {
+        return true;
+    }
     matches!(one, Some(Stmt::Return(None, _) | Stmt::Return(Some(_), _))) && !matches!(one, Some(Stmt::Return(Some(e), _)) if !matches!(strip_casts(e).kind, ExprKind::Const(_) | ExprKind::Var(_)))
 }
 
