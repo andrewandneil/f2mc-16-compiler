@@ -11449,7 +11449,17 @@ impl<'a> Gen<'a> {
                     // i = -i, i = ~i: in place
                     if let ExprKind::Un(uop @ (UnOp::Neg | UnOp::Not), x) = &strip_casts(r).kind {
                         let in_reg = std::env::var("NOREGNOT").is_err() && { let f = m.fmt(); f.starts_with("RW") || f.starts_with("VW") || f.starts_with('R') && f[1..].parse::<u8>().is_ok() };
-                        if sz <= 2 && !want && same_lvalue(strip_casts(x), l) && !in_reg {
+                        // (optimized: through A)
+                        let opt_a = std::env::var("NONEGMEM").is_err() && self.level() >= 1;
+                        if opt_a && sz == 1 && *uop == UnOp::Neg && !want && same_lvalue(strip_casts(x), l) && !in_reg {
+                            // (a byte: 0 - x)
+                            self.emit("MOVN", "A, #0");
+                            self.ev(x);
+                            self.emit("SUBW", "A");
+                            self.store_mem(&m, &ty);
+                            return;
+                        }
+                        if sz <= 2 && !want && same_lvalue(strip_casts(x), l) && !in_reg && !opt_a {
                             let ins = if *uop == UnOp::Neg { "NEG" } else { "NOT" };
                             self.emit(&format!("{}{}", ins, if sz == 2 { "W" } else { "" }), &m.fmt());
                             return;
