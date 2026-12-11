@@ -1884,6 +1884,8 @@ fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
 /// follows does not read AH).
 fn drop_reload(body: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(body.len());
+    // (labels where A holds a register's value, its reload dropped)
+    let mut a_at: std::collections::HashMap<String, String> = Default::default();
     for (i, l) in body.iter().enumerate() {
         if let Line::Ins(op, a) = l {
             // (a word just stored through a pointer or to a symbol: A holds it)
@@ -2019,6 +2021,11 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                                     ok = true;
                                     break;
                                 }
+                                // (or a label where A held it already)
+                                Line::Label(l2) if seen_cmp && std::env::var("NOLABCHAIN").is_err() && a_at.get(l2).map_or(false, |x| x == r) => {
+                                    ok = true;
+                                    break;
+                                }
                                 // (or its zero tested on loading)
                                 Line::Ins(o, p) if !seen_cmp && o == "MOVW" && (*p == format!("A, {}", r) || std::env::var("NORLZS").is_err() && *p == format!("{}, A", r)) && std::env::var("NORLZ").is_err() => {
                                     ok = true;
@@ -2032,6 +2039,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         // (the load testing the value for the branch after it: kept)
                         let zt = std::env::var("NORLLABZT").is_err() && matches!(next, Some(Line::Br(o, p, _)) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
                         if ok && !zt && (!keep || std::env::var("KEEPRLLAB").is_err()) {
+                            a_at.insert(lab.clone(), r.to_string());
                             continue;
                         }
                     }
