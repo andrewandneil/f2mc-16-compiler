@@ -9092,8 +9092,16 @@ impl<'a> Gen<'a> {
             ExprKind::Deref(p) => {
                 let (p0, d) = split_disp(p);
                 if let ExprKind::Bin(BinOp::Add, x, y) = &p0.kind {
+                    fn gmember(e: &Expr) -> bool {
+                        match &e.kind {
+                            ExprKind::Var(var) => var.borrow().global,
+                            ExprKind::Member(b, _, _, None) => gmember(b),
+                            _ => false,
+                        }
+                    }
+                    let mok = std::env::var("NOSOMEM").is_err() && self.level() >= 1;
                     for (s, o) in [(x, y), (y, x)] {
-                        if matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global))
+                        if matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global) || mok && matches!(&v.kind, ExprKind::Member(..)) && gmember(v))
                             && const_of(o).is_none()
                             && !o.ty.is_ptr()
                         {
