@@ -11210,7 +11210,11 @@ impl<'a> Gen<'a> {
                 if let (Some((sym, idx, d)), false) = (far_indexed(strip_casts(r), &self.m), at_ptr) {
                     // (a plain index scaled by a power of two: the usual order)
                     let plain = matches!(&strip_casts(idx).kind, ExprKind::Bin(BinOp::Mul, x, c)
-                        if matches!(const_of(c), Some(k) if k > 0 && k & (k - 1) == 0) && self.is_simple(strip_casts(x)));
+                        if matches!(const_of(c), Some(k) if k > 0 && k & (k - 1) == 0) && self.is_simple(strip_casts(x)))
+                        // (a register variable for the index, the element
+                        // stored through a computed address: the usual order)
+                        || std::env::var("NOFIRV").is_err() && self.level() >= 1 && matches!(self.mem_operand(strip_casts(idx)), Some(Mem::Rv(_)))
+                            && matches!(&l.kind, ExprKind::Deref(..)) && self.mem_operand(l).is_none();
                     let pow2 = match &strip_casts(idx).kind {
                         ExprKind::Bin(BinOp::Mul, x, c) if matches!(const_of(c), Some(k) if k > 0 && k & (k - 1) == 0) => Some((x.as_ref(), const_of(c).unwrap().trailing_zeros())),
                         _ => None,
