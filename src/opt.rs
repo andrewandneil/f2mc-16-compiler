@@ -2951,6 +2951,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
         drop_unused_labels(out)
     } else { body };
     let body = if std::env::var("NOMOVJB").is_err() { move_jump_block(body) } else { body };
+    let body = if std::env::var("NOINVPRE").is_err() { invert_over(body) } else { body };
     let body = if std::env::var("NOTHR0").is_err() { thread_jumps(body) } else { body };
     ptrace(6, &body);
     let body = merge_labels(body);
