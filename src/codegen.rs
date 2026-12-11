@@ -1859,6 +1859,9 @@ impl<'a> Gen<'a> {
             if std::env::var("NOFOLDCOMMA").is_err() {
                 crate::opt::fold_commas(&mut b0);
             }
+            if std::env::var("NOZSWAP").is_err() {
+                crate::opt::zero_left(&mut b0);
+            }
             let mut body = crate::opt::optimize(b0);
             if std::env::var("DUMPG").is_ok() {
                 crate::opt::dump_globals(&f.var.borrow().name, &body);

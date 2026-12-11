@@ -5546,6 +5546,21 @@ pub fn fold_commas(body: &mut Stmt) {
     });
 }
 
+/// Optimized: a test of zero (or a null pointer) written first, its
+/// operands turned round: tested as the value against zero.
+pub fn zero_left(body: &mut Stmt) {
+    stmt_exprs_mut(body, &mut |e| {
+        walk_mut(e, &mut |x| {
+            if let ExprKind::Bin(BinOp::Eq | BinOp::Ne, a, b) = &mut x.kind {
+                if const_val(a) == Some(0) && const_val(b).is_none() {
+                    std::mem::swap(a, b);
+                }
+            }
+            false
+        })
+    });
+}
+
 pub(crate) fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     if f(e) {
         return;
