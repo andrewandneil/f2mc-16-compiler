@@ -341,6 +341,7 @@ pub struct Gen<'a> {
     in_late: bool,
     /// loops made whose first test is known to pass
     known_loops: u32,
+    pre_at: Option<*const Stmt>,
     empty_if: bool,
     /// placeholder labels of guarded loops so far
     guard_ph: u32,
@@ -398,6 +399,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             late_ph0: 0,
             in_late: false,
             known_loops: 0,
+            pre_at: None,
             empty_if: false,
             guard_ph: 0,
             rw0_skip: false,
@@ -2596,6 +2598,13 @@ impl<'a> Gen<'a> {
 
     /// `tail`: the statement is the last thing before the function's exit.
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
+        if self.pre_at == Some(s as *const Stmt) {
+            self.pre_at = None;
+            if matches!(self.f.as_ref().unwrap().conts.last(), Some(None)) {
+                let l = self.new_label();
+                *self.f.as_mut().unwrap().conts.last_mut().unwrap() = Some(l);
+            }
+        }
         // (-O 3: an if holding a loop: its own two labels numbered after
         // everything inside it)
         if let Stmt::If(_, a, b, _) = s {
@@ -3765,6 +3774,30 @@ impl<'a> Gen<'a> {
             }))))
         };
         let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && self.level() == 1 && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, _, b0, _)) if b0.is_none() || std::env::var("NOPREIFELSE").is_ok())) { Some(self.new_label()) } else { None };
+        // (otherwise taken just before the body's first if without an
+        // else)
+        let lazy_at: Option<*const Stmt> = if std::env::var("NOLAZYPRE").is_err() && pre.is_none() && step.is_some() && !o3_few && !ret_if && self.level() == 1 {
+            match body {
+                Stmt::Block(v, ..) => {
+                    fn exits(s: &Stmt) -> bool {
+                        match s {
+                            Stmt::Break(_) | Stmt::Return(..) => true,
+                            Stmt::Block(v, ..) => v.iter().any(exits),
+                            Stmt::If(_, a, b, _) => exits(a) || b.as_ref().map_or(false, |b| exits(b)),
+                            _ => false,
+                        }
+                    }
+                    if std::env::var("NOLAZYLAST").is_err() {
+                        v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).filter(|x| matches!(x, Stmt::If(_, a, None, _) if !exits(a))).map(|x| x as *const Stmt)
+                    } else {
+                        v.iter().find(|x| matches!(x, Stmt::If(_, a, None, _) if !exits(a))).map(|x| x as *const Stmt)
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.push_loop(pre);
         // (a body led by `if (c) break;`: the break's label numbered
         // between that if's own two)
@@ -3782,7 +3815,9 @@ impl<'a> Gen<'a> {
         if let Stmt::Empty(l) = *body {
             self.line(l);
         }
+        let saved_pre = std::mem::replace(&mut self.pre_at, lazy_at);
         self.stmt(body);
+        self.pre_at = saved_pre;
         let (lcont, cont_used, lbrk, brk) = self.pop_loop();
         let lcont = match lcont {
             Some(l) => l,
