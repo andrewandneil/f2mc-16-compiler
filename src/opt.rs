@@ -3849,7 +3849,15 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
                 if switch_holds_rw0_here(s) && (v.len() >= 6 || std::env::var("SWTALL").is_ok()) {
                     let se = strip_casts(e);
                     let gref = std::env::var("NOSWG").is_err() && matches!(&se.kind, ExprKind::Deref(x) if matches!(&x.kind, ExprKind::Var(t) if &*t.borrow().name == ".g"));
-                    let simple = (matches!(se.kind, ExprKind::Var(_)) || gref) && se.ty.q & Q_VOLATILE == 0;
+                    // (a plain member of a global: a load too)
+                    let gmem = std::env::var("NOSWVMEM").is_err() && !is_bitfield(se) && {
+                        let mut b = se;
+                        while let ExprKind::Member(x, ..) = &b.kind {
+                            b = strip_casts(x);
+                        }
+                        !std::ptr::eq(b, se) && matches!(&b.kind, ExprKind::Var(g) if { let gb = g.borrow(); gb.global || matches!(gb.storage, Storage::Extern | Storage::Static) })
+                    };
+                    let simple = (matches!(se.kind, ExprKind::Var(_)) || gref || gmem) && se.ty.q & Q_VOLATILE == 0;
                     let byte = se.ty.size(&Default::default()) == 1;
                     let (f, o) = loads(v.len(), true);
                     let _ = byte;
