@@ -3603,7 +3603,12 @@ fn subst(e: &mut Expr, av: &Avail) {
             let op = *op;
             let had = !(const_val(a).is_some() && const_val(b).is_some());
             subst(a, av);
-            subst(b, av);
+            // (a signed byte global widened as the right operand: kept in
+            // its local, no direct operand for it)
+            let keep_b = std::env::var("NOPGSX").is_err() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && matches!(&b.kind, ExprKind::Cast(y, _) if b.ty.size(&Default::default()) == 2 && matches!(&y.kind, ExprKind::Var(v) if y.ty.size(&Default::default()) == 1 && y.ty.is_signed() && av.get(vkey(v)).map_or(false, |x| x.ty.size(&Default::default()) == 1 && x.ty.is_signed() && matches!(&strip_casts(x).kind, ExprKind::Var(g) if { let gb = g.borrow(); gb.global || matches!(gb.storage, Storage::Extern | Storage::Static) }))));
+            if !keep_b {
+                subst(b, av);
+            }
             // (constants put in: the operation made)
             if had && std::env::var("NOPFOLD").is_err() && e.ty.is_integer() {
                 if let (Some(x), Some(y)) = (const_val(a), const_val(b)) {
