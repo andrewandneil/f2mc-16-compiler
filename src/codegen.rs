@@ -329,6 +329,8 @@ pub struct Gen<'a> {
     if_mid: std::collections::HashMap<*const Stmt, u32>,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
+    /// a loop led by `if (c) break;`: its break label made by that if
+    brk_mid: bool,
     /// loops whose first test is made (by their bodies)
     tail_loops: std::collections::HashSet<*const Stmt>,
     /// the late labels' count before this function
@@ -387,6 +389,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             if_post: Default::default(),
             if_mid: Default::default(),
             late_ph: 0,
+            brk_mid: false,
             tail_loops: Default::default(),
             late_ph0: 0,
             in_late: false,
@@ -2838,6 +2841,10 @@ impl<'a> Gen<'a> {
                 // (an else made by moving a store into it: its label given
                 // in the late pass, the if's own the end's)
                 let late_else = !self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE);
+                if std::mem::take(&mut self.brk_mid) && b.is_none() {
+                    let l = self.new_label();
+                    *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                }
                 let (lelse, lend_pre) = if late_else {
                     let e = self.new_label();
                     self.late_ph += 1;
@@ -3549,6 +3556,13 @@ impl<'a> Gen<'a> {
         };
         let pre = if step.is_some() && !o3_few && !ret_if { Some(self.new_label()) } else { None };
         self.push_loop(pre);
+        // (a body led by `if (c) break;`: the break's label numbered
+        // between that if's own two)
+        let brk_first = std::env::var("NOBRKFIRST").is_err() && self.level() >= 1 && {
+            let first = match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+            matches!(first, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(v, ..) if v.len() == 1 && matches!(v[0], Stmt::Break(..))))
+        };
+        self.brk_mid = brk_first;
         // (-O 3: a break leaves for the loop's own end)
         if let Some((_, pe)) = &guard_names {
             if std::env::var("NOO3BRK").is_err() {
@@ -3579,7 +3593,7 @@ impl<'a> Gen<'a> {
                 self.effect(st);
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
-                if !o3_skip && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
+                if !o3_skip && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
                     self.line(bend);
                     self.line(cline);
                 }
