@@ -3858,6 +3858,8 @@ impl<'a> Gen<'a> {
                 let l = self.user_label(n);
                 self.br("BRA", &l);
             }
+            // (a dropped case's place: its number taken, nothing made)
+            Stmt::Label(n, _) if n.starts_with('\u{0}') => {}
             Stmt::Label(n, line) => {
                 let l = self.user_label(n);
                 self.line(*line);

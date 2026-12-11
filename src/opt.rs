@@ -33,6 +33,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOIFV").is_err() {
         stmts(&mut body, &mut if_to_value);
     }
+    if OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOSWNE").is_err() {
+        switch_excluded(&mut body);
+    }
     if std::env::var("NOGCP").is_err() {
         gconst_prop(&mut body);
     }
@@ -392,6 +395,101 @@ fn gc_fold(e: &mut Expr, in_addr: bool) {
     if in_addr && matches!(&e.kind, ExprKind::Cast(..) | ExprKind::Bin(BinOp::Mul | BinOp::Add | BinOp::Sub | BinOp::Shl, ..)) && !e.ty.is_ptr() {
         let x = std::mem::replace(e, konst(0, &Ty::int()));
         *e = crate::parse::fold_expr(x);
+    }
+}
+
+/// After `if (x == k) return;` in the function's own block, x a local
+/// not written since: a later `switch (x)` loses its case k, with the
+/// statements only it reaches; the next case keeps the dropped one's line.
+fn switch_excluded(body: &mut Stmt) {
+    let Stmt::Block(v, ..) = body else { return };
+    let mut ex: Vec<(VKey, i64)> = vec![];
+    for st in v.iter_mut() {
+        match st {
+            Stmt::If(c, a, None, _) => {
+                let exits = match &**a {
+                    Stmt::Return(..) => true,
+                    Stmt::Block(w, ..) => matches!(w.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Return(..))),
+                    _ => false,
+                };
+                if let ExprKind::Bin(BinOp::Eq, l, r) = &strip_casts(c).kind {
+                    if let (ExprKind::Var(x), Some(k)) = (&strip_casts(l).kind, const_val(r)) {
+                        let b = x.borrow();
+                        if exits && !b.global && b.storage != Storage::Static && !b.addr_taken && b.ty.q & Q_VOLATILE == 0 {
+                            drop(b);
+                            ex.push((vkey(x), k));
+                            continue;
+                        }
+                    }
+                }
+            }
+            Stmt::Switch(c, sb, _) => {
+                let mut sbr: &mut Stmt = &mut **sb;
+                while matches!(sbr, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Block(..))) {
+                    let Stmt::Block(w, ..) = sbr else { unreachable!() };
+                    sbr = &mut w[0];
+                }
+                if let (ExprKind::Var(x), Stmt::Block(w, ..)) = (&strip_casts(c).kind, sbr) {
+                    let xk = vkey(x);
+                    // (each case in a block of its own: whole blocks dropped)
+                    let lead = |y: &Stmt| match y { Stmt::Block(b, ..) => b.first().cloned(), _ => None };
+                    let exit = |y: &Stmt| matches!(y, Stmt::Break(_) | Stmt::Return(..) | Stmt::Goto(..) | Stmt::Continue(_)) || matches!(y, Stmt::Block(b, ..) if matches!(b.iter().rev().find(|z| !matches!(z, Stmt::Empty(_))), Some(Stmt::Break(_) | Stmt::Return(..) | Stmt::Goto(..) | Stmt::Continue(_))));
+                    if w.len() > 1 && w.iter().any(|y| matches!(lead(y), Some(Stmt::Case(..)))) {
+                        let mut i = 0;
+                        while i < w.len() {
+                            let drop_it = matches!(lead(&w[i]), Some(Stmt::Case(k, _)) if ex.contains(&(xk, k)));
+                            let after_exit = i == 0 || exit(&w[i - 1]);
+                            let has_label = { let mut h = false; stmts(&mut w[i], &mut |y| h |= matches!(y, Stmt::Label(..))); h };
+                            if drop_it && after_exit && !has_label {
+                                let Some(Stmt::Case(_, line)) = lead(&w[i]) else { unreachable!() };
+                                w[i] = Stmt::Label(format!("\u{0}case{}", line).into(), line);
+                                i += 1;
+                                // (its own break)
+                                if matches!(w.get(i), Some(Stmt::Break(_))) {
+                                    w.remove(i);
+                                }
+                                if let Some(Stmt::Block(b, ..)) = w.get_mut(i) {
+                                    if let Some(Stmt::Case(_, l) | Stmt::Default(l)) = b.first_mut() {
+                                        *l = line;
+                                    }
+                                }
+                                continue;
+                            }
+                            i += 1;
+                        }
+                    }
+                    let mut i = 0;
+                    while i < w.len() {
+                        let drop_it = matches!(&w[i], Stmt::Case(k, _) if ex.contains(&(xk, *k)));
+                        let after_exit = i == 0 || matches!(w[..i].iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(_) | Stmt::Return(..) | Stmt::Goto(..) | Stmt::Continue(_)));
+                        if drop_it && after_exit {
+                            let Stmt::Case(_, line) = w[i] else { unreachable!() };
+                            let mut j = i + 1;
+                            while j < w.len() && !matches!(w[j], Stmt::Case(..) | Stmt::Default(_)) {
+                                j += 1;
+                            }
+                            // (a label inside: kept)
+                            if w[i + 1..j].iter().any(|y| matches!(y, Stmt::Label(..))) {
+                                i += 1;
+                                continue;
+                            }
+                            w.drain(i..j);
+                            if let Some(Stmt::Case(_, l) | Stmt::Default(l)) = w.get_mut(i) {
+                                *l = line;
+                            }
+                            continue;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        // (a fact lost once its local is written)
+        let mut vars = vec![];
+        let mut mem = false;
+        each_expr(st, &mut |e| writes(e, &mut vars, &mut mem));
+        ex.retain(|(k, _)| !vars.contains(k));
     }
 }
 
