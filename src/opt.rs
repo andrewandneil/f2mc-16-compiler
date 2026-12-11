@@ -6383,7 +6383,8 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     let mut k = 0;
     while k < body.len() {
         // (or RW0 saved on the stack over it)
-        if matches!(&body[k], Line::Ins(o, a) if o == "MOVW" && a == "A, RW0") && matches!(body.get(k + 1), Some(Line::Ins(o, a)) if o == "PUSHW" && a == "A") {
+        let pushed_rw0 = matches!(&body[k], Line::Ins(o, a) if o == "PUSHW" && a == "A") && matches!(body[..k].iter().rev().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVW" && (a == "RW0, A" || a == "VW0, A"));
+        if pushed_rw0 || matches!(&body[k], Line::Ins(o, a) if o == "MOVW" && a == "A, RW0") && matches!(body.get(k + 1), Some(Line::Ins(o, a)) if o == "PUSHW" && a == "A") {
             if let Some(e) = (k + 2..body.len()).find(|&j| matches!(&body[j], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A") && matches!(&body[j - 1], Line::Ins(o, a) if o == "POPW" && a == "A")) {
                 if body[k..e].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("MOVS"))) && !body[k + 2..e].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
                     for f in fixed.iter_mut().take(e + 1).skip(k) {

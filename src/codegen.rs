@@ -15699,9 +15699,15 @@ impl<'a> Gen<'a> {
         let di = std::env::var("NODIRW0").is_err() && self.level() >= 1 && {
             let k = 0;
             matches!(self.out[k..].iter().rev().find(|x| matches!(x, Line::Ins(o, a) if (o == "AND" || o == "OR") && a.starts_with("CCR,"))), Some(Line::Ins(o, a)) if o == "AND" && a == "CCR, #191")
-        } || std::env::var("NOGPUSH0").is_err() && self.level() >= 1 && self.out.iter().any(|x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW0, #_")));
+        } || std::env::var("NOGPUSH0").is_err() && self.level() >= 1 && self.out.iter().any(|x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW0, #_")))
+          // (a register local in RW0 set before the copy and read after it)
+          || std::env::var("NORW0LIVE").is_err() && self.level() >= 1 && { let ln = l.line; self.reg_vars.iter().any(|(k, r)| *r == 0 && matches!(self.var_lines.get(k), Some((a, u)) if *a < ln && *u > ln)) };
         if di {
-            self.emit("MOVW", "A, RW0");
+            // (A holding RW0's value already: pushed as it is)
+            let in_a = std::env::var("NORW0INA").is_err() && matches!(self.out.iter().rev().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVW" && (a == "RW0, A" || a == "VW0, A"));
+            if !in_a {
+                self.emit("MOVW", "A, RW0");
+            }
             self.emit("PUSHW", "A");
             self.struct_copy_in(l, r);
             self.emit("POPW", "A");
