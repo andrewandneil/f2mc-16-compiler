@@ -42,6 +42,26 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOCONDT").is_err() {
         stmts(&mut body, &mut cond_temp);
     }
+    if std::env::var("DBGLH").is_ok() {
+        fn walk(s: &Stmt, depth: u32) {
+            match s {
+                Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => {
+                    each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Bin(BinOp::Mul, a, k) = &x.kind {
+                        eprintln!("LH d{} {} * {}", depth, sx(a), sx(k));
+                    }));
+                    walk(b, depth + 1);
+                }
+                Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, depth)),
+                Stmt::If(_, a, b, _) => { walk(a, depth); if let Some(b) = b { walk(b, depth); } }
+                Stmt::Switch(_, b, _) => walk(b, depth),
+                _ => {}
+            }
+        }
+        walk(&body, 0);
+    }
+    if std::env::var("NOLHOIST").is_err() && OPT_LEVEL.with(|l| l.get()) <= 2 {
+        loop_hoist(&mut body);
+    }
     if std::env::var("NOCONDTST").is_err() {
         cond_in_test(&mut body);
     }
@@ -586,7 +606,7 @@ pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     each_expr(body, &mut |e| {
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Var(v) = &x.kind {
-                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
+                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct" | ".lh") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
                     out.push(v.clone());
                 }
             }
@@ -650,6 +670,174 @@ fn if_to_value(s: &mut Stmt) {
 /// `l = c ? a : b` not made as two stores (converted, or stored other
 /// than to a variable): the value set in a temporary of its own (a register
 /// one), then stored.
+/// A loop's row offset (`x * k`, k not a power of two, x unchanged in the
+/// loop): worked out once, before the loop, into a temporary. A call (for
+/// a global) or a store to x ends where the value holds; one reaching back
+/// to the loop's test: none.
+fn loop_hoist(s: &mut Stmt) {
+    fn cand(e: &Expr) -> Option<(VKey, i64)> {
+        if let ExprKind::Bin(BinOp::Mul, a, k) = &e.kind {
+            let k = const_val(k)?;
+            if k > 2 && k & (k - 1) != 0 && e.ty.size(&Default::default()) == 2 {
+                if let ExprKind::Var(v) = &strip_casts(a).kind {
+                    let b = v.borrow();
+                    if !b.addr_taken && !b.ty.is_array() && !b.ty.is_struct() && !b.name.starts_with('.') {
+                        return Some((vkey(v), k));
+                    }
+                }
+            }
+        }
+        None
+    }
+    fn clobbers(e: &Expr, v: VKey, global: bool) -> bool {
+        let mut hit = false;
+        crate::ast::walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Call(..) if global => hit = true,
+            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+                if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == v) {
+                    hit = true;
+                }
+            }
+            _ => {}
+        });
+        hit
+    }
+    fn stmt_clobbers(s: &Stmt, v: VKey, global: bool) -> bool {
+        let mut hit = false;
+        each_expr(s, &mut |e| hit |= clobbers(e, v, global));
+        hit
+    }
+    // (count the uses replaced; Err: a clobber reaches the loop's test)
+    struct St { clob: bool, term: bool, bad: bool, n: usize }
+    fn repl(e: &mut Expr, key: (VKey, i64), t: Option<&Expr>, n: &mut usize) {
+        walk_mut(e, &mut |x| {
+            if cand(x) == Some(key) {
+                *n += 1;
+                if let Some(t) = t {
+                    let line = x.line;
+                    *x = t.clone();
+                    x.line = line;
+                }
+                return true;
+            }
+            false
+        });
+    }
+    fn go(s: &mut Stmt, key: (VKey, i64), global: bool, t: Option<&Expr>, st: &mut St) {
+        if st.term {
+            return;
+        }
+        match s {
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
+                if !st.clob {
+                    repl(e, key, t, &mut st.n);
+                }
+                st.clob |= clobbers(e, key.0, global);
+                if matches!(s, Stmt::Return(..)) {
+                    st.term = true;
+                }
+            }
+            Stmt::Return(None, _) | Stmt::Break(_) => st.term = true,
+            Stmt::Continue(_) => {
+                if st.clob {
+                    st.bad = true;
+                }
+                st.term = true;
+            }
+            Stmt::Block(v, ..) => {
+                for x in v.iter_mut() {
+                    go(x, key, global, t, st);
+                }
+            }
+            Stmt::If(c, a, b, _) => {
+                if !st.clob {
+                    repl(c, key, t, &mut st.n);
+                }
+                st.clob |= clobbers(c, key.0, global);
+                let mut sa = St { clob: st.clob, term: false, bad: false, n: 0 };
+                go(a, key, global, t, &mut sa);
+                let mut sb = St { clob: st.clob, term: false, bad: false, n: 0 };
+                if let Some(b) = b {
+                    go(b, key, global, t, &mut sb);
+                }
+                st.n += sa.n + sb.n;
+                st.bad |= sa.bad || sb.bad;
+                st.clob = sa.clob && !sa.term || sb.clob && !sb.term;
+                st.term = sa.term && sb.term;
+            }
+            Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..) | Stmt::Switch(..) => {
+                if stmt_clobbers(s, key.0, global) {
+                    st.clob = true;
+                } else if !st.clob {
+                    stmt_exprs_mut(s, &mut |e| repl(e, key, t, &mut st.n));
+                }
+            }
+            _ => {}
+        }
+    }
+    match s {
+        Stmt::For(init, c, step, b, ..) => {
+            let mut keys: Vec<(VKey, i64, Expr)> = vec![];
+            let mut look = |e: &Expr| crate::ast::walk_expr(e, &mut |x| if let Some(k) = cand(x) {
+                if !keys.iter().any(|(a, b, _)| (*a, *b) == k) {
+                    keys.push((k.0, k.1, x.clone()));
+                }
+            });
+            for e in [&*c, &*step].into_iter().flatten() {
+                look(e);
+            }
+            each_expr(b, &mut look);
+            let mut sets = vec![];
+            for (v, k, m) in keys {
+                let global = matches!(&strip_casts(match &m.kind { ExprKind::Bin(_, a, _) => a, _ => unreachable!() }).kind, ExprKind::Var(w) if w.borrow().global || !matches!(w.borrow().storage, Storage::Auto | Storage::Register));
+                if [&*c, &*step].into_iter().flatten().any(|e| clobbers(e, v, global)) {
+                    continue;
+                }
+                let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                go(b, (v, k), global, None, &mut st);
+                if std::env::var("DBGLH").is_ok() {
+                    eprintln!("LHK {} bad={} clob={} term={} n={}", sx(&m), st.bad, st.clob, st.term, st.n);
+                }
+                if st.bad || st.clob && !st.term || st.n == 0 {
+                    continue;
+                }
+                let mut t = atemp(&m.ty);
+                if let ExprKind::Var(x) = &t.kind {
+                    x.borrow_mut().name = ".lh".into();
+                }
+                t.line = m.line;
+                let mut n = 0;
+                for e in [&mut *c, &mut *step].into_iter().flatten() {
+                    repl(e, (v, k), Some(&t), &mut n);
+                }
+                let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                go(b, (v, k), global, Some(&t), &mut st);
+                sets.push(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(m.clone())), ty: m.ty.clone(), line: m.line });
+            }
+            for set in sets {
+                *init = Some(match init.take() {
+                    Some(i) => {
+                        let ty = set.ty.clone();
+                        let line = i.line;
+                        Expr { kind: ExprKind::Comma(Box::new(i), Box::new(set)), ty, line }
+                    }
+                    None => set,
+                });
+            }
+            loop_hoist(b);
+        }
+        Stmt::Block(v, ..) => v.iter_mut().for_each(loop_hoist),
+        Stmt::If(_, a, b, _) => {
+            loop_hoist(a);
+            if let Some(b) = b {
+                loop_hoist(b);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => loop_hoist(b),
+        _ => {}
+    }
+}
+
 /// `if (a && (c ? x : y))`: the conditional's value through a temporary
 /// (a register), set at its join.
 fn cond_in_test(s: &mut Stmt) {

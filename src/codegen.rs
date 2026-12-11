@@ -9132,6 +9132,26 @@ impl<'a> Gen<'a> {
                     }
                     return;
                 }
+                // (a loop's hoisted row offset on the left: read first, the
+                // other side added (worked out before it when not a plain
+                // operand))
+                if op == BinOp::Add && sz <= 2 && std::env::var("NOLHADD").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") {
+                    let sb = strip_casts(b);
+                    if let Some(mb) = self.mem_operand(sb).filter(|m| sb.ty.size(&self.m) == 2 || matches!(m, Mem::Rv(_)) && !sb.ty.is_signed()) {
+                        self.ev(a);
+                        self.emit("ADDW", &format!("A, {}", mb.fmt()));
+                        return;
+                    }
+                    if b.ty.size(&self.m) == 2 {
+                        self.ev(b);
+                        let r = self.to_reg();
+                        self.bump(1);
+                        self.ev(a);
+                        self.unbump(1);
+                        self.emit("ADDW", &format!("A, RW{}", r));
+                        return;
+                    }
+                }
                 if op != BinOp::Sub && sz <= 2 && const_of(a).is_none() {
                     // commutative, a word in memory on the left: as its operand
                     if let Some(m) = self.mem_operand(a).filter(|_| a.ty.size(&self.m) == 2) {
@@ -15816,6 +15836,12 @@ fn branch_op(op: BinOp, uns: bool) -> &'static str {
 
 /// `v = k` then a test of v against a constant that k passes.
 fn first_test_passes(init: &Expr, c: &Expr) -> bool {
+    // (a loop's hoisted row offset set after: as without it)
+    if let ExprKind::Comma(a, b) = &init.kind {
+        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lh")) {
+            return first_test_passes(a, c);
+        }
+    }
     let ExprKind::Assign(None, l, r) = &strip_casts(init).kind else { return false };
     let (ExprKind::Var(v), Some(k)) = (&strip_casts(l).kind, const_of(strip_casts(r))) else { return false };
     // (`!x` and `x`: against zero)
