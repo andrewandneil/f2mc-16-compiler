@@ -4270,6 +4270,11 @@ impl<'a> Gen<'a> {
                     _ => break,
                 }
             }
+            let lead_own;
+            if let Some(x) = strip_fd_assign(lead) {
+                lead_own = x;
+                lead = &lead_own;
+            }
             let mut bit = false;
             crate::ast::walk_expr(lead, &mut |x| bit |= matches!(x.kind, ExprKind::Member(_, _, _, Some((_, 1)))));
             // (a chain of bit tests only: none)
@@ -4535,6 +4540,11 @@ impl<'a> Gen<'a> {
                     ExprKind::Un(UnOp::LNot, l) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => lead = l,
                     _ => break,
                 }
+            }
+            let lead_own;
+            if let Some(x) = strip_fd_assign(lead) {
+                lead_own = x;
+                lead = &lead_own;
             }
             // (a frame variable tested against zero: no operation)
             let ztest = std::env::var("NORZT").is_err() && self.level() >= 1 && matches!(&strip_casts(lead).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, y, z) if const_of(z) == Some(0) && matches!(strip_casts(y).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(y)), Some(Mem::Frame(..))));
@@ -13203,7 +13213,12 @@ impl<'a> Gen<'a> {
         // f = f +/- k (or f +=/-= k) on an unsigned byte field: a byte add
         let step = match (op, &strip_casts(r).kind) {
             (Some(o @ (BinOp::Add | BinOp::Sub)), _) => const_of(r).map(|k| (o, k)),
-            (None, ExprKind::Bin(o @ (BinOp::Add | BinOp::Sub), a, b)) if same_lvalue(strip_casts(a), l) => const_of(b).map(|k| (*o, k)),
+            (None, ExprKind::Bin(o @ (BinOp::Add | BinOp::Sub), a, b)) if same_lvalue(strip_casts(a), l) || is_fd(a) => const_of(b).map(|k| (*o, k)),
+            _ => None,
+        };
+        // (the field's value the test read, kept)
+        let fd = match &strip_casts(r).kind {
+            ExprKind::Bin(_, a, _) if op.is_none() && is_fd(a) => Some((**a).clone()),
             _ => None,
         };
         let step = step.filter(|(_, k)| (0..=15).contains(k) && l.ty.size(&self.m) == 1 && !l.ty.is_signed());
@@ -13213,7 +13228,9 @@ impl<'a> Gen<'a> {
         match op {
             _ if step.is_some() => {
                 let (o, k) = step.unwrap();
-                if matches!(f.mem, Mem::Reg(..)) {
+                if let Some(t) = &fd {
+                    self.ev(t);
+                } else if matches!(f.mem, Mem::Reg(..)) {
                     // the unit already reached through the register
                     self.field_value(&f, l);
                 } else {
@@ -15882,6 +15899,23 @@ fn first_test_passes(init: &Expr, c: &Expr) -> bool {
         BinOp::Ne => k != m,
         _ => false,
     }
+}
+
+/// `(t = f) > k`, t a kept field value: as `f > k`.
+fn strip_fd_assign(e: &Expr) -> Option<Expr> {
+    if let ExprKind::Bin(op, a, k) = &strip_casts(e).kind {
+        if let ExprKind::Assign(None, t, x) = &a.kind {
+            if is_fd(t) {
+                return Some(Expr { kind: ExprKind::Bin(*op, x.clone(), k.clone()), ty: e.ty.clone(), line: e.line });
+            }
+        }
+    }
+    None
+}
+
+/// A field's value kept by the test before its decrement.
+fn is_fd(e: &Expr) -> bool {
+    matches!(&strip_casts(e).kind, ExprKind::Var(v) if &*v.borrow().name == ".fd")
 }
 
 /// `_sym+32+1`: its offsets summed (`_sym+33`).

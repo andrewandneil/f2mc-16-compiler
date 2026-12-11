@@ -62,6 +62,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOLHOIST").is_err() && OPT_LEVEL.with(|l| l.get()) <= 2 {
         loop_hoist(&mut body);
     }
+    if std::env::var("NOFDEC").is_err() {
+        field_dec(&mut body);
+    }
     if std::env::var("NOCONDTST").is_err() {
         cond_in_test(&mut body);
     }
@@ -606,7 +609,7 @@ pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     each_expr(body, &mut |e| {
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Var(v) = &x.kind {
-                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct" | ".lh") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
+                if matches!(&*v.borrow().name, ".lv" | ".pa" | ".ct" | ".lh" | ".fd") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
                     out.push(v.clone());
                 }
             }
@@ -834,6 +837,63 @@ fn loop_hoist(s: &mut Stmt) {
             }
         }
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => loop_hoist(b),
+        _ => {}
+    }
+}
+
+/// `if (.. && f > 0) { f--; ..`, f a field of several bits: the value the
+/// test read kept in a temporary for the decrement.
+fn field_dec(s: &mut Stmt) {
+    fn last_leaf(e: &mut Expr) -> &mut Expr {
+        match e.kind {
+            ExprKind::Bin(BinOp::LAnd, _, ref mut b) => last_leaf(b),
+            _ => e,
+        }
+    }
+    fn wide_field(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Member(_, _, _, Some((_, w))) if *w >= 2)
+    }
+    match s {
+        Stmt::If(c, a, b, _) => {
+            let first = match &mut **a {
+                Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))),
+                x => Some(x),
+            };
+            let leaf = last_leaf(c);
+            let fld = match &leaf.kind {
+                ExprKind::Bin(BinOp::Gt | BinOp::Ne, f, z) if const_val(z) == Some(0) && wide_field(strip_casts(f)) => Some(strip_casts(f).clone()),
+                _ => None,
+            };
+            if let (Some(f), Some(Stmt::Expr(e))) = (fld, first) {
+                let dec = match &e.kind {
+                    ExprKind::IncDec(false, _, x) => crate::codegen::same_lvalue(strip_casts(x), &f),
+                    _ => false,
+                };
+                if dec {
+                    let mut t = atemp(&f.ty);
+                    if let ExprKind::Var(x) = &t.kind {
+                        x.borrow_mut().name = ".fd".into();
+                    }
+                    t.line = leaf.line;
+                    if let ExprKind::Bin(_, l, _) = &mut leaf.kind {
+                        let old = (**l).clone();
+                        let ty = old.ty.clone();
+                        let line = old.line;
+                        **l = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(old)), ty, line };
+                    }
+                    let line = e.line;
+                    let one = Expr { kind: ExprKind::Const(1), ty: t.ty.clone(), line };
+                    let sub = Expr { kind: ExprKind::Bin(BinOp::Sub, Box::new(t.clone()), Box::new(one)), ty: t.ty.clone(), line };
+                    *e = Expr { kind: ExprKind::Assign(None, Box::new(f.clone()), Box::new(sub)), ty: f.ty.clone(), line };
+                }
+            }
+            field_dec(a);
+            if let Some(b) = b {
+                field_dec(b);
+            }
+        }
+        Stmt::Block(v, ..) => v.iter_mut().for_each(field_dec),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => field_dec(b),
         _ => {}
     }
 }
