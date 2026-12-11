@@ -13,7 +13,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         let mut has_goto = false;
         stmts(&mut body, &mut |s| has_goto |= matches!(s, Stmt::Goto(..) | Stmt::Label(..)));
         if !has_goto {
+            KC_ADDR.with(|c| c.set(std::env::var("NOKCADDR").is_err()));
             known_conds(&mut body, &mut Facts::default());
+            KC_ADDR.with(|c| c.set(false));
         }
     }
     SINK_ORDER.with(|m| m.borrow_mut().clear());
@@ -6368,6 +6370,11 @@ struct Range {
     ne: Option<i64>,
 }
 
+thread_local! {
+    /// (known conditions: a global whose address is taken tested too, any
+    /// write through memory forgetting all)
+    static KC_ADDR: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
 fn test_range(e: &Expr, negate: bool) -> Option<Range> {
     let e = strip_casts(e);
     let (op, x, k) = match &e.kind {
@@ -6392,7 +6399,7 @@ fn test_range(e: &Expr, negate: bool) -> Option<Range> {
     let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
     {
         let vb = v.borrow();
-        if vb.ty.q & Q_VOLATILE != 0 || vb.addr_taken || !vb.ty.is_integer() {
+        if vb.ty.q & Q_VOLATILE != 0 || vb.addr_taken && !KC_ADDR.with(|c| c.get()) || !vb.ty.is_integer() {
             return None;
         }
     }
@@ -6425,7 +6432,7 @@ fn fact_of(e: &Expr, truth: bool) -> Option<Range> {
     let gv = |x: &Expr| -> Option<VKey> {
         let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
         let b = v.borrow();
-        if !(b.global || matches!(b.storage, Storage::Extern | Storage::Static)) || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || b.addr_taken || !b.ty.is_integer() {
+        if !(b.global || matches!(b.storage, Storage::Extern | Storage::Static)) || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || b.addr_taken && !KC_ADDR.with(|c| c.get()) || !b.ty.is_integer() {
             return None;
         }
         Some(vkey(v))
@@ -6494,6 +6501,20 @@ impl Facts {
             }
         });
         match &c.kind {
+            ExprKind::Un(UnOp::LNot, x) if std::env::var("NOKCSUB").is_err() && matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
+                let x = (**x).clone();
+                self.learn(&x, !truth);
+            }
+            ExprKind::Bin(op @ (BinOp::LAnd | BinOp::LOr), a, b) if {
+                // (a constant side not deciding: the other's fact)
+                let neutral = if *op == BinOp::LAnd { 1 } else { 0 };
+                std::env::var("NOKCSUB").is_err() && (const_val(strip_casts(a)).map(|k| (k != 0) as i64) == Some(neutral) || const_val(strip_casts(b)).map(|k| (k != 0) as i64) == Some(neutral))
+            } => {
+                let neutral = if *op == BinOp::LAnd { 1 } else { 0 };
+                let other = if const_val(strip_casts(a)).map(|k| (k != 0) as i64) == Some(neutral) { b } else { a };
+                let other = (**other).clone();
+                self.learn(&other, truth);
+            }
             ExprKind::Bin(op @ (BinOp::LAnd | BinOp::LOr), a, b) => {
                 // (every part of a chain decided its way: each as it is)
                 if (*op == BinOp::LAnd) == truth {
@@ -6508,7 +6529,10 @@ impl Facts {
             }
             _ => {
                 if let Some(r) = fact_of(c, truth) {
-                    self.ranges.retain(|f| f.key != r.key);
+                    // (each fact holding together: all kept)
+                    if std::env::var("NOKCMULTI").is_ok() {
+                        self.ranges.retain(|f| f.key != r.key);
+                    }
                     self.ranges.push(r);
                 }
             }
@@ -6576,6 +6600,40 @@ fn kc_writes(e: &Expr, vars: &mut Vec<VKey>, mem: &mut bool) {
 
 /// Optimized (-O 3): a global's test whose outcome earlier tests decide
 /// (nothing written between): made a constant.
+/// Within a condition: a test decided by the operands of && and || before
+/// it made a constant (the condition's facts as each operand is reached).
+fn kc_sub(e: &mut Expr, f: &Facts, top: bool) -> usize {
+    let mut n = 0;
+    match &mut e.kind {
+        ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) => {
+            let and = matches!(e.kind, ExprKind::Bin(BinOp::LAnd, ..));
+            let ExprKind::Bin(_, a, b) = &mut e.kind else { unreachable!() };
+            n += kc_sub(a, f, false);
+            let mut f2 = f.clone();
+            f2.fresh.clear();
+            f2.learn(a, and);
+            n += kc_sub(b, &f2, false);
+            let _ = &b;
+        }
+        ExprKind::Un(UnOp::LNot, x) => n += kc_sub(x, f, false),
+        _ if !top => {
+            let pure = { let mut v = vec![]; let mut m = false; kc_writes(e, &mut v, &mut m); !m && v.is_empty() };
+            if pure && (test_range(e, false).is_some() || std::env::var("KCSUBVAR").is_ok() && matches!(strip_casts(e).kind, ExprKind::Var(_))) {
+                if let Some(t) = f.known(e) {
+                    if std::env::var("DBGKC").is_ok() {
+                        eprintln!("KCS {} {} line {}", sx(e), t, e.line);
+                    }
+                    let line = e.line;
+                    *e = Expr { kind: ExprKind::Const(t as i64), ty: Ty::int(), line };
+                    n += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    n
+}
+
 fn known_conds(s: &mut Stmt, f: &mut Facts) {
     match s {
         Stmt::Block(v, ..) => {
@@ -6587,6 +6645,9 @@ fn known_conds(s: &mut Stmt, f: &mut Facts) {
             }
         }
         Stmt::If(c, a, b, l) => {
+            if std::env::var("NOKCSUB").is_err() {
+                kc_sub(c, f, true);
+            }
             let mut vars = vec![];
             let mut mem = false;
             kc_writes(c, &mut vars, &mut mem);

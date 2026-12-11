@@ -4592,6 +4592,13 @@ impl<'a> Gen<'a> {
                 return;
             }
             ExprKind::Const(v) => {
+                // (a test decided before it: its line only)
+                if std::env::var("NOKCLINE").is_err() && self.level() >= 3 && e.line != 0 && !self.roots.is_empty() {
+                    self.out.push(Line::Dbg(format!("._LINE\t0, {}", e.line)));
+                    for _ in 0..std::env::var("KCLAB").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1) {
+                        self.new_label();
+                    }
+                }
                 if (*v != 0) == when {
                     self.br("BRA", target);
                 }
