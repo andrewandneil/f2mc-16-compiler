@@ -3642,6 +3642,10 @@ impl<'a> Gen<'a> {
             self.line(cline);
         }
         self.line(x);
+        // (an empty body's closing line once more)
+        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) {
+            self.line(x);
+        }
         // the value the test loaded still in A for the body's first use
         // (the test entered first for it)
         if !always {
