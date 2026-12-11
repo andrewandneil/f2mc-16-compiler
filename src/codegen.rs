@@ -5413,6 +5413,18 @@ impl<'a> Gen<'a> {
                     self.br(branch_op(op, uns), target);
                     return;
                 }
+                // (-O 1: a plain value against a far table's element: the
+                // value kept in a register first)
+                if std::env::var("NOFARCMPL").is_err() && self.level() >= 1 && self.is_simple(a) && rv(self, a).is_none() && const_of(a).is_none() && far_el(self, b) {
+                    self.ev(a);
+                    let r = self.to_reg();
+                    self.bump(1);
+                    self.ev(b);
+                    self.unbump(1);
+                    self.emit("CMPW", &format!("A, RW{}", r));
+                    self.br(branch_op(swap(op), uns), target);
+                    return;
+                }
                 if ubyte(a) && ubyte(b) && self.is_simple(b) && !has_call(a) {
                     self.ev(a);
                     self.ev(b);
