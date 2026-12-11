@@ -3764,7 +3764,7 @@ impl<'a> Gen<'a> {
                 brk(a2) || b2.as_ref().map_or(false, |b| brk(b))
             }))))
         };
-        let pre = if step.is_some() && !o3_few && !ret_if { Some(self.new_label()) } else { None };
+        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && self.level() == 1 && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(..)))) { Some(self.new_label()) } else { None };
         self.push_loop(pre);
         // (a body led by `if (c) break;`: the break's label numbered
         // between that if's own two)
