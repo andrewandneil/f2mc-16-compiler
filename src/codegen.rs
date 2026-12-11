@@ -4497,7 +4497,18 @@ impl<'a> Gen<'a> {
             self.byte_op(lead) || mem_ref(lead) || bit && !all_bits && nops >= 3 && top_right && !call_first && std::env::var("BITL").is_ok() || bf3 || var_last
         };
         // (after a bit test's branch: the line again)
-        let after_bb = std::env::var("NORLBB2").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o == "BBS" || o == "BBC");
+        let after_bb = std::env::var("NORLBB2").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o == "BBS" || o == "BBC")
+            // (not when the group is led by a bit test itself)
+            && !(std::env::var("NOBBLEADBIT").is_err() && {
+                let mut x = strip_casts(b);
+                while let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) = &x.kind {
+                    x = strip_casts(l);
+                }
+                if let ExprKind::Un(UnOp::LNot, y) = &x.kind {
+                    x = strip_casts(y);
+                }
+                is_bitfield(x)
+            });
         // (any operand after an earlier bit test in the chain: the line again)
         let after_bit = std::env::var("NORLCHAIN").is_err() && self.roots.last().map_or(false, |&r| {
             fn leaves<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
