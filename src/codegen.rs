@@ -4145,6 +4145,10 @@ impl<'a> Gen<'a> {
             let mut y = x;
             loop {
                 if y.line & crate::opt::SUBST_MARK != 0 && y.line != crate::opt::SUNK && y.ty.size(&Default::default()) == 1 {
+                    // (a byte member read: as it is)
+                    if std::env::var("NONEGTMEM").is_err() && matches!(y.kind, ExprKind::Member(_, _, _, None)) && y.ty.q & Q_VOLATILE == 0 {
+                        return Some(y.clone());
+                    }
                     if let ExprKind::Cast(z, _) = &y.kind {
                         if z.ty.size(&Default::default()) == 2 && !matches!(strip_casts(z).kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(_) | ExprKind::Call(..)) {
                             return Some((**z).clone());
@@ -4167,9 +4171,12 @@ impl<'a> Gen<'a> {
             None
         };
         if let Some((o, z)) = negt {
+            let byte = z.ty.size(&self.m) == 1;
             self.before_line(|g| {
                 g.ev_in(&z);
-                g.emit0("ZEXT");
+                if !byte {
+                    g.emit0("ZEXT");
+                }
             });
             self.emit("NEGW", "A");
             let nz = (o == BinOp::Ne) == when;
