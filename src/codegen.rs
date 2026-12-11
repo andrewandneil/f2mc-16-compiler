@@ -3101,7 +3101,9 @@ impl<'a> Gen<'a> {
                     self.label(&lend);
                     // (an else-if whose arm ends in an if of its own: the
                     // chain's closing line after its end too)
-                    if std::env::var("NOELIFEND").is_err() && was_else >= 1 && self.level() >= 1 && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(_, _, None, _)))) {
+                    // (or the first of the chain, its arm's last if over a bit field)
+                    let a_bf = std::env::var("NOELIFBF").is_err() && was_else == 0 && matches!(**b, Stmt::If(..)) && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(c2, _, None, _)) if matches!(c2.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && { let mut bf = false; crate::ast::walk_expr(c2, &mut |x| bf |= is_bitfield(x)); bf }));
+                    if std::env::var("NOELIFEND").is_err() && (was_else >= 1 || a_bf) && self.level() >= 1 && matches!(&**a, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::If(_, _, None, _)))) {
                         fn close(s: &Stmt) -> Option<(u32, bool)> {
                             match s {
                                 Stmt::If(c, _, Some(b), _) => {
@@ -3116,7 +3118,7 @@ impl<'a> Gen<'a> {
                                 _ => None,
                             }
                         }
-                        if let Some((e, true)) = close(b) {
+                        if let Some((e, true)) = close(b).map(|(e, bf)| (e, bf || a_bf)) {
                             let k = self.out.len();
                             self.line(e);
                             for l in self.out[k..].iter_mut() {
