@@ -2929,11 +2929,13 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = if std::env::var("NOINV2").is_err() { invert_over(body) } else { body };
     ptrace(16, &body);
     let body = if std::env::var("NOPDEARLY").is_err() && std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
+    let lxfirst = std::env::var("NOLXFIRST").is_err() && std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err());
+    let body = if lxfirst { loop_exit_jump(body) } else { body };
     let body = if std::env::var("NOXJUMP").is_err() { drop_reload(cross_jump(body)) } else { body };
     ptrace(17, &body);
     let body = if std::env::var("NORSBX").is_err() { reuse_stored_byte(body) } else { body };
     ptrace(18, &body);
-    let body = if std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
+    let body = if !lxfirst && std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
     ptrace(19, &body);
     let body = if std::env::var("NODEADIX").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 { dead_index_movea(body) } else { body };
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
