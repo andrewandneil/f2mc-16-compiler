@@ -3033,6 +3033,14 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
                                 let line = e.line;
                                 let kc = Expr { kind: ExprKind::Const(n), ty: ty.clone(), line };
                                 *e = Expr { kind: ExprKind::Assign(None, x.clone(), Box::new(kc)), ty, line };
+                                // (past an if: the setting store kept, as for a step)
+                                if std::env::var("NOCMPDCROSS").is_err() {
+                                    if let Some(&(_, ln)) = av.crossed.iter().find(|c| c.0 == k) {
+                                        CROSS_K.with(|m| {
+                                            m.borrow_mut().entry(k).or_insert(ln);
+                                        });
+                                    }
+                                }
                                 update(e, av, cands);
                                 return;
                             }
