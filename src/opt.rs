@@ -5625,14 +5625,14 @@ pub fn cse_source(body: &Stmt, t: &VarRef) -> Option<VKey> {
     out
 }
 
-/// A parameter read three times or more (never written): kept in a new
-/// local, loaded on entry; read each time through the same narrowing
-/// cast, that value kept instead, loaded at the first read. Returns the
-/// new locals, with the parameter each promoted one stands for.
 thread_local! {
     /// parameters' stand-ins
     pub static PSTAND: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
+/// A parameter read three times or more (never written): kept in a new
+/// local, loaded on entry; read each time through the same narrowing
+/// cast, that value kept instead, loaded at the first read. Returns the
+/// new locals, with the parameter each promoted one stands for.
 pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey, VKey)>) {
     let mut out = vec![];
     let mut promoted = vec![];
