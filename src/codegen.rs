@@ -11705,6 +11705,17 @@ impl<'a> Gen<'a> {
                 if let Some(m) = self.mem_operand(l) {
                     let branching = matches!(&strip_casts(r).kind, ExprKind::Bin(o, ..) if is_cmp(*o))
                         || matches!(&strip_casts(r).kind, ExprKind::Un(UnOp::LNot, _));
+                    // (a word register variable: the value, then the
+                    // variable changed in place)
+                    if let (Mem::Rv(rv), true) = (&m, std::env::var("NOBRRV").is_err() && self.level() >= 1 && sz == 2 && branching && matches!(bop, BinOp::Add | BinOp::Sub)) {
+                        let rv = *rv;
+                        self.ev(r);
+                        self.emit(rmw_ins(bop, 2), &format!("VW{}, A", rv));
+                        if want {
+                            self.emit("MOVW", &format!("A, VW{}", rv));
+                        }
+                        return;
+                    }
                     if sz <= 2 && branching && matches!(bop, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) {
                         // a value from branches: the left side kept in a register
                         let reg = self.rt;
