@@ -3790,6 +3790,8 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         // (a global's element at a constant place)
         ExprKind::Assign(None, l, r) if std::env::var("NOGFLEL").is_err() && gconst_place(l) => first_leaf(r),
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLAR").is_err() && const_val(b).is_some() => first_leaf(a),
+        // (a shift by a constant)
+        ExprKind::Bin(BinOp::Shr | BinOp::Shl, a, b) if std::env::var("NOFLSH").is_err() && const_val(b).is_some() => first_leaf(a),
         // (a far table's element by a long product: the index first)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLMUL").is_err() && matches!(&strip_casts(l).kind, ExprKind::Member(x, _, _, Some(_)) if matches!(&strip_casts(x).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))) => first_leaf(r),
         ExprKind::Deref(p) if std::env::var("NOFLMUL").is_err() && p.ty.q & 0 == 0 && matches!(&p.ty.kind, crate::ast::TyKind::Ptr(..)) => {
