@@ -329,6 +329,8 @@ pub struct Gen<'a> {
     if_mid: std::collections::HashMap<*const Stmt, u32>,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
+    /// the last statement a `++g` (a switch on g may follow on its line)
+    pre_step: Option<((*const std::cell::RefCell<Var>, bool), u32)>,
     /// a loop led by `if (c) break;`: its break label made by that if
     brk_mid: bool,
     /// loops whose first test is made (by their bodies)
@@ -389,6 +391,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             if_post: Default::default(),
             if_mid: Default::default(),
             late_ph: 0,
+            pre_step: None,
             brk_mid: false,
             tail_loops: Default::default(),
             late_ph0: 0,
@@ -2713,6 +2716,10 @@ impl<'a> Gen<'a> {
             }
             Stmt::Expr(e) => {
                 self.expr_at = self.out.len();
+                self.pre_step = match &e.kind {
+                    ExprKind::IncDec(_, true, x) => step_key(x).map(|k| (k, e.line)),
+                    _ => None,
+                };
                 // (optimized: a parameter loaded on entry has no line)
                 if e.line != 0 || self.level() == 0 {
                     self.line(e.line);
@@ -3140,7 +3147,11 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::Switch(e, body, line) => {
-                self.line(*line);
+                // (a `++g` split off before it: marked there already)
+                let split = self.level() >= 1 && matches!(std::mem::take(&mut self.pre_step), Some((v, l)) if l == *line && step_key(strip_casts(e)) == Some(v));
+                if !split {
+                    self.line(*line);
+                }
                 let mut cs = vec![];
                 switch_case_stmts(body, &mut cs);
                 // optimized: a case next to the default (no code between)
@@ -3158,6 +3169,18 @@ impl<'a> Gen<'a> {
                     // a constant switch: straight to its case
                     let t = labels.iter().find(|x| x.0 == k).map(|x| x.1.clone()).or(ldef.clone()).unwrap_or(lnodef.clone());
                     self.br("BRA", &t);
+                } else if e.ty.size(&self.m) == 4 && labels.len() > 1 && self.level() >= 1 && std::env::var("NOSWLMEM").is_err() && matches!(strip_casts(e).kind, ExprKind::Var(_) | ExprKind::Deref(_)) && self.mem_operand(strip_casts(e)).is_some() {
+                    // optimized: a long in memory compared there
+                    let m = self.mem_operand(strip_casts(e)).unwrap();
+                    for (v, l) in labels.iter() {
+                        self.load_const(*v, 4, e.ty.is_signed());
+                        self.emit("CMPL", &format!("A, {}", m.fmt()));
+                        self.br("BEQ", l);
+                    }
+                    match &ldef {
+                        Some(d) => self.br("BRA", d),
+                        None => self.br("BRA", &lnodef),
+                    }
                 } else if e.ty.size(&self.m) == 4 {
                     // a long: the value in RL0, each case loaded and compared
                     self.ev(e);
@@ -16111,4 +16134,16 @@ thread_local! {
 thread_local! {
     /// (the line of an address just put aside)
     static PA_LINE: std::cell::Cell<Option<u32>> = Default::default();
+}
+
+/// A variable, or one reached through a kept address: its key.
+fn step_key(e: &Expr) -> Option<(*const std::cell::RefCell<Var>, bool)> {
+    match &e.kind {
+        ExprKind::Var(v) => Some((Rc::as_ptr(v), false)),
+        ExprKind::Deref(p) => match &strip_casts(p).kind {
+            ExprKind::Var(v) => Some((Rc::as_ptr(v), true)),
+            _ => None,
+        },
+        _ => None,
+    }
 }

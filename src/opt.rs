@@ -18,6 +18,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
             chain_const(e);
         }
     });
+    if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOSWPRE").is_err() {
+        stmts(&mut body, &mut switch_pre);
+    }
     if std::env::var("NOIFV").is_err() {
         stmts(&mut body, &mut if_to_value);
     }
@@ -6383,4 +6386,31 @@ fn same_test(mut body: Vec<Line>) -> Vec<Line> {
         }
     }
     body
+}
+
+/// Optimized: `switch (++g)` on a global: `++g; switch (g)`.
+fn switch_pre(s: &mut Stmt) {
+    let Stmt::Block(v, ..) = s else { return };
+    let mut i = 0;
+    while i < v.len() {
+        if let Stmt::Switch(e, _, line) = &mut v[i] {
+            if let ExprKind::IncDec(_, true, x) = &strip_casts(e).kind {
+                if let ExprKind::Var(g) = &x.kind {
+                    let ok = { let b = g.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & Q_VOLATILE == 0 };
+                    if ok {
+                        let mut step = strip_casts(e).clone();
+                        step.line = e.line;
+                        let gx = (**x).clone();
+                        let ty = e.ty.clone();
+                        let line = *line;
+                        *e = if ty.size(&Default::default()) == gx.ty.size(&Default::default()) { gx } else { Expr { kind: ExprKind::Cast(Box::new(gx), true), ty, line: e.line } };
+                        let _ = line;
+                        v.insert(i, Stmt::Expr(step));
+                        i += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
 }
