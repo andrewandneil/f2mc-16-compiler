@@ -1525,7 +1525,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     // (a store to a global symbol: the reload kept)
                     let was_load = matches!(prev, Some(Line::Ins(_, p)) if p.starts_with("A, ")) && std::env::var("NORLLDG").is_err();
                     // (an operation on A alone: AH not read)
-                    let reads_ah = reads_ah && !(was_load && std::env::var("NORLSH").is_err() && matches!(next, Some(Line::Ins(o, n)) if n == "A" && matches!(o.as_str(), "LSLW" | "LSRW" | "ASRW" | "NEGW" | "NOTW")));
+                    let reads_ah = reads_ah && !((was_load || std::env::var("NORLSHST").is_err()) && std::env::var("NORLSH").is_err() && matches!(next, Some(Line::Ins(o, n)) if n == "A" && matches!(o.as_str(), "LSLW" | "LSRW" | "ASRW" | "NEGW" | "NOTW")));
                     // (only after a call's arguments are dropped)
                     let after_addsp = std::env::var("NOKRLADD").is_ok() || {
                         let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
@@ -6788,6 +6788,8 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && !b.ty.is_array()
             }
             ExprKind::Deref(p) => matches!(&strip_casts(p).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 }),
+            // (a global's bit field)
+            ExprKind::Member(y, _, _, Some(_)) if std::env::var("NOCSEIFBF").is_err() => matches!(&strip_casts(y).kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 }),
             _ => false,
         }
     }
