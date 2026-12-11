@@ -2117,6 +2117,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(8, &body);
     let body = thread_jumps(body);
     let body = if std::env::var("NOSAMETEST").is_err() { same_test(body) } else { body };
+    let body = if std::env::var("NOREDTEST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 { red_test(body) } else { body };
     ptrace(9, &body);
     let mut body = drop_jump_next(body);
     ptrace(10, &body);
@@ -7025,6 +7026,75 @@ thread_local! {
 
 /// A conditional branch to a label whose code makes the same test again
 /// and branches the same way: straight to that branch's target.
+/// Optimized (-O 3): a register's compare and branch, the same again later
+/// in straight code with the register unchanged: the second never taken,
+/// dropped.
+fn red_test(body: Vec<Line>) -> Vec<Line> {
+    let reg_of = |a: &str| -> Option<String> { a.strip_prefix("A, ").filter(|r| (r.starts_with("RW") || r.starts_with("VW")) && r.len() == 3).map(|r| r.to_string()) };
+    let is_cond = |op: &str, pre: &str| pre.is_empty() && op != "BRA" && op != "BRA16" && !op.starts_with("BB") && !op.starts_with("CB") && !op.starts_with("CW") && !op.starts_with("DB");
+    let mut drop = vec![false; body.len()];
+    let used = used_labels(&body);
+    for i in 0..body.len() {
+        let Line::Br(op, pre, x) = &body[i] else { continue };
+        if !is_cond(op, pre) {
+            continue;
+        }
+        // (the test: MOVW A, RWn; MOVN A, #k (or MOV A, #k); CMPW A)
+        let ins: Vec<usize> = (0..i).rev().filter(|&k| !matches!(body[k], Line::Dbg(_))).take(3).collect();
+        if ins.len() < 3 || ins.iter().any(|&k| !matches!(body[k], Line::Ins(..))) {
+            continue;
+        }
+        let (Line::Ins(o0, a0), Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&body[ins[2]], &body[ins[1]], &body[ins[0]]) else { continue };
+        let Some(r) = reg_of(a0).filter(|_| o0 == "MOVW") else { continue };
+        if !(matches!(o1.as_str(), "MOVN" | "MOV" | "MOVW") && a1.starts_with("A, #") && o2 == "CMPW" && a2 == "A") {
+            continue;
+        }
+        let seq = [(o0.clone(), a0.clone()), (o1.clone(), a1.clone()), (o2.clone(), a2.clone())];
+        // (straight code after: no label, no call, the register not written)
+        let mut j = i + 1;
+        let mut got: Vec<usize> = vec![];
+        while j < body.len() {
+            match &body[j] {
+                Line::Label(n) if !used.contains(n) => {}
+                Line::Label(_) | Line::Raw(_) => break,
+                Line::Dbg(_) => {}
+                Line::Br(o, p, t) => {
+                    if got.len() == 3 && o == op && p == pre && t == x {
+                        for &g in &got {
+                            drop[g] = true;
+                        }
+                        drop[j] = true;
+                        break;
+                    }
+                    if !is_cond(o, p) {
+                        break;
+                    }
+                    got.clear();
+                }
+                Line::Ins(o, a) => {
+                    if o.starts_with("CALL") || o.starts_with("RET") || o == "JMP" {
+                        break;
+                    }
+                    let first = a.split(',').next().unwrap_or("").trim();
+                    let writes = first == r || first.starts_with("RL") || first.starts_with('(') || a.contains(&format!("@{}", r)) && o != "MOV" && o != "MOVW";
+                    if writes && !(o == "MOVW" && a.starts_with("A, ")) {
+                        break;
+                    }
+                    if got.len() < 3 && seq[got.len()] == (o.clone(), a.clone()) {
+                        got.push(j);
+                    } else if seq[0] == (o.clone(), a.clone()) {
+                        got = vec![j];
+                    } else {
+                        got.clear();
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+    body.into_iter().zip(drop).filter(|(_, d)| !d).map(|(l, _)| l).collect()
+}
+
 fn same_test(mut body: Vec<Line>) -> Vec<Line> {
     let pos: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.clone(), i)) } else { None }).collect();
     for i in 0..body.len() {
