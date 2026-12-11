@@ -9683,7 +9683,7 @@ impl<'a> Gen<'a> {
                 {
                     let sb = strip_casts(b);
                     // computed - byte load: the left kept in a register
-                    if op == BinOp::Sub && sz <= 2 && !self.is_simple(a) && reg_free(b)
+                    if op == BinOp::Sub && sz <= 2 && !self.is_simple(a) && reg_free(b) && !(std::env::var("NOSUBBL").is_err() && self.level() >= 1 && is_load(sb) && sb.ty.size(&self.m) == 1 && !sb.ty.is_signed())
                         && sb.ty.size(&self.m) == 1 && is_load(sb) && const_of(b).is_none()
                     {
                         self.ev(a);
