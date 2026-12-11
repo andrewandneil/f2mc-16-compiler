@@ -5632,6 +5632,14 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
 /// A global scalar read or written often: its address kept in a register
 /// (set on entry), the references made through it. Returns the
 /// stand-ins, each with its global's key.
+thread_local! {
+    /// (-O 1) the globals whose kept address is set late, where the block
+    /// holding every use begins: no register free for it from entry
+    pub static GLATE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// the globals whose uses lie in one nested block
+    pub static GLATE_OK: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+
 pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet<VKey>) -> Vec<(VarRef, VKey, u64)> {
     // (not where a block of memory is copied: RW0 counts it)
     let mut copies = false;
@@ -5826,7 +5834,64 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             ty: pty.clone(),
             line: 0,
         };
-        if let Stmt::Block(v, ..) = body {
+        let tk = vkey(&tv);
+        fn mentions_s(s: &Stmt, k: VKey) -> bool {
+            let mut hit = false;
+            each_expr(s, &mut |e| hit |= mentions(e, k));
+            hit
+        }
+        // (the path to the innermost block holding every use: each step an
+        // index and an arm, 0 the block or then arm, 1 the else arm)
+        fn path(s: &Stmt, k: VKey, top: bool, out: &mut Vec<(usize, u8)>) -> bool {
+            let Stmt::Block(v, ..) = s else { return false };
+            let n = v.iter().filter(|x| mentions_s(x, k)).count();
+            if n == 1 {
+                let i = v.iter().position(|x| mentions_s(x, k)).unwrap();
+                let next: Option<(&Stmt, u8)> = match &v[i] {
+                    Stmt::If(c, a, b, _) => {
+                        let mut hc = false;
+                        crate::ast::walk_expr(c, &mut |x| hc |= matches!(&x.kind, ExprKind::Var(t) if vkey(t) == k));
+                        let ia = mentions_s(a, k);
+                        let ib = b.as_ref().map_or(false, |b| mentions_s(b, k));
+                        if hc || ia && ib { None } else if ia { Some((&**a, 0)) } else { b.as_ref().map(|b| (&**b, 1)) }
+                    }
+                    x @ Stmt::Block(..) => Some((x, 0)),
+                    _ => None,
+                };
+                if let Some((t, arm)) = next {
+                    out.push((i, arm));
+                    if path(t, k, false, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+            }
+            !top && n > 0
+        }
+        fn walk_path<'a>(s: &'a mut Stmt, p: &[(usize, u8)]) -> Option<&'a mut Vec<Stmt>> {
+            let Stmt::Block(v, ..) = s else { return None };
+            let Some(&(i, arm)) = p.first() else { return Some(v) };
+            let t: &'a mut Stmt = match &mut v[i] {
+                Stmt::If(_, a, b, _) => if arm == 0 { &mut **a } else { &mut **b.as_mut()? },
+                x => x,
+            };
+            walk_path(t, &p[1..])
+        }
+        let mut pth = vec![];
+        let has_path = std::env::var("NOLATEG2").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && path(body, tk, true, &mut pth) && !pth.is_empty();
+        if has_path {
+            GLATE_OK.with(|m| m.borrow_mut().insert(gk));
+        }
+        let late = has_path && GLATE.with(|m| m.borrow().contains(&gk));
+        let mut placed = false;
+        if late {
+            if let Some(v) = walk_path(body, &pth) {
+                v.insert(0, Stmt::Expr(set.clone()));
+                placed = true;
+            }
+        }
+        if placed {
+        } else if let Stmt::Block(v, ..) = body {
             // (after any parameter loaded on entry)
             let at = v.iter().position(|x| !matches!(x, Stmt::Expr(e) if e.line == 0 && matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if t.borrow().name.starts_with('.'))))).unwrap_or(v.len());
             v.insert(at, Stmt::Expr(set));

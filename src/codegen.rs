@@ -1856,6 +1856,8 @@ impl<'a> Gen<'a> {
             // a frame array's address kept in a register when used again
             let mut skip = std::collections::HashSet::new();
             let mut gskip = std::collections::HashSet::new();
+            crate::opt::GLATE.with(|m| m.borrow_mut().clear());
+            crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
             let mut no_ct = false;
             let fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
@@ -1908,7 +1910,22 @@ impl<'a> Gen<'a> {
                         eprintln!("GA {} {:?} w={} reg={:?}", f.var.borrow().name, unsafe { &**k }.borrow().name, w, rv.get(&std::rc::Rc::as_ptr(t)));
                     }
                 }
+                // (a late one sharing its register with a named local: not)
+                if std::env::var("NOLATENAMED").is_err() {
+                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| !v.borrow().name.starts_with('.') && rv.get(&std::rc::Rc::as_ptr(v)) == Some(r)))).map(|(_, k, _)| *k).collect();
+                    if !bad.is_empty() {
+                        gskip.extend(bad);
+                        continue;
+                    }
+                }
                 if !gmiss.is_empty() {
+                    // (-O 1: one with no register from entry, its uses in one
+                    // block: set late, where that block begins)
+                    let fresh: Vec<_> = gmiss.iter().copied().filter(|k| crate::opt::GLATE_OK.with(|m| m.borrow().contains(k)) && !crate::opt::GLATE.with(|m| m.borrow().contains(k))).collect();
+                    if !fresh.is_empty() {
+                        crate::opt::GLATE.with(|m| m.borrow_mut().extend(fresh));
+                        continue;
+                    }
                     // (a global's address with no register: used directly)
                     gskip.extend(gmiss);
                     continue;
