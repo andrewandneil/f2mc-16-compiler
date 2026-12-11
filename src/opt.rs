@@ -2609,10 +2609,21 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
             } else {
                 vec![]
             };
+            // (the constants known before it: known in each arm)
+            let into: Vec<(VKey, Expr, Vec<VKey>, bool)> = if std::env::var("NOCARRYIN").is_err() {
+                av.map.iter().filter(|x| x.2.is_empty() && !x.3 && const_val(&x.1).is_some()).cloned().collect()
+            } else {
+                vec![]
+            };
+            let into_x: Vec<(VKey, u32)> = if lv1 && std::env::var("NOCARRYINX").is_err() { into.iter().map(|x| (x.0, av_crossed_line(&before, x.0).unwrap_or(x.1.line))).collect() } else { vec![] };
             av.clear();
+            av.map = into.clone();
+            av.crossed = into_x.clone();
             propagate(a, av, cands);
             av.clear();
             if let Some(b) = b {
+                av.map = into.clone();
+                av.crossed = into_x.clone();
                 propagate(b, av, cands);
                 av.clear();
             }
