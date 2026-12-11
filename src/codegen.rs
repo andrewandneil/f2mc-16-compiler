@@ -2300,7 +2300,14 @@ impl<'a> Gen<'a> {
         all_case_stmts(&f.body, &mut cs);
         // goto labels are numbered with them, in source order
         let mut user_labels: HashMap<Rc<str>, String> = HashMap::new();
+        let mut ncase = 0u32;
         for c in cs {
+            // (-O 3, numbered again late: a case's label where it is)
+            if self.in_late && std::env::var("NOLATECASE").is_err() && matches!(unsafe { &*c }, Stmt::Case(..) | Stmt::Default(..)) {
+                ncase += 1;
+                case_labels.insert(c, format!("L_{}", CASE_BASE + ncase));
+                continue;
+            }
             let l = self.new_label();
             if let Stmt::Label(n, _) = unsafe { &*c } {
                 user_labels.entry(n.clone()).or_insert(l);
@@ -3862,7 +3869,8 @@ impl<'a> Gen<'a> {
                 let labels: Vec<(i64, String)> = labels.into_iter().filter(|(v, _)| !crate::opt::KC_DEADCASE.with(|m| m.borrow().contains(&(*line, *v)))).collect();
                 let with_def_v: Vec<i64> = cs.iter().filter(|(p, _)| with_def.contains(p)).filter_map(|(_, v)| *v).collect();
                 let ldef: Option<String> = cs.iter().find(|(_, v)| v.is_none()).and_then(|(p, _)| f.case_labels.get(p).cloned());
-                let lnodef = self.new_label();
+                let late_nd = self.in_late && std::env::var("NOLATECASE").is_err() && std::env::var("NOLATEND").is_err();
+                let lnodef = if late_nd { "L_69999".to_string() } else { self.new_label() };
                 if let Some(k) = const_of(e) {
                     // a constant switch: straight to its case
                     let t = labels.iter().find(|x| x.0 == k).map(|x| x.1.clone()).or(ldef.clone()).unwrap_or(lnodef.clone());
@@ -3967,13 +3975,60 @@ impl<'a> Gen<'a> {
                 }
                 let saved_sw = std::mem::replace(&mut self.sw_cur, Some(*line));
                 let f = self.f.as_mut().unwrap();
-                f.breaks.push(None);
+                let late_bk = late_nd && std::env::var("NOLATEBRK").is_err();
+                f.breaks.push(if late_bk { Some("L_69998".to_string()) } else { None });
                 f.break_lines.push(None);
                 self.stmt(body);
                 self.sw_cur = saved_sw;
                 let f = self.f.as_mut().unwrap();
                 let lbrk = f.breaks.pop().flatten();
                 let brk = f.break_lines.pop().flatten();
+                // (the no-default label numbered before the break's)
+                let nd_first = late_nd && ldef.is_none() && std::env::var("NONDFIRST").is_err();
+                let lnodef = if nd_first {
+                    let n = self.new_label();
+                    for x in self.out.iter_mut() {
+                        match x {
+                            Line::Label(t) | Line::Br(_, _, t) if *t == lnodef => *t = n.clone(),
+                            Line::Ins(o, a) if o == ".DATA.H" && *a == lnodef => *a = n.clone(),
+                            _ => {}
+                        }
+                    }
+                    n
+                } else {
+                    lnodef
+                };
+                let lbrk = match lbrk {
+                    Some(ph) if ph == "L_69998" => {
+                        if self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == ph)) {
+                            let n = self.new_label();
+                            for x in self.out.iter_mut() {
+                                match x {
+                                    Line::Label(t) | Line::Br(_, _, t) if *t == ph => *t = n.clone(),
+                                    Line::Ins(o, a) if o == ".DATA.H" && *a == ph => *a = n.clone(),
+                                    _ => {}
+                                }
+                            }
+                            Some(n)
+                        } else {
+                            None
+                        }
+                    }
+                    l => l,
+                };
+                let lnodef = if late_nd && !nd_first {
+                    let n = self.new_label();
+                    for x in self.out.iter_mut() {
+                        match x {
+                            Line::Label(t) | Line::Br(_, _, t) if *t == lnodef => *t = n.clone(),
+                            Line::Ins(o, a) if o == ".DATA.H" && *a == lnodef => *a = n.clone(),
+                            _ => {}
+                        }
+                    }
+                    n
+                } else {
+                    lnodef
+                };
                 self.label(&lnodef);
                 if let Some(l) = lbrk {
                     self.switch_ends.insert(l.clone());
@@ -4010,6 +4065,22 @@ impl<'a> Gen<'a> {
                     _ => 0,
                 };
                 let l = self.f.as_ref().unwrap().case_labels.get(&(s as *const Stmt)).cloned();
+                // (a case's label numbered here: its placeholder renamed)
+                let l = match l {
+                    Some(ph) if ph[2..].parse::<u32>().map_or(false, |k| k > CASE_BASE && k < GUARD_BASE) => {
+                        let n = self.new_label();
+                        for x in self.out.iter_mut() {
+                            match x {
+                                Line::Label(t) | Line::Br(_, _, t) if *t == ph => *t = n.clone(),
+                                Line::Ins(o, a) if o == ".DATA.H" && *a == ph => *a = n.clone(),
+                                _ => {}
+                            }
+                        }
+                        self.f.as_mut().unwrap().case_labels.insert(s as *const Stmt, n.clone());
+                        Some(n)
+                    }
+                    l => l,
+                };
                 if let Some(l) = l {
                     // optimized: a case right after another: its line not
                     // marked (the labels made one)
@@ -4293,6 +4364,34 @@ impl<'a> Gen<'a> {
                             }
                             false
                         });
+                        // (a constant converted: the constant itself)
+                        if std::env::var("NOGUCONST").is_err() {
+                            crate::opt::walk_mut(&mut g, &mut |x| {
+                                if let ExprKind::Cast(y, _) = &x.kind {
+                                    if let ExprKind::Const(k) = y.kind {
+                                        if x.ty.is_integer() {
+                                            let (ty, line) = (y.ty.clone(), x.line);
+                                            *x = Expr { kind: ExprKind::Const(k), ty, line };
+                                            return true;
+                                        }
+                                    }
+                                }
+                                false
+                            });
+                        }
+                        // (an unsigned byte against a constant: compared as bytes)
+                        if std::env::var("NOGUCONST").is_err() {
+                            let kb = matches!(&g.kind, ExprKind::Bin(_, l, r) if [l, r].iter().any(|x| matches!(x.kind, ExprKind::Const(_)) && matches!(x.ty.as_base(), Some(Base::UChar))));
+                            if let (true, ExprKind::Bin(_, l, r)) = (kb, &mut g.kind) {
+                                for p in [l, r] {
+                                    if let ExprKind::Cast(y, _) = &p.kind {
+                                        if matches!(y.ty.as_base(), Some(Base::UChar)) && matches!(y.kind, ExprKind::Var(_)) {
+                                            **p = (**y).clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // (a constant put on the right)
                         if let ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) = &g.kind {
                             if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("NOGSWAP").is_err() {
@@ -4345,7 +4444,7 @@ impl<'a> Gen<'a> {
             let alive = self.var_lines.iter().filter(|(k, (a, u))| Some(**k) != lv && *a < cline && *u >= cline).count();
             let synth: Vec<String> = self.reg_vars.keys().map(|k| unsafe { (**k).borrow().name.to_string() }).filter(|n| n.starts_with('.')).collect();
             eprintln!("LOOPX {} alive={} synth={}", cline, alive, synth.join(","));
-            eprintln!("LOOP {} pass={} other_live={} always={} last={} defs={} copied={}", cline, pass, other_live, always, last, defs.len(), copied);
+            eprintln!("LOOP {} pass={} other_live={} always={} last={} defs={} copied={} inner={} blk_first={} tail={} nested={} skip={}", cline, pass, other_live, always, last, defs.len(), copied, inner_first, blk_first, tail, nested, skip_first);
         }
         // (made as entered past the test, the jump to it put back)
         let copied = copied && skip_first && !always;
@@ -6385,6 +6484,10 @@ impl<'a> Gen<'a> {
             && !matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, Some(_)))
         {
             self.out.push(Line::Raw(BANK_HERE.into()));
+        }
+        // (a variable stepped after its value is compared: a label taken)
+        if std::env::var("NOPDCMP").is_err() && self.level() >= 1 && !self.in_late && !matches!(op, BinOp::Eq | BinOp::Ne) && const_of(strip_casts(b)) == Some(0) && [a, b].iter().any(|x| matches!(strip_casts(x).kind, ExprKind::IncDec(_, false, _))) {
+            self.label_n += 1;
         }
         let ty = &a.ty;
         let sz = ty.size(&self.m);
@@ -10373,6 +10476,10 @@ impl<'a> Gen<'a> {
             return None;
         }
         let Some(Mem::Rv(t)) = self.mem_operand(ov) else { return None };
+        // (a row kept in its index's register: addressed through it)
+        if std::env::var("NOCSBIDXS").is_err() && t < 4 && crate::opt::CSB_IDX.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) {
+            return None;
+        }
         let last = crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), ov.line as u32)));
         if std::env::var("DBGCSB").is_ok() {
             eprintln!("cseb {} t={} last={} ptr={:p}", sym, t, last, ov);
@@ -17777,6 +17884,7 @@ fn collect_loops(s: &Stmt, out: &mut Vec<()>) {
 const LATE_BASE: u32 = 70000;
 /// Placeholder numbers of a guarded loop's labels given after its body.
 const GUARD_BASE: u32 = 80000;
+const CASE_BASE: u32 = 70000;
 /// The placeholder number of a late function's exit label.
 const EXIT_PH: u32 = 99000;
 

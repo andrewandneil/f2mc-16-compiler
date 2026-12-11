@@ -1899,7 +1899,7 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
                 if d.contains('\u{8}') {
                     let between = match (i.checked_sub(1).map(|j| &body[j]), body.get(i + 1)) {
                         (Some(Line::Label(a)), Some(Line::Label(b))) if a.starts_with("L_") && b.starts_with("L_") => {
-                            if kept_for_bits(a, b, &bit_only) {
+                            if kept_for_bits(a, b, &bit_only) || std::env::var("NOBRKNUM").is_err() && num(a) < num(b) && bit_any.contains(a) {
                                 map_nb.insert(a.clone(), b.clone());
                                 false
                             } else {
@@ -2789,8 +2789,13 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                 held.insert(t.clone());
             }
             let kept = o != "BRA" && ST_KEEP.with(|m| m.borrow().contains(t.as_str()));
+            // (a field compared with a variable, not a constant: on past
+            // labels falling into others as any test)
+            let fvar = std::env::var("NOFLDVARLL").is_err() && field_at[i] && matches!(o.as_str(), "BNE" | "BEQ")
+                && matches!(&body_prev[i.saturating_sub(1)], Line::Ins(p, a) if p == "CMPW" && a == "A")
+                && matches!(&body_prev[i.saturating_sub(2)], Line::Ins(p, a) if p.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #"));
             if kept {
-            } else if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) && !(ll_top.contains(t.as_str()) && *t == t0) {
+            } else if o == "BRA" || llc && !o.starts_with("BB") && (!field_at[i] || fvar) && !field_cmp[i] && map_ll.contains_key(t.as_str()) && !(ll_top.contains(t.as_str()) && *t == t0) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
                 }
@@ -6077,6 +6082,16 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let regs: &[u8] = if std::env::var("NOSWV45").is_err() && &*v.borrow().name == ".swv" && !across_call.contains(&k) && regs == &[0, 1, 2, 6, 7] { &[0, 1, 4, 5, 2, 6, 7] } else { regs };
         // (a long in RL0: the others only in RW0..RW2; not a row index
         // kept over a call, RW7 then RW6)
+        // (a row kept for a then arm, its index not live with it: the
+        // index's register first)
+        let idx_owned: Vec<u8>;
+        let regs: &[u8] = match CSB_IDX.with(|m| m.borrow().get(&k).copied()).filter(|_| std::env::var("NOCSBIDXR").is_err()).and_then(|i| out.get(&i).copied()).filter(|r| !out.iter().any(|(o, rr)| rr == r && Some(*o) != CSB_IDX.with(|m| m.borrow().get(&k).copied()) && inter.contains(&(k, *o)))) {
+            Some(r) => {
+                idx_owned = std::iter::once(r).chain(regs.iter().copied().filter(|x| *x != r)).collect();
+                &idx_owned
+            }
+            None => regs,
+        };
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
             if l012 && *r > 2 && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
@@ -6092,7 +6107,8 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             if *r <= 1 && RESV01.with(|c| c.get()) && !(std::env::var("NODEADRV01").is_err() && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.uses.contains(&k))) {
                 continue;
             }
-            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && inter.contains(&(k, *o))) {
+            let didx = CSB_IDX.with(|m| m.borrow().get(&k).copied()).filter(|_| std::env::var("NOCSBIDXR").is_err());
+            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && inter.contains(&(k, *o)) && Some(*o) != didx) {
                 out.insert(k, *r);
                 break;
             }
@@ -7543,6 +7559,8 @@ pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
 thread_local! {
     /// block-local scaled indexes: each temporary's number of reads
     pub static CSEB_USES: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = Default::default();
+    /// a row kept from an if's test for its then arm: the row's index
+    pub static CSB_IDX: std::cell::RefCell<std::collections::HashMap<VKey, VKey>> = Default::default();
     /// the high registers holding one
     pub static CSB_HI: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// and each one's last read
@@ -8114,6 +8132,7 @@ pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
 
 pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     CSEB_USES.with(|m| m.borrow_mut().clear());
+    CSB_IDX.with(|m| m.borrow_mut().clear());
     CSEB_LAST.with(|m| m.borrow_mut().clear());
     CSB_HI.with(|m| m.borrow_mut().clear());
     let mut out = vec![];
@@ -8301,8 +8320,51 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
             }
             Stmt::If(c, a, b, _) => {
                 if std::env::var("NOCSBIF").is_err() {
-                    if let Some(b) = b.as_deref_mut() {
-                        if_row(c, b, out);
+                    let done = match b.as_deref_mut() {
+                        Some(b) => if_row(c, b, out, false),
+                        None => false,
+                    };
+                    // (else the then arm's leading statements)
+                    let mut chain = false;
+                    crate::ast::walk_expr(c, &mut |y| chain |= matches!(y.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..)));
+                    if !done && !chain && std::env::var("NOCSBIFT").is_err() {
+                        if if_row(c, a, out, true) {
+                            // (both arms left by a jump, the index read in
+                            // neither: dead from the test on)
+                            // (a break: the index read nowhere outside the loop)
+                            let in_loop = |i: VKey| {
+                                let lp = CSB_LOOPS.with(|l| l.borrow().last().copied());
+                                let root = CSB_ROOT.with(|r| r.get());
+                                match lp {
+                                    Some(lp) if !root.is_null() => unsafe { count_var(&*lp, i) == count_var(&*root, i) },
+                                    _ => false,
+                                }
+                            };
+                            let ends = |s: &Stmt, i: VKey| match s {
+                                Stmt::Block(v, ..) => match v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) {
+                                    Some(Stmt::Return(..)) => true,
+                                    Some(Stmt::Break(_)) => in_loop(i),
+                                    _ => false,
+                                },
+                                Stmt::Return(..) => true,
+                                Stmt::Break(_) => in_loop(i),
+                                _ => false,
+                            };
+                            let tv = out.last().cloned().unwrap();
+                            let idx = CSB_IDX.with(|m| m.borrow().get(&vkey(&tv)).copied());
+                            let dead = match (idx, b.as_deref()) {
+                                (Some(i), Some(bb)) => ends(a, i) && ends(bb, i) && {
+                                    let mut hit = false;
+                                    each_expr(a, &mut |e| hit |= mentions(e, i));
+                                    each_expr(bb, &mut |e| hit |= mentions(e, i));
+                                    !hit
+                                },
+                                _ => false,
+                            };
+                            if !dead {
+                                CSB_IDX.with(|m| m.borrow_mut().remove(&vkey(&tv)));
+                            }
+                        }
                     }
                 }
                 walk(a, out);
@@ -8310,13 +8372,20 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     walk(b, out);
                 }
             }
-            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => {
+                let me = s as *const Stmt;
+                CSB_LOOPS.with(|l| l.borrow_mut().push(me));
+                let (Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..)) = s else { unreachable!() };
+                walk(b, out);
+                CSB_LOOPS.with(|l| l.borrow_mut().pop());
+            }
+            Stmt::Switch(_, b, _) => walk(b, out),
             _ => {}
         }
     }
     // (a row read in an if's test and again by the else arm's first
     // statement: kept from the test)
-    fn if_row(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>) {
+    fn if_row(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>, multi: bool) -> bool {
         let mut keys: Vec<((VKey, i64), Expr)> = vec![];
         crate::ast::walk_expr(c, &mut |x| {
             if let Some(k) = key_of(x) {
@@ -8325,19 +8394,31 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                 }
             }
         });
-        let Some((k, x)) = keys.into_iter().next() else { return };
+        let Some((k, x)) = keys.into_iter().next() else { return false };
         if writes(c, k.0) {
-            return;
+            return false;
         }
-        let first = match b {
-            Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
-            s => Some(s),
-        };
-        let Some(Stmt::Expr(e1)) = first else { return };
-        let mut n1 = 0;
-        crate::ast::walk_expr(e1, &mut |y| n1 += (key_of(y) == Some(k)) as usize);
-        if n1 == 0 {
-            return;
+        let mut arms: Vec<&mut Expr> = vec![];
+        {
+            let stmts: Vec<&mut Stmt> = match b {
+                Stmt::Block(v, ..) => v.iter_mut().filter(|x| !matches!(x, Stmt::Empty(_))).collect(),
+                s => vec![s],
+            };
+            for st in stmts {
+                let Stmt::Expr(e1) = st else { break };
+                let mut n1 = 0;
+                crate::ast::walk_expr(e1, &mut |y| n1 += (key_of(y) == Some(k)) as usize);
+                if n1 == 0 || writes(e1, k.0) && multi {
+                    break;
+                }
+                arms.push(e1);
+                if !multi {
+                    break;
+                }
+            }
+        }
+        if arms.is_empty() || multi && arms.len() < 2 && std::env::var("NOCSBIFT1").is_err() {
+            return false;
         }
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var {
             name: ".csb".into(),
@@ -8362,7 +8443,9 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         }));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
         let mut n = 0;
-        for e in [&mut *c, &mut *e1] {
+        let mut all: Vec<&mut Expr> = vec![&mut *c];
+        all.extend(arms);
+        for e in all {
             walk_mut(e, &mut |y| {
                 if key_of(y) == Some(k) {
                     let line = y.line;
@@ -8380,10 +8463,35 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
         *c = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(old)), ty, line };
         CSEB_USES.with(|m| m.borrow_mut().insert(vkey(&tv), n));
+        if multi {
+            CSB_IDX.with(|m| m.borrow_mut().insert(vkey(&tv), k.0));
+        }
         out.push(tv);
+        true
     }
+    CSB_ROOT.with(|r| r.set(body as *const Stmt));
     walk(body, &mut out);
+    CSB_ROOT.with(|r| r.set(std::ptr::null()));
     out
+}
+
+thread_local! {
+    /// the function body cse_block works on, and its loops entered
+    static CSB_ROOT: std::cell::Cell<*const Stmt> = std::cell::Cell::new(std::ptr::null());
+    static CSB_LOOPS: std::cell::RefCell<Vec<*const Stmt>> = Default::default();
+}
+
+/// the reads and writes of a variable in a statement
+fn count_var(s: &Stmt, k: VKey) -> usize {
+    let mut n = 0;
+    each_expr(s, &mut |e| {
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Var(v) = &x.kind {
+                n += (vkey(v) == k) as usize;
+            }
+        })
+    });
+    n
 }
 
 /// As insert_first, an if's or a switch's test also taking the set.
