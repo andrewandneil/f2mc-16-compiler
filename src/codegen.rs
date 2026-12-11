@@ -1889,6 +1889,7 @@ impl<'a> Gen<'a> {
                 if !no_ct {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                 }
+                crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 let (pt, promoted) = crate::opt::cse_params(&mut b2, &f.params);
                 tmps.extend(pt);
                 self.promoted = promoted;

@@ -4070,6 +4070,14 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
+    // (a parameter's stand-in: its prologue copy not counted)
+    if std::env::var("PSW").is_ok() {
+        for k in PSTAND.with(|m| m.borrow().clone()) {
+            if let Some(x) = w.get_mut(&k) {
+                *x = x.saturating_sub(1);
+            }
+        }
+    }
     for (k, x) in given {
         w.insert(*k, *x);
     }
@@ -4301,9 +4309,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let mut order: Vec<(usize, &VarRef)> = live.iter().enumerate().map(|(i, v)| (i, *v)).collect();
     order.sort_by(|a, b| {
         let mul = std::env::var("CSEMUL").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(3);
-        let fa = |v: &VarRef| v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr();
-        let wa = w.get(&vkey(a.1)).copied().unwrap_or(0) * if fa(a.1) { mul } else { 1 };
-        let wb = w.get(&vkey(b.1)).copied().unwrap_or(0) * if fa(b.1) { mul } else { 1 };
+        let fa = |v: &VarRef| (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.')) && v.borrow().ty.is_ptr() && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
+        let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
+        let wa = w.get(&vkey(a.1)).copied().unwrap_or(0) * if ps(a.1) { pm } else if fa(a.1) { mul } else { 1 };
+        let wb = w.get(&vkey(b.1)).copied().unwrap_or(0) * if ps(b.1) { pm } else if fa(b.1) { mul } else { 1 };
         let cf = std::env::var("CSEFIRST").is_ok();
         let ca = cf && a.1.borrow().name.starts_with(".cse");
         let cb = cf && b.1.borrow().name.starts_with(".cse");
@@ -5612,6 +5622,10 @@ pub fn cse_source(body: &Stmt, t: &VarRef) -> Option<VKey> {
 /// local, loaded on entry; read each time through the same narrowing
 /// cast, that value kept instead, loaded at the first read. Returns the
 /// new locals, with the parameter each promoted one stands for.
+thread_local! {
+    /// parameters' stand-ins
+    pub static PSTAND: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
 pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey, VKey)>) {
     let mut out = vec![];
     let mut promoted = vec![];
@@ -5719,6 +5733,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         drop(b);
         let src = if narrow { Expr { kind: ExprKind::Cast(Box::new(pe), true), ty: ty.clone(), line: 0 } } else { pe };
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        PSTAND.with(|m| m.borrow_mut().insert(vkey(&tv)));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: 0 };
         let mut b2 = body.clone();
         stmt_exprs_mut(&mut b2, &mut |e| {
