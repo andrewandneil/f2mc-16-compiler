@@ -2862,6 +2862,69 @@ impl<'a> Gen<'a> {
                 }
                 let _ = a;
             }
+            Stmt::If(c, a, _b, _line) if std::env::var("NOIFKLIT").is_err() && self.level() >= 1 && {
+                // (a test constant as written, or by a local's constant: not a
+                // global's value read as one)
+                let k = |x: &Expr| matches!(x.kind, ExprKind::Const(_));
+                let gc = match &c.kind {
+                    ExprKind::Bin(BinOp::Eq | BinOp::Ne, x, y) => k(x) && k(y),
+                    ExprKind::Un(UnOp::LNot, x) => k(x),
+                    _ => false,
+                };
+                fn kv(e: &Expr) -> Option<i64> {
+                    match &e.kind {
+                        ExprKind::Const(v) => Some(*v),
+                        ExprKind::Cast(x, _) => {
+                            if !matches!(x.kind, ExprKind::Const(_)) || x.ty.q & 64 == 0 {
+                                return None;
+                            }
+                            let v = kv(x)?;
+                            let sz = e.ty.size(&Model::default());
+                            Some(if sz >= 8 { v } else if e.ty.is_signed() { let b = 64 - 8 * sz as u32; (v << b) >> b } else { v & ((1i64 << (8 * sz)) - 1) })
+                        }
+                        ExprKind::Bin(o, a, b) => {
+                            let (a, b) = (kv(a)?, kv(b)?);
+                            Some(match o {
+                                BinOp::And => a & b,
+                                BinOp::Or => a | b,
+                                BinOp::Xor => a ^ b,
+                                BinOp::Add => a + b,
+                                BinOp::Sub => a - b,
+                                BinOp::Eq => (a == b) as i64,
+                                BinOp::Ne => (a != b) as i64,
+                                BinOp::Lt => (a < b) as i64,
+                                BinOp::Gt => (a > b) as i64,
+                                BinOp::Le => (a <= b) as i64,
+                                BinOp::Ge => (a >= b) as i64,
+                                _ => return None,
+                            })
+                        }
+                        ExprKind::Un(UnOp::LNot, x) => Some((kv(x)? == 0) as i64),
+                        _ => None,
+                    }
+                }
+                !gc && matches!(kv(c), Some(v) if v != 0)
+            } => {
+                // (the then arm only; the test and its line gone)
+                let n: usize = 2;
+                for _ in 0..n {
+                    self.new_label();
+                }
+                self.stmt(a);
+                // (the dead arm's labels still taken)
+                if _b.is_some() {
+                    let l = self.new_label();
+                    if std::env::var("NOIFKLEND").is_err() {
+                        self.br("BRA", &l);
+                        self.label(&l);
+                    }
+                }
+                if let (Some(b), true) = (_b, std::env::var("NOIFKLDEAD").is_err()) {
+                    let at = self.out.len();
+                    self.stmt(b);
+                    self.out.truncate(at);
+                }
+            }
             Stmt::If(c, a, b, line) if std::env::var("NOIFKTRUE").is_err() && self.level() >= 1 && b.is_some() && {
                 // (a test known true: two constants compared, or a constant's negation)
                 // (bare constants: a const local's own test is not folded here)
