@@ -7252,8 +7252,22 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                     walk(&mut v[i], out, bad);
                 }
                 let mut i = 0;
+                let lx = std::env::var("NOLROWX").is_err();
                 while i < v.len() {
-                    let Stmt::Expr(e1) = &v[i] else { i += 1; continue };
+                    // (or an if's test, the row reached unconditionally there:
+                    // kept for the statements after it)
+                    let e1: &Expr = match &v[i] {
+                        Stmt::Expr(e) => e,
+                        Stmt::If(c, ..) if lx && !has_label_stmt(&v[i]) => c,
+                        _ => { i += 1; continue }
+                    };
+                    let is_if = matches!(v[i], Stmt::If(..));
+                    if is_if {
+                        // (not under a short-circuit or a choice)
+                        let mut bad_ctx = false;
+                        crate::ast::walk_expr(e1, &mut |x| if matches!(x.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..)) { bad_ctx = true; });
+                        if bad_ctx { i += 1; continue; }
+                    }
                     // (the longest chain first: the whole row)
                     let mut best: Option<(String, Vec<VKey>)> = None;
                     crate::ast::walk_expr(e1, &mut |x| {
@@ -7272,8 +7286,29 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                         i += 1;
                         continue;
                     }
+                    // (an if's arms writing the terms: not kept past it)
+                    if is_if {
+                        let mut w = false;
+                        each_expr(&v[i], &mut |e| w |= writes(e, &ks));
+                        if w { i += 1; continue; }
+                    }
                     let mut last = i;
                     for b in i + 1..v.len() {
+                        if lx && (is_if || !matches!(v[b], Stmt::Expr(_))) {
+                            if has_label_stmt(&v[b]) {
+                                break;
+                            }
+                            let mut c = 0;
+                            let mut w = false;
+                            each_expr(&v[b], &mut |e| { c += count(e, &key); w |= writes(e, &ks); });
+                            if w {
+                                break;
+                            }
+                            if c > 0 {
+                                last = b;
+                            }
+                            continue;
+                        }
                         let Stmt::Expr(e) = &v[b] else { break };
                         if count(e, &key) > 0 {
                             last = b;
@@ -7291,8 +7326,7 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                     if let ExprKind::Var(x) = &t.kind { x.borrow_mut().name = ".lc".into(); }
                     let mut first = true;
                     for b in i..=last {
-                        let Stmt::Expr(e) = &mut v[b] else { continue };
-                        walk_mut(e, &mut |x| {
+                        let mut f = |e: &mut Expr| { walk_mut(e, &mut |x| {
                             let Some((k, _)) = chain(x) else { return false };
                             if k != key {
                                 return false;
@@ -7322,7 +7356,12 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                             };
                             *x = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(y), Box::new(off)), ty: x.ty.clone(), line };
                             true
-                        });
+                        }); };
+                        match &mut v[b] {
+                            Stmt::Expr(e) => f(e),
+                            Stmt::If(c, ..) if b == i => f(c),
+                            s => stmt_exprs_mut(s, &mut f),
+                        }
                     }
                     if let ExprKind::Var(x) = &t.kind { LROW_T.with(|m| m.borrow_mut().insert(vkey(x))); out.push(x.clone()); }
                     i = last + 1;
@@ -9485,6 +9524,11 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        if let Stmt::Block(v, ..) = s {
+            if std::env::var("NOPINCT").is_err() {
+                pinc_then_test(v, out);
+            }
+        }
         match s {
             Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
             Stmt::If(c, a, b, _) => {
@@ -9519,6 +9563,82 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
+        }
+    }
+    // (`g = *p++;` with g and p globals, then an if testing g: the value
+    // kept, as an int, for the test)
+    fn pinc_then_test(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) {
+        let is_g = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(g) if { let b = g.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && !b.ty.is_array() });
+        let mut k = 0;
+        while k + 1 < v.len() {
+            let hit = match (&v[k], &v[k + 1]) {
+                (Stmt::Expr(e), Stmt::If(c, ..)) => match &e.kind {
+                    ExprKind::Assign(None, l, r) if is_g(l) && l.ty.size(&Default::default()) == 1 && l.ty.is_integer() => {
+                        let gk = sx(l);
+                        matches!(&strip_casts(r).kind, ExprKind::Deref(p) if matches!(&p.kind, ExprKind::IncDec(_, false, q) if is_g(q)))
+                            && { let mut n = 0; crate::ast::walk_expr(c, &mut |y| if sx(y) == gk { n += 1 }); n == 1 }
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !hit {
+                k += 1;
+                continue;
+            }
+            let Stmt::Expr(e) = &v[k] else { unreachable!() };
+            let ExprKind::Assign(None, l, r) = &e.kind else { unreachable!() };
+            let (l, r, line, ety) = ((**l).clone(), (**r).clone(), e.line, e.ty.clone());
+            let ty = Ty::int();
+            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                name: ".ct".into(),
+                ty: ty.clone(),
+                storage: Storage::Auto,
+                global: false,
+                defined: true,
+                has_init: false,
+                offset: 0,
+                param: false,
+                id: 0,
+                used: true,
+                label: None,
+                line: 0,
+                file: 0,
+                init: None,
+                addr_taken: false,
+                ord: 0,
+                referenced: true,
+                implicit: false,
+                implicit_read: 0,
+            }));
+            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
+            // (*p read, p stepped after)
+            let ExprKind::Deref(pp) = &strip_casts(&r).kind else { unreachable!() };
+            let ExprKind::IncDec(inc, false, q) = &pp.kind else { unreachable!() };
+            let rd = Expr { kind: ExprKind::Deref(q.clone()), ty: strip_casts(&r).ty.clone(), line };
+            let rr = Expr { kind: ExprKind::Cast(Box::new(rd), true), ty: ty.clone(), line };
+            let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(rr)), ty: ty.clone(), line };
+            let step = Expr { kind: ExprKind::IncDec(*inc, true, q.clone()), ty: q.ty.clone(), line: 0 };
+            let back = Expr { kind: ExprKind::Cast(Box::new(tvar.clone()), true), ty: l.ty.unqual(), line: 0 };
+            let st = Expr { kind: ExprKind::Assign(None, Box::new(l.clone()), Box::new(back)), ty: ety, line: 0 };
+            let gk = sx(&l);
+            if let Stmt::If(c, ..) = &mut v[k + 1] {
+                walk_mut(c, &mut |x| {
+                    // (read as the int itself where promoted)
+                    let promoted = matches!(&x.kind, ExprKind::Cast(y, _) if sx(y) == gk && x.ty.size(&Default::default()) == 2);
+                    if promoted || sx(x) == gk {
+                        let line = x.line;
+                        *x = if promoted { Expr { line, ..tvar.clone() } } else { Expr { kind: ExprKind::Cast(Box::new(tvar.clone()), true), ty: x.ty.clone(), line } };
+                        return true;
+                    }
+                    false
+                });
+            }
+            v[k] = Stmt::Expr(st);
+            v.insert(k, Stmt::Expr(step));
+            v.insert(k, Stmt::Expr(set));
+            out.push(tv);
+            k += 4;
         }
     }
     // (a loop whose body is an if reading a local's member the step then
