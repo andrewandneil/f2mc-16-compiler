@@ -2186,8 +2186,11 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                 let src_any = a1.strip_prefix("A, ").filter(|x| std::env::var("NOMDIRECT").is_err() && (x.starts_with('_') && !x.contains(':') || x.starts_with("@RW") && x.len() >= 4 || (x.starts_with("RW") || x.starts_with("VW")) && x[2..].parse::<u32>().is_ok()));
                 if let (Some(src), Some(r), false) = (src_any, a2.strip_suffix(", A"), a1.starts_with("A, @RW3+")) {
                     let reg = (r.starts_with("VW") || r.starts_with("RW")) && r[2..].parse::<u32>().is_ok();
-                    let next = body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_)));
-                    let a_dead = match next {
+                    let mut ins = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)));
+                    let next = ins.next();
+                    // (a load into A then an operation on both: the old A read)
+                    let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.next(), Some(Line::Ins(_, a)) if a == "A");
+                    let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
                                 || matches!(o.as_str(), "CALLP" | "CALL" | "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A")
@@ -6490,7 +6493,17 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             }
             // (a global: only where the arm computes with it)
             if matches!(k.kind, ExprKind::Var(_)) {
-                if std::env::var("CSEIFG").is_err() {
+                if std::env::var("NOCSEIFG").is_ok() || k.ty.size(&Default::default()) != 2 {
+                    continue;
+                }
+                // (compared as it is)
+                let mut cmp = false;
+                crate::ast::walk_expr(c, &mut |x| {
+                    if let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, a, b) = &x.kind {
+                        cmp |= sx(strip_casts(a)) == key && const_val(strip_casts(b)).is_some() || sx(strip_casts(b)) == key && const_val(strip_casts(a)).is_some();
+                    }
+                });
+                if !cmp {
                     continue;
                 }
                 let mut arith = false;
@@ -6530,7 +6543,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: k.ty.unqual(), line: k.line };
             let mut done = false;
             walk_mut(c, &mut |x| {
-                if !done && sx(x) == key {
+                if !done && sx(strip_casts(x)) == key && x.ty.size(&Default::default()) == k.ty.size(&Default::default()) {
                     let line = x.line;
                     *x = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
                     done = true;

@@ -8770,6 +8770,12 @@ impl<'a> Gen<'a> {
         }
         // a conversion that changes the size makes it computed
         let converted = matches!(&r.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) != r.ty.size(&self.m) && const_of(x).is_none());
+        // (optimized: into a register, the value loaded once and kept in A)
+        if self.is_simple(r) && !converted && matches!(m, Mem::Rv(_)) && self.level() >= 1 && ty.size(&self.m) == 2 && std::env::var("NOSTVRV").is_err() {
+            self.ev(r);
+            self.store_mem(m, ty);
+            return;
+        }
         if self.is_simple(r) && !converted {
             self.store_to(m, ty, r);
             self.ev(r);
