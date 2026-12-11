@@ -2158,7 +2158,7 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
             // (the stored register read back next: A holds it)
             if std::env::var("NOXJDROP").is_err() && moved.iter().filter(|l| !matches!(l, Line::Dbg(_))).count() == 1 {
                 if let Some(Line::Ins(o, a)) = moved.last() {
-                    if o == "MOVW" && a.ends_with(", A") && (a.starts_with("VW") || a.starts_with("RW")) {
+                    if o == "MOVW" && a.ends_with(", A") && (a.starts_with("VW") || a.starts_with("RW") && std::env::var("XJDROPRW").is_ok()) {
                         let load = format!("A, {}", &a[..a.len() - 3]);
                         if let Some(k) = (at..body.len()).find(|&k| !matches!(body[k], Line::Dbg(_))) {
                             if matches!(&body[k], Line::Ins(o2, a2) if o2 == "MOVW" && *a2 == load) {
