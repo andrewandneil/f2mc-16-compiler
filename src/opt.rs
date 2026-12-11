@@ -1428,7 +1428,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 }
             }
             // (a byte just read and kept in a register: A holds it)
-            if op == "MOV" && a.starts_with("A, _") && std::env::var("NORLB").is_err() {
+            if op == "MOV" && a.starts_with("A, _") && std::env::var("NORLB").is_err() && (std::env::var("NORLBCONV").is_ok() || CONV_G.with(|m| m.borrow().contains(&a[3..]))) {
                 let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
                 if let (Some(Line::Ins(o1, p1)), Some(Line::Ins(o2, p2))) = (it.next(), it.next()) {
                     let next = body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_)));
@@ -2394,6 +2394,14 @@ fn subst(e: &mut Expr, av: &Avail) {
                 }
                 let ty = e.ty.clone();
                 let line = e.line;
+                if let ExprKind::Cast(y, _) = &x.kind {
+                    if let ExprKind::Var(g) = &y.kind {
+                        let gb = g.borrow();
+                        if (gb.global || matches!(gb.storage, Storage::Extern | Storage::Static)) && (y.ty.size(&Default::default()) != x.ty.size(&Default::default()) || y.ty.is_signed() != x.ty.is_signed()) {
+                            CONV_G.with(|m| m.borrow_mut().insert(format!("_{}", gb.name)));
+                        }
+                    }
+                }
                 *e = x.clone();
                 e.line = line;
                 let sz = |t: &Ty| t.as_base().map(|b| b.size());
@@ -2878,6 +2886,8 @@ thread_local! {
     pub static COPY_DEAD: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a local left in A read again only through a far table row kept in RL2
     pub static ROW_ONCE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// globals read again in a local's place through a conversion
+    pub static CONV_G: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     /// (-O 1) a local's constant carried past an if: the line setting it
     static CROSS_K: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
 }
@@ -2885,6 +2895,7 @@ thread_local! {
 pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<VKey>, std::collections::HashSet<VKey>, std::collections::HashSet<VKey>) {
     let cands = candidates(locals);
     CROSS_K.with(|m| m.borrow_mut().clear());
+    CONV_G.with(|m| m.borrow_mut().clear());
     ROW_ONCE.with(|m| m.borrow_mut().clear());
     COPY_DEAD.with(|m| m.borrow_mut().clear());
     COPY_LINES.with(|m| m.borrow_mut().clear());
