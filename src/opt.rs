@@ -25,6 +25,16 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     stmts(&mut body, &mut |s| {
         if let Stmt::Expr(e) = s {
             chain_const(e);
+            // (`x op= 0` with op | ^ + - << >>: x stored as itself)
+            if std::env::var("NOOPZERO").is_err() {
+                if let ExprKind::Assign(Some(op), l, r) = &e.kind {
+                    if matches!(op, BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub | BinOp::Shl | BinOp::Shr) && const_val(r) == Some(0) && l.ty.is_integer() {
+                        let mut rv = (**l).clone();
+                        rv.line = r.line;
+                        e.kind = ExprKind::Assign(None, l.clone(), Box::new(rv));
+                    }
+                }
+            }
         }
     });
     if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOSWPRE").is_err() {
