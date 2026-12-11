@@ -4371,7 +4371,7 @@ impl<'a> Gen<'a> {
         let tree = n >= 6;
         // (one value tested: compared straight from A)
         if n == 1 && !simple && std::env::var("NOSWT1").is_err() && se.ty.q & Q_VOLATILE == 0 {
-            self.switch_tree(e, vals, dt, true, true, byte, signed);
+            self.switch_tree(e, vals, dt, true, true, byte, signed, true);
             return;
         }
         if tree && !word_var || !simple {
@@ -4396,10 +4396,10 @@ impl<'a> Gen<'a> {
                 self.emit("MOVW", &format!("{}, A", self.sw_reg));
             }
         }
-        self.switch_tree(e, vals, dt, simple, true, byte, signed);
+        self.switch_tree(e, vals, dt, simple, true, byte, signed, true);
     }
 
-    fn switch_tree(&mut self, e: &Expr, vals: &[(i64, String)], dt: &str, simple: bool, first: bool, byte: bool, signed: bool) {
+    fn switch_tree(&mut self, e: &Expr, vals: &[(i64, String)], dt: &str, simple: bool, first: bool, byte: bool, signed: bool, root: bool) {
         // the value: the variable itself on the first path, else RW0
         let load = |g: &mut Self, first: bool| {
             // (a switch's reload: kept)
@@ -4431,7 +4431,8 @@ impl<'a> Gen<'a> {
         let in_reg = std::env::var("NOSWRV").is_err() && matches!(strip_casts(e).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(e)), Some(Mem::Rv(_)));
         let asbyte = simple && byte && first && !in_reg;
         let lin = std::env::var("SWLIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(5);
-        if vals.len() < if first { 6 } else { lin } {
+        let top = if std::env::var("NOSWROOT6").is_err() { root } else { first };
+        if vals.len() < if top { 6 } else { lin } {
             // (the last ones going where no case does: not compared)
             let mut vals = vals;
             while vals.len() > 1 && vals.last().map_or(false, |x| self.sw_brk.contains(&x.0)) {
@@ -4468,12 +4469,12 @@ impl<'a> Gen<'a> {
         let bytecmp = asbyte && !(1..=15).contains(p);
         let uns = if bytecmp { !strip_casts(e).ty.is_signed() } else { !signed && !(simple && byte) };
         self.br(if uns { "BHI" } else { "BGT" }, &lhigh);
-        self.switch_tree(e, &vals[..m], dt, simple, first, byte, signed);
+        self.switch_tree(e, &vals[..m], dt, simple, first, byte, signed, false);
         self.label(&lhigh);
         if let Some(l) = self.switch_line {
             self.line(l);
         }
-        self.switch_tree(e, &vals[m + 1..], dt, simple, false, byte, signed);
+        self.switch_tree(e, &vals[m + 1..], dt, simple, false, byte, signed, false);
     }
 
     /// A test of frame variables only (not in registers) against zero.
