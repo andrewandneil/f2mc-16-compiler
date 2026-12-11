@@ -5334,8 +5334,12 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let fa = |v: &VarRef| (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.')) && v.borrow().ty.is_ptr() && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
-        let wa = w.get(&vkey(a.1)).copied().unwrap_or(0) * if ps(a.1) { pm } else if fa(a.1) { mul } else { 1 };
-        let wb = w.get(&vkey(b.1)).copied().unwrap_or(0) * if ps(b.1) { pm } else if fa(b.1) { mul } else { 1 };
+        // (a parameter's stand-in live across a call, or in a function with
+        // calls one no switch tests: its load not counted)
+        let psacr = |v: &VarRef| std::env::var("NOPSACR").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (across_call.contains(&vkey(v)) || std::env::var("NOPSNSW").is_err() && fl.nodes.iter().any(|n| n.call) && switch_reads_of(body, vkey(v)) == 0);
+        let pm1 = |v: &VarRef| -> u64 { if psacr(v) { 1 } else { 0 } };
+        let wa = (w.get(&vkey(a.1)).copied().unwrap_or(0) * if ps(a.1) { pm } else if fa(a.1) { mul } else { 1 }).saturating_sub(pm1(a.1));
+        let wb = (w.get(&vkey(b.1)).copied().unwrap_or(0) * if ps(b.1) { pm } else if fa(b.1) { mul } else { 1 }).saturating_sub(pm1(b.1));
         let cf = std::env::var("CSEFIRST").is_ok();
         let ca = cf && a.1.borrow().name.starts_with(".cse");
         let cb = cf && b.1.borrow().name.starts_with(".cse");
@@ -5398,7 +5402,19 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let px = |v: &VarRef, o: &VarRef| pxm.is_some() && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
         let pxa = px(a.1, b.1);
         let pxb = px(b.1, a.1);
-        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
+        // (a switch's held value before named locals; so too a parameter's
+        // stand-in live across a call, weighted only by a switch's reads,
+        // against a local at most one heavier)
+        let swf = |v: &VarRef, o: &VarRef| std::env::var("NOSWFIRST").is_err() && !o.borrow().name.starts_with('.') && (&*v.borrow().name == ".sw" || std::env::var("NOSWFP").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && switch_reads_of(body, vkey(v)) as u64 + 1 >= w.get(&vkey(v)).copied().unwrap_or(0) && w.get(&vkey(v)).copied().unwrap_or(0) + 1 >= w.get(&vkey(o)).copied().unwrap_or(0));
+        let sfa = swf(a.1, b.1);
+        let sfb = swf(b.1, a.1);
+        sfb.cmp(&sfa).then(la.cmp(&lb)).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| {
+            // (at equal weight: a named local before such a stand-in)
+            // (and before a .lv temporary)
+            let pst = |v: &VarRef| psacr(v) || std::env::var("NOLVTIE").is_err() && &*v.borrow().name == ".lv";
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
+            if pst(a.1) && nl(b.1) { std::cmp::Ordering::Greater } else if pst(b.1) && nl(a.1) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }
+        }).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
             // (named locals still tied: the one first referenced later
             // first, as probed)
             if std::env::var("NOTIEFIRST").is_ok() || a.1.borrow().name.starts_with('.') || b.1.borrow().name.starts_with('.') {
@@ -5472,7 +5488,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let _ = synth;
         let leaf_only = std::env::var("NOLEAF").is_err() && fl.nodes.iter().any(|n| n.call)
             || std::env::var("NOLOWALL").is_err() && live.iter().any(|x| indexing.contains(&vkey(x)) && (std::env::var("NOCSBLOW").is_ok() || &*x.borrow().name != ".csb"));
-        let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if deref0.contains(&k) || std::env::var("NOLHLOW").is_err() && &*v.borrow().name == ".lh" && !across_call.contains(&k) { &[0, 1, 2] } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") && !(std::env::var("NOSWLEAF").is_err() && !fl.nodes.iter().any(|n| n.call)) || indexing.contains(&k) || leaf_only || std::env::var("NOLOOPLOW").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) || std::env::var("NOLONGNO45").is_err() && has_long { if R0145.with(|c| c.get()) && !across_call.contains(&k) && !indexing.contains(&k) && !has_long && fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && switch_reads_of(body, k) == 0 && (std::env::var("NOR0145DEF").is_ok() || fl.nodes.iter().filter(|n| n.defs.contains(&k)).count() == 1) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) { &[0, 1, 4, 5, 2, 6, 7] } else { &[0, 1, 2, 6, 7] } } else { &[4, 5, 0, 1, 2, 6, 7] };
+        // (in a leaf function: RW4, RW5, then RW2 before RW1 and RW0; a
+        // loop's local not kept low when no pointer is about)
+        let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if deref0.contains(&k) || std::env::var("NOLHLOW").is_err() && &*v.borrow().name == ".lh" && !across_call.contains(&k) { &[0, 1, 2] } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") && !(std::env::var("NOSWLEAF").is_err() && !fl.nodes.iter().any(|n| n.call)) || indexing.contains(&k) || leaf_only || std::env::var("NOLOOPLOW").is_err() && !(std::env::var("NOLOOPLEAF").is_err() && !fl.nodes.iter().any(|n| n.call) && !live.iter().any(|x| deref0.contains(&vkey(x)) || x.borrow().ty.is_ptr())) && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) || std::env::var("NOLONGNO45").is_err() && has_long { if R0145.with(|c| c.get()) && !across_call.contains(&k) && !indexing.contains(&k) && !has_long && fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && switch_reads_of(body, k) == 0 && (std::env::var("NOR0145DEF").is_ok() || fl.nodes.iter().filter(|n| n.defs.contains(&k)).count() == 1) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) { &[0, 1, 4, 5, 2, 6, 7] } else { &[0, 1, 2, 6, 7] } } else if std::env::var("NOLEAF3").is_err() { &[4, 5, 2, 1, 0, 6, 7] } else { &[4, 5, 0, 1, 2, 6, 7] };
+        // (a switch's value held for its first compares: RW4/RW5 before RW2)
+        let regs: &[u8] = if std::env::var("NOSWV45").is_err() && &*v.borrow().name == ".swv" && !across_call.contains(&k) && regs == &[0, 1, 2, 6, 7] { &[0, 1, 4, 5, 2, 6, 7] } else { regs };
         // (a long in RL0: the others only in RW0..RW2)
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
@@ -5505,8 +5525,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let fcalls = fl.nodes.iter().filter(|n| n.call).count();
             let (a, b) = span.get(&k).copied().unwrap_or((0, 0));
             let calls_in_span = fl.nodes[a..=b.max(a)].iter().filter(|n| n.call).count();
-            eprintln!("VAR {} w={} across={} idx={} live={} join={} defs={} uses={} depth={} fcalls={} spancalls={} span={} size={} reg={:?}",
-                v.borrow().name, w.get(&k).copied().unwrap_or(0), across_call.contains(&k), indexing.contains(&k), livecnt, join, ndefs, nuses, depth, fcalls, calls_in_span, b.saturating_sub(a), v.borrow().ty.size(&Default::default()), out.get(&k));
+            let first = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)).unwrap_or(0);
+            let last = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)).unwrap_or(0);
+            eprintln!("VAR {} pst={} first={} last={} line={} w={} across={} idx={} live={} join={} defs={} uses={} depth={} fcalls={} spancalls={} span={} size={} reg={:?}",
+                v.borrow().name, PSTAND.with(|m| m.borrow().contains(&k)), first, last, v.borrow().line, w.get(&k).copied().unwrap_or(0), across_call.contains(&k), indexing.contains(&k), livecnt, join, ndefs, nuses, depth, fcalls, calls_in_span, b.saturating_sub(a), v.borrow().ty.size(&Default::default()), out.get(&k));
         }
     }
     out
