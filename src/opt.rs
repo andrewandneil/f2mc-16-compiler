@@ -3176,6 +3176,14 @@ fn writes(e: &Expr, vars: &mut Vec<VKey>, mem: &mut bool) {
     });
 }
 
+fn strip_casts_mut(e: &mut Expr) -> &mut Expr {
+    if matches!(e.kind, ExprKind::Cast(..)) {
+        let ExprKind::Cast(x, ..) = &mut e.kind else { unreachable!() };
+        return strip_casts_mut(x);
+    }
+    e
+}
+
 fn strip_casts(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Cast(x, _) => strip_casts(x),
@@ -8087,6 +8095,45 @@ pub const LATE_ELSE: u32 = u32::MAX - 9;
 /// of its own.
 fn sink_to_else(s: &mut Stmt) {
     let Stmt::Block(v, ..) = s else { return };
+    // (`if ((x = e) op k) { x = f; }`: e kept in a temporary, x set from it
+    // in an else of its own)
+    if std::env::var("NOSINKCOND").is_err() {
+        for st in v.iter_mut() {
+            let Stmt::If(c, a, b @ None, _) = st else { continue };
+            let cl = c.line;
+            let ExprKind::Bin(op, lhs, _) = &mut strip_casts_mut(c).kind else { continue };
+            if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne) {
+                continue;
+            }
+            let lhs = strip_casts_mut(lhs);
+            let ExprKind::Assign(None, l, r) = &mut lhs.kind else { continue };
+            let ExprKind::Var(x) = &strip_casts(&**l).kind else { continue };
+            let k = vkey(x);
+            {
+                let xb = x.borrow();
+                if xb.ty.q & Q_VOLATILE != 0 || xb.addr_taken || !xb.ty.is_integer() || mentions(r, k) {
+                    continue;
+                }
+            }
+            let first = match a.as_ref() {
+                Stmt::Block(xs, ..) => xs.iter().find(|y| !matches!(y, Stmt::Empty(_))),
+                y => Some(y),
+            };
+            let sets = matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, l2, r2) if matches!(&strip_casts(l2).kind, ExprKind::Var(y) if vkey(y) == k) && !mentions(r2, k)));
+            if !sets {
+                continue;
+            }
+            let mut t = atemp(&l.ty);
+            if let ExprKind::Var(tv) = &t.kind {
+                tv.borrow_mut().name = ".ct".into();
+            }
+            t.line = lhs.line;
+            let store = Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(t.clone())), ty: l.ty.clone(), line: cl };
+            *l = Box::new(t);
+            *b = Some(Box::new(Stmt::Block(vec![Stmt::Expr(store)], cl, LATE_ELSE)));
+            SINK_ORDER.with(|m| m.borrow_mut().push(cl));
+        }
+    }
     let mut i = 0;
     while i < v.len() {
         let key = match &v[i] {
