@@ -5582,6 +5582,23 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         }));
     }
     let mut order: Vec<(usize, &VarRef)> = live.iter().enumerate().map(|(i, v)| (i, *v)).collect();
+    // (a parameter's stand-in read only in conditional code outside loops:
+    // a pointer's not weighted up)
+    fn top_reads(s: &Stmt, k: VKey) -> bool {
+        let rd = |e: &Expr| {
+            let e = match &e.kind { ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(x) if vkey(x) == k) => &**r, _ => e };
+            !matches!(&e.kind, ExprKind::Var(x) if x.borrow().param) && mentions(e, k)
+        };
+        match s {
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => rd(e),
+            Stmt::Block(v, ..) => v.iter().any(|x| top_reads(x, k)),
+            Stmt::If(c, ..) | Stmt::Switch(c, ..) => rd(c),
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => rd(c) || top_reads(b, k),
+            Stmt::For(i, c, st, b, ..) => i.as_ref().map_or(false, |e| rd(e)) || c.as_ref().map_or(false, |e| rd(e)) || (st.as_ref().map_or(false, |e| rd(e)) || top_reads(b, k)),
+            _ => false,
+        }
+    }
+    let topuse = |k: VKey| top_reads(body, k);
     let jpreds = { let mut p = vec![0usize; fl.nodes.len()]; for n in &fl.nodes { for s in &n.succ { p[*s] += 1; } } p };
     let joinv = |k: VKey| (0..fl.nodes.len()).any(|i| jpreds[i] >= 2 && (fl.nodes[i].uses.contains(&k) || fl.live_out[i].contains(&k)));
     let tiedj = std::env::var("NOTIEDJ").is_err();
@@ -5590,7 +5607,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         if fl5(a.1, b.1) { return std::cmp::Ordering::Greater; }
         if fl5(b.1, a.1) { return std::cmp::Ordering::Less; }
         let mul = std::env::var("CSEMUL").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(3);
-        let fa = |v: &VarRef| (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.')) && v.borrow().ty.is_ptr() && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
+        let fa = |v: &VarRef| (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.')) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
         // (a parameter's stand-in live across a call, or in a function with
@@ -5656,9 +5673,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
         let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
-        // (a kept value live across a call before a local that is not)
+        // (a kept value live across a call before a local that is not; not
+        // a stand-in read only in conditional code outside loops, never
+        // live past a call)
         let pxm = std::env::var("NOPACROSS").err();
-        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
+        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
         let pxa = px(a.1, b.1);
         let pxb = px(b.1, a.1);
         // (a switch's held value before named locals; so too a parameter's
