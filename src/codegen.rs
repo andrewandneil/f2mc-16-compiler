@@ -2262,6 +2262,20 @@ impl<'a> Gen<'a> {
         self.stmt_t(&f.body, true);
         // the closing line only when control can reach the end
         let ends_with_return = !stmt_falls(&f.body);
+        // (implicitly declared, the body ending at a label: the exit label
+        // there, then the closing line)
+        let mut exit_done = false;
+        if std::env::var("NOIMPLEXIT").is_err() && self.level() >= 1 && fty.ret.is_void() && f.var.borrow().implicit && !ends_with_return && !self.in_late && matches!(self.out.last(), Some(Line::Label(_))) {
+            let l = self.exit_label();
+            let Some(Line::Label(j)) = self.out.last().cloned() else { unreachable!() };
+            for x in self.out[body_start..].iter_mut() {
+                match x {
+                    Line::Label(n) | Line::Br(_, _, n) if *n == j => *n = l.clone(),
+                    _ => {}
+                }
+            }
+            exit_done = true;
+        }
         if (!fty.ret.is_void() || f.var.borrow().implicit) && !ends_with_return {
             self.line(f.close_line);
         }
@@ -2284,7 +2298,7 @@ impl<'a> Gen<'a> {
             self.f.as_mut().unwrap().exit = l.clone();
             exit = l;
         }
-        if !exit.is_empty() {
+        if !exit.is_empty() && !exit_done {
             self.label(&exit);
         }
         // (-O 3: the labels an unrolled loop takes after the function's)
@@ -2683,8 +2697,25 @@ impl<'a> Gen<'a> {
             Some(k) => body.split_off(k).into_iter().skip(1).collect(),
             None => vec![],
         };
+        // (the body ending in code already under the closing line: not again)
+        let dup = std::env::var("NOXJDUP").is_err() && tail.is_empty() && {
+            let mut r = false;
+            for (i, l) in body.iter().enumerate().rev() {
+                match l {
+                    Line::Ins(..) => continue,
+                    Line::Dbg(d) if d.starts_with("._LINE") => {
+                        r = d.ends_with(&format!(", {}", f.close_line)) && !matches!(body.last(), Some(Line::Dbg(_))) && i > 0 && matches!(body[i - 1], Line::Label(_));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            r
+        };
         self.out.extend(body);
-        self.line(f.close_line);
+        if !dup {
+            self.line(f.close_line);
+        }
         self.out.extend(tail);
         self.dbgl("._CONFIG\tE".into());
         self.line(f.close_line);

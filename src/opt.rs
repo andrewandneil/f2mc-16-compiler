@@ -2558,7 +2558,7 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
 fn ptrace(k: usize, body: &[Line]) {
     if let Ok(n) = std::env::var("PTDUMP") {
         if let Some(i) = body.iter().position(|l| matches!(l, Line::Label(x) if *x == n)) {
-            eprintln!("PD {} {:?}", k, &body[i.saturating_sub(4)..(i + 5).min(body.len())]);
+            let w: usize = std::env::var("PTW").ok().and_then(|x| x.parse().ok()).unwrap_or(5); eprintln!("PD {} {:?}", k, &body[i.saturating_sub(4)..(i + w).min(body.len())]);
         }
     }
     if let Ok(n) = std::env::var("PTRACE") {
