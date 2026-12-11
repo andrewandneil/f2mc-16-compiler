@@ -47,8 +47,8 @@ column.
 | default (`-O 0`) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | no `-g` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-model SMALL` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
-| `-model COMPACT` | 1657 / 1659 (99.9%) | 1657 / 1659 (99.9%) | near parity |
-| `-model LARGE` | 1657 / 1659 (99.9%) | 1657 / 1659 (99.9%) | near parity |
+| `-model COMPACT` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
+| `-model LARGE` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-cpu` F2MC-16 / 16F / 16H / 16L parts | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |

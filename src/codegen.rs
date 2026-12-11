@@ -5600,7 +5600,8 @@ impl<'a> Gen<'a> {
             };
             // (far data: ADB to bank 0 before an I/O test)
             let adb0_at = match &l {
-                Line::Dbg(d) if d == "\u{0}adb0A" => Some(true),
+                Line::Dbg(d) if d == "\u{0}adb0A" => Some(false),
+                Line::Dbg(d) if d == "\u{0}adb0C" => Some(true),
                 Line::Dbg(d) if d == "\u{0}adb0B" => {
                     need0 = true;
                     None
@@ -5611,8 +5612,8 @@ impl<'a> Gen<'a> {
                 }
                 _ => None,
             };
-            if adb0_at.is_some() {
-                if let Some(at) = adb0_insert(&mut out, &io_syms) {
+            if let Some(need_io) = adb0_at {
+                if let Some(at) = adb0_insert(&mut out, &io_syms, need_io) {
                     for x in [&mut start, &mut saved, &mut adb_floor, &mut reg_saved] {
                         if *x >= at {
                             *x += 2;
@@ -18273,6 +18274,8 @@ fn adb0_mode(c: &Expr, then: &Stmt) -> Option<char> {
     // (a test of two or more I/O parts: whatever the arm starts with)
     match evs.iter().rposition(|e| !e.iter().all(z)) {
         None if evs.iter().any(|e| e.contains(&0)) && (io_first || evs.len() >= 3 && std::env::var("NOADB0MULTI").is_err()) => Some('A'),
+        // (a test reading no I/O: only after an I/O access in its block)
+        None if io_first && std::env::var("NOADB0C").is_err() => Some('C'),
         Some(k) if k + 1 < evs.len() && io_first && evs[k + 1..].iter().all(|e| e.contains(&0) && e.iter().all(z)) => Some('B'),
         _ => None,
     }
@@ -18280,8 +18283,11 @@ fn adb0_mode(c: &Expr, then: &Stmt) -> Option<char> {
 
 /// far data: ADB set to bank 0 as early as it can go before the end of
 /// `out`, unless known to be 0 there: the index of the two lines put in
-fn adb0_insert(out: &mut Vec<Line>, io: &[String]) -> Option<usize> {
+fn adb0_insert(out: &mut Vec<Line>, io: &[String], need_io: bool) -> Option<usize> {
     let ins = adb0_point(out, out.len(), io)?;
+    if need_io && !out[ins..].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains("I:_"))) {
+        return None;
+    }
     out.insert(ins, Line::Ins("MOVN".into(), "A, #0".into()));
     out.insert(ins + 1, Line::Ins("MOV".into(), "ADB, A".into()));
     Some(ins)
