@@ -4225,7 +4225,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let l4b = lf && isl(b.1) && w.get(&vkey(b.1)).copied().unwrap_or(0) >= lmin;
         let cta = l4a && &*a.1.borrow().name == ".ct";
         let ctb = l4b && &*b.1.borrow().name == ".ct";
-        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
+        // (at equal weight, no calls: a stepped pointer stand-in after)
+        let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
+        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
     });
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOSWV").is_err() && swt.is_empty() {
