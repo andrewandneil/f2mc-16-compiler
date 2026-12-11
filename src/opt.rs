@@ -1523,7 +1523,13 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     let was_load = matches!(prev, Some(Line::Ins(_, p)) if p.starts_with("A, ")) && std::env::var("NORLLDG").is_err();
                     // (an operation on A alone: AH not read)
                     let reads_ah = reads_ah && !(was_load && std::env::var("NORLSH").is_err() && matches!(next, Some(Line::Ins(o, n)) if n == "A" && matches!(o.as_str(), "LSLW" | "LSRW" | "ASRW" | "NEGW" | "NOTW")));
-                    let reads_ah = reads_ah || !was_load && std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && (n.starts_with('_') || std::env::var("NOKEEPRLGP").is_err() && a.starts_with("A, VW") && (n.starts_with("@VW") || n.starts_with("@RW")) && !n.contains('+')) && n.ends_with(", A"));
+                    // (only after a call's arguments are dropped)
+                    let after_addsp = std::env::var("NOKRLADD").is_ok() || {
+                        let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                        let _ = it.next();
+                        matches!(it.next(), Some(Line::Ins(o, _)) if o == "ADDSP") || matches!(out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_))).nth(1), Some(Line::Label(_)))
+                    };
+                    let reads_ah = reads_ah || !was_load && after_addsp && std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && (n.starts_with('_') || std::env::var("NOKEEPRLGP").is_err() && a.starts_with("A, VW") && (n.starts_with("@VW") || n.starts_with("@RW")) && !n.contains('+')) && n.ends_with(", A"));
                     if !reads_ah {
                         continue;
                     }
