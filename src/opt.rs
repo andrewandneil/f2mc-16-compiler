@@ -6004,7 +6004,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             walk_path(t, &p[1..])
         }
         let mut pth = vec![];
-        let has_path = std::env::var("NOLATEG2").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && path(body, tk, true, &mut pth) && !pth.is_empty();
+        let has_path = std::env::var("NOLATEG2").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOLATEGALL").is_err()) && path(body, tk, true, &mut pth) && !pth.is_empty();
         if has_path {
             GLATE_OK.with(|m| m.borrow_mut().insert(gk));
         }
