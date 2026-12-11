@@ -10477,6 +10477,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             if std::env::var("NOCSEIF2").is_err() {
                 if2(v, out);
             }
+            if std::env::var("NOCSEBF2").is_err() {
+                bf2(v, out);
+            }
         }
         match s {
             Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
@@ -10516,6 +10519,117 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
+        }
+    }
+    // (`l = ..b..; m = ..b..;`, b a global's bit field read in both values
+    // and l not b's variable: b's value kept from the first)
+    fn bf2(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) {
+        fn bfield(x: &Expr) -> Option<String> {
+            let ExprKind::Member(b, _, _, Some(_)) = &x.kind else { return None };
+            let mut y = strip_casts(b);
+            while let ExprKind::Member(z, ..) = &y.kind {
+                y = strip_casts(z);
+            }
+            match &y.kind {
+                ExprKind::Var(g) => {
+                    let g = g.borrow();
+                    ((g.global || matches!(g.storage, Storage::Extern | Storage::Static)) && g.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0).then(|| g.name.to_string())
+                }
+                _ => None,
+            }
+        }
+        fn base_of(l: &Expr) -> Option<String> {
+            let mut y = strip_casts(l);
+            while let ExprKind::Member(z, ..) = &y.kind {
+                y = strip_casts(z);
+            }
+            match &y.kind {
+                ExprKind::Var(g) => Some(g.borrow().name.to_string()),
+                _ => None,
+            }
+        }
+        let vn = v.len();
+        for k in 0..v.len().saturating_sub(1) {
+            let (l1, l2) = v.split_at_mut(k + 1);
+            let (Stmt::Expr(e1), Stmt::Expr(e2)) = (&mut l1[k], &mut l2[0]) else { continue };
+            let (ExprKind::Assign(None, d1, r1), ExprKind::Assign(None, d2, r2)) = (&mut e1.kind, &mut e2.kind) else { continue };
+            let mut cand: Option<(Expr, String)> = None;
+            crate::ast::walk_expr(r1, &mut |x| {
+                if cand.is_none() {
+                    if let Some(g) = bfield(x) {
+                        cand = Some((x.clone(), g));
+                    }
+                }
+            });
+            let Some((x, g)) = cand else { continue };
+            if base_of(d1).as_deref() == Some(g.as_str()) {
+                continue;
+            }
+            let key = sx(&x);
+            // (the second a store to the field itself)
+            if sx(strip_casts(d2)) != key || std::env::var("NOBF2END").is_err() && vn != k + 2 {
+                continue;
+            }
+            let mut in2 = false;
+            let mut bad = false;
+            crate::ast::walk_expr(r2, &mut |y| {
+                if sx(y) == key {
+                    in2 = true;
+                }
+                if matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) {
+                    bad = true;
+                }
+            });
+            crate::ast::walk_expr(r1, &mut |y| {
+                if matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) {
+                    bad = true;
+                }
+            });
+            if !in2 || bad {
+                continue;
+            }
+            let ty = Ty { kind: TyKind::Base(crate::ast::Base::Int), q: 0, tdef: None };
+            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                name: ".cse2".into(),
+                ty: ty.clone(),
+                storage: Storage::Auto,
+                global: false,
+                defined: true,
+                has_init: false,
+                offset: 0,
+                param: false,
+                id: 0,
+                used: true,
+                label: None,
+                line: 0,
+                file: 0,
+                init: None,
+                addr_taken: false,
+                ord: 0,
+                referenced: true,
+                implicit: false,
+                implicit_read: 0,
+            }));
+            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: x.line };
+            let mut set = false;
+            walk_mut(r1, &mut |y| {
+                if !set && sx(y) == key {
+                    let line = y.line;
+                    let xc = Expr { kind: ExprKind::Cast(Box::new(y.clone()), true), ty: ty.clone(), line };
+                    *y = Expr { kind: ExprKind::Cast(Box::new(Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(xc)), ty: ty.clone(), line }), true), ty: y.ty.clone(), line };
+                    set = true;
+                    return true;
+                }
+                false
+            });
+            walk_mut(r2, &mut |y| {
+                if sx(y) == key {
+                    *y = Expr { kind: ExprKind::Cast(Box::new(tvar.clone()), true), ty: y.ty.clone(), line: y.line };
+                    return true;
+                }
+                false
+            });
+            out.push(tv);
         }
     }
     // (`if (..E..) X; if (..E..)`, E a global masked by a constant, read
