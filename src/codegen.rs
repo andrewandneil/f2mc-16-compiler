@@ -1982,6 +1982,7 @@ impl<'a> Gen<'a> {
                 if !no_ct {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
+                    tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE")));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
@@ -2038,7 +2039,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && &*t.borrow().name != ".lc").collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2135,6 +2136,22 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     self.frame_tmps = tmps.iter().filter(|t| &*t.borrow().name == ".lc" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    // (a conditional's read-modify-write temporaries with no
+                    // register: per statement, the value, the old value, then
+                    // the pointer)
+                    let mut rf: Vec<VarRef> = vec![];
+                    let mut grp: Vec<VarRef> = vec![];
+                    for t in tmps.iter().filter(|t| matches!(&*t.borrow().name, ".ra" | ".rb" | ".rc")) {
+                        grp.push(t.clone());
+                        if &*t.borrow().name == ".rc" {
+                            for x in grp.drain(..).rev() {
+                                if !rv.contains_key(&std::rc::Rc::as_ptr(&x)) {
+                                    rf.push(x);
+                                }
+                            }
+                        }
+                    }
+                    self.frame_tmps.extend(rf);
                     self.reg_vars = rv;
                     break;
                 }
@@ -10859,6 +10876,20 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a register set from a word at a register pointer: loaded
+        // straight into it)
+        if op.is_none() && !want && std::env::var("NORVLD").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && strip_casts(r).ty.size(&self.m) == 2 {
+            if let (Some(Mem::Rv(x)), ExprKind::Deref(p)) = (self.mem_operand(l), &strip_casts(r).kind) {
+                if let Some(Mem::Rv(y)) = self.mem_operand(strip_casts(p)) {
+                    if !p.ty.is_far_ptr(&self.m) && r.ty.q & Q_VOLATILE == 0 {
+                        self.use_reg(x as usize);
+                        self.use_reg(y as usize);
+                        self.emit("MOVW", &format!("{}, @{}", Mem::Rv(x).fmt(), Mem::Rv(y).fmt()));
+                        return;
+                    }
+                }
+            }
+        }
         // (a register set from the one it shares, less a word in memory:
         // subtracted in place)
         if op.is_none() && !want && std::env::var("NOREGSELF").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 {
@@ -10963,7 +10994,7 @@ impl<'a> Gen<'a> {
         // (a test's conditional through its temporary: each arm's value
         // left in A, stored at the join)
         if let (None, ExprKind::Var(v), ExprKind::Cond(c, a, b)) = (op, &l.kind, &strip_casts(r).kind) {
-            if &*v.borrow().name == ".ct" {
+            if &*v.borrow().name == ".ct" || std::env::var("NOCRMW").is_err() && &*v.borrow().name == ".rc" {
                 if let Some(m) = self.mem_operand(l) {
                     let lelse = self.new_label();
                     let lend = self.new_label();
@@ -16725,7 +16756,7 @@ fn stmt_exits(s: &Stmt) -> bool {
     }
 }
 
-fn expr_pure(e: &Expr) -> bool {
+pub(crate) fn expr_pure(e: &Expr) -> bool {
     let mut ok = true;
     crate::ast::walk_expr(e, &mut |x| {
         if matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || x.ty.q & Q_VOLATILE != 0 {
