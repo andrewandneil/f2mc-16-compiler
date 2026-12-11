@@ -4286,7 +4286,7 @@ impl<'a> Gen<'a> {
         let o3_skip = o3 && (known || guard.is_some());
         let tail = self.tail_loops.contains(&(body as *const Stmt));
         // (a loop holding another directly: entered at its test)
-        let nested = std::env::var("NONESTBRA").is_err() && self.level() == 1 && match body {
+        let nested = std::env::var("NONESTBRA").is_err() && (self.level() == 1 || std::env::var("NONESTKS").is_err() && self.level() >= 1 && !self.loops_late()) && match body {
             Stmt::Block(v, ..) => v.iter().any(|s| matches!(s, Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..))) && {
                 // (not one left by a break of its own)
                 fn brk(s: &Stmt) -> bool {

@@ -10691,7 +10691,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 return;
             }
         }
-        if let Some(Stmt::If(c2, ..)) = first {
+        if let Some(Stmt::If(c2, _, e2, _)) = first {
             if std::env::var("NOCSEIFF2").is_ok() {
                 return;
             }
@@ -10742,6 +10742,30 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 }
                 false
             });
+            // (the chain's later else-ifs ordering the field: the value kept too)
+            let mut nxt = e2.as_deref_mut();
+            while let (Some(st), true) = (nxt, std::env::var("NOCSEIFFN").is_err()) {
+                let first = match st {
+                    Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
+                    s => Some(s),
+                };
+                let Some(Stmt::If(c3, _, e3, _)) = first else { break };
+                if !matches!(&strip_casts(c3).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a3, b3) if sx(strip_casts(a3)) == key && const_val(strip_casts(b3)).is_some()) {
+                    break;
+                }
+                walk_mut(c3, &mut |x| {
+                    if sx(x) == key {
+                        let line = x.line;
+                        let t = x.ty.clone();
+                        *x = tvar.clone();
+                        x.line = line;
+                        x.ty = t;
+                        return true;
+                    }
+                    false
+                });
+                nxt = e3.as_deref_mut();
+            }
             out.push(tv);
             return;
         }
