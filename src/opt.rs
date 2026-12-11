@@ -2697,9 +2697,70 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(18, &body);
     let body = if std::env::var("NOLOOPX").is_err() && !(IN_LATE.with(|l| l.get()) && std::env::var("LATELOOPX").is_err()) { loop_exit_jump(body) } else { body };
     ptrace(19, &body);
+    let body = if std::env::var("NODEADIX").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 { dead_index_movea(body) } else { body };
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
     ptrace(20, &body);
     drop_unused_labels(body)
+}
+
+/// A store through `@VWn+sym` (n a variable's register, dead after):
+/// the element's address made in VWn first, by MOVEA.
+fn dead_index_movea(mut body: Vec<Line>) -> Vec<Line> {
+    let mentions = |a: &str, r: &str| {
+        let mut k = 0;
+        while let Some(p) = a[k..].find(r) {
+            let e = k + p + r.len();
+            if !a[e..].starts_with(|c: char| c.is_ascii_digit()) {
+                return true;
+            }
+            k = e;
+        }
+        false
+    };
+    let mut i = 1;
+    while i < body.len() {
+        let hit = match (&body[i - 1], &body[i]) {
+            (Line::Ins(o1, a1), Line::Ins(o2, a2)) if (o1 == "MOV" || o1 == "MOVW" || o1 == "MOVN") && a1.starts_with("A, ") && !a1.contains('@') && (o2 == "MOV" || o2 == "MOVW") && a2.starts_with("@VW") && a2.ends_with(", A") => {
+                let addr = &a2[..a2.len() - 3];
+                match addr[1..].split_once('+') {
+                    Some((r, sym)) if sym.starts_with('_') && !sym.contains('+') && !mentions(a1, r) => Some((r.to_string(), sym.to_string())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((r, sym)) = hit {
+            // dead after: written before read, or the end reached
+            let mut dead = true;
+            for l in &body[i + 1..] {
+                match l {
+                    Line::Ins(o, a) => {
+                        if a.starts_with(&format!("{}, ", r)) && (o == "MOVW" || o == "MOVN" || o == "MOV" || o == "MOVEA") && !mentions(&a[r.len() + 2..], &r) {
+                            break;
+                        }
+                        if mentions(a, &r) {
+                            dead = false;
+                            break;
+                        }
+                    }
+                    Line::Label(_) | Line::Br(..) => {
+                        dead = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if dead {
+                let Line::Ins(o2, _) = body[i].clone() else { unreachable!() };
+                body[i] = Line::Ins(o2, format!("@{}, A", r));
+                body.insert(i - 1, Line::Ins("MOVEA".into(), format!("{}, @{}+{}", r, r, sym)));
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    body
 }
 
 /// `sym[x - c]` (scaled by shifts): x scaled, then c times the scale
