@@ -385,6 +385,7 @@ pub struct Gen<'a> {
     kc_in: bool,
     /// placeholder labels of guarded loops so far
     guard_ph: u32,
+    aw_pend: Vec<String>,
     m: Model,
     out: Vec<Line>,
     label_n: u32,
@@ -457,6 +458,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             empty_if: false,
             kc_in: false,
             guard_ph: 0,
+            aw_pend: vec![],
             rw0_skip: false,
             reuse_ok: false,
             free_mask: 0,
@@ -1956,6 +1958,7 @@ impl<'a> Gen<'a> {
             let mut gskip: std::collections::HashSet<_> = crate::opt::EVICT.with(|m| m.borrow().clone());
             crate::opt::GLATE.with(|m| m.borrow_mut().clear());
             crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
+            crate::opt::GLATE_TOP.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
@@ -2074,7 +2077,7 @@ impl<'a> Gen<'a> {
                 }
                 // (a late one sharing its register with a named local: not)
                 if std::env::var("NOLATENAMED").is_err() {
-                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| (!v.borrow().name.starts_with('.') || std::env::var("NOLATEGG").is_err() && &*v.borrow().name == ".g" && !std::rc::Rc::ptr_eq(v, t) && {
+                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && !(std::env::var("NOGLTONLY").is_err() && crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k))) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| (!v.borrow().name.starts_with('.') || std::env::var("NOLATEGG").is_err() && &*v.borrow().name == ".g" && !std::rc::Rc::ptr_eq(v, t) && {
                         // (another kept global read past where this one is set)
                         let (tk, vk) = (crate::opt::vkey(t), crate::opt::vkey(v));
                         let (mut i, mut first_t, mut last_v) = (0usize, usize::MAX, 0usize);
@@ -2095,7 +2098,9 @@ impl<'a> Gen<'a> {
                 if !gmiss.is_empty() {
                     // (-O 1: one with no register from entry, its uses in one
                     // block: set late, where that block begins)
-                    let fresh: Vec<_> = gmiss.iter().copied().filter(|k| crate::opt::GLATE_OK.with(|m| m.borrow().contains(k)) && !crate::opt::GLATE.with(|m| m.borrow().contains(k))).collect();
+                    let gto = std::env::var("NOGLTONLY").is_err() && (gmiss.iter().any(|k| crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k))) || crate::opt::GLATE.with(|m| m.borrow().iter().any(|k| crate::opt::GLATE_TOP.with(|t| t.borrow().contains(k)))));
+                    let fresh: Vec<_> = gmiss.iter().copied().filter(|k| crate::opt::GLATE_OK.with(|m| m.borrow().contains(k)) && !crate::opt::GLATE.with(|m| m.borrow().contains(k)) && (!gto || crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k)))).collect();
+                    if std::env::var("DBGG").is_ok() { eprintln!("FRESH {:?} gto={}", fresh.iter().map(|k| unsafe { &**k }.borrow().name.clone()).collect::<Vec<_>>(), gto); }
                     if !fresh.is_empty() {
                         crate::opt::GLATE.with(|m| m.borrow_mut().extend(fresh));
                         continue;
@@ -2496,6 +2501,34 @@ impl<'a> Gen<'a> {
             self.exit_label();
         }
         let mut exit = self.f.as_ref().unwrap().exit.clone();
+        // (a loop's end placeholder: the label placed next, else none)
+        for ph in std::mem::take(&mut self.aw_pend) {
+            let Some(i) = self.out.iter().position(|l| matches!(l, Line::Label(t) if *t == ph)) else { continue };
+            let used = self.out.iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == ph));
+            let next = self.out[i + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))).and_then(|l| if let Line::Label(n) = l { Some(n.clone()) } else { None });
+            let to = match (used, next) {
+                (false, _) => None,
+                (true, Some(n)) => Some(n),
+                (true, None) => Some(self.new_label()),
+            };
+            match to {
+                Some(n) => {
+                    let keep = !self.out[i + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))).map_or(false, |l| matches!(l, Line::Label(_)));
+                    for x in self.out.iter_mut() {
+                        match x {
+                            Line::Label(t) | Line::Br(_, _, t) if *t == ph => *t = n.clone(),
+                            _ => {}
+                        }
+                    }
+                    if !keep {
+                        self.out.remove(i);
+                    }
+                }
+                None => {
+                    self.out.remove(i);
+                }
+            }
+        }
         if exit == format!("L_{}", EXIT_PH) {
             let l = self.new_label();
             for x in self.out[body_start..].iter_mut() {
@@ -2716,6 +2749,22 @@ impl<'a> Gen<'a> {
                             *a = a.replace('\u{1}', "RL0").replace('\u{11}', "RW0").replace('\u{12}', "RW1");
                         }
                     }
+                }
+            }
+        }
+        // (a global's address set late at the top level: after the line
+        // of the statement it is set for)
+        if std::env::var("NOGLTLINE").is_err() {
+            let names: Vec<String> = crate::opt::GLATE_TOP.with(|m| m.borrow().iter().map(|k| format!(", #_{}", unsafe { &**k }.borrow().name)).collect());
+            if !names.is_empty() {
+                let mut i = 0;
+                while i + 1 < body.len() {
+                    if matches!(&body[i], Line::Ins(o, a) if o == "MOVW" && names.iter().any(|n| a.ends_with(n.as_str())) && (a.starts_with("RW") || a.starts_with("VW")))
+                        && matches!(&body[i + 1], Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE")) {
+                        body.swap(i, i + 1);
+                        i += 1;
+                    }
+                    i += 1;
                 }
             }
         }
@@ -4624,6 +4673,15 @@ impl<'a> Gen<'a> {
         let aw_cont = aw_late && step.is_none() && std::env::var("NOAWCONT").is_err();
         let pre = if aw_cont { Some(lbody.clone()) } else { pre };
         self.push_loop(pre);
+        // (-O 3, numbered again late: a loop without a test whose body never
+        // falls through: no labels of its own after the body; its end the
+        // label placed next)
+        let aw_nf = aw_late && std::env::var("AWNF").is_ok() && !stmt_falls(body);
+        let aw_ph = format!("L_{}", 68000 + self.aw_pend.len());
+        if aw_nf {
+            self.aw_pend.push(aw_ph.clone());
+            *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(aw_ph.clone());
+        }
         // (a body led by `if (c) break;`: the break's label numbered
         // between that if's own two)
         let brk_first = std::env::var("NOBRKFIRST").is_err() && self.level() >= 1 && {
@@ -4678,7 +4736,24 @@ impl<'a> Gen<'a> {
         self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
         self.stmt(body);
         self.cont_tail = saved_ct;
-        let (lend, ltop) = if aw_late {
+        let (lend, ltop) = if aw_nf {
+            let used2 = self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if t == "L_AWPH2"));
+            let n2 = if used2 {
+                self.new_label()
+            } else {
+                let t = format!("L_{}", 67000 + self.aw_pend.len());
+                self.aw_pend.push(t.clone());
+                t
+            };
+            for x in self.out.iter_mut() {
+                match x {
+                    Line::Label(t) | Line::Br(_, _, t) if t == "L_AWPH1" => *t = aw_ph.clone(),
+                    Line::Label(t) | Line::Br(_, _, t) if t == "L_AWPH2" => *t = n2.clone(),
+                    _ => {}
+                }
+            }
+            (aw_ph.clone(), n2)
+        } else if aw_late {
             let n1 = self.new_label();
             let n2 = self.new_label();
             for x in self.out.iter_mut() {
@@ -4865,13 +4940,13 @@ impl<'a> Gen<'a> {
         if copied && !matches!(self.out.get(at_bra), Some(Line::Br(o, _, t)) if o == "BRA" && *t == ltop) {
             self.out.insert(at_bra, Line::Br("BRA".into(), String::new(), ltop.clone()));
         }
-        if !o3_few {
+        if !o3_few && !aw_nf {
             let _ = self.new_label();
         }
         self.label(&lend);
         self.end_brk = None;
         if let Some(l) = lbrk {
-            if !matches!(&guard_names, Some((_, pe)) if *pe == l) {
+            if !matches!(&guard_names, Some((_, pe)) if *pe == l) && l != lend {
                 self.label(&l);
                 if let Some(p) = me_stmt {
                     self.end_brk = Some((p, l.clone()));

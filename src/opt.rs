@@ -730,7 +730,40 @@ fn gconst_prop(s: &mut Stmt) {
                                 replace_copy(c, &copies, !call);
                             }
                         }
-                        known.clear();
+                        // (an if or switch with no call, no store through a
+                        // pointer, and no label: what it leaves unwritten
+                        // still known after it)
+                        let mut keep: Option<Vec<VarRef>> = None;
+                        if std::env::var("NOGCPAST").is_err() && matches!(other, Stmt::If(..) | Stmt::Switch(..)) {
+                            let mut bad = false;
+                            let mut gone: Vec<VarRef> = vec![];
+                            fn labels(s: &Stmt) -> bool {
+                                match s {
+                                    Stmt::Label(..) | Stmt::Goto(..) => true,
+                                    Stmt::Block(v, ..) => v.iter().any(labels),
+                                    Stmt::If(_, a, b, _) => labels(a) || b.as_ref().map_or(false, |b| labels(b)),
+                                    Stmt::Switch(_, b, _) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => labels(b),
+                                    _ => false,
+                                }
+                            }
+                            bad |= labels(other);
+                            each_expr(other, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                                ExprKind::Call(..) => bad = true,
+                                ExprKind::Builtin(n, _) if n.contains("asm") => bad = true,
+                                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => match root(l).or_else(|| if matches!(y.kind, ExprKind::Addr(_)) { None } else { arr_root(l) }) {
+                                    Some(r) => gone.push(r.clone()),
+                                    None => bad = true,
+                                },
+                                _ => {}
+                            }));
+                            if !bad {
+                                keep = Some(gone);
+                            }
+                        }
+                        match keep {
+                            Some(gone) => known.retain(|(g, _)| !gone.iter().any(|x| Rc::ptr_eq(x, g))),
+                            None => known.clear(),
+                        }
                         copies.clear();
                         gconst_prop(other);
                     }
@@ -3179,6 +3212,8 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = thread_jumps(body);
     let body = if std::env::var("NOSAMETEST").is_err() { same_test(body) } else { body };
     let body = if std::env::var("NOREDTEST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 { red_test(body) } else { body };
+    let body = if std::env::var("NOPASSTEST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 { passed_test(body) } else { body };
+    let body = if std::env::var("NOELSESINK").is_err() { else_sink(body) } else { body };
     ptrace(9, &body);
     let mut body = drop_jump_next(body);
     ptrace(10, &body);
@@ -5994,6 +6029,13 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                 if o != std::cmp::Ordering::Equal { return o; }
             }
         }
+        if std::env::var("NOGFIRST").is_err() {
+            let t: u64 = std::env::var("GFIRST").ok().and_then(|t| t.parse().ok()).unwrap_or(20);
+            let g = |v: &VarRef| &*v.borrow().name == ".g" && w.get(&vkey(v)).copied().unwrap_or(0) >= t;
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
+            if g(a.1) && nl(b.1) { return std::cmp::Ordering::Less; }
+            if g(b.1) && nl(a.1) { return std::cmp::Ordering::Greater; }
+        }
         // (a parameter stand-in switched on, not across calls: after named
         // locals not across calls)
         if std::env::var("NOPSAFTER").is_err() {
@@ -6327,6 +6369,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
             // (a parameter's stand-in: never RW7)
             if *r == 7 && std::env::var("NOPNO7").is_err() && PSTAND.with(|m| m.borrow().contains(&k)) {
+                continue;
+            }
+            if *r == 7 && std::env::var("NOBNO7").is_err() && !v.borrow().name.starts_with('.') && v.borrow().ty.size(&Default::default()) == 1 {
                 continue;
             }
             if *r == 0 && sw0.contains(&k) {
@@ -9351,6 +9396,7 @@ thread_local! {
     pub static GLATE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// the globals whose uses lie in one nested block
     pub static GLATE_OK: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    pub static GLATE_TOP: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 
 pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet<VKey>) -> Vec<(VarRef, VKey, u64)> {
@@ -9650,8 +9696,35 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         }
         let mut pth = vec![];
         let has_path = std::env::var("NOLATEG2").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOLATEGALL").is_err()) && path(body, tk, true, &mut pth) && !pth.is_empty();
-        if has_path {
+        // (experiment: its uses all in the function's own statements, past
+        // some first: set late there)
+        // (statements before it reaching it only at a local index: the
+        // global's own address there)
+        fn ix_only(s: &Stmt, tk: VKey) -> bool {
+            let mut ok = true;
+            each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                if matches!(&x.kind, ExprKind::Var(t) if vkey(t) == tk) { ok = false; }
+            }));
+            if ok { return true }
+            // (every mention: tv + a local)
+            let mut good = 0usize;
+            let mut all = 0usize;
+            each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                if matches!(&x.kind, ExprKind::Var(t) if vkey(t) == tk) { all += 1; }
+                if let ExprKind::Bin(BinOp::Add, a, i) = &x.kind {
+                    if matches!(&strip_casts(a).kind, ExprKind::Var(t) if vkey(t) == tk) && matches!(&strip_casts(i).kind, ExprKind::Var(l) if { let b = l.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) }) { good += 1; }
+                }
+            }));
+            good == all
+        }
+        let top_at = if !has_path && std::env::var("NOGLATETOP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+            if let Stmt::Block(v, ..) = &*body { v.iter().position(|x| mentions_s(x, tk) && !ix_only(x, tk)).filter(|&i| i > 0 && v[..i].iter().any(|x| mentions_s(x, tk))) } else { None }
+        } else { None };
+        if has_path || top_at.is_some() {
             GLATE_OK.with(|m| m.borrow_mut().insert(gk));
+        }
+        if top_at.is_some() {
+            GLATE_TOP.with(|m| m.borrow_mut().insert(gk));
         }
         let late = has_path && GLATE.with(|m| m.borrow().contains(&gk));
         let mut placed = false;
@@ -9759,6 +9832,32 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                         placed = true;
                     }
                 }
+            }
+        }
+        if top_at.is_some() && GLATE.with(|m| m.borrow().contains(&gk)) {
+            if let Stmt::Block(v, ..) = body {
+                let at = top_at.unwrap();
+                for x in v[..at].iter_mut() {
+                    stmt_exprs_mut(x, &mut |e| walk_mut(e, &mut |y| {
+                        if let ExprKind::Deref(p) = &y.kind {
+                            if matches!(&p.kind, ExprKind::Var(t) if vkey(t) == tk) {
+                                let ty = y.ty.clone();
+                                y.kind = ExprKind::Var(g.clone());
+                                y.ty = ty;
+                                return true;
+                            }
+                        }
+                        if matches!(&y.kind, ExprKind::Var(t) if vkey(t) == tk) {
+                            let gv = Expr { kind: ExprKind::Var(g.clone()), ty: g.borrow().ty.clone(), line: y.line };
+                            y.kind = ExprKind::Addr(Box::new(gv));
+                            y.ty = pty.clone();
+                            return true;
+                        }
+                        false
+                    }));
+                }
+                v.insert(at, Stmt::Expr(set.clone()));
+                placed = true;
             }
         }
         if late && !placed {
@@ -11067,6 +11166,155 @@ thread_local! {
     /// not passed on again to a label falling after them.
     pub static ST_KEEP: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     pub static R0145: std::cell::Cell<bool> = std::cell::Cell::new(std::env::var("NOR0145").is_err());
+}
+
+/// An else arm ending in a jump, jumped over to code that also ends in a
+/// jump: that code first, falling in from the then arm, the else after it.
+fn else_sink(mut body: Vec<Line>) -> Vec<Line> {
+    let refs = |b: &[Line], n: &str| b.iter().filter(|l| matches!(l, Line::Br(_, _, t) if t == n) || matches!(l, Line::Ins(o, a) if o == ".DATA.H" && a == n)).count();
+    let is_jump = |l: &Line| matches!(l, Line::Br(o, a, _) if (o == "BRA" || o == "BRA16") && a.is_empty());
+    let mut i = 0;
+    while i < body.len() {
+        let Line::Br(o, a, lj) = &body[i] else { i += 1; continue };
+        if !((o == "BRA" || o == "BRA16") && a.is_empty()) {
+            i += 1;
+            continue;
+        }
+        let lj = lj.clone();
+        // (the else: right after, one label, to its jump)
+        let Some(b0) = (i + 1..body.len()).find(|&k| !matches!(body[k], Line::Dbg(_))) else { break };
+        let Line::Label(lb) = &body[b0] else { i += 1; continue };
+        let lb = lb.clone();
+        let Some(b1) = (b0 + 1..body.len()).find(|&k| matches!(body[k], Line::Label(_)) || is_jump(&body[k])) else { break };
+        if !is_jump(&body[b1]) {
+            i += 1;
+            continue;
+        }
+        // (the code jumped to: right after, its label only the jump's, to
+        // its own jump)
+        let Some(c0) = (b1 + 1..body.len()).find(|&k| !matches!(body[k], Line::Dbg(_))) else { break };
+        // (not a switch's case reached from its dispatch)
+        let sw = body.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lb && (o.starts_with("CB") || o.starts_with("CW"))) || matches!(l, Line::Ins(o, a) if o == ".DATA.H" && *a == lb));
+        if sw || !matches!(&body[c0], Line::Label(n) if *n == lj) || refs(&body, &lj) != 1 || refs(&body, &lb) == 0 {
+            i += 1;
+            continue;
+        }
+        let Some(c1) = (c0 + 1..body.len()).find(|&k| matches!(body[k], Line::Label(_)) || is_jump(&body[k]) || matches!(&body[k], Line::Ins(o, _) if o.starts_with("RET"))) else { break };
+        if !is_jump(&body[c1]) {
+            i += 1;
+            continue;
+        }
+        // (then; the code (its label gone); the else)
+        let else_part: Vec<Line> = body[b1 + 1 - (b1 + 1 - b0)..=b1].to_vec();
+        let mid: Vec<Line> = body[b1 + 1..c0].to_vec();
+        let code: Vec<Line> = body[c0 + 1..=c1].to_vec();
+        let pre: Vec<Line> = body[i + 1..b0].to_vec();
+        let mut out: Vec<Line> = body[..i].to_vec();
+        out.extend(pre);
+        out.extend(mid);
+        out.extend(code);
+        out.extend(else_part);
+        let at = out.len();
+        out.extend(body[c1 + 1..].iter().cloned());
+        body = out;
+        i = at;
+    }
+    body
+}
+
+/// Optimized (-O 3): a test right after a label, every way in having just
+/// made the same test and branched the same way on it (no store, call or
+/// other label since): never taken, dropped (its line kept).
+fn passed_test(body: Vec<Line>) -> Vec<Line> {
+    let is_test_ins = |l: &Line| matches!(l, Line::Ins(o, a) if (matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX") && a.starts_with("A, ")) || ((o == "CMP" || o == "CMPW") && (a == "A" || a.starts_with("A, "))));
+    let mut drop = vec![false; body.len()];
+    for t in 0..body.len() {
+        let Line::Label(n0) = &body[t] else { continue };
+        if !n0.starts_with("L_") || (t > 0 && matches!(body[t - 1], Line::Label(_))) {
+            continue;
+        }
+        // (the run of labels and markers, then the test)
+        let mut j = t;
+        let mut labs = vec![];
+        while j < body.len() {
+            match &body[j] {
+                Line::Label(n) => labs.push(n.clone()),
+                Line::Dbg(_) => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        let mut seq: Vec<usize> = vec![];
+        let mut k = j;
+        while k < body.len() && seq.len() < 4 {
+            match &body[k] {
+                l if is_test_ins(l) => seq.push(k),
+                Line::Dbg(_) => {}
+                _ => break,
+            }
+            k += 1;
+        }
+        while k < body.len() && matches!(body[k], Line::Dbg(_)) {
+            k += 1;
+        }
+        let Some(Line::Br(bop, bpre, bx)) = body.get(k) else { continue };
+        if seq.is_empty() || !bpre.is_empty() || bop == "BRA" || bop.starts_with("BB") || !matches!(body[seq[0]], Line::Ins(_, ref a) if a.starts_with("A, ") && !a.starts_with("A, #")) {
+            continue;
+        }
+        let want: Vec<&Line> = seq.iter().map(|&q| &body[q]).collect();
+        // (every way in)
+        let mut ins: Vec<usize> = (0..body.len()).filter(|&p| matches!(&body[p], Line::Br(_, _, x) if labs.contains(x))).collect();
+        let prev = (0..t).rev().find(|&q| !matches!(body[q], Line::Dbg(_)));
+        match prev.map(|q| &body[q]) {
+            Some(Line::Br(o, a, _)) if (o == "BRA" || o == "BRA16") && a.is_empty() => {}
+            Some(Line::Ins(o, _)) if o.starts_with("RET") || o == "JMP" => {}
+            Some(_) => ins.push(prev.unwrap() + 1),
+            None => continue,
+        }
+        if ins.is_empty() {
+            continue;
+        }
+        let ok = ins.iter().all(|&p| {
+            if p > t {
+                return false;
+            }
+            // (back from the way in: loads, compares and branches only, to
+            // the same test and branch)
+            let mut q = p;
+            while q > 0 {
+                q -= 1;
+                match &body[q] {
+                    Line::Dbg(_) => {}
+                    Line::Br(o, a, x) if o == bop && a.is_empty() && x == bx => {
+                        let mut r = q;
+                        let mut got: Vec<&Line> = vec![];
+                        while r > 0 && got.len() < want.len() {
+                            r -= 1;
+                            match &body[r] {
+                                Line::Dbg(_) => {}
+                                l => got.push(l),
+                            }
+                        }
+                        got.reverse();
+                        if got == want {
+                            return true;
+                        }
+                    }
+                    Line::Br(o, a, _) if a.is_empty() && o != "BRA" && o != "BRA16" => {}
+                    l if is_test_ins(l) => {}
+                    _ => return false,
+                }
+            }
+            false
+        });
+        if ok {
+            for &q in &seq {
+                drop[q] = true;
+            }
+            drop[k] = true;
+        }
+    }
+    body.into_iter().zip(drop).filter(|(_, d)| !d).map(|(l, _)| l).collect()
 }
 
 /// A conditional branch to a label whose code makes the same test again
