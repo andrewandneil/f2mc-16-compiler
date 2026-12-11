@@ -4823,7 +4823,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
         let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
-        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
+        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
     });
     // (a switch's temporary before the named local it copies)
     if std::env::var("NOSWTFIRST").is_err() {
@@ -4886,7 +4886,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let _ = synth;
         let leaf_only = std::env::var("NOLEAF").is_err() && fl.nodes.iter().any(|n| n.call)
             || std::env::var("NOLOWALL").is_err() && live.iter().any(|x| indexing.contains(&vkey(x)) && (std::env::var("NOCSBLOW").is_ok() || &*x.borrow().name != ".csb"));
-        let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if deref0.contains(&k) || std::env::var("NOLHLOW").is_err() && &*v.borrow().name == ".lh" && !across_call.contains(&k) { &[0, 1, 2] } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") && !(std::env::var("NOSWLEAF").is_err() && !fl.nodes.iter().any(|n| n.call)) || indexing.contains(&k) || leaf_only || std::env::var("NOLOOPLOW").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) || std::env::var("NOLONGNO45").is_err() && has_long { &[0, 1, 2, 6, 7] } else { &[4, 5, 0, 1, 2, 6, 7] };
+        let regs: &[u8] = if matches!(&*v.borrow().name, ".g" | ".p") { gregs } else if &*v.borrow().name == ".csb" && std::env::var("NOCSB02").is_err() { if std::env::var("NOCSBHI").is_err() { if std::env::var("NOCSBNO2").is_err() { &[0, 1, 4, 5] } else { &[0, 1, 2, 4, 5] } } else { &[0, 1, 2] } } else if deref0.contains(&k) || std::env::var("NOLHLOW").is_err() && &*v.borrow().name == ".lh" && !across_call.contains(&k) { &[0, 1, 2] } else if across_call.contains(&k) || v.borrow().name.starts_with(".sw") && !(std::env::var("NOSWLEAF").is_err() && !fl.nodes.iter().any(|n| n.call)) || indexing.contains(&k) || leaf_only || std::env::var("NOLOOPLOW").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) || std::env::var("NOLONGNO45").is_err() && has_long { if R0145.with(|c| c.get()) && !across_call.contains(&k) && !indexing.contains(&k) && !has_long && fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && switch_reads_of(body, k) == 0 && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) { &[0, 1, 4, 5, 2, 6, 7] } else { &[0, 1, 2, 6, 7] } } else { &[4, 5, 0, 1, 2, 6, 7] };
         // (a long in RL0: the others only in RW0..RW2)
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
@@ -7647,6 +7647,7 @@ thread_local! {
     /// The tests of ifs given an else by sink_to_else, in the order made
     /// (their late labels numbered so).
     pub static SINK_ORDER: std::cell::RefCell<Vec<u32>> = Default::default();
+    pub static R0145: std::cell::Cell<bool> = std::cell::Cell::new(std::env::var("NOR0145").is_err());
 }
 
 /// A conditional branch to a label whose code makes the same test again
