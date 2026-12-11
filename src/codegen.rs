@@ -349,6 +349,9 @@ pub struct Gen<'a> {
     pre_step: Option<((*const std::cell::RefCell<Var>, bool), u32)>,
     /// a loop led by `if (c) break;`: its break label made by that if
     brk_mid: bool,
+    brk_aft: bool,
+    /// a loop's break label placed at its end
+    end_brk: Option<(*const Stmt, String)>,
     /// loops whose first test is made (by their bodies)
     tail_loops: std::collections::HashSet<*const Stmt>,
     ret_known: std::collections::HashMap<*const Stmt, i64>,
@@ -422,6 +425,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             late_ph: 0,
             pre_step: None,
             brk_mid: false,
+            brk_aft: false,
+            end_brk: None,
             tail_loops: Default::default(),
             ret_known: Default::default(),
             ret_same: false,
@@ -3338,8 +3343,22 @@ impl<'a> Gen<'a> {
             } => {
                 // (the then arm only; the test and its line gone)
                 let n: usize = 2;
+                let mut kl = vec![];
                 for _ in 0..n {
-                    self.new_label();
+                    kl.push(self.new_label());
+                }
+                // (right after a label: that label named as this test's own)
+                if std::env::var("NOKTLAB").is_err() {
+                    if let Some(Line::Label(p)) = self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(d) if !crate::opt::is_line(&Line::Dbg(d.clone())))).cloned() {
+                        if p.starts_with("L_") {
+                            for x in self.out.iter_mut() {
+                                match x {
+                                    Line::Label(t) | Line::Br(_, _, t) if *t == p => *t = kl[0].clone(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
                 self.stmt(a);
                 // (the dead arm's labels still taken)
@@ -3398,7 +3417,8 @@ impl<'a> Gen<'a> {
                 // (an else made by moving a store into it: its label given
                 // in the late pass, the if's own the end's)
                 let late_else = !self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE);
-                if std::mem::take(&mut self.brk_mid) && b.is_none() {
+                let baft = std::mem::take(&mut self.brk_aft) && self.brk_mid && b.is_none();
+                if std::mem::take(&mut self.brk_mid) && b.is_none() && !baft {
                     let l = self.new_label();
                     *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
                 }
@@ -3409,6 +3429,10 @@ impl<'a> Gen<'a> {
                 } else {
                     (self.new_label(), None)
                 };
+                if baft {
+                    let l = self.new_label();
+                    *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                }
                 // (a loop body's last if left by a break: false to the step)
                 let tailc = b.is_none() && self.cont_tail == Some(s as *const Stmt);
                 let lelse = if tailc {
@@ -4058,6 +4082,7 @@ impl<'a> Gen<'a> {
     /// Optimized: a loop with its test at the bottom (entered through a
     /// branch to the test unless the first test is known to pass).
     fn rotated_loop(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
+        let me_stmt = self.this_loop;
         let always = match c {
             None => true,
             Some(c) => const_of(strip_casts(c)).map_or(false, |k| k != 0),
@@ -4082,8 +4107,16 @@ impl<'a> Gen<'a> {
                 let b = self.new_label();
                 [a, format!("L_{}", GUARD_BASE + self.guard_ph - 1), format!("L_{}", GUARD_BASE + self.guard_ph), b]
             }
+            // (-O 3, a loop without a test: its top the second label, the
+            // others numbered after the body)
+            None if always && self.loops_late() && std::env::var("NOAWLATE").is_err() => {
+                let a = self.new_label();
+                let t = self.new_label();
+                [a, "L_AWPH1".to_string(), "L_AWPH2".to_string(), t]
+            }
             None => [self.new_label(), self.new_label(), self.new_label(), self.new_label()],
         };
+        let aw_late = lend == "L_AWPH1";
         let guard_names = if guarded { Some((ltop.clone(), lend.clone())) } else { None };
         // (not when another local set before the loop is read in or after it)
         let lv = init.and_then(|i| match &i.kind {
@@ -4314,6 +4347,8 @@ impl<'a> Gen<'a> {
         } else {
             None
         };
+        let aw_cont = aw_late && step.is_none() && std::env::var("NOAWCONT").is_err();
+        let pre = if aw_cont { Some(lbody.clone()) } else { pre };
         self.push_loop(pre);
         // (a body led by `if (c) break;`: the break's label numbered
         // between that if's own two)
@@ -4323,6 +4358,11 @@ impl<'a> Gen<'a> {
             (more || std::env::var("NOBRKALONE").is_ok()) && matches!(first, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(v, ..) if v.len() == 1 && matches!(v[0], Stmt::Break(..))))
         };
         self.brk_mid = brk_first;
+        // (the next if left by a break too: the label after that if's two)
+        self.brk_aft = brk_first && std::env::var("NOBRKAFT").is_err() && match body {
+            Stmt::Block(v, ..) => matches!(v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).nth(1), Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))),
+            _ => false,
+        };
         // (-O 3: a break leaves for the loop's own end)
         if let Some((_, pe)) = &guard_names {
             if std::env::var("NOO3BRK").is_err() {
@@ -4354,6 +4394,21 @@ impl<'a> Gen<'a> {
         self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
         self.stmt(body);
         self.cont_tail = saved_ct;
+        let (lend, ltop) = if aw_late {
+            let n1 = self.new_label();
+            let n2 = self.new_label();
+            for x in self.out.iter_mut() {
+                match x {
+                    Line::Label(t) | Line::Br(_, _, t) if t == "L_AWPH1" => *t = n1.clone(),
+                    Line::Label(t) | Line::Br(_, _, t) if t == "L_AWPH2" => *t = n2.clone(),
+                    _ => {}
+                }
+            }
+            (n1, n2)
+        } else {
+            (lend, ltop)
+        };
+        self.brk_aft = false;
         self.loop_first = saved_first;
         self.pre_at = saved_pre;
         let (lcont, cont_used, lbrk, brk) = self.pop_loop();
@@ -4369,7 +4424,24 @@ impl<'a> Gen<'a> {
                 n
             }
             Some(l) => l,
-            None if step.is_some() => self.new_label(),
+            None if step.is_some() => {
+                let n = self.new_label();
+                // (the body ending in a loop whose break label is the last
+                // line: that label named as this step's)
+                if std::env::var("NOOUTSTEP").is_err() && !cont_used {
+                    if let (Some((p, bl)), Stmt::Block(v, ..)) = (self.end_brk.take(), body) {
+                        if v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, |x| std::ptr::eq(x, p)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(t)) if *t == bl) {
+                            for x in self.out.iter_mut() {
+                                match x {
+                                    Line::Label(t) | Line::Br(_, _, t) if *t == bl => *t = n.clone(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                n
+            }
             None => String::new(),
         };
         // (the body's last if joined right before the step: that label
@@ -4394,10 +4466,20 @@ impl<'a> Gen<'a> {
             }
             self.label(&lcont);
         }
-        self.line(bend);
+        if aw_cont && cont_used {
+            // (its continue's target the top: the test's line there too)
+            if let Some(i) = self.out[at_body.saturating_sub(4)..].iter().position(|l| matches!(l, Line::Label(t) if *t == lbody)) {
+                let i = i + at_body.saturating_sub(4);
+                self.out.insert(i, Line::Dbg(format!("._LINE\t0, {}", cline)));
+            }
+        } else {
+            self.line(bend);
+        }
         let x = if cont_used {
-            self.line(cline);
-            self.label(&lcont);
+            if !aw_cont {
+                self.line(cline);
+                self.label(&lcont);
+            }
             if let Some(st) = step {
                 self.line(cline);
                 self.effect(st);
@@ -4503,9 +4585,13 @@ impl<'a> Gen<'a> {
             let _ = self.new_label();
         }
         self.label(&lend);
+        self.end_brk = None;
         if let Some(l) = lbrk {
             if !matches!(&guard_names, Some((_, pe)) if *pe == l) {
                 self.label(&l);
+                if let Some(p) = me_stmt {
+                    self.end_brk = Some((p, l.clone()));
+                }
             }
         }
         if let Some(bl) = brk {
@@ -8928,7 +9014,7 @@ impl<'a> Gen<'a> {
                     self.emit(&sh, "A, R0");
                     return;
                 }
-                let bm = self.mem_operand(strip_casts(b)).filter(|_| strip_casts(b).ty.size(&self.m) == 2);
+                let bm = self.mem_operand(strip_casts(b)).filter(|m| strip_casts(b).ty.size(&self.m) == 2 || std::env::var("NOPCOMP").is_err() && matches!(m, Mem::Rv(_)) && !strip_casts(b).ty.is_signed());
                 let am = self.mem_operand(strip_casts(a)).is_some();
                 if am && (strip_casts(a).ty.size(&self.m) == 2 || bm.is_none()) && r > 4 && self.free_mask & (1 << 4) != 0 {
                     // RW4 kept free: the count straight into it
@@ -9764,6 +9850,19 @@ impl<'a> Gen<'a> {
                         self.unbump(1);
                         self.emit("ADDW", &format!("A, RW{}", r));
                         return;
+                    }
+                }
+                // (commutative, an unsigned byte's register on the left, a
+                // global byte on the right: the global read, the register
+                // its operand)
+                if std::env::var("NORVOPND").is_err() && op != BinOp::Sub && sz == 2 {
+                    let (sa, sb) = (strip_casts(a), strip_casts(b));
+                    if let (Some(ma @ Mem::Rv(_)), Some(Mem::Sym(..))) = (self.mem_operand(sa), self.mem_operand(sb)) {
+                        if sa.ty.size(&self.m) == 1 && !sa.ty.is_signed() && sb.ty.size(&self.m) == 1 {
+                            self.ev(b);
+                            self.emit(&format!("{}W", ins), &format!("A, {}", ma.fmt()));
+                            return;
+                        }
                     }
                 }
                 if op != BinOp::Sub && sz <= 2 && const_of(a).is_none() {
@@ -13820,7 +13919,9 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
-        if let (None, None, Some((sym, idx, d)), None) = (op, &pre, far_indexed(strip_casts(r), &self.m), far_pow2) {
+        // (an index that is a register variable widened: the usual order)
+        let rvix = std::env::var("NOFRVIX").is_err() && matches!(far_indexed(strip_casts(r), &self.m), Some((_, idx, _)) if matches!(&idx.kind, ExprKind::Cast(x, _) if matches!(self.mem_operand(strip_casts(x)), Some(Mem::Rv(_)))));
+        if let (None, None, Some((sym, idx, d)), None, false) = (op, &pre, far_indexed(strip_casts(r), &self.m), far_pow2, rvix) {
             // a far element with a computed index: the index first (RL0),
             // the cleared unit in RW4
             if let ExprKind::Bin(BinOp::Add, e1, i2) = &strip_casts(idx).kind {
@@ -17373,8 +17474,12 @@ fn defs_before(v: &[Stmt], k: usize) -> Vec<*const std::cell::RefCell<crate::ast
     for s in v[..k].iter().rev() {
         match s {
             Stmt::Expr(e) => {
-                if let ExprKind::Assign(_, l, _) = &e.kind {
+                if let ExprKind::Assign(op, l, _) = &e.kind {
                     if let ExprKind::Var(x) = &strip_casts(l).kind {
+                        // (a compound assignment: not a value set afresh)
+                        if op.is_some() && std::env::var("NOOPDEF").is_err() {
+                            continue;
+                        }
                         out.push(std::rc::Rc::as_ptr(x));
                     }
                 }
