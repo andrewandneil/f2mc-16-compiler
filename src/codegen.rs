@@ -6433,6 +6433,28 @@ impl<'a> Gen<'a> {
 
     fn ev_in(&mut self, e: &Expr) {
         self.param_movea(e);
+        // (optimized: *g++ of a global byte pointer: read through it, then
+        // the pointer stepped in memory)
+        if self.level() >= 1 && std::env::var("NOGPINC").is_err() {
+            if let ExprKind::Deref(p) = &e.kind {
+                if let ExprKind::IncDec(true, false, x) = &p.kind {
+                    if let ExprKind::Var(v) = &x.kind {
+                        let ok = {
+                            let b = v.borrow();
+                            (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && !x.ty.is_far_ptr(&self.m) && x.ty.size(&self.m) == 2 && x.ty.q & (Q_VOLATILE | Q_IO) == 0
+                        } && e.ty.size(&self.m) == 1 && e.ty.q & Q_VOLATILE == 0 && e.ty.is_integer();
+                        if let (true, Some(m)) = (ok, self.mem_operand(x)) {
+                            if matches!(m, Mem::Sym(..)) || m.fmt().starts_with('_') || m.fmt().starts_with("S:_") {
+                                self.emit("MOVW", &format!("A, {}", m.fmt()));
+                                self.emit(if e.ty.is_signed() { "MOVX" } else { "MOV" }, "A, @A");
+                                self.emit("INCW", &m.fmt());
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (optimized: a signed byte register local as an unsigned byte: its
         // word, the high byte cleared)
         if self.level() >= 1 && self.in_bf_store && std::env::var("NOSBZEXT").is_err() {
