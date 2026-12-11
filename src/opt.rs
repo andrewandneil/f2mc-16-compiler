@@ -2145,7 +2145,6 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
                     }
                 }
             }
-            gone.sort();
             // after the label's first line marker
             let mut at = i + 1;
             let mut moved = moved;
@@ -2156,6 +2155,20 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
                 at = body.len();
                 moved.insert(0, Line::Dbg("\u{5}".into()));
             }
+            // (the stored register read back next: A holds it)
+            if std::env::var("NOXJDROP").is_err() && moved.iter().filter(|l| !matches!(l, Line::Dbg(_))).count() == 1 {
+                if let Some(Line::Ins(o, a)) = moved.last() {
+                    if o == "MOVW" && a.ends_with(", A") && (a.starts_with("VW") || a.starts_with("RW")) {
+                        let load = format!("A, {}", &a[..a.len() - 3]);
+                        if let Some(k) = (at..body.len()).find(|&k| !matches!(body[k], Line::Dbg(_))) {
+                            if matches!(&body[k], Line::Ins(o2, a2) if o2 == "MOVW" && *a2 == load) {
+                                gone.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+            gone.sort();
             let mut out = Vec::with_capacity(body.len());
             for (k, l) in body.iter().enumerate() {
                 if k == at {
