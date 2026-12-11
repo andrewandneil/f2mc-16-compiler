@@ -4655,7 +4655,29 @@ struct Cfg {
     cases: Vec<Vec<usize>>,
 }
 
+/// An operation the code does by calling a runtime helper (MULL, DIVW, ...).
+fn helper_op(op: BinOp, ty: &Ty, b: &Expr) -> bool {
+    let sz = ty.size(&Default::default());
+    if ty.is_float() || !ty.is_integer() {
+        return false;
+    }
+    let pow2 = matches!(strip_casts(b).kind, ExprKind::Const(k) if k > 0 && (k & (k - 1)) == 0);
+    match op {
+        BinOp::Mul => sz == 4 && !pow2,
+        BinOp::Div | BinOp::Mod => sz == 4 && !pow2 || sz == 2 && ty.is_signed(),
+        _ => false,
+    }
+}
+
 fn refs(e: &Expr, uses: &mut Vec<VKey>, defs: &mut Vec<VKey>, call: &mut bool) {
+    // (a runtime helper's call: a call)
+    if std::env::var("NOHELPCALL").is_err() {
+        match &e.kind {
+            ExprKind::Bin(op, _, b) if helper_op(*op, &e.ty, b) => *call = true,
+            ExprKind::Assign(Some(op), l, b) if helper_op(*op, &l.ty, b) => *call = true,
+            _ => {}
+        }
+    }
     match &e.kind {
         ExprKind::Var(v) => uses.push(vkey(v)),
         ExprKind::Assign(op, l, r) => {
@@ -5718,6 +5740,23 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let last = |k: VKey| fl.nodes.iter().rposition(|n| n.uses.contains(&k) || n.defs.contains(&k)).unwrap_or(0);
             let o = last(vkey(b.1)).cmp(&last(vkey(a.1))).then(a.0.cmp(&b.0));
             if o != std::cmp::Ordering::Equal { return o; }
+        }
+        // (in a function with calls, its only kept global address and only
+        // named local, a byte: the address first, but for a local read twice)
+        if std::env::var("NOGU2").is_err() {
+            let uses = |v: &VarRef| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count();
+            let g1 = live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 && live.iter().filter(|x| !x.borrow().name.starts_with('.')).count() == 1 && fl.nodes.iter().any(|n| n.call);
+            let pr = |g: &VarRef, l: &VarRef| g1 && &*g.borrow().name == ".g" && !l.borrow().name.starts_with('.') && uses(l) != 2 && l.borrow().ty.size(&Default::default()) == 1;
+            if pr(a.1, b.1) { return std::cmp::Ordering::Less; }
+            if pr(b.1, a.1) { return std::cmp::Ordering::Greater; }
+        }
+        // (an index named local, outside loops and not across a call: before
+        // a parameter's stand-in across one)
+        if std::env::var("NOPSLAST").is_err() {
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.') && !across_call.contains(&vkey(v)) && indexing.contains(&vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
+            let ps = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v));
+            if nl(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
+            if nl(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
         }
         dead0(b.1, a.1).cmp(&dead0(a.1, b.1)).then(sfb.cmp(&sfa)).then(la.cmp(&lb)).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| {
             // (at equal weight: a named local before such a stand-in)
