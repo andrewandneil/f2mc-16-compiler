@@ -9893,6 +9893,13 @@ impl<'a> Gen<'a> {
             if !last && !(self.is_simple(r) || const_of(r).is_some()) {
                 return None;
             }
+            // (the last use at a displacement: folded into the symbol)
+            if last && d != 0 && self.is_simple(r) && const_of(r).is_none() && std::env::var("NOCSB4D").is_err() {
+                self.emit("MOVW", &format!("A, VW{}", t));
+                self.emit("ADDW", &format!("A, #{}+{}", sym, d));
+                self.emit("MOVW", &format!("VW{}, A", t));
+                return Some(Mem::Vp(t, 0));
+            }
             self.emit("MOVW", &format!("A, #{}", sym));
             if last {
                 self.emit("ADDW", &format!("VW{}, A", t));
