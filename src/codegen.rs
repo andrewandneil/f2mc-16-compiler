@@ -263,6 +263,10 @@ pub struct Gen<'a> {
     prev_stmt: Option<Expr>,
     /// optimized: the line of the switch being dispatched
     switch_line: Option<u32>,
+    /// A switch's cases that go where no case does (tests trimmed).
+    sw_brk: std::collections::HashSet<i64>,
+    /// Case labels no compare reaches.
+    sw_dead: std::collections::HashSet<String>,
     /// optimized: stores moved past a join, made at the next line
     sunk: Vec<Expr>,
     /// optimized: parameters kept in registers (the local standing for
@@ -428,6 +432,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             dead_locals: Default::default(),
             prev_stmt: None,
             switch_line: None,
+            sw_brk: Default::default(),
+            sw_dead: Default::default(),
             sunk: vec![],
             promoted: vec![],
             in_a: Default::default(),
@@ -3504,6 +3510,7 @@ impl<'a> Gen<'a> {
                     vals.sort_by_key(|x| x.0);
                     let dt = ldef.clone().unwrap_or(lnodef.clone());
                     self.switch_line = Some(*line);
+                    self.sw_brk = if std::env::var("NOSWTRIM").is_err() { crate::opt::break_cases(body) } else { Default::default() };
                     // (compared in turn: in the source's order)
                     let n = vals.len() as i64;
                     let table = n >= 6 && vals[vals.len() - 1].0 - vals[0].0 + 1 < 2 * n;
@@ -3601,6 +3608,10 @@ impl<'a> Gen<'a> {
                         self.line(line);
                     }
                     self.label(&l);
+                    // (a case no compare reaches: its block gone, lines too)
+                    if self.sw_dead.contains(&l) {
+                        self.out.push(Line::Dbg("\u{0}dcase".into()));
+                    }
                 }
             }
             Stmt::Break(line) => {
@@ -4199,6 +4210,12 @@ impl<'a> Gen<'a> {
         let asbyte = simple && byte && first && !in_reg;
         let lin = std::env::var("SWLIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(5);
         if vals.len() < if first { 6 } else { lin } {
+            // (the last ones going where no case does: not compared)
+            let mut vals = vals;
+            while vals.len() > 1 && vals.last().map_or(false, |x| self.sw_brk.contains(&x.0)) {
+                self.sw_dead.insert(vals[vals.len() - 1].1.clone());
+                vals = &vals[..vals.len() - 1];
+            }
             for (i, (v, l)) in vals.iter().enumerate() {
                 load(self, first);
                 // (-O 1: the last a compare-branch, turned back into a

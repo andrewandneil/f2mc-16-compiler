@@ -1237,8 +1237,19 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
         .collect();
     let mut out: Vec<Line> = Vec::with_capacity(body.len());
     let mut dropped = false;
-    for l in body {
+    let mut dcase = false;
+    for (i, l) in body.iter().cloned().enumerate() {
+        if dcase {
+            if matches!(l, Line::Label(_)) {
+                dcase = false;
+            } else {
+                continue;
+            }
+        }
         if matches!(&l, Line::Label(n) if n.starts_with("L_") && !used.contains(n)) {
+            if matches!(body.get(i + 1), Some(Line::Dbg(d)) if d == "\u{0}dcase") {
+                dcase = true;
+            }
             dropped = true;
             continue;
         }
@@ -7017,6 +7028,40 @@ pub fn untested_cases(body: &Stmt) -> std::collections::HashSet<*const Stmt> {
         }
     }
     with_def
+}
+
+/// The cases that only break when the default also only breaks (or there
+/// is none): they go where no case does.
+pub fn break_cases(body: &Stmt) -> std::collections::HashSet<i64> {
+    let mut out: std::collections::HashSet<i64> = Default::default();
+    fn run<'a>(s: &'a Stmt, out: &mut Vec<&'a Stmt>) -> bool {
+        if let Stmt::Block(v, u32::MAX, _) = s {
+            if let Some(l @ (Stmt::Case(..) | Stmt::Default(_))) = v.first() {
+                out.push(l);
+                return match v.get(1) {
+                    Some(n) => run(n, out),
+                    None => false,
+                };
+            }
+        }
+        matches!(s, Stmt::Break(..))
+    }
+    if let Stmt::Block(v, ..) = body {
+        let runs: Vec<(Vec<&Stmt>, bool)> = v.iter().map(|x| { let mut r = vec![]; let b = run(x, &mut r); (r, b) }).filter(|(r, _)| !r.is_empty()).collect();
+        let is_def = |r: &Vec<&Stmt>| r.iter().any(|y| matches!(y, Stmt::Default(_)));
+        if runs.iter().all(|(r, b)| !is_def(r) || *b) {
+            for (r, b) in &runs {
+                if *b {
+                    for y in r {
+                        if let Stmt::Case(k, _) = y {
+                            out.insert(*k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The values of the cases a switch body compares (when no jump table).
