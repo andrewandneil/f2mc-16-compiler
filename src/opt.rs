@@ -6595,7 +6595,10 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         // (an else-if testing it again: that test reads the value kept)
         let rel = matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) | ExprKind::Assign(..));
         if let (Some(Stmt::If(c2, ..)), true) = (&first, std::env::var("NOCSEIFF2").is_err()) {
-            if !rel && std::env::var("CSEIFF2EQ").is_err() {
+            // (an == chain on the field: not)
+            // (after ==: only an ordering of the field next)
+            let ord2 = matches!(&strip_casts(c2).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a2, b2) if sx(strip_casts(a2)) == key && const_val(strip_casts(b2)).is_some());
+            if !rel && (std::env::var("NOCSEIFF2EQ").is_ok() || !ord2) {
                 return;
             }
             let mut bad = false;
