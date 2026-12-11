@@ -4548,6 +4548,14 @@ pub fn far_base_pick(body: &Stmt) -> Option<VarRef> {
     best.map(|b| b.0)
 }
 
+thread_local! {
+    /// kept globals' registers (the last allocation)
+    pub static G_REGKEYS: std::cell::RefCell<Vec<(u8, VKey)>> = Default::default();
+    /// kept globals dropped for a local the code put off RW4/RW5
+    pub static EVICT: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    pub static EVICT_NEED: std::cell::Cell<Option<VKey>> = std::cell::Cell::new(None);
+}
+
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     let cands = candidates(locals);
     let live: Vec<&VarRef> = locals.iter().filter(|v| cands.contains(&vkey(v)) && !dead.contains(&vkey(v))).collect();
@@ -4931,6 +4939,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     if std::env::var("NOFARNO45").is_err() && !has_long && !RESV01.with(|c| c.get()) {
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| has_long |= x.ty.is_ptr() && x.ty.size(&Default::default()) == 4));
         has_far = has_long && std::env::var("NOFAR012").is_err();
+    }
+    if std::env::var("DBGLIVE").is_ok() {
+        eprintln!("ORDER {:?}", order.iter().map(|(_, v)| v.borrow().name.to_string()).collect::<Vec<_>>());
     }
     for (_, v) in order {
         let k = vkey(v);

@@ -1841,6 +1841,32 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &Func) {
+        // (a local put off RW4/RW5 by the code with only kept globals'
+        // registers below RW2: the last of those globals dropped, the
+        // function made again)
+        if self.level() < 1 || std::env::var("NOGEVICT").is_ok() {
+            self.func_once(f);
+            return;
+        }
+        let snap = (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops, self.out.len(), self.strings.len(), self.templates.len(), self.init_res.len(), self.cinit_res.len());
+        crate::opt::EVICT_NEED.with(|c| c.set(None));
+        self.func_once(f);
+        for _ in 0..4 {
+            let Some(k) = crate::opt::EVICT_NEED.with(|c| c.take()) else { break };
+            (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops) = (snap.0, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6);
+            self.out.truncate(snap.7);
+            self.strings.truncate(snap.8);
+            self.templates.truncate(snap.9);
+            self.init_res.truncate(snap.10);
+            self.cinit_res.truncate(snap.11);
+            crate::opt::EVICT.with(|m| m.borrow_mut().insert(k));
+            self.func_once(f);
+        }
+        crate::opt::EVICT.with(|m| m.borrow_mut().clear());
+        crate::opt::EVICT_NEED.with(|c| c.set(None));
+    }
+
+    fn func_once(&mut self, f: &Func) {
         // (statements are keyed by address: none kept from another body)
         self.if_mid.clear();
         self.if_post.clear();
@@ -1875,7 +1901,7 @@ impl<'a> Gen<'a> {
             self.in_a = in_a;
             // a frame array's address kept in a register when used again
             let mut skip = std::collections::HashSet::new();
-            let mut gskip = std::collections::HashSet::new();
+            let mut gskip: std::collections::HashSet<_> = crate::opt::EVICT.with(|m| m.borrow().clone());
             crate::opt::GLATE.with(|m| m.borrow_mut().clear());
             crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
@@ -2035,6 +2061,7 @@ impl<'a> Gen<'a> {
                             }
                         }
                     });
+                    crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     self.reg_vars = rv;
                     break;
                 }
@@ -2422,6 +2449,12 @@ impl<'a> Gen<'a> {
                 vars.insert(1);
             }
             let (used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
+            if (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
+                let gk = crate::opt::G_REGKEYS.with(|m| m.borrow().iter().filter(|(r, _)| *r <= 1).max_by_key(|(r, _)| *r).map(|(_, k)| *k));
+                if let Some(k) = gk {
+                    crate::opt::EVICT_NEED.with(|c| c.set(Some(k)));
+                }
+            }
             if std::env::var("NOHIIX").is_err() {
                 body = crate::opt::high_index(body);
             }
