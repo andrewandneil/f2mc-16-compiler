@@ -6634,9 +6634,128 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     go(b, out);
                 }
             }
-            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            Stmt::For(_, _, st, b, ..) => {
+                if let Some(st) = st {
+                    try_for_step(st, b, out);
+                }
+                go(b, out)
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
+    }
+    // (a loop whose body is an if reading a local's member the step then
+    // shifts or steps: its value kept from the test)
+    fn try_for_step(st: &mut Expr, body: &mut Stmt, out: &mut Vec<VarRef>) {
+        if std::env::var("NOCSEFSTEP").is_ok() {
+            return;
+        }
+        let ifs = match body {
+            Stmt::Block(v, ..) => {
+                let w: Vec<&mut Stmt> = v.iter_mut().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+                if w.len() != 1 {
+                    return;
+                }
+                w.into_iter().next().unwrap()
+            }
+            s => s,
+        };
+        let Stmt::If(c, a, None, _) = ifs else { return };
+        // (the step's compound assignment to a member of a local)
+        let mut target: Option<String> = None;
+        let mut root: Option<VKey> = None;
+        walk_mut(st, &mut |x| {
+            if target.is_none() {
+                if let ExprKind::Assign(Some(_), l, r) = &x.kind {
+                    let ls = strip_casts(l);
+                    if matches!(ls.kind, ExprKind::Member(_, _, _, None)) && const_val(strip_casts(r)).is_some() && ls.ty.q & (Q_VOLATILE | Q_IO) == 0 && ls.ty.is_integer() {
+                        let mut b = ls;
+                        while let ExprKind::Member(y, ..) = &b.kind {
+                            b = strip_casts(y);
+                        }
+                        if let ExprKind::Var(v) = &b.kind {
+                            let vb = v.borrow();
+                            if !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && !vb.addr_taken {
+                                target = Some(sx(ls));
+                                root = Some(vkey(v));
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        });
+        let (Some(key), Some(rk)) = (target, root) else { return };
+        // (the arm not writing it)
+        let mut wr = false;
+        each_expr(a, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) = &x.kind {
+                let mut b = strip_casts(l);
+                while let ExprKind::Member(y, ..) = &b.kind {
+                    b = strip_casts(y);
+                }
+                wr |= matches!(&b.kind, ExprKind::Var(v) if vkey(v) == rk) || !matches!(b.kind, ExprKind::Var(_));
+            }
+        }));
+        if wr {
+            return;
+        }
+        let mut f: Option<Expr> = None;
+        crate::ast::walk_expr(c, &mut |x| {
+            if f.is_none() && sx(x) == key && !matches!(x.kind, ExprKind::Cast(..)) {
+                f = Some(x.clone());
+            }
+        });
+        let Some(f) = f else { return };
+        let ty = f.ty.unqual();
+        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            name: ".ct".into(),
+            ty: ty.clone(),
+            storage: Storage::Auto,
+            global: false,
+            defined: true,
+            has_init: false,
+            offset: 0,
+            param: false,
+            id: 0,
+            used: true,
+            label: None,
+            line: 0,
+            file: 0,
+            init: None,
+            addr_taken: false,
+            ord: 0,
+            referenced: true,
+            implicit: false,
+            implicit_read: 0,
+        }));
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
+        let mut done = false;
+        walk_mut(c, &mut |x| {
+            if !done && sx(x) == key && !matches!(x.kind, ExprKind::Cast(..)) {
+                let line = x.line;
+                *x = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
+                done = true;
+                return true;
+            }
+            false
+        });
+        if !done {
+            return;
+        }
+        walk_mut(st, &mut |x| {
+            if let ExprKind::Assign(Some(op), l, r) = &x.kind {
+                if sx(strip_casts(l)) == key {
+                    let line = x.line;
+                    let lt = l.ty.clone();
+                    let rhs = Expr { kind: ExprKind::Bin(*op, Box::new(Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line }), r.clone()), ty: lt.clone(), line };
+                    *x = Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(rhs)), ty: x.ty.clone(), line };
+                    return true;
+                }
+            }
+            false
+        });
+        out.push(tv);
     }
     // (a global's field compared with a constant, the else arm stepping it
     // first: its value kept from the test)

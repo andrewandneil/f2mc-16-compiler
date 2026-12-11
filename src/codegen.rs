@@ -1445,7 +1445,9 @@ impl<'a> Gen<'a> {
         } else if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(l)) {
             self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, R, \"VW{}\"", lb.name, id, r));
         } else {
-            self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, A, {}", lb.name, id, lb.offset));
+            // (-O 1: a register candidate left in the frame, given as 0)
+            let cand = std::env::var("NOSPILL0").is_err() && self.level() >= 1 && !lb.addr_taken && lb.ty.q & Q_VOLATILE == 0 && !lb.ty.is_float() && (lb.ty.is_integer() || lb.ty.is_ptr()) && lb.ty.size(&self.m) <= 4;
+            self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, A, {}", lb.name, id, if cand { 0 } else { lb.offset }));
         }
         for t in tail.lines() {
             self.dbgl(t.trim_start().to_string());
