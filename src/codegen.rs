@@ -3641,7 +3641,7 @@ impl<'a> Gen<'a> {
                     Line::Dbg(d) if d == "\u{0}blk" => return true,
                     Line::Br(o, ..) if std::env::var("BLKNOBR").is_err() && (o == "BRA" || std::env::var("BLKNOCBR").is_err()) => return true,
                     Line::Ins(o, _) if (o == "CALLP" || o == "CALL") && std::env::var("BLKCALL").is_ok() => return true,
-                    Line::Ins(o, a) if !o.starts_with("CMP") && !o.starts_with("PUSH") && !o.starts_with("POP") => {
+                    Line::Ins(o, a) if !o.starts_with("CMP") && !o.starts_with("PUSH") && !o.starts_with("POP") && !(std::env::var("NOBLKINC").is_err() && (o == "INCW" || o == "DECW")) => {
                         let dest = a.split(", ").next().unwrap_or("");
                         let dest = if std::env::var("NOBLKDIR").is_err() { dest.strip_prefix("S:").unwrap_or(dest) } else { dest };
                         if (self.scalars.contains(dest) || self.gscalar_regs.iter().any(|r| dest == format!("@RW{}", r) || dest == format!("@VW{}", r))) && std::env::var("NOBLKMEM").is_err() {
