@@ -5859,8 +5859,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let cb = cf && b.1.borrow().name.starts_with(".cse");
         // (a block's kept scaled index: after the rest)
         let hi = std::env::var("NOCSBHI").is_err();
-        let la = hi && &*a.1.borrow().name == ".csb" || &*a.1.borrow().name == ".pa";
-        let lb = hi && &*b.1.borrow().name == ".csb" || &*b.1.borrow().name == ".pa";
+        // (a row kept from an if's test for its else arm: first)
+        let csbif = |v: &VarRef| std::env::var("NOCSBIFE").is_err() && CSB_ELSE.with(|m| m.borrow().contains(&vkey(v)));
+        let la = hi && &*a.1.borrow().name == ".csb" && !csbif(a.1) || &*a.1.borrow().name == ".pa";
+        let lb = hi && &*b.1.borrow().name == ".csb" && !csbif(b.1) || &*b.1.borrow().name == ".pa";
+        let (efa, efb) = (csbif(a.1), csbif(b.1));
         let gf = std::env::var("NOGFIRST").is_err();
         // (a kept global's address used in a loop: first)
         let gloop = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)) && (std::env::var("NOGLOOPV").is_ok() || n.expr.map_or(true, |e| {
@@ -5957,7 +5960,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             if nl(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
             if nl(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
         }
-        dead0(b.1, a.1).cmp(&dead0(a.1, b.1)).then(sfb.cmp(&sfa)).then(la.cmp(&lb)).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| {
+        efb.cmp(&efa).then(dead0(b.1, a.1).cmp(&dead0(a.1, b.1))).then(sfb.cmp(&sfa)).then(la.cmp(&lb)).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| {
             // (at equal weight: a named local before such a stand-in)
             // (and before a .lv temporary)
             let pst = |v: &VarRef| psacr(v) || std::env::var("NOLVTIE").is_err() && &*v.borrow().name == ".lv";
@@ -7610,6 +7613,8 @@ thread_local! {
     pub static CSEB_USES: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = Default::default();
     /// a row kept from an if's test for its then arm: the row's index
     pub static CSB_IDX: std::cell::RefCell<std::collections::HashMap<VKey, VKey>> = Default::default();
+    /// a row kept from an if's test for its else arm
+    pub static CSB_ELSE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// the high registers holding one
     pub static CSB_HI: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// and each one's last read
@@ -8261,6 +8266,7 @@ pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
 
 pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     CSEB_USES.with(|m| m.borrow_mut().clear());
+    CSB_ELSE.with(|m| m.borrow_mut().clear());
     CSB_IDX.with(|m| m.borrow_mut().clear());
     CSEB_LAST.with(|m| m.borrow_mut().clear());
     CSB_HI.with(|m| m.borrow_mut().clear());
@@ -8594,6 +8600,8 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         CSEB_USES.with(|m| m.borrow_mut().insert(vkey(&tv), n));
         if multi {
             CSB_IDX.with(|m| m.borrow_mut().insert(vkey(&tv), k.0));
+        } else {
+            CSB_ELSE.with(|m| m.borrow_mut().insert(vkey(&tv)));
         }
         out.push(tv);
         true
