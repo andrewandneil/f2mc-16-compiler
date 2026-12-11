@@ -4518,6 +4518,33 @@ fn switch_holds_rw0_here(s: &Stmt) -> bool {
             cases(b, &mut v);
             v.sort();
             v.dedup();
+            // (one value tested, not a variable's: compared from A)
+            if std::env::var("NOSWT1").is_err() && std::env::var("NOSWH1").is_err() && v.len() >= 2 {
+                let un = untested_cases(b);
+                let mut cs: Vec<(*const Stmt, i64)> = vec![];
+                fn walk(s: &Stmt, out: &mut Vec<(*const Stmt, i64)>) {
+                    match s {
+                        Stmt::Case(k, _) => out.push((s as *const Stmt, *k)),
+                        Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, out)),
+                        Stmt::If(_, a, b, _) => {
+                            walk(a, out);
+                            if let Some(b) = b {
+                                walk(b, out);
+                            }
+                        }
+                        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => walk(b, out),
+                        _ => {}
+                    }
+                }
+                walk(b, &mut cs);
+                let mut t: Vec<i64> = cs.iter().filter(|(p, _)| !un.contains(p)).map(|x| x.1).collect();
+                t.sort();
+                t.dedup();
+                let table = v.len() >= 6 && v[v.len() - 1] - v[0] + 1 < 2 * v.len() as i64;
+                if t.len() == 1 && !table {
+                    return false;
+                }
+            }
             let n = v.len() as i64;
             if n > 0 {
                 let (lo, hi) = (v[0], v[v.len() - 1]);
@@ -4913,7 +4940,12 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
         let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
-        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
+        // (a kept value live across a call before a local that is not)
+        let pxm = std::env::var("NOPACROSS").err();
+        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
+        let pxa = px(a.1, b.1);
+        let pxb = px(b.1, a.1);
+        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
             // (named locals still tied: the one first referenced later
             // first, as probed)
             if std::env::var("NOTIEFIRST").is_ok() || a.1.borrow().name.starts_with('.') || b.1.borrow().name.starts_with('.') {
