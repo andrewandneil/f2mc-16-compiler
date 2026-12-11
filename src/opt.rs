@@ -4818,6 +4818,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         });
     }
     each_expr(body, &mut |e| {
+        // (a kept scaled index's own setting: its index not indexing)
+        if std::env::var("CSBNOIDX").is_ok() && matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb")) {
+            return;
+        }
         let mut e = e.clone();
         walk_mut(&mut e, &mut |x| {
             // (a variable multiplied by a constant not a power of two)

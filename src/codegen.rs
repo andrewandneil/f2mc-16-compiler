@@ -7234,6 +7234,19 @@ impl<'a> Gen<'a> {
         if self.level() == 0 || disp <= 0 || std::env::var("NOFOLD").is_ok() {
             return disp;
         }
+        // (in a loop, a register variable's index multiplied in place:
+        // the displacement kept)
+        let n = self.out.len();
+        let rv_index = n >= 2 && {
+            let mut j = n - 2;
+            while j > 0 && std::env::var("NOFOLDLSL").is_err() && matches!(&self.out[j], Line::Ins(o, a) if o == "LSLW" && a == "A") {
+                j -= 1;
+            }
+            matches!(&self.out[j], Line::Ins(o, a) if o == "MULUW" && a.starts_with("A, VW") || j < n - 2 && o == "MOVW" && a.starts_with("A, VW"))
+        };
+        if std::env::var("NOFOLDLOOP").is_err() && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
+            return disp;
+        }
         if let Some(Line::Ins(op, a)) = self.out.last_mut() {
             if (op == "ADDW" || op == "ADDL") && a.starts_with("A, #_") && !a[4..].contains(['+', '-']) {
                 *a = format!("{}+{}", a, disp);
