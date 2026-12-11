@@ -5316,7 +5316,14 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                         !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1)))
                     };
-                    (if flat { [4u8, 5, 0, 1, 2, 6, 7] } else { seq }).iter().find(|w| free(&held, **w, sp) || unborn(**w) || dead(**w)).map(|w| Reg::W(*w))
+                    let mut seq2 = if flat { [4u8, 5, 0, 1, 2, 6, 7] } else { seq };
+                    // (of locals dead before it: the last to die first)
+                    if std::env::var("NODEADLAST").is_err() && dead(4) && dead(5) && span.get(&Reg::V(5)).map_or(0, |s| s.1) > span.get(&Reg::V(4)).map_or(0, |s| s.1) {
+                        let a = seq2.iter().position(|&x| x == 4).unwrap();
+                        let b = seq2.iter().position(|&x| x == 5).unwrap();
+                        seq2.swap(a, b);
+                    }
+                    seq2.iter().find(|w| free(&held, **w, sp) || unborn(**w) || dead(**w)).map(|w| Reg::W(*w))
                 }
                 Reg::L(_) => {
                     let segs = if std::env::var("NOSEGW").is_err() { segments(r).unwrap_or(vec![sp]) } else { vec![sp] };
