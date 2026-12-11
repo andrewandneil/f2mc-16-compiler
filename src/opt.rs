@@ -536,7 +536,7 @@ fn gconst_prop(s: &mut Stmt) {
                     Stmt::Empty(_) | Stmt::Decl(..) => {}
                     other => {
                         // (a test made next: read as the constant too)
-                        if std::env::var("GCPIF").is_ok() && !known.is_empty() {
+                        if std::env::var("NOGCPIF").is_err() && !known.is_empty() {
                             if let Stmt::If(c, ..) | Stmt::Switch(c, ..) = other {
                                 let mut call = false;
                                 crate::ast::walk_expr(c, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)));

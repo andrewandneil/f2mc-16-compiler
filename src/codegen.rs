@@ -2861,6 +2861,29 @@ impl<'a> Gen<'a> {
                 }
                 let _ = a;
             }
+            Stmt::If(c, a, b, line) if std::env::var("NOIFKTRUE").is_err() && self.level() >= 1 && b.is_some() && {
+                // (a test known true: two constants compared, or a constant's negation)
+                // (bare constants: a const local's own test is not folded here)
+                let k = |x: &Expr| match x.kind { ExprKind::Const(v) => Some(v), _ => None };
+                match &c.kind {
+                    ExprKind::Bin(BinOp::Eq, x, y) => matches!((k(x), k(y)), (Some(p), Some(q)) if p == q),
+                    ExprKind::Bin(BinOp::Ne, x, y) => matches!((k(x), k(y)), (Some(p), Some(q)) if p != q),
+                    ExprKind::Un(UnOp::LNot, x) => k(x) == Some(0),
+                    _ => false,
+                }
+            } => {
+                // (a test known true: the then arm only, the test's line after)
+                let nl: usize = std::env::var("IFKTL").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
+                for _ in 0..nl {
+                    self.new_label();
+                }
+                self.stmt(a);
+                if *line != crate::opt::NOLINE {
+                    self.line(*line);
+                }
+                // (its join still a block's start)
+                self.out.push(Line::Dbg("\u{0}blk".into()));
+            }
             Stmt::If(c, a, b, line) => {
                 if std::env::var("NOTAILLOOP").is_err() && b.is_some() {
                     // (a loop ending a then arm: entered at its test)
@@ -3517,6 +3540,7 @@ impl<'a> Gen<'a> {
                 }
                 match &self.out[p] {
                     Line::Label(_) if std::env::var("BLKNOLAB").is_err() => return true,
+                    Line::Dbg(d) if d == "\u{0}blk" => return true,
                     Line::Br(o, ..) if std::env::var("BLKNOBR").is_err() && (o == "BRA" || std::env::var("BLKNOCBR").is_err()) => return true,
                     Line::Ins(o, _) if (o == "CALLP" || o == "CALL") && std::env::var("BLKCALL").is_ok() => return true,
                     Line::Ins(o, a) if !o.starts_with("CMP") && !o.starts_with("PUSH") && !o.starts_with("POP") => {
