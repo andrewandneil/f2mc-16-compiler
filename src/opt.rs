@@ -8291,22 +8291,56 @@ pub fn cse_ifplus(body: &mut Stmt) -> Vec<VarRef> {
         return out;
     }
     // ((p + v) + k: the index part v + k)
+    // (p + (v - k) / p + (v + k), a plain local's index: the same)
+    fn inner(x: &Expr) -> Option<(&Expr, &Expr, i64)> {
+        if std::env::var("NOIFPSUB").is_ok() { return None; }
+        let ExprKind::Bin(BinOp::Add, p, ix) = &x.kind else { return None };
+        if !x.ty.is_ptr() || !p.ty.is_ptr() { return None; }
+        let ixs = strip_casts(ix);
+        let ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub), a, k) = &ixs.kind else { return None };
+        let k = const_val(strip_casts(k))?;
+        if k == 0 { return None; }
+        let ExprKind::Var(_) = &strip_casts(a).kind else { return None };
+        Some((p, a, if *op == BinOp::Add { k } else { -k }))
+    }
     fn key(x: &Expr) -> Option<(VKey, i64)> {
+        if let Some((_, a, k)) = inner(x) {
+            if IFP_DEPTH.with(|d| d.get()) > 0 && std::env::var("IFPLOOP").is_err() { return None; }
+            let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+            let vb = v.borrow();
+            if vb.name.starts_with('.') || vb.global || vb.storage == Storage::Static || vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
+                return None;
+            }
+            return Some((vkey(v), k));
+        }
         let ExprKind::Bin(BinOp::Add, pa, k) = &x.kind else { return None };
         let k = const_val(k)?;
         if !x.ty.is_ptr() || k == 0 { return None; }
         let ExprKind::Bin(BinOp::Add, p, a) = &pa.kind else { return None };
         if !p.ty.is_ptr() || a.ty.size(&Default::default()) != 2 { return None; }
         let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
-        if !v.borrow().name.starts_with(".cs") { return None; }
+        if !v.borrow().name.starts_with(".cs") {
+            // (or a plain local)
+            let vb = v.borrow();
+            if std::env::var("NOIFPLOC").is_ok() || vb.name.starts_with('.') || vb.global || vb.storage == Storage::Static || vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
+                return None;
+            }
+        }
         Some((vkey(v), k))
     }
     fn split(x: &Expr, t: &Expr) -> Expr {
+        if let Some((p, _, _)) = inner(x) {
+            return Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(p.clone()), Box::new(t.clone())), ty: x.ty.clone(), line: x.line };
+        }
         let ExprKind::Bin(_, pa, _) = &x.kind else { unreachable!() };
         let ExprKind::Bin(_, p, _) = &pa.kind else { unreachable!() };
         Expr { kind: ExprKind::Bin(BinOp::Add, p.clone(), Box::new(t.clone())), ty: x.ty.clone(), line: x.line }
     }
     fn idx(x: &Expr) -> Expr {
+        if let Some((_, _, _)) = inner(x) {
+            let ExprKind::Bin(_, _, ix) = &x.kind else { unreachable!() };
+            return (**ix).clone();
+        }
         let ExprKind::Bin(_, pa, k) = &x.kind else { unreachable!() };
         let ExprKind::Bin(_, _, a) = &pa.kind else { unreachable!() };
         Expr { kind: ExprKind::Bin(BinOp::Add, a.clone(), Box::new(konst(const_val(k).unwrap(), &a.ty))), ty: a.ty.clone(), line: x.line }
@@ -8331,15 +8365,29 @@ pub fn cse_ifplus(body: &mut Stmt) -> Vec<VarRef> {
                     if let ExprKind::Var(x) = &t.kind { x.borrow_mut().name = ".cp".into(); }
                     t.line = m.line;
                     let mut first = true;
+                    let mut pre: Option<Expr> = None;
                     walk_mut(c, &mut |x| {
                         if first && key(x) == Some(k) {
                             first = false;
                             let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(idx(x))), ty: ix.ty.clone(), line: x.line };
-                            *x = split(x, &set);
+                            // (a plain local's index: set ahead of the test,
+                            // the element read through the temporary)
+                            if inner(x).is_some() && std::env::var("NOIFPPRE").is_err() {
+                                *x = split(x, &t);
+                                pre = Some(set);
+                            } else {
+                                *x = split(x, &set);
+                            }
                             return true;
                         }
                         false
                     });
+                    if let Some(set) = pre {
+                        let ty = c.ty.clone();
+                        let l = c.line;
+                        let old = std::mem::replace(c, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line: l });
+                        *c = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(old)), ty, line: l };
+                    }
                     stmt_exprs_mut(a, &mut |e| walk_mut(e, &mut |x| {
                         if key(x) == Some(k) { *x = split(x, &t); return true; }
                         false
@@ -8354,12 +8402,22 @@ pub fn cse_ifplus(body: &mut Stmt) -> Vec<VarRef> {
                 go(a, out);
                 if let Some(b) = b { go(b, out); }
             }
-            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => {
+                IFP_DEPTH.with(|d| d.set(d.get() + 1));
+                go(b, out);
+                IFP_DEPTH.with(|d| d.set(d.get() - 1));
+            }
+            Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
     }
+    IFP_DEPTH.with(|d| d.set(0));
     go(body, &mut out);
     out
+}
+
+thread_local! {
+    static IFP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
