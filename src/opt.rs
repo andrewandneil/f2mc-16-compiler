@@ -6557,6 +6557,20 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::If(c, a, b, _) => {
                 if let Some(b) = b {
                     try_else_step(c, b, out);
+                } else if std::env::var("NOCSEIFT").is_err() {
+                    // (the then arm: x = x + k, no else)
+                    let first = match &**a {
+                        Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
+                        s => Some(s),
+                    };
+                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..))) {
+                        let n = out.len();
+                        try_else_step(c, a, out);
+                        if out.len() > n {
+                            go(a, out);
+                            return;
+                        }
+                    }
                 }
                 try_if(c, a, out);
                 go(a, out);
@@ -6598,7 +6612,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             // (an == chain on the field: not)
             // (after ==: only an ordering of the field next)
             let ord2 = matches!(&strip_casts(c2).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a2, b2) if sx(strip_casts(a2)) == key && const_val(strip_casts(b2)).is_some());
-            if !rel && (std::env::var("NOCSEIFF2EQ").is_ok() || !ord2) {
+            if !rel && (std::env::var("CSEIFF2EQ").is_err() || !ord2) {
                 return;
             }
             let mut bad = false;
@@ -6668,6 +6682,13 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         let Some(Stmt::Expr(e1)) = first else { return };
         let step: i64 = match &e1.kind {
             ExprKind::IncDec(inc, _, x) if sx(strip_casts(x)) == key => if *inc { 1 } else { -1 },
+            ExprKind::Assign(None, x, r) if sx(strip_casts(x)) == key => match &strip_casts(r).kind {
+                ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub), y, k) if sx(strip_casts(y)) == key => match const_val(strip_casts(k)) {
+                    Some(k) => if *op == BinOp::Add { k } else { -k },
+                    None => return,
+                },
+                _ => return,
+            },
             _ => return,
         };
         let ty = f.ty.unqual();
