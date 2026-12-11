@@ -1407,6 +1407,19 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     }
                 }
             }
+            // (a long register through a compare with it and its branch:
+            // A holds it)
+            if op == "MOVL" && (a.starts_with("A, VL") || a.starts_with("A, RL")) && std::env::var("NORLLCMP").is_err() {
+                let r = &a[3..];
+                let used = |lab: &str| body.iter().any(|x| matches!(x, Line::Br(_, _, t) if t == lab));
+                let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)) && !matches!(x, Line::Label(l) if !used(l)));
+                let ok = matches!(it.next(), Some(Line::Br(o, p, _)) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"))
+                    && matches!(it.next(), Some(Line::Ins(o, p)) if o == "CMPL" && p.starts_with("A, ") && &p[3..] != r)
+                    && matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVL" && (*p == format!("A, {}", r) || *p == format!("{}, A", r)));
+                if ok {
+                    continue;
+                }
+            }
             // (a long just stored to a symbol: A holds it)
             if op == "MOVL" && (a.starts_with("A, _") || a.starts_with("A, VL") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
@@ -4141,9 +4154,12 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
         let isl = |v: &VarRef| { let b = v.borrow(); b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() };
-        let l4a = lf && isl(a.1);
-        let l4b = lf && isl(b.1);
-        la.cmp(&lb).then(l4b.cmp(&l4a)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
+        let lmin = std::env::var("LONGMIN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        let l4a = lf && isl(a.1) && w.get(&vkey(a.1)).copied().unwrap_or(0) >= lmin;
+        let l4b = lf && isl(b.1) && w.get(&vkey(b.1)).copied().unwrap_or(0) >= lmin;
+        let cta = l4a && &*a.1.borrow().name == ".ct";
+        let ctb = l4b && &*b.1.borrow().name == ".ct";
+        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
     });
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOSWV").is_err() && swt.is_empty() {
@@ -4167,6 +4183,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             if !clash && !sw0.contains(&k) && !RESV01.with(|c| c.get()) {
                 out.insert(k, 0);
                 longs.insert(k);
+            }
+            if std::env::var("DBGA").is_ok() {
+                eprintln!("LONG {} w={} reg={:?}", v.borrow().name, w.get(&k).copied().unwrap_or(0), out.get(&k));
             }
             continue;
         }
@@ -6470,6 +6489,32 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 cands.push(x.clone());
             }
         });
+        // (an element at a computed index compared with a local the arm
+        // then sets to it)
+        let mut elem: Option<Expr> = None;
+        if std::env::var("NOCSEIFM").is_err() {
+            if let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) = &strip_casts(c).kind {
+                for (lv, x) in [(l, r), (r, l)] {
+                    let lv = strip_casts(lv);
+                    let x = strip_casts(x);
+                    let is_local = matches!(&lv.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) });
+                    let mut ix = false;
+                    crate::ast::walk_expr(x, &mut |y| ix |= matches!(&y.kind, ExprKind::Bin(BinOp::Add, p, q) if matches!(strip_casts(p).kind, ExprKind::Addr(_)) && const_val(strip_casts(q)).is_none()));
+                    if is_local && ix && x.ty.is_integer() && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && matches!(x.kind, ExprKind::Member(..) | ExprKind::Deref(_)) {
+                        let first = match &*a {
+                            Stmt::Block(v, ..) => v.iter().find(|y| !matches!(y, Stmt::Empty(_))),
+                            s => Some(s),
+                        };
+                        if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ll, rr) if sx(strip_casts(ll)) == sx(lv) && sx(strip_casts(rr)) == sx(x))) {
+                            elem = Some(x.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(x) = elem {
+            cands = vec![x];
+        }
         let e1 = match a {
             Stmt::Block(v, ..) => match v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))) {
                 Some(Stmt::Expr(e)) => e,
