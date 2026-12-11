@@ -3888,7 +3888,10 @@ impl<'a> Gen<'a> {
             self.line(bend);
             self.line(cline);
         }
-        self.line(x);
+        // (no test at all: nothing after the jump back)
+        if !(c.is_none() && std::env::var("NOFORNOLN").is_err()) {
+            self.line(x);
+        }
         // (an empty body's closing line once more)
         if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) {
             self.line(x);
