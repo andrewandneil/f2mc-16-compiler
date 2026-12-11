@@ -1915,7 +1915,7 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
                 }
-            } else if !o.starts_with("BB") && std::env::var("NOLL6").is_err() {
+            } else if !o.starts_with("BB") && std::env::var("NOLL6").is_err() && !(std::env::var("NOLL6FLD").is_err() && field_cmp[i]) {
                 if let Some(m) = map_ll6.get(t) {
                     *t = resolve_nb(m);
                 }
