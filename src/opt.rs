@@ -2860,6 +2860,22 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
     let mut i = 0;
     while i < body.len() {
         if let (Line::Ins(o1, a1), Some(Line::Ins(o2, a2))) = (&body[i], body.get(i + 1)) {
+            // (a word parameter's entry copy, A read next: copied direct, A
+            // loaded from the copy)
+            if std::env::var("NOPDPARAM").is_err() && i == 0 && o1 == "MOVW" && o2 == "MOVW" && matches!(body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "PUSHW" && a == "A") {
+                if let (Some(src), Some(r)) = (a1.strip_prefix("A, ").filter(|x| x.starts_with("@RW3+")), a2.strip_suffix(", A")) {
+                    if (r.starts_with("VW") || r.starts_with("RW")) && r[2..].parse::<u32>().is_ok() {
+                        out.push(Line::Ins("MOVW".into(), format!("{}, {}", r, src)));
+                        i += 2;
+                        while matches!(body.get(i), Some(Line::Dbg(_))) {
+                            out.push(body[i].clone());
+                            i += 1;
+                        }
+                        out.push(Line::Ins("MOVW".into(), format!("A, {}", r)));
+                        continue;
+                    }
+                }
+            }
             if o1 == "MOVW" && o2 == "MOVW" {
                 let src_any = a1.strip_prefix("A, ").filter(|x| std::env::var("NOMDIRECT").is_err() && (x.starts_with('_') && !x.contains(':') || x.starts_with("@RW") && x.len() >= 4 || (x.starts_with("RW") || x.starts_with("VW")) && x[2..].parse::<u32>().is_ok()));
                 if let (Some(src), Some(r), false) = (src_any, a2.strip_suffix(", A"), a1.starts_with("A, @RW3+")) {
