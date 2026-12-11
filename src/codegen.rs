@@ -2066,6 +2066,7 @@ impl<'a> Gen<'a> {
         for _ in &temps {
             self.alloc_ls();
         }
+
         let mut frame: i32 = temps.iter().sum::<u32>() as i32;
         // word scalars, byte scalars, structs and unions of words, of bytes,
         // then arrays

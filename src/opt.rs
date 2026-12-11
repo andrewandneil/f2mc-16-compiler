@@ -3847,7 +3847,9 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
                 v.sort();
                 v.dedup();
                 // (a tree's: a few compared in turn keep a scratch register)
-                if switch_holds_rw0_here(s) && (v.len() >= 6 || std::env::var("SWTALL").is_ok()) {
+                // (or a few compared in turn, on a value computed: one temporary)
+                let small = v.len() < 6 && std::env::var("NOSWTSMALL").is_err() && !matches!(strip_casts(e).kind, ExprKind::Var(_)) && !is_bitfield(strip_casts(e));
+                if switch_holds_rw0_here(s) && (v.len() >= 6 || small || std::env::var("SWTALL").is_ok()) {
                     let se = strip_casts(e);
                     let gref = std::env::var("NOSWG").is_err() && matches!(&se.kind, ExprKind::Deref(x) if matches!(&x.kind, ExprKind::Var(t) if &*t.borrow().name == ".g"));
                     // (a plain member of a global: a load too)
@@ -3864,13 +3866,14 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
                     let _ = byte;
                     // (a value not a variable's: held in one first, its
                     // first path compared with that)
-                    if !simple && std::env::var("NOSWV2").is_err() {
+                    if !simple && !small && std::env::var("NOSWV2").is_err() {
                         let tv = mk(".swv", e.line, u32::MAX - 1000 - out.len() as u32);
                         let wv = std::env::var("SWVW").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(1);
                         SW_TMP.with(|m| m.borrow_mut().push((vkey(&tv), e as *const Expr, wv)));
                         out.push((tv, e as *const Expr));
                     }
-                    let tv = mk(".sw", e.line, u32::MAX - out.len() as u32);
+                    // (a few compared in turn: a temporary like any other)
+                    let tv = mk(if small && std::env::var("NOSWSN").is_err() { ".tsw" } else { ".sw" }, e.line, u32::MAX - out.len() as u32);
                     let n = if simple || std::env::var("NOSWV2").is_ok() { f * (!simple) as u64 + o } else { o };
                     SW_TMP.with(|m| m.borrow_mut().push((vkey(&tv), e as *const Expr, 1 + n)));
                     out.push((tv, e as *const Expr));
@@ -4081,6 +4084,39 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             for o in fl.nodes[i].uses.iter().chain(fl.live_out[i].iter()) {
                 inter.insert((*k, *o));
                 inter.insert((*o, *k));
+            }
+        }
+    }
+    // (a few compared in turn: its temporary live through the switch's body)
+    if std::env::var("SWTINT").is_ok() {
+        fn find<'a>(s: &'a Stmt, e: *const Expr) -> Option<&'a Stmt> {
+            match s {
+                Stmt::Switch(x, b, _) => if std::ptr::eq(x, e) { Some(&**b) } else { find(b, e) },
+                Stmt::Block(v, ..) => v.iter().find_map(|y| find(y, e)),
+                Stmt::If(_, a, b, _) => find(a, e).or_else(|| b.as_ref().and_then(|b| find(b, e))),
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => find(b, e),
+                _ => None,
+            }
+        }
+        for (k, e, _) in &swt {
+            if !live.iter().any(|v| vkey(v) == *k && &*v.borrow().name == ".tsw") {
+                continue;
+            }
+            if let Some(b) = find(body, *e) {
+                let mut defs: std::collections::HashSet<VKey> = Default::default();
+                each_expr(b, &mut |x| crate::ast::walk_expr(x, &mut |y| {
+                    if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind {
+                        if let ExprKind::Var(v) = &strip_casts(l).kind {
+                            defs.insert(vkey(v));
+                        }
+                    }
+                }));
+                for d in defs {
+                    if d != *k {
+                        inter.insert((*k, d));
+                        inter.insert((d, *k));
+                    }
+                }
             }
         }
     }
