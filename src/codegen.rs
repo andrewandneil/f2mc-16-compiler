@@ -1851,6 +1851,7 @@ impl<'a> Gen<'a> {
             let mut skip = std::collections::HashSet::new();
             let mut gskip = std::collections::HashSet::new();
             let mut no_scse = false;
+            let mut no_ct = false;
             let fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
             self.far_base = fb.map(|v| v.borrow().label.clone().unwrap_or_else(|| format!("_{}", v.borrow().name)));
             crate::opt::RESV01.with(|c| c.set(self.far_base.is_some()));
@@ -1872,6 +1873,9 @@ impl<'a> Gen<'a> {
                 } else {
                     crate::opt::CSEB_USES.with(|m| m.borrow_mut().clear());
                     crate::opt::CSB_HI.with(|m| m.borrow_mut().clear());
+                }
+                if !no_ct {
+                    tmps.extend(crate::opt::cse_iftest(&mut b2));
                 }
                 let (pt, promoted) = crate::opt::cse_params(&mut b2, &f.params);
                 tmps.extend(pt);
@@ -1961,6 +1965,11 @@ impl<'a> Gen<'a> {
                     });
                     self.reg_vars = rv;
                     break;
+                }
+                // (a test's value with no register: read again)
+                if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct") {
+                    no_ct = true;
+                    continue;
                 }
                 // (a scaled index with no register: formed at each use)
                 if !no_scse && miss.iter().any(|t| t.borrow().ty.is_integer()) {

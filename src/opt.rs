@@ -6414,3 +6414,145 @@ fn switch_pre(s: &mut Stmt) {
         i += 1;
     }
 }
+
+/// Optimized: a value read in an if's test (a global scalar, or what a
+/// local pointer points at) read again by the first statement of its then
+/// arm: kept in a temporary set in the test.
+pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOCSEIF").is_ok() {
+        return out;
+    }
+    fn cand(x: &Expr) -> bool {
+        if x.ty.q & (Q_VOLATILE | Q_IO) != 0 || !x.ty.is_integer() || x.ty.size(&Default::default()) > 2 {
+            return false;
+        }
+        match &x.kind {
+            ExprKind::Var(v) => {
+                let b = v.borrow();
+                (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && !b.ty.is_array()
+            }
+            ExprKind::Deref(p) => matches!(&strip_casts(p).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 }),
+            _ => false,
+        }
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::If(c, a, b, _) => {
+                try_if(c, a, out);
+                go(a, out);
+                if let Some(b) = b {
+                    go(b, out);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    fn try_if(c: &mut Expr, a: &mut Stmt, out: &mut Vec<VarRef>) {
+        // (a plain test: no calls, no stores)
+        let mut bad = false;
+        crate::ast::walk_expr(c, &mut |x| bad |= matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)));
+        if bad {
+            return;
+        }
+        let mut cands: Vec<Expr> = vec![];
+        crate::ast::walk_expr(c, &mut |x| {
+            if cand(x) && !cands.iter().any(|y| sx(y) == sx(x)) {
+                cands.push(x.clone());
+            }
+        });
+        let e1 = match a {
+            Stmt::Block(v, ..) => match v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))) {
+                Some(Stmt::Expr(e)) => e,
+                _ => return,
+            },
+            Stmt::Expr(e) => e,
+            _ => return,
+        };
+        for k in cands {
+            let key = sx(&k);
+            // (read there, never written there)
+            let mut reads = 0;
+            let mut writes = false;
+            crate::ast::walk_expr(e1, &mut |x| {
+                match &x.kind {
+                    ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if sx(strip_casts(l)) == key => writes = true,
+                    _ => {}
+                }
+                if sx(x) == key {
+                    reads += 1;
+                }
+            });
+            if writes || reads == 0 {
+                continue;
+            }
+            // (a global: only where the arm computes with it)
+            if matches!(k.kind, ExprKind::Var(_)) {
+                if std::env::var("CSEIFG").is_err() {
+                    continue;
+                }
+                let mut arith = false;
+                crate::ast::walk_expr(e1, &mut |x| {
+                    if let ExprKind::Bin(op, a, b) = &x.kind {
+                        if !matches!(op, BinOp::LAnd | BinOp::LOr) && (sx(strip_casts(a)) == key || sx(strip_casts(b)) == key) {
+                            arith = true;
+                        }
+                    }
+                });
+                if !arith {
+                    continue;
+                }
+            }
+            let t = Var {
+                name: ".ct".into(),
+                ty: k.ty.unqual(),
+                storage: Storage::Auto,
+                global: false,
+                defined: true,
+                has_init: false,
+                offset: 0,
+                param: false,
+                id: 0,
+                used: true,
+                label: None,
+                line: 0,
+                file: 0,
+                init: None,
+                addr_taken: false,
+                ord: 0,
+                referenced: true,
+                implicit: false,
+                implicit_read: 0,
+            };
+            let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
+            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: k.ty.unqual(), line: k.line };
+            let mut done = false;
+            walk_mut(c, &mut |x| {
+                if !done && sx(x) == key {
+                    let line = x.line;
+                    *x = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
+                    done = true;
+                    return true;
+                }
+                false
+            });
+            walk_mut(e1, &mut |x| {
+                if sx(x) == key {
+                    let line = x.line;
+                    let ty = x.ty.clone();
+                    *x = tvar.clone();
+                    x.line = line;
+                    x.ty = ty;
+                    return true;
+                }
+                false
+            });
+            out.push(tv);
+            break;
+        }
+    }
+    go(body, &mut out);
+    out
+}
