@@ -3752,7 +3752,17 @@ impl<'a> Gen<'a> {
         // (a body that is one if, its arm ending in a return: no step label)
         let ret_if = std::env::var("NORETIFPRE").is_err() && {
             let one = match body { Stmt::Block(v, ..) => { let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(); if w.len() == 1 || std::env::var("NORETIFLAST").is_err() && !w.is_empty() { Some(w[w.len() - 1]) } else { None } } s => Some(s) };
-            matches!(one, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Return(..)))))
+            matches!(one, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Return(..))) || std::env::var("NORETIFBRK").is_err() && matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Break(..))) && !v.iter().any(|x| matches!(x, Stmt::If(_, a2, b2, _) if {
+                fn brk(s: &Stmt) -> bool {
+                    match s {
+                        Stmt::Break(_) => true,
+                        Stmt::Block(v, ..) => v.iter().any(brk),
+                        Stmt::If(_, a, b, _) => brk(a) || b.as_ref().map_or(false, |b| brk(b)),
+                        _ => false,
+                    }
+                }
+                brk(a2) || b2.as_ref().map_or(false, |b| brk(b))
+            }))))
         };
         let pre = if step.is_some() && !o3_few && !ret_if { Some(self.new_label()) } else { None };
         self.push_loop(pre);
