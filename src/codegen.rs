@@ -4147,7 +4147,8 @@ impl<'a> Gen<'a> {
         // between that if's own two)
         let brk_first = std::env::var("NOBRKFIRST").is_err() && self.level() >= 1 && {
             let first = match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
-            matches!(first, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(v, ..) if v.len() == 1 && matches!(v[0], Stmt::Break(..))))
+            let more = match body { Stmt::Block(v, ..) => v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() > 1, _ => false };
+            (more || std::env::var("NOBRKALONE").is_ok()) && matches!(first, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(v, ..) if v.len() == 1 && matches!(v[0], Stmt::Break(..))))
         };
         self.brk_mid = brk_first;
         // (-O 3: a break leaves for the loop's own end)
