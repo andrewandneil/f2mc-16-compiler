@@ -677,8 +677,38 @@ fn if_to_value(s: &mut Stmt) {
 /// loop): worked out once, before the loop, into a temporary. A call (for
 /// a global) or a store to x ends where the value holds; one reaching back
 /// to the loop's test: none.
+thread_local! {
+    /// the hoisted candidate is a global's read
+    static LH_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn loop_hoist(s: &mut Stmt) {
     fn cand(e: &Expr) -> Option<(VKey, i64)> {
+        // (-O 1: a global's scalar read, and a local less or plus a constant)
+        if std::env::var("NOLH2").is_err() {
+            let sz = e.ty.size(&Default::default());
+            let scalar = |v: &VarRef| { let b = v.borrow(); b.global && !b.ty.is_array() && !b.ty.is_struct() && b.ty.q & Q_VOLATILE == 0 && !b.name.starts_with('.') };
+            match &e.kind {
+                ExprKind::Var(v) if (sz == 1 || sz == 2) && scalar(v) && e.ty.is_integer() => return Some((vkey(v), -1)),
+                ExprKind::Member(b, _, off, None) if (sz == 1 || sz == 2) && e.ty.is_integer() => {
+                    if let ExprKind::Var(v) = &b.kind {
+                        let vb = v.borrow();
+                        if vb.global && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 {
+                            return Some((vkey(v), -2 - *off as i64));
+                        }
+                    }
+                }
+                ExprKind::Bin(op @ (BinOp::Sub | BinOp::Add), a, k) if sz == 2 => {
+                    if let (Some(k), ExprKind::Var(v)) = (const_val(k), &strip_casts(a).kind) {
+                        let vb = v.borrow();
+                        if !vb.global && !vb.addr_taken && !vb.ty.is_array() && !vb.ty.is_struct() && !vb.name.starts_with('.') && (0..=15).contains(&k) {
+                            return Some((vkey(v), if *op == BinOp::Sub { -100 - k } else { -200 - k }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if let ExprKind::Bin(BinOp::Mul, a, k) = &e.kind {
             let k = const_val(k)?;
             if k > 2 && k & (k - 1) != 0 && e.ty.size(&Default::default()) == 2 {
@@ -700,7 +730,13 @@ fn loop_hoist(s: &mut Stmt) {
                 if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == v) {
                     hit = true;
                 }
+                // (a global's read: any store to memory)
+                if global && std::env::var("NOLH2").is_err() && LH_LOAD.with(|c| c.get()) {
+                    let local = matches!(&strip_casts(l).kind, ExprKind::Var(w) if { let b = w.borrow(); !b.global && !b.addr_taken && !b.ty.is_array() && !b.ty.is_struct() });
+                    hit |= !local;
+                }
             }
+            ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v) => hit = true,
             _ => {}
         });
         hit
@@ -781,22 +817,36 @@ fn loop_hoist(s: &mut Stmt) {
     match s {
         Stmt::For(init, c, step, b, ..) => {
             let mut keys: Vec<(VKey, i64, Expr)> = vec![];
-            let mut look = |e: &Expr| crate::ast::walk_expr(e, &mut |x| if let Some(k) = cand(x) {
-                if !keys.iter().any(|(a, b, _)| (*a, *b) == k) {
-                    keys.push((k.0, k.1, x.clone()));
-                }
-            });
+            // (not one inside another)
+            let mut look = |e: &Expr| {
+                let mut e2 = e.clone();
+                walk_mut(&mut e2, &mut |x| match cand(x) {
+                    Some(k) => {
+                        if !keys.iter().any(|(a, b, _)| (*a, *b) == k) {
+                            keys.push((k.0, k.1, x.clone()));
+                        }
+                        true
+                    }
+                    None => false,
+                });
+            };
             for e in [&*c, &*step].into_iter().flatten() {
                 look(e);
             }
             each_expr(b, &mut look);
             let mut sets = vec![];
             for (v, k, m) in keys {
-                let global = matches!(&strip_casts(match &m.kind { ExprKind::Bin(_, a, _) => a, _ => unreachable!() }).kind, ExprKind::Var(w) if w.borrow().global || !matches!(w.borrow().storage, Storage::Auto | Storage::Register));
+                LH_LOAD.with(|c| c.set(k < 0 && k > -100));
+                let base: &Expr = match &m.kind { ExprKind::Bin(_, a, _) => a, ExprKind::Member(b, ..) => b, _ => &m };
+                let global = matches!(&strip_casts(base).kind, ExprKind::Var(w) if w.borrow().global || !matches!(w.borrow().storage, Storage::Auto | Storage::Register));
                 if [&*c, &*step].into_iter().flatten().any(|e| clobbers(e, v, global)) {
                     continue;
                 }
                 let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                for e in [&*c, &*step].into_iter().flatten() {
+                    let mut e2 = e.clone();
+                    repl(&mut e2, (v, k), None, &mut st.n);
+                }
                 go(b, (v, k), global, None, &mut st);
                 if std::env::var("DBGLH").is_ok() {
                     eprintln!("LHK {} bad={} clob={} term={} n={}", sx(&m), st.bad, st.clob, st.term, st.n);
