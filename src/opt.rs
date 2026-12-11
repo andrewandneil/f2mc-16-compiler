@@ -6965,12 +6965,12 @@ fn value_addrs(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             return false;
         }
         // (a frame address plus a constant: an address of its own)
-        if std::env::var("NOADDRK").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        if std::env::var("NOADDRK").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOADDRKALL").is_err()) {
             if let ExprKind::Bin(BinOp::Add, a, b) = &mut x.kind {
                 if frame_addr(a).is_some() && const_val(strip_casts(b)).is_some() {
                     return true;
                 }
-                if frame_addr(a).is_some() && std::env::var("NOADDRX").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+                if frame_addr(a).is_some() && std::env::var("NOADDRX").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOADDRKALL").is_err()) {
                     value_addrs(b, f);
                     return true;
                 }
