@@ -4227,7 +4227,9 @@ impl<'a> Gen<'a> {
                     _ => break,
                 }
             }
-            let byte_op = self.byte_op(lead) || mem_ref(lead);
+            // (a frame variable tested against zero: no operation)
+            let ztest = std::env::var("NORZT").is_err() && self.level() >= 1 && matches!(&strip_casts(lead).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, y, z) if const_of(z) == Some(0) && matches!(strip_casts(y).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(y)), Some(Mem::Frame(..))));
+            let byte_op = (self.byte_op(lead) || mem_ref(lead)) && !ztest;
             // each operator below the top owns a label
             let mut x = e;
             let mut d = 0;
