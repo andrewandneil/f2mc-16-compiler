@@ -308,6 +308,8 @@ pub struct Gen<'a> {
     scalars: std::collections::HashSet<String>,
     /// registers keeping a file-level scalar's address ("@RWn")
     gscalar_regs: Vec<String>,
+    /// long temporaries kept in the frame
+    frame_tmps: Vec<VarRef>,
     /// O1: the far table whose address RL0 holds
     far_base: Option<String>,
     /// optimized: the function calls nothing
@@ -460,6 +462,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             init_at: None,
             scalars: Default::default(),
             gscalar_regs: vec![],
+            frame_tmps: vec![],
             far_base: None,
             fn_leaf: false,
             reg_vars: Default::default(),
@@ -1875,6 +1878,7 @@ impl<'a> Gen<'a> {
         self.if_post.clear();
         self.tail_loops.clear();
         self.gscalar_regs.clear();
+        self.frame_tmps.clear();
         self.sw_regs.clear();
         let mut calls = false;
         crate::opt::each_expr(&f.body, &mut |e| calls |= has_call(e));
@@ -1920,6 +1924,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
+                    tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
                             for x in v.iter().take(4) {
@@ -1981,7 +1986,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t))).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && &*t.borrow().name != ".lc").collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2077,6 +2082,7 @@ impl<'a> Gen<'a> {
                         }
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
+                    self.frame_tmps = tmps.iter().filter(|t| &*t.borrow().name == ".lc" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     self.reg_vars = rv;
                     break;
                 }
@@ -2145,6 +2151,7 @@ impl<'a> Gen<'a> {
             .filter(|l| l.borrow().storage != Storage::Static && !self.dead_locals.contains(&std::rc::Rc::as_ptr(l)) && !self.reg_vars.contains_key(&std::rc::Rc::as_ptr(l)))
             .cloned()
             .collect();
+        locs.splice(0..0, self.frame_tmps.iter().cloned());
         for l in &f.locals {
             if self.dead_locals.contains(&std::rc::Rc::as_ptr(l)) {
                 l.borrow_mut().offset = 0;
