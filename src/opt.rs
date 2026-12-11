@@ -4868,8 +4868,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             });
             rd || nd > if std::env::var("NOGLOOPRD").is_err() { ns } else { 0 }
         })));
-        let ga = gf && gloop(a.1);
-        let gb = gf && gloop(b.1);
+        // (only the heaviest kept global put first for a loop)
+        let gmax = live.iter().filter(|v| &*v.borrow().name == ".g").map(|v| given.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
+        let heavy = |v: &VarRef| std::env::var("NOGLOOPMAX").is_ok() || given.get(&vkey(v)).copied().unwrap_or(0) >= gmax;
+        let ga = gf && gloop(a.1) && heavy(a.1);
+        let gb = gf && gloop(b.1) && heavy(b.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
