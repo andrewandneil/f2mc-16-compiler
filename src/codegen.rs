@@ -185,6 +185,12 @@ struct Fn {
 }
 
 pub struct Gen<'a> {
+    /// a struct copy's destination address made before RW0's push
+    pre_dst: Option<u8>,
+    /// a chain's inner assignment being made
+    chain_inner: bool,
+    /// the last line each common value is read on
+    cse_last: HashMap<*const std::cell::RefCell<crate::ast::Var>, u32>,
     extra_at: Vec<(*const Expr, *const Expr)>,
     cond_depth: u32,
     /// labels reserved for the nested operators of a && / || chain
@@ -404,6 +410,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
         label_n: 20,
             extra_at: vec![],
             cond_depth: 0,
+            pre_dst: None,
+            chain_inner: false,
+            cse_last: Default::default(),
             node_label: HashMap::new(),
             owner: vec![],
             roots: vec![],
@@ -2015,6 +2024,19 @@ impl<'a> Gen<'a> {
                     !h2
                 };
                 let gregs: &[u8] = if hold && !self.sw_bf4 { &[1] } else { &[0, 1] };
+                // (the lines a common value is read on)
+                if std::env::var("NOIXLLAST").is_err() {
+                    let vl = &mut self.cse_last;
+                    vl.clear();
+                    crate::opt::each_expr(&b2, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                        if let ExprKind::Var(v) = &x.kind {
+                            if v.borrow().name.starts_with(".cse") {
+                                let en = vl.entry(std::rc::Rc::as_ptr(v)).or_insert(x.line);
+                                *en = (*en).max(x.line);
+                            }
+                        }
+                    }));
+                }
                 let mut rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
                 // (kept global addresses of one weight: the lower registers
                 // to those referenced least in the whole file, then to
@@ -7687,8 +7709,27 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// An element at a kept common index's register and a symbol.
+    fn ix_cse(&self, m: &Mem) -> bool {
+        let Mem::Ix(r, _) = m else { return false };
+        if *r < 0x80 || std::env::var("NOCSEIXMV").is_ok() || self.level() == 0 {
+            return false;
+        }
+        let r = r & 0x7f;
+        self.reg_vars.iter().any(|(v, rr)| *rr == r && unsafe { &**v }.borrow().name.starts_with(".cse"))
+    }
+
     fn store_mem(&mut self, m: &Mem, ty: &Ty) {
         let sz = ty.size(&self.m);
+        // (a long at a kept common index and a symbol: the address made
+        // into a register first)
+        if sz == 4 && self.ix_cse(m) {
+            let r = self.rt;
+            self.use_reg(r);
+            self.emit("MOVEA", &format!("RW{}, {}", r, m.fmt()));
+            self.emit("MOVL", &format!("@RW{}, A", r));
+            return;
+        }
         if let Mem::RvL(r) = m {
             self.use_reg(*r as usize);
             self.use_reg(*r as usize + 1);
@@ -10726,7 +10767,7 @@ impl<'a> Gen<'a> {
         let last = last && !same_row;
         if t >= 4 {
             // (no displacement from RW4..: the symbol added through A)
-            if !last && !(self.is_simple(r) || const_of(r).is_some() || same_row) {
+            if !last && !(self.is_simple(r) || const_of(r).is_some() || same_row) && !(std::env::var("NOCSBF4").is_err() && d == 0 && self.f.as_ref().map_or(false, |f| f.conts.is_empty())) {
                 return None;
             }
             // (the last use at a displacement: folded into the symbol)
@@ -10740,6 +10781,21 @@ impl<'a> Gen<'a> {
             // not constant: the symbol and offset added to it)
             if !last && !same_row && d != 0 && const_of(r).is_none() && std::env::var("NOCSBOFFB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && *a == format!("VW{}, A", t)) {
                 self.emit("ADDW", &format!("A, #{}+{}", sym, d));
+                let sc = if t == 4 { 5 } else { 4 };
+                self.use_reg(sc as usize);
+                self.emit("MOVW", &format!("RW{}, A", sc));
+                return Some(Mem::Reg(sc, 0));
+            }
+            // (outside loops, a member's offset folded into the symbol, added
+            // to the row: the member's address in a register of its own, or
+            // at the row's last use, in the row's own)
+            if std::env::var("NOCSBF4").is_err() && d != 0 && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) && !same_row {
+                self.emit("MOVW", &format!("A, VW{}", t));
+                self.emit("ADDW", &format!("A, #{}+{}", sym, d));
+                if last {
+                    self.emit("MOVW", &format!("VW{}, A", t));
+                    return Some(Mem::Vp(t, 0));
+                }
                 let sc = if t == 4 { 5 } else { 4 };
                 self.use_reg(sc as usize);
                 self.emit("MOVW", &format!("RW{}, A", sc));
@@ -12289,6 +12345,58 @@ impl<'a> Gen<'a> {
                         }
                     }
                     if let Some((sym, off, disp)) = self.sym_offset(l) {
+                        // (at level 1, the index a kept common value's
+                        // register: not copied, the member's offset added
+                        // first if any)
+                        let cse_reg = match &strip_casts(off).kind {
+                            ExprKind::Var(v) if std::env::var("NOIXCHAIN").is_err() && self.level() >= 1 && v.borrow().name.starts_with(".cse") => self.reg_vars.iter().find(|(k, _)| std::ptr::eq(**k, std::rc::Rc::as_ptr(v))).map(|(_, r)| *r),
+                            _ => None,
+                        };
+                        if let (Some(c), true) = (cse_reg, sz <= 4 && off.ty.size(&self.m) == 2) {
+                            let mut v = (**r2).clone();
+                            if v.ty.size(&self.m) != l2.ty.size(&self.m) {
+                                let line = v.line;
+                                v = Expr { kind: ExprKind::Cast(Box::new(v), true), ty: l2.ty.clone(), line };
+                            }
+                            if v.ty.size(&self.m) != sz {
+                                let line = v.line;
+                                v = Expr { kind: ExprKind::Cast(Box::new(v), true), ty: ty.clone(), line };
+                            }
+                            self.use_reg(c as usize);
+                            // (-O 4: the member's offset in the symbol)
+                            if disp == 0 || self.level() >= 4 {
+                                self.chain_inner = true;
+                                self.assign(None, l2, r2, false);
+                                self.chain_inner = false;
+                                let reg = self.rt;
+                                self.use_reg(reg);
+                                let a = if disp == 0 { sym.to_string() } else { format!("{}+{}", sym, disp) };
+                                self.emit("MOVEA", &format!("RW{}, @VW{}+{}", reg, c, a));
+                                self.store_to(&Mem::Reg(reg as u8, 0), &ty, &v);
+                            } else {
+                                self.emit("MOVW", &format!("A, VW{}", c));
+                                if (0..=15).contains(&disp) {
+                                    self.emit("MOVN", &format!("A, #{}", disp));
+                                    self.emit("ADDW", "A");
+                                } else {
+                                    self.emit("ADDW", &format!("A, #{}", disp));
+                                }
+                                // (the address in the register after the
+                                // inner assignment's own)
+                                let reg = self.rt + 1;
+                                self.use_reg(reg);
+                                self.emit("MOVW", &format!("RW{}, A", reg));
+                                let tm = self.taken_mask;
+                                self.taken_mask |= 1 << reg;
+                                self.chain_inner = true;
+                                self.assign(None, l2, r2, false);
+                                self.chain_inner = false;
+                                self.taken_mask = tm;
+                                self.emit("MOVEA", &format!("RW{}, @RW{}+{}", reg, reg, sym));
+                                self.store_to(&Mem::Reg(reg as u8, 0), &ty, &v);
+                            }
+                            return;
+                        }
                         if sz <= 4 {
                             self.ev(off);
                             let reg = self.to_reg();
@@ -14092,12 +14200,42 @@ impl<'a> Gen<'a> {
 
     fn store_to(&mut self, m: &Mem, ty: &Ty, r: &Expr) {
         let sz = ty.size(&self.m);
+        // (a long constant at a kept common index and a symbol: the address
+        // made first)
+        if sz == 4 && const_of(r).is_some() && std::env::var("NOIXLFIRST").is_err() && self.ix_cse(m) {
+            // (the common value's last use: the address made in its own
+            // register)
+            let Mem::Ix(cr, _) = m else { unreachable!() };
+            let cr = cr & 0x7f;
+            let lastu = std::env::var("NOIXLLAST").is_err() && self.reg_vars.iter().any(|(k, rr)| *rr == cr && unsafe { &**k }.borrow().name.starts_with(".cse") && self.cse_last.get(k).map_or(false, |u| *u == r.line));
+            if lastu {
+                self.emit("MOVEA", &format!("VW{}, {}", cr, m.fmt()));
+                self.ev(r);
+                self.emit("MOVL", &format!("@VW{}, A", cr));
+                return;
+            }
+            let t = self.rt;
+            self.use_reg(t);
+            self.emit("MOVEA", &format!("RW{}, {}", t, m.fmt()));
+            self.rt = t + 1;
+            self.ev(r);
+            self.rt = t;
+            self.emit("MOVL", &format!("@RW{}, A", t));
+            return;
+        }
         if let Some(k) = const_of(r) {
             match sz {
                 1 => {
                     let k = k as u8;
                     // (no immediate store through a 32-bit pointer)
                     // (nor, in far data, to an I/O register)
+                    if k > 15 && self.ix_cse(m) && self.chain_inner {
+                        let r = self.rt;
+                        self.use_reg(r);
+                        self.emit("MOVEA", &format!("RW{}, {}", r, m.fmt()));
+                        self.emit("MOV", &format!("@RW{}, #{}", r, k));
+                        return;
+                    }
                     if k > 15 && !matches!(m, Mem::AtA | Mem::RegL(..) | Mem::Rv(_)) && !(self.m.far_data && matches!(m, Mem::Sym(_, _, Space::Io))) {
                         self.emit("MOV", &format!("{}, #{}", m.fmt_pref(), k));
                         return;
@@ -14105,6 +14243,15 @@ impl<'a> Gen<'a> {
                 }
                 2 => {
                     let k = k as u16;
+                    // (no word immediate at a register and a symbol: the
+                    // address made into a register first)
+                    if k > 255 && matches!(m, Mem::Ix(..)) && std::env::var("NOWIXMOVEA").is_err() {
+                        let r = self.rt;
+                        self.use_reg(r);
+                        self.emit("MOVEA", &format!("RW{}, {}", r, m.fmt()));
+                        self.emit("MOVW", &format!("@RW{}, #{}", r, k));
+                        return;
+                    }
                     if k > 255 && !matches!(m, Mem::AtA | Mem::RegL(..)) && !(self.m.far_data && matches!(m, Mem::Sym(_, _, Space::Io))) {
                         let t = m.fmt_pref();
                         let t = if t.starts_with("S:") { m.fmt() } else { t };
@@ -15796,11 +15943,33 @@ impl<'a> Gen<'a> {
         if di {
             // (A holding RW0's value already: pushed as it is)
             let in_a = std::env::var("NORW0INA").is_err() && matches!(self.out.iter().rev().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVW" && (a == "RW0, A" || a == "VW0, A"));
+            // (outside loops, a kept row's member: its address made in a
+            // register of its own before the push)
+            if !in_a && std::env::var("NOCSBF4").is_err() && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) {
+                let n = self.out.len();
+                let saved_rt = self.rt;
+                self.address_of(l);
+                let m = if self.out.len() == n + 1 { match &self.out[n] {
+                    Line::Ins(o, a) if o == "MOVEA" => a.strip_prefix("A, @VW").and_then(|x| { let (t, rest) = x.split_once('+')?; let t: u8 = t.parse().ok()?; (t >= 4 && rest.starts_with('_') && rest.contains('+')).then(|| (t, rest.to_string())) }),
+                    _ => None,
+                } } else { None };
+                self.out.truncate(n);
+                self.rt = saved_rt;
+                if let Some((t, rest)) = m {
+                    self.emit("MOVW", &format!("A, VW{}", t));
+                    self.emit("ADDW", &format!("A, #{}", rest));
+                    let sc = if t == 4 { 5 } else { 4 };
+                    self.use_reg(sc as usize);
+                    self.emit("MOVW", &format!("RW{}, A", sc));
+                    self.pre_dst = Some(sc);
+                }
+            }
             if !in_a {
                 self.emit("MOVW", "A, RW0");
             }
             self.emit("PUSHW", "A");
             self.struct_copy_in(l, r);
+            self.pre_dst = None;
             self.emit("POPW", "A");
             self.emit("MOVW", "RW0, A");
             return;
@@ -15888,7 +16057,10 @@ impl<'a> Gen<'a> {
                 self.address_of(r);
             }
             (None, None) => {
-                self.address_of(l);
+                match self.pre_dst.take() {
+                    Some(sc) => self.emit("MOVW", &format!("A, RW{}", sc)),
+                    None => self.address_of(l),
+                }
                 self.address_of(r);
             }
         }
