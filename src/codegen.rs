@@ -1956,6 +1956,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
+                    tmps.extend(crate::opt::cse_ifrow(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
                             for x in v.iter().take(if std::env::var("DBGB2").as_deref() == Ok("all") { 999 } else { 4 }) {
@@ -7990,6 +7991,18 @@ impl<'a> Gen<'a> {
                 // optimized: an index kept in a register, the array's
                 // symbol as the displacement
                 if let Some((sym, o, d)) = self.sym_offset(e) {
+                    // (the index set into a register there: set, then read from it)
+                    if std::env::var("NOIFROW").is_err() {
+                        if let ExprKind::Assign(None, v, _) = &strip_casts(o).kind {
+                            if matches!(&v.kind, ExprKind::Var(x) if &*x.borrow().name == ".cr") {
+                                if let Some(Mem::Rv(r)) = self.mem_operand(v) {
+                                    self.ev(o);
+                                    let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
+                                    return Mem::Ix(r | 0x80, sym);
+                                }
+                            }
+                        }
+                    }
                     if let ExprKind::Var(_) = &strip_casts(o).kind {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
@@ -8081,6 +8094,19 @@ impl<'a> Gen<'a> {
                 if nb.is_none() && std::env::var("NONESTIX").is_err() && self.level() >= 1 {
                     if let ExprKind::Bin(BinOp::Add, x, y) = &base.kind {
                         if let ExprKind::Bin(BinOp::Add, s, o) = &x.kind {
+                            // (a hoisted row, a register index and a member's
+                            // offset: the index and offset summed, the row,
+                            // then the array's address added)
+                            if std::env::var("NOLHIDX").is_err() && disp > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") && matches!(&strip_casts(y).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                                if let (Some(ml @ Mem::Rv(_)), Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(o)), self.mem_operand(strip_casts(y)), self.sym_address(s)) {
+                                    self.emit("MOVW", &format!("A, {}", mj.fmt()));
+                                    self.load_const(disp as i64, 2, false);
+                                    self.emit("ADDW", "A");
+                                    self.emit("ADDW", &format!("A, {}", ml.fmt()));
+                                    self.emit("ADDW", &format!("A, #{}", sym));
+                                    return Mem::AtA;
+                                }
+                            }
                             if matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && const_of(o).is_none() && !o.ty.is_ptr() && const_of(y).is_none() && !y.ty.is_ptr() && o.ty.size(&self.m) == 2 && y.ty.size(&self.m) == 2 {
                                 let sum = Expr { kind: ExprKind::Bin(BinOp::Add, o.clone(), y.clone()), ty: o.ty.clone(), line: base.line };
                                 nb = Some(Expr { kind: ExprKind::Bin(BinOp::Add, s.clone(), Box::new(sum)), ty: base.ty.clone(), line: base.line });
@@ -15193,7 +15219,7 @@ impl<'a> Gen<'a> {
         let di = std::env::var("NODIRW0").is_err() && self.level() >= 1 && {
             let k = 0;
             matches!(self.out[k..].iter().rev().find(|x| matches!(x, Line::Ins(o, a) if (o == "AND" || o == "OR") && a.starts_with("CCR,"))), Some(Line::Ins(o, a)) if o == "AND" && a == "CCR, #191")
-        };
+        } || std::env::var("NOGPUSH0").is_err() && self.level() >= 1 && self.out.iter().any(|x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW0, #_")));
         if di {
             self.emit("MOVW", "A, RW0");
             self.emit("PUSHW", "A");
