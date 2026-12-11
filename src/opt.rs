@@ -6592,6 +6592,76 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
             s => Some(s),
         };
+        // (an else-if testing it again: that test reads the value kept)
+        let rel = matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) | ExprKind::Assign(..));
+        if let (Some(Stmt::If(c2, ..)), true) = (&first, std::env::var("NOCSEIFF2").is_err()) {
+            if !rel && std::env::var("CSEIFF2EQ").is_err() {
+                return;
+            }
+            let mut bad = false;
+            let mut hit = false;
+            crate::ast::walk_expr(c2, &mut |x| {
+                bad |= matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..));
+                hit |= sx(x) == key;
+            });
+            if bad || !hit {
+                return;
+            }
+        }
+        if let Some(Stmt::If(c2, ..)) = first {
+            if std::env::var("NOCSEIFF2").is_ok() {
+                return;
+            }
+            let ty = f.ty.unqual();
+            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                name: ".ct".into(),
+                ty: ty.clone(),
+                storage: Storage::Auto,
+                global: false,
+                defined: true,
+                has_init: false,
+                offset: 0,
+                param: false,
+                id: 0,
+                used: true,
+                label: None,
+                line: 0,
+                file: 0,
+                init: None,
+                addr_taken: false,
+                ord: 0,
+                referenced: true,
+                implicit: false,
+                implicit_read: 0,
+            }));
+            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
+            let mut done = false;
+            walk_mut(c, &mut |x| {
+                if !done && sx(strip_casts(x)) == key && !matches!(x.kind, ExprKind::Cast(..)) {
+                    let line = x.line;
+                    *x = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
+                    done = true;
+                    return true;
+                }
+                false
+            });
+            if !done {
+                return;
+            }
+            walk_mut(c2, &mut |x| {
+                if sx(x) == key {
+                    let line = x.line;
+                    let t = x.ty.clone();
+                    *x = tvar.clone();
+                    x.line = line;
+                    x.ty = t;
+                    return true;
+                }
+                false
+            });
+            out.push(tv);
+            return;
+        }
         let Some(Stmt::Expr(e1)) = first else { return };
         let step: i64 = match &e1.kind {
             ExprKind::IncDec(inc, _, x) if sx(strip_casts(x)) == key => if *inc { 1 } else { -1 },
