@@ -7926,6 +7926,10 @@ fn red_test(body: Vec<Line>) -> Vec<Line> {
 
 fn same_test(mut body: Vec<Line>) -> Vec<Line> {
     let pos: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.clone(), i)) } else { None }).collect();
+    // (followed to the end: each branch again until none changes)
+    let rounds = if std::env::var("NOSTFIX").is_err() { 8 } else { 1 };
+    for _round in 0..rounds {
+    let before = body.clone();
     for i in 0..body.len() {
         let Line::Br(op, pre, x) = &body[i] else { continue };
         if !pre.is_empty() || op == "BRA" || op.starts_with("BB") || op.starts_with("CB") || op.starts_with("CW") || op.starts_with("DB") {
@@ -7982,6 +7986,10 @@ fn same_test(mut body: Vec<Line>) -> Vec<Line> {
                 body[i] = Line::Br(op, String::new(), y);
             }
         }
+    }
+    if body == before {
+        break;
+    }
     }
     if std::env::var("NOSTDEAD").is_err() {
         body = drop_unreached(body);
