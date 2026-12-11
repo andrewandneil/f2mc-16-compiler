@@ -7706,7 +7706,8 @@ impl<'a> Gen<'a> {
                 }
                 if let Some(m) = self.mem_operand(base) {
                     // (a long is not reached through @A)
-                    if disp != 0 || e.ty.size(&self.m) == 4 && !e.ty.is_struct() {
+                    let wreg = std::env::var("NOWDEREFR").is_err() && self.level() >= 1 && e.ty.size(&self.m) == 2 && matches!(m, Mem::Frame(_));
+                    if disp != 0 || e.ty.size(&self.m) == 4 && !e.ty.is_struct() || wreg {
                         let r = self.rt;
                         self.use_reg(r);
                         self.emit("MOVW", &format!("RW{}, {}", r, m.fmt()));
