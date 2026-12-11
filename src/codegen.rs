@@ -14759,6 +14759,23 @@ impl<'a> Gen<'a> {
     }
 
     fn struct_copy(&mut self, l: &Expr, r: &Expr) {
+        // (interrupts disabled: RW0 kept across the copy on the stack)
+        let di = std::env::var("NODIRW0").is_err() && self.level() >= 1 && {
+            let k = 0;
+            matches!(self.out[k..].iter().rev().find(|x| matches!(x, Line::Ins(o, a) if (o == "AND" || o == "OR") && a.starts_with("CCR,"))), Some(Line::Ins(o, a)) if o == "AND" && a == "CCR, #191")
+        };
+        if di {
+            self.emit("MOVW", "A, RW0");
+            self.emit("PUSHW", "A");
+            self.struct_copy_in(l, r);
+            self.emit("POPW", "A");
+            self.emit("MOVW", "RW0, A");
+            return;
+        }
+        self.struct_copy_in(l, r);
+    }
+
+    fn struct_copy_in(&mut self, l: &Expr, r: &Expr) {
         if self.far_struct_copy(l, r) {
             return;
         }
