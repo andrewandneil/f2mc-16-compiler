@@ -3278,7 +3278,28 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                         // (a constant first, the value second: the value, then the constant)
                         let swapped = const_val(&a).is_some() && const_val(&c).is_none();
                         let (a, c) = if swapped { (c, Expr { kind: ExprKind::Const(const_val(&a).unwrap()), ty: bt.clone(), line: e2.line }) } else { (a, c) };
-                        let mut val = Expr { kind: ExprKind::Bin(op, Box::new(a), Box::new(c)), ty: bt.clone(), line: e2.line };
+                        let kk = match (const_val(&a), const_val(&c)) {
+                            (Some(x), Some(y)) if std::env::var("NOFOLDKK").is_err() => match op {
+                                BinOp::And => Some(x & y),
+                                BinOp::Or => Some(x | y),
+                                BinOp::Xor => Some(x ^ y),
+                                BinOp::Add => Some(x.wrapping_add(y)),
+                                BinOp::Sub => Some(x.wrapping_sub(y)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let mut val = if let Some(n) = kk {
+                            let n = match (t.size(&Default::default()), t.is_signed()) {
+                                (1, false) => n & 0xff,
+                                (1, true) => n as i8 as i64,
+                                (2, false) => n & 0xffff,
+                                _ => n as i16 as i64,
+                            };
+                            Expr { kind: ExprKind::Const(n), ty: bt.clone(), line: e2.line }
+                        } else {
+                            Expr { kind: ExprKind::Bin(op, Box::new(a), Box::new(c)), ty: bt.clone(), line: e2.line }
+                        };
                         if bt.size(&Default::default()) != t.size(&Default::default()) {
                             val = Expr { kind: ExprKind::Cast(Box::new(val), true), ty: t.unqual(), line: e2.line };
                         }
