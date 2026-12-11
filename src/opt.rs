@@ -4809,7 +4809,29 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let lb = hi && &*b.1.borrow().name == ".csb" || &*b.1.borrow().name == ".pa";
         let gf = std::env::var("NOGFIRST").is_err();
         // (a kept global's address used in a loop: first)
-        let gloop = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
+        let gloop = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)) && (std::env::var("NOGLOOPV").is_ok() || n.expr.map_or(true, |e| {
+            // (read through, not only an array's base)
+            let mut rd = false;
+            crate::ast::walk_expr(unsafe { &*e }, &mut |x| {
+                if let ExprKind::Deref(p) = &x.kind {
+                    rd |= matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v));
+                }
+                if let ExprKind::Member(p, ..) = &x.kind {
+                    rd |= matches!(&strip_casts(p).kind, ExprKind::Deref(q) if matches!(&strip_casts(q).kind, ExprKind::Var(y) if vkey(y) == vkey(v)));
+                }
+                // (a base indexed by something not only kept globals)
+                if let ExprKind::Bin(BinOp::Add, a, b) = &x.kind {
+                    for (p, q) in [(a, b), (b, a)] {
+                        if matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v)) {
+                            let mut other = false;
+                            crate::ast::walk_expr(q, &mut |z| other |= matches!(&z.kind, ExprKind::Var(y) if &*y.borrow().name != ".g"));
+                            rd |= other;
+                        }
+                    }
+                }
+            });
+            rd
+        })));
         let ga = gf && gloop(a.1);
         let gb = gf && gloop(b.1);
         // (at equal weight: a kept global's address before a switch's value)
@@ -5879,6 +5901,21 @@ pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
         return out;
     }
     fn key_of(x: &Expr) -> Option<(VKey, i64)> {
+        // (a global byte indexing a symbol at a constant past it: keyed by
+        // the negated constant)
+        if let ExprKind::Bin(BinOp::Add, a, c) = &x.kind {
+            if std::env::var("NOGCADD").is_err() {
+                if let (ExprKind::Var(v), ExprKind::Bin(BinOp::Add, s, k)) = (&strip_casts(a).kind, &c.kind) {
+                    let vb = v.borrow();
+                    if let (ExprKind::Addr(_), ExprKind::Const(k)) = (&s.kind, &k.kind) {
+                        if *k > 0 && vb.global && !vb.addr_taken && vb.ty.q & Q_VOLATILE == 0 && vb.ty.is_integer() && vb.ty.size(&Default::default()) == 1 && strip_casts(a).ty.size(&Default::default()) == 1 && a.ty.size(&Default::default()) == 2 {
+                            return Some((vkey(v), -*k));
+                        }
+                    }
+                }
+            }
+            return None;
+        }
         let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
         let ExprKind::Const(k) = c.kind else { return None };
         if k < 2 || x.ty.size(&Default::default()) != 2 {
@@ -5894,6 +5931,7 @@ pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
     fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
         match s {
             Stmt::If(c, a, b, _) => {
+                if std::env::var("DBGGC").is_ok() { eprintln!("GC {}", sx(c)); }
                 let mut calls = false;
                 let mut keys: Vec<((VKey, i64), usize, Expr)> = vec![];
                 crate::ast::walk_expr(c, &mut |x| {
@@ -5916,16 +5954,34 @@ pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
                         }
                         t.line = m.line;
                         let tv = match &t.kind { ExprKind::Var(v) => v.clone(), _ => unreachable!() };
+                        // (the value: the global plus the constant; each use the
+                        // temporary plus the symbol)
+                        let val = if k.1 < 0 {
+                            let ExprKind::Bin(_, a, _) = &m.kind else { unreachable!() };
+                            Expr { kind: ExprKind::Bin(BinOp::Add, a.clone(), Box::new(Expr { kind: ExprKind::Const(-k.1), ty: a.ty.clone(), line: m.line })), ty: a.ty.clone(), line: m.line }
+                        } else { m.clone() };
+                        if k.1 < 0 {
+                            t.ty = val.ty.clone();
+                            if let ExprKind::Var(x) = &t.kind { x.borrow_mut().ty = val.ty.clone(); }
+                        }
                         walk_mut(c, &mut |x| {
                             if key_of(x) == Some(k) {
                                 let line = x.line;
-                                *x = t.clone();
-                                x.line = line;
+                                if k.1 < 0 {
+                                    let ExprKind::Bin(_, _, c2) = &x.kind else { unreachable!() };
+                                    let ExprKind::Bin(_, s, _) = &c2.kind else { unreachable!() };
+                                    let mut tt = t.clone();
+                                    tt.line = line;
+                                    *x = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(tt), s.clone()), ty: x.ty.clone(), line };
+                                } else {
+                                    *x = t.clone();
+                                    x.line = line;
+                                }
                                 return true;
                             }
                             false
                         });
-                        let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(m.clone())), ty: m.ty.clone(), line: m.line };
+                        let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(val.clone())), ty: val.ty.clone(), line: m.line };
                         // (the temporary now stands in each use: found by it)
                         let tk = vkey(&tv);
                         fn has_t(e: &Expr, tk: VKey) -> bool {
@@ -5948,6 +6004,28 @@ pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
                             }
                         }
                         wrap_t(c, tk, &set);
+                        // (the global stepped by the constant first in the
+                        // arm: set from the temporary)
+                        if k.1 < 0 {
+                            let first = match &mut **a {
+                                Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
+                                x => Some(x),
+                            };
+                            if let Some(Stmt::Expr(e)) = first {
+                                let hit = match &e.kind {
+                                    ExprKind::IncDec(true, _, g) => k.1 == -1 && matches!(&strip_casts(g).kind, ExprKind::Var(v) if vkey(v) == k.0),
+                                    _ => false,
+                                };
+                                if hit {
+                                    let ExprKind::IncDec(_, _, g) = &e.kind else { unreachable!() };
+                                    let g = g.clone();
+                                    let line = e.line;
+                                    let mut tt = t.clone();
+                                    tt.line = line;
+                                    *e = Expr { kind: ExprKind::Assign(None, g.clone(), Box::new(tt)), ty: g.ty.clone(), line };
+                                }
+                            }
+                        }
                         out.push(tv);
                     }
                 }
