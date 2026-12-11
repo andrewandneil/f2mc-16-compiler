@@ -3460,6 +3460,11 @@ fn has_branch(e: &Expr) -> bool {
     b
 }
 
+thread_local! {
+    /// what is known on entering each switch being walked
+    static SW_ENTRY: std::cell::RefCell<Vec<(Vec<(VKey, Expr, Vec<VKey>, bool)>, Vec<(VKey, u32)>)>> = Default::default();
+}
+
 fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
     match s {
         Stmt::Expr(e) => {
@@ -3617,9 +3622,34 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
         }
         Stmt::Switch(e, b, _) => {
             subst(e, av);
+            // (a local's constant, the local set nowhere in the switch:
+            // known in it and after it)
+            let keep: Vec<(VKey, Expr, Vec<VKey>, bool)> = if std::env::var("NOSWKEEPK").is_err() {
+                let mut vars = vec![];
+                let mut mem = false;
+                each_expr(b, &mut |x| writes(x, &mut vars, &mut mem));
+                av.map.iter().filter(|x| x.2.is_empty() && !x.3 && const_val(&x.1).is_some() && !vars.contains(&x.0)).cloned().collect()
+            } else {
+                vec![]
+            };
+            let before = av.crossed.clone();
+            let crossed: Vec<(VKey, u32)> = keep.iter().map(|x| (x.0, av_crossed_line(&before, x.0).unwrap_or(x.1.line))).collect();
             av.clear();
+            av.map = keep.clone();
+            av.crossed = crossed.clone();
+            SW_ENTRY.with(|v| v.borrow_mut().push((keep.clone(), crossed.clone())));
             propagate(b, av, cands);
+            SW_ENTRY.with(|v| v.borrow_mut().pop());
             av.clear();
+            av.map = keep;
+            av.crossed = crossed;
+        }
+        // (a case label: what was known on entering its switch)
+        Stmt::Case(..) | Stmt::Default(_) if SW_ENTRY.with(|v| !v.borrow().is_empty()) => {
+            av.clear();
+            let (m, c) = SW_ENTRY.with(|v| v.borrow().last().cloned().unwrap());
+            av.map = m;
+            av.crossed = c;
         }
         Stmt::For(init, _, _, b, ..) => {
             if let Some(i) = init {
