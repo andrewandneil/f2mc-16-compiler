@@ -2340,7 +2340,7 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
     }).collect();
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {
-            *t = if (field_cmp[i] && std::env::var("NOFLDNOTHR").is_err() || o.starts_with("BB") && std::env::var("NOBBNOTHR").is_err() || std::env::var("CCNOTHR").is_ok() && o != "BRA") && thru_label.contains(t.as_str()) { t.clone() } else if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
+            *t = if (field_cmp[i] && std::env::var("NOFLDNOTHR").is_err() || o.starts_with("BB") && std::env::var("NOBBNOTHR").is_err() || std::env::var("NOCCNOTHR").is_err() && o != "BRA") && thru_label.contains(t.as_str()) { t.clone() } else if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
             if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
