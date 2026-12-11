@@ -3353,7 +3353,7 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     case_vals(b, &mut cs);
                                     cs.sort();
                                     let nn = cs.len() as i64;
-                                    nn >= 6 && !(cs[cs.len() - 1] - cs[0] + 1 < 2 * nn)
+                                    (nn >= 6 || std::env::var("SWLINKEEP").is_ok() && nn >= std::env::var("SWLKN").ok().and_then(|x| x.parse().ok()).unwrap_or(2)) && !(nn >= 6 && cs[cs.len() - 1] - cs[0] + 1 < 2 * nn)
                                 });
                                 // (past stores of a nonzero constant to a global byte: A untouched)
                                 let mut j = k + 1;
@@ -4011,6 +4011,21 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     });
+    // (a switch on a local compares in turn, reading it for each case)
+    // (not where a switch's value has a temporary of its own)
+    if std::env::var("NOSWRDW").is_err() {
+        let tmp_exprs: Vec<*const Expr> = SW_TMP.with(|m| m.borrow().iter().map(|x| x.1).collect());
+        for v in live.iter().filter(|v| !v.borrow().name.starts_with('.')) {
+            let k = vkey(v);
+            if std::env::var("SWRDSKIP").is_ok() && tmp_exprs.iter().any(|e| mentions(unsafe { &**e }, k)) {
+                continue;
+            }
+            let x = switch_reads_of(body, k) as u64;
+            if x > 0 {
+                *w.entry(k).or_insert(0) += x;
+            }
+        }
+    }
     for (k, x) in given {
         w.insert(*k, *x);
     }
@@ -4237,6 +4252,22 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
         la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
     });
+    // (a switch's temporary before the named local it copies)
+    if std::env::var("NOSWTFIRST").is_err() {
+        let mut i = 0;
+        while i < order.len() {
+            let t = order[i].1;
+            if t.borrow().name.starts_with(".sw") {
+                let tk = vkey(t);
+                let at = order[..i].iter().position(|(_, x)| !x.borrow().name.starts_with('.') && swt.iter().any(|(k, e, _)| *k == tk && mentions(unsafe { &**e }, vkey(x))));
+                if let Some(j) = at {
+                    let it = order.remove(i);
+                    order.insert(j, it);
+                }
+            }
+            i += 1;
+        }
+    }
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOSWV").is_err() && swt.is_empty() {
         switch_rw0_vars(body, &mut sw0);
