@@ -2981,7 +2981,8 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                         };
                         let bf = std::env::var("NOSUBBF").is_err() && matches!(c.kind, ExprKind::Member(_, _, _, Some(_)))
                             || COPY_DEAD.with(|m| m.borrow().contains(&vk));
-                        let computed = (!matches!(c.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(_)) || deref_computed || bf) && std::env::var("NOSUBM").is_err();
+                        let mem = std::env::var("NOSUBMEM").is_err() && matches!(c.kind, ExprKind::Member(..));
+                        let computed = (!matches!(c.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(_)) || deref_computed || bf || mem) && std::env::var("NOSUBM").is_err();
                         x.line = line | if computed { SUBST_MARK } else { 0 };
                         if computed && COPY_DEAD.with(|m| m.borrow().contains(&vk)) {
                             COPY_LINES.with(|m| m.borrow_mut().insert(line & !SUBST_MARK, dline));
