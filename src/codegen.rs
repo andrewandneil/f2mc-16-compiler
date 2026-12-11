@@ -1911,6 +1911,9 @@ impl<'a> Gen<'a> {
                 if std::env::var("NOGPTR").is_err() {
                     gs.extend(crate::opt::cse_gptrs(&mut b2, &gskip));
                 }
+                // (in a tie: the global referenced least in the whole
+                // file, then the one declared first, takes the lower
+                // register)
                 let mut all = flocals.clone();
                 all.extend(tmps.iter().cloned());
                 all.extend(gs.iter().map(|(t, _, _)| t.clone()));
@@ -1921,7 +1924,30 @@ impl<'a> Gen<'a> {
                 };
                 all.extend(swt.iter().map(|(t, _)| t.clone()));
                 let gregs: &[u8] = if swt.is_empty() && std::env::var("NOSW0").is_err() && crate::opt::switch_holds_rw0(&b2) { &[1] } else { &[0, 1] };
-                let rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
+                let mut rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
+                // (kept global addresses of one weight: the lower registers
+                // to those referenced least in the whole file, then to
+                // those declared first; the same ones kept)
+                if std::env::var("NOGREFS").is_err() && gs.len() >= 2 {
+                    let key = |k: &*const std::cell::RefCell<crate::ast::Var>| {
+                        let n = crate::parse::REF_COUNT.with(|m| m.borrow().get(&(*k as usize)).copied().unwrap_or(0));
+                        let o = unsafe { (**k).borrow().ord };
+                        (std::cmp::Reverse(n), std::cmp::Reverse(o))
+                    };
+                    let mut order: Vec<usize> = (0..gs.len()).collect();
+                    order.sort_by_key(|&i| key(&gs[i].1));
+                    if order.iter().enumerate().any(|(a, &b)| a != b) {
+                        let mut all2 = flocals.clone();
+                        all2.extend(tmps.iter().cloned());
+                        all2.extend(order.iter().map(|&i| gs[i].0.clone()));
+                        all2.extend(swt.iter().map(|(t, _)| t.clone()));
+                        let rv2 = crate::opt::allocate_w(&b2, &all2, &self.dead_locals, &given, gregs);
+                        let held = |r: &std::collections::HashMap<_, u8>| gs.iter().map(|(t, _, _)| r.contains_key(&std::rc::Rc::as_ptr(t))).collect::<Vec<bool>>();
+                        if held(&rv2) == held(&rv) {
+                            rv = rv2;
+                        }
+                    }
+                }
                 let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t))).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {

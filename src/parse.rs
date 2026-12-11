@@ -1848,6 +1848,7 @@ impl<'a> Parser<'a> {
                 match self.lookup(&t.text) {
                     Some(Sym::Var(v)) => {
                         v.borrow_mut().referenced = true;
+                        REF_COUNT.with(|m| *m.borrow_mut().entry(Rc::as_ptr(&v) as usize).or_insert(0) += 1);
                         let ty = v.borrow().ty.clone();
                         return self.mk(ExprKind::Var(v), ty, line);
                     }
@@ -2331,4 +2332,10 @@ fn const_expr(e: &Expr, addr: bool) -> bool {
         ExprKind::Cond(c, a, b) => const_expr(c, false) && const_expr(a, false) && const_expr(b, false),
         _ => false,
     }
+}
+
+thread_local! {
+    /// each variable's references in the whole file (by its cell's
+    /// address): the original's count, never reset between functions
+    pub static REF_COUNT: RefCell<std::collections::HashMap<usize, u32>> = Default::default();
 }
