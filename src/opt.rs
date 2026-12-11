@@ -3790,6 +3790,15 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         // (a global's element at a constant place)
         ExprKind::Assign(None, l, r) if std::env::var("NOGFLEL").is_err() && gconst_place(l) => first_leaf(r),
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLAR").is_err() && const_val(b).is_some() => first_leaf(a),
+        // (a word compared with a local word)
+        ExprKind::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b)
+            if std::env::var("NOCMPLOC").is_err()
+                && strip_casts(a).ty.size(&Default::default()) == 2
+                && matches!(strip_casts(a).kind, ExprKind::Var(_))
+                && matches!(&strip_casts(b).kind, ExprKind::Var(v) if { let vb = v.borrow(); !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && vb.ty.q & Q_VOLATILE == 0 && !vb.addr_taken && vb.ty.size(&Default::default()) == 2 }) =>
+        {
+            first_leaf(a)
+        }
         // (an operation with a local)
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLVAR").is_err() && matches!(&strip_casts(b).kind, ExprKind::Var(v) if { let vb = v.borrow(); !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && vb.ty.q & Q_VOLATILE == 0 && !vb.addr_taken }) => first_leaf(a),
         // (a shift by a constant)
