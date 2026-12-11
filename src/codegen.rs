@@ -336,6 +336,8 @@ pub struct Gen<'a> {
     if_post: std::collections::HashSet<*const Stmt>,
     /// the label count where an if's end label was taken
     if_mid: std::collections::HashMap<*const Stmt, u32>,
+    /// arms of a chain that ends the then-block of an if without else
+    noelse_tail: std::collections::HashSet<*const Stmt>,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
     /// the last statement a `++g` (a switch on g may follow on its line)
@@ -401,6 +403,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             loop_pre: Default::default(),
             if_post: Default::default(),
             if_mid: Default::default(),
+            noelse_tail: Default::default(),
             late_ph: 0,
             pre_step: None,
             brk_mid: false,
@@ -2259,6 +2262,38 @@ impl<'a> Gen<'a> {
         });
         // body
         let body_start = self.out.len();
+        self.noelse_tail.clear();
+        {
+            fn arms(s: &Stmt, set: &mut std::collections::HashSet<*const Stmt>) {
+                if let Stmt::If(_, _, b, _) = s {
+                    set.insert(s as *const Stmt);
+                    if let Some(b) = b {
+                        arms(b, set);
+                    }
+                }
+            }
+            fn walk(s: &Stmt, set: &mut std::collections::HashSet<*const Stmt>) {
+                match s {
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, set)),
+                    Stmt::If(_, a, b, _) => {
+                        if b.is_none() {
+                            if let Stmt::Block(v, ..) = &**a {
+                                if let Some(l @ Stmt::If(_, _, Some(_), _)) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) {
+                                    arms(l, set);
+                                }
+                            }
+                        }
+                        walk(a, set);
+                        if let Some(b) = b {
+                            walk(b, set);
+                        }
+                    }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, set),
+                    _ => {}
+                }
+            }
+            walk(&f.body, &mut self.noelse_tail);
+        }
         self.stmt_t(&f.body, true);
         // the closing line only when control can reach the end
         let ends_with_return = !stmt_falls(&f.body);
@@ -3435,6 +3470,22 @@ impl<'a> Gen<'a> {
                             && (std::env::var("NOCLANYBR").is_err() || self.out.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lelse && o.starts_with("BB"))))
                     };
                     let rbb = self.out.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lelse && o.starts_with("BB")));
+                    // (otherwise, the last of a chain: its closing line
+                    // only between labels kept apart)
+                    if was_else >= 1 && !bf && self.level() >= 1 && std::env::var("NORUNLINE").is_err() && !self.noelse_tail.contains(&(s as *const Stmt)) {
+                        if let Stmt::Block(_, e, _) = **a {
+                            let k = self.out.len();
+                            self.line(e);
+                            for l in self.out[k..].iter_mut() {
+                                if let Line::Dbg(d) = l {
+                                    if d.trim_start_matches('\u{0}').starts_with("._LINE") {
+                                        let p = d.find('.').unwrap();
+                                        d.insert(p, '\u{f}');
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (was_else >= 1 || rany) && bf && self.level() >= 1 && std::env::var("NOELIF").is_err() {
                         if let Stmt::Block(_, e, _) = **a {
                             let k = self.out.len();

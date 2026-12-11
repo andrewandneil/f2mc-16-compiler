@@ -1718,6 +1718,35 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
         }
         body = b2;
     }
+    // (a chain's closing line: after each label of its run but the last)
+    let mut run_lines: Vec<(String, String)> = vec![];
+    if body.iter().any(|l| matches!(l, Line::Dbg(d) if d.contains('\u{f}'))) {
+        let mut b2: Vec<Line> = Vec::with_capacity(body.len());
+        for i in 0..body.len() {
+            if let Line::Dbg(d) = &body[i] {
+                if d.contains('\u{f}') {
+                    // (after a label of its own: none)
+                    let mut bit_before = false;
+                    for l in b2.iter().rev() {
+                        match l {
+                            Line::Label(a) => bit_before |= if bitany { bit_any.contains(a) } else { bit_only.get(a).copied().unwrap_or(false) },
+                            _ => break,
+                        }
+                    }
+                    let anchor = match body.get(i + 1) {
+                        Some(Line::Label(b)) if !bit_before => Some(b.clone()),
+                        _ => None,
+                    };
+                    if let Some(a) = anchor {
+                        run_lines.push((a, d.replace('\u{f}', "")));
+                    }
+                    continue;
+                }
+            }
+            b2.push(body[i].clone());
+        }
+        body = b2;
+    }
     let mut map = std::collections::HashMap::new();
     let mut out: Vec<Line> = Vec::with_capacity(body.len());
     let mut i = 0;
@@ -1773,6 +1802,24 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
                 }
             }
             _ => {}
+        }
+    }
+    for (a, x) in run_lines {
+        let a = map.get(&a).cloned().unwrap_or(a);
+        let Some(p) = out.iter().position(|l| matches!(l, Line::Label(n) if *n == a)) else { continue };
+        let mut s0 = p;
+        while s0 > 0 && matches!(out[s0 - 1], Line::Label(_)) {
+            s0 -= 1;
+        }
+        let mut e0 = p;
+        while matches!(out.get(e0 + 1), Some(Line::Label(_))) {
+            e0 += 1;
+        }
+        for k in (s0..e0).rev() {
+            let (Line::Label(l1), Line::Label(l2)) = (&out[k], &out[k + 1]) else { continue };
+            if kept_for_bits(l1, l2, &bit_only) {
+                out.insert(k + 1, Line::Dbg(x.clone()));
+            }
         }
     }
     out
