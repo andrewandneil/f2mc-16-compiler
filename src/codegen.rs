@@ -11204,6 +11204,12 @@ impl<'a> Gen<'a> {
                                     self.emit(rmw_ins(*bop, 1), &format!("{}, A", m.fmt()));
                                     return;
                                 }
+                                // (x = y op x, y a local in a register: in memory)
+                                if std::env::var("NORMWSWAP").is_err() && same_lvalue(b, l) && *bop != BinOp::Sub && matches!(self.mem_operand(a), Some(Mem::Rv(_))) {
+                                    self.ev(a);
+                                    self.emit(rmw_ins(*bop, 1), &format!("{}, A", m.fmt()));
+                                    return;
+                                }
                                 self.store_to(&m, &ty, r);
                                 return;
                             }
