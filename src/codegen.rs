@@ -4274,6 +4274,11 @@ impl<'a> Gen<'a> {
         // variable read itself)
         let word_var = simple && !byte;
         let tree = n >= 6;
+        // (one value tested: compared straight from A)
+        if n == 1 && !simple && std::env::var("NOSWT1").is_err() && se.ty.q & Q_VOLATILE == 0 {
+            self.switch_tree(e, vals, dt, true, true, byte, signed);
+            return;
+        }
         if tree && !word_var || !simple {
             // (optimized: the value is a temporary variable, which takes
             // a number of the LS_ count)
@@ -6057,6 +6062,17 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
+            // (the right using R0, the left not: the right first, in RL2)
+            if std::env::var("NOLCMPR0").is_err() && self.level() >= 1 && self.rt == 0 && needs_r0(b) && !needs_r0(a) && !has_call(a) && !has_call(b) && !self.value_cmp {
+                self.ev(b);
+                self.use_reg(4);
+                self.use_reg(5);
+                self.emit("MOVL", "RL2, A");
+                self.ev(a);
+                self.emit("CMPL", "A, RL2");
+                self.br(branch_op(op, uns), target);
+                return;
+            }
             // both computed: the first kept in a long register
             self.ev(a);
             let r = self.rt;
@@ -6106,7 +6122,7 @@ impl<'a> Gen<'a> {
         // compare with a constant
         if let Some(k) = const_of(b) {
             let (inner, byte) = byte_source(a);
-            let byte = byte && !matches!(&inner.kind, ExprKind::Assign(None, _, r) if !self.is_simple(r)) && !matches!(&inner.kind, ExprKind::Assign(Some(_), ..) | ExprKind::IncDec(..));
+            let byte = byte && !matches!(&inner.kind, ExprKind::Assign(None, _, r) if !self.is_simple(r) || std::env::var("NOASNVAR").is_err() && !matches!(strip_casts(r).kind, ExprKind::Var(_))) && !matches!(&inner.kind, ExprKind::Assign(Some(_), ..) | ExprKind::IncDec(..));
             // (a byte local in a register: a word)
             let byte = byte && !(matches!(inner.kind, ExprKind::Var(_)) && matches!(self.mem_operand(inner), Some(Mem::Rv(_))));
             if k == 0 && (op == BinOp::Eq || op == BinOp::Ne) && !self.value_cmp {
@@ -9421,7 +9437,7 @@ impl<'a> Gen<'a> {
             self.store_mem(m, ty);
             return;
         }
-        if self.is_simple(r) && !converted {
+        if self.is_simple(r) && !converted && !(std::env::var("NOASNVAR").is_err() && self.level() >= 1 && !matches!(strip_casts(r).kind, ExprKind::Var(_)) && const_of(r).is_none()) {
             self.store_to(m, ty, r);
             self.ev(r);
             return;

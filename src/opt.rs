@@ -4397,11 +4397,32 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
             Stmt::Switch(e, b, _) => {
                 let mut v = vec![];
                 cases(b, &mut v);
+                // (a case falling straight into the default: not tested)
+                if std::env::var("NOSWUNT").is_err() {
+                    let un = untested_cases(b);
+                    let mut drop = vec![];
+                    fn cs(s: &Stmt, un: &std::collections::HashSet<*const Stmt>, out: &mut Vec<i64>) {
+                        match s {
+                            Stmt::Case(k, _) if un.contains(&(s as *const Stmt)) => out.push(*k),
+                            Stmt::Block(v, ..) => v.iter().for_each(|x| cs(x, un, out)),
+                            Stmt::If(_, a, b, _) => {
+                                cs(a, un, out);
+                                if let Some(b) = b {
+                                    cs(b, un, out);
+                                }
+                            }
+                            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => cs(b, un, out),
+                            _ => {}
+                        }
+                    }
+                    cs(b, &un, &mut drop);
+                    v.retain(|x| !drop.contains(x));
+                }
                 v.sort();
                 v.dedup();
                 // (a tree's: a few compared in turn keep a scratch register)
                 // (or a few compared in turn, on a value computed: one temporary)
-                let small = v.len() < 6 && std::env::var("NOSWTSMALL").is_err() && !matches!(strip_casts(e).kind, ExprKind::Var(_)) && !is_bitfield(strip_casts(e));
+                let small = v.len() < 6 && (v.len() > 1 || std::env::var("NOSWT1").is_ok()) && std::env::var("NOSWTSMALL").is_err() && !matches!(strip_casts(e).kind, ExprKind::Var(_)) && !is_bitfield(strip_casts(e));
                 if switch_holds_rw0_here(s) && (v.len() >= 6 || small || std::env::var("SWTALL").is_ok()) {
                     let se = strip_casts(e);
                     let gref = std::env::var("NOSWG").is_err() && matches!(&se.kind, ExprKind::Deref(x) if matches!(&x.kind, ExprKind::Var(t) if &*t.borrow().name == ".g"));
@@ -5168,7 +5189,16 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     && body[pos[0]..=*pos.last().unwrap()].iter().filter(|l| matches!(l, Line::Ins(o, _) if o == "CMPW" || o == "CMP")).count() >= 2
             };
             let others: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_))).collect();
-            if others.len() == 1 && others.iter().all(|r| matches!(r, Reg::W(w) if sw_temp(*w))) {
+            // (or a value saved and read back once in straight code)
+            let saved = |w: u8| -> bool {
+                let name = format!("RW{}", w);
+                let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::W(w)))).collect();
+                std::env::var("NOT5SAVE").is_err() && pos.len() == 2
+                    && matches!(&body[pos[0]], Line::Ins(o, a) if o == "MOVW" && *a == format!("{}, A", name))
+                    && matches!(&body[pos[1]], Line::Ins(o, a) if o == "MOVW" && *a == format!("A, {}", name))
+                    && !body[pos[0]..pos[1]].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)))
+            };
+            if others.len() == 1 && others.iter().all(|r| matches!(r, Reg::W(w) if sw_temp(*w) || saved(*w))) {
                 if let Some(to) = [5u8, 6, 7].iter().find(|w| !vars.contains(w) && !temps.contains(&Reg::W(**w))) {
                     keep4 = Some((others.iter().copied().collect::<Vec<_>>(), *to));
                     continue;
@@ -5409,7 +5439,16 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                             return false;
                         }
                         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
-                        !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1)))
+                        let vw = format!("VW{}", w);
+                        let set_first = |ti: usize| -> bool {
+                            std::env::var("NODEADSET").is_err() && body[ti..].iter().find_map(|l| match l {
+                                Line::Ins(o, a) if a.contains(&vw) => Some(matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with(&format!("{}, ", vw)) && !a[vw.len()..].contains(&vw)),
+                                Line::Br(_, a, _) if a.contains(&vw) => Some(false),
+                                Line::Label(_) | Line::Br(..) => Some(false),
+                                _ => None,
+                            }).unwrap_or(false)
+                        };
+                        !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1 && !set_first(ti + 1))))
                     };
                     let mut seq2 = if flat { [4u8, 5, 0, 1, 2, 6, 7] } else { seq };
                     // (of locals dead before it: the last to die first)
@@ -5450,7 +5489,32 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                             continue;
                         }
                     }
-                    let t = [0u8, 2, 3].iter().find(|l| segs.iter().all(|s| free(&held, 2 * **l, *s) && free(&held, 2 * **l + 1, *s))).map(|l| Reg::L(*l));
+                    // (a local's register, that local dead before it,
+                    // nothing jumping back into its span)
+                    let ldead = |w: u8, sp: (usize, usize)| -> bool {
+                        if std::env::var("NOLDEAD").is_ok() || !vars.contains(&w) || w < 4 || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                            return false;
+                        }
+                        let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                        if vs.1 >= sp.0 {
+                            return false;
+                        }
+                        let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                        // (a jump back to where the local is set afresh
+                        // before any read: not live there)
+                        let vw = format!("VW{}", w);
+                        let set_first = |ti: usize| -> bool {
+                            body[ti..].iter().find_map(|l| match l {
+                                Line::Ins(o, a) if a.contains(&vw) => Some(matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with(&format!("{}, ", vw)) && !a[vw.len()..].contains(&vw)),
+                                Line::Br(_, a, _) if a.contains(&vw) => Some(false),
+                                Line::Label(_) | Line::Br(..) => Some(false),
+                                _ => None,
+                            }).unwrap_or(false)
+                        };
+                        !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1 && !set_first(ti + 1))))
+                    };
+                    let ok = |w: u8, s: (usize, usize)| free(&held, w, s) || ldead(w, s) || !vars.contains(&w) && w != 3 && !held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) ;
+                    let t = [0u8, 2, 3].iter().find(|l| segs.iter().all(|s| ok(2 * **l, *s) && ok(2 * **l + 1, *s))).map(|l| Reg::L(*l));
                     if let (Some(t), true) = (t, segs.len() > 1) {
                         for w in words(t) {
                             for s in &segs {
