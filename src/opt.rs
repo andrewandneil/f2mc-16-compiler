@@ -4688,7 +4688,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     // nothing jumping back over it: the register shared)
     let before_var = |r: &Reg| -> bool {
         let Reg::W(w) = r else { return false };
-        if std::env::var("NOSHARE").is_ok() {
+        if std::env::var("SHARE").is_err() {
             return false;
         }
         let Some(&vs) = span.get(&Reg::V(*w)) else { return false };
