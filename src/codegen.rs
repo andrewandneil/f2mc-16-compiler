@@ -7596,7 +7596,10 @@ impl<'a> Gen<'a> {
             BinOp::Mul => {
                 if sz == 4 {
                     if let Some(c) = const_of(b) {
-                        if c == 2 && b.ty.tdef.as_deref() == Some("$scale") {
+                        // (-O 1: a variable's index shifted as a long; a
+                        // computed one as a word)
+                        let wordsh = self.level() == 0 || std::env::var("NOSCALELSLL").is_ok() || matches!(strip_casts(a).kind, ExprKind::Bin(..));
+                        if c == 2 && b.ty.tdef.as_deref() == Some("$scale") && wordsh {
                             self.ev(a);
                             self.emit("LSLW", "A");
                             return;
