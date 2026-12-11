@@ -4622,7 +4622,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
         let isl = |v: &VarRef| { let b = v.borrow(); b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() };
-        let lmin = std::env::var("LONGMIN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        let lmin = std::env::var("LONGMIN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(4);
         let l4a = lf && isl(a.1) && w.get(&vkey(a.1)).copied().unwrap_or(0) >= lmin;
         let l4b = lf && isl(b.1) && w.get(&vkey(b.1)).copied().unwrap_or(0) >= lmin;
         let cta = l4a && &*a.1.borrow().name == ".ct";
