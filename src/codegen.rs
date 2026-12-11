@@ -6965,7 +6965,37 @@ impl<'a> Gen<'a> {
                     self.load_mem(&m, &base.ty);
                     return Mem::AtA;
                 }
-                self.ev(base);
+                // (an index less a constant, the displacement past it: the
+                // two cancelled)
+                let mut disp = disp;
+                let mut nb: Option<Expr> = None;
+                if disp > 0 && self.level() >= 1 && std::env::var("NOSUBDISP").is_err() {
+                    if let ExprKind::Bin(BinOp::Add, p, q) = &base.kind {
+                        for (a, ix) in [(p, q), (q, p)] {
+                            if !a.ty.is_ptr() || ix.ty.is_ptr() {
+                                continue;
+                            }
+                            let si = strip_casts(ix);
+                            if let ExprKind::Bin(BinOp::Sub, x, k) = &si.kind {
+                                if let Some(k) = const_of(k) {
+                                    if k > 0 && (k as i32) <= disp {
+                                        let mut xx = (**x).clone();
+                                        if xx.ty.size(&self.m) != ix.ty.size(&self.m) || xx.ty.is_signed() != ix.ty.is_signed() {
+                                            xx = Expr { kind: ExprKind::Cast(Box::new(xx), true), ty: ix.ty.clone(), line: ix.line };
+                                        }
+                                        nb = Some(Expr { kind: ExprKind::Bin(BinOp::Add, a.clone(), Box::new(xx)), ty: base.ty.clone(), line: base.line });
+                                        disp -= k as i32;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match &nb {
+                    Some(b) => self.ev(b),
+                    None => self.ev(base),
+                }
                 let disp = self.fold_disp(disp);
                 if disp == 0 {
                     return Mem::AtA;
