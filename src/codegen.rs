@@ -9182,7 +9182,9 @@ impl<'a> Gen<'a> {
             return;
         }
         let reg = self.to_reg();
-        self.emit("MOVW", &format!("A, RW{}", reg));
+        if !(std::env::var("NOKEEPREG1").is_err() && self.level() >= 1) {
+            self.emit("MOVW", &format!("A, RW{}", reg));
+        }
         self.store_mem(m, ty);
         self.emit("MOVW", &format!("A, RW{}", reg));
     }
