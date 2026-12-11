@@ -4394,6 +4394,28 @@ impl<'a> Gen<'a> {
         self.switch_tree(e, &vals[m + 1..], dt, simple, false, byte, signed);
     }
 
+    /// A test of frame variables only (not in registers) against zero.
+    fn frame_zero_test(&self, b: &Expr) -> bool {
+        let mut fr = false;
+        let mut other = false;
+        crate::ast::walk_expr(b, &mut |x| {
+            if let ExprKind::Var(v) = &x.kind {
+                if self.in_frame(x) && !self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)) {
+                    fr = true;
+                } else {
+                    other = true;
+                }
+            }
+        });
+        let zt = match &strip_casts(b).kind {
+            ExprKind::Bin(BinOp::Eq | BinOp::Ne, _, z) => const_of(z) == Some(0),
+            ExprKind::Var(_) => true,
+            ExprKind::Un(UnOp::LNot, _) => true,
+            _ => false,
+        };
+        fr && !other && zt
+    }
+
     /// The original numbers a label when it reaches some right operands.
     fn reach(&mut self, b: &Expr) {
         let p = b as *const Expr;
@@ -4526,6 +4548,38 @@ impl<'a> Gen<'a> {
             bi.map_or(false, |bi| bi >= 1 && RELINED.with(|m| m.borrow().contains(&(v[bi - 1] as *const Expr as usize)) || m.borrow().contains(&(strip_casts(v[bi - 1]) as *const Expr as usize))))
         });
         let lead_mem = lead_mem || after_bb || after_bit;
+        // (the second operand of a chain: never)
+        let pos2 = std::env::var("NOPOS2").is_err() && self.roots.last().map_or(false, |&r| {
+            fn par<'e>(e: &'e Expr, p: *const Expr) -> Option<&'e Expr> {
+                match &strip_casts(e).kind {
+                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) => {
+                        if &**r as *const Expr == p || strip_casts(r) as *const Expr == p {
+                            return Some(e);
+                        }
+                        par(l, p).or_else(|| par(r, p))
+                    }
+                    ExprKind::Un(UnOp::LNot, l) => par(l, p),
+                    _ => None,
+                }
+            }
+            let pe = par(unsafe { &*r }, p);
+            // (unless the chain is the whole test and ends with it)
+            let r0 = if std::env::var("NOPOS2ROOT").is_err() { self.roots.first().copied().unwrap_or(r) } else { r };
+            let whole = pe.map_or(false, |e| std::ptr::eq(strip_casts(e), strip_casts(unsafe { &*r0 })));
+            match pe.map(|e| &strip_casts(e).kind) {
+                Some(ExprKind::Bin(BinOp::LAnd, l, _)) => !whole && !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && !matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)),
+                _ => false,
+            }
+        }) && self.frame_zero_test(b);
+        // (a group after || led by a frame variable's zero test: none)
+        let head_fz = std::env::var("NOHEADFZ").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd, ..)) && {
+            let mut x = strip_casts(b);
+            while let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) = &x.kind {
+                x = strip_casts(l);
+            }
+            self.frame_zero_test(x)
+        };
+        let lead_mem = lead_mem && !pos2 && !head_fz;
         if self.level() >= 1 && (mode == 2 || mode == 1 && self.extra_at.iter().any(|&(q, _)| q == p) || mode == 3 && lead_mem) {
             RELINED.with(|m| {
                 m.borrow_mut().insert(b as *const Expr as usize);
