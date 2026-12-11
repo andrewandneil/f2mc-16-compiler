@@ -4735,6 +4735,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
             }
             let mut ok = true;
             let mut chosen = vec![];
+            if std::env::var("DBGSEG").is_ok() { eprintln!("SEG {:?} {:?} held={:?}", r, segs, held); }
             for &sp in &segs {
                 match [0u8, 1, 4, 5, 6, 7, 2].iter().find(|w| free(&held, **w, sp)) {
                     Some(w) => {
@@ -4786,7 +4787,20 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                         !body.iter().enumerate().any(|(j, l)| j > sp.0 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= sp.1 && ti < j)))
                     };
-                    (if flat { [4u8, 5, 0, 1, 2, 6, 7] } else { seq }).iter().find(|w| free(&held, **w, sp) || unborn(**w)).map(|w| Reg::W(*w))
+                    // (a switch's local register, that local's last read
+                    // before it, nothing jumping back into the local's span)
+                    let dead = |w: u8| -> bool {
+                        if std::env::var("NOVDEAD").is_ok() || !vars.contains(&w) || w < 4 || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                            return false;
+                        }
+                        let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                        if vs.1 >= sp.0 {
+                            return false;
+                        }
+                        let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                        !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1)))
+                    };
+                    (if flat { [4u8, 5, 0, 1, 2, 6, 7] } else { seq }).iter().find(|w| free(&held, **w, sp) || unborn(**w) || dead(**w)).map(|w| Reg::W(*w))
                 }
                 Reg::L(_) => {
                     let segs = if std::env::var("NOSEGW").is_err() { segments(r).unwrap_or(vec![sp]) } else { vec![sp] };
