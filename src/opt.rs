@@ -1804,6 +1804,30 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
             _ => {}
         }
     }
+    // (a chain's closing line after its end label: again after each
+    // bit-test label following it but the last)
+    if std::env::var("NORUN7").is_err() {
+        let mut k = 0;
+        while k < out.len() {
+            if let Line::Dbg(d) = &out[k] {
+                if d.contains('\u{7}') && k > 0 && matches!(out[k - 1], Line::Label(_)) {
+                    let x = Line::Dbg(d.replace('\u{7}', ""));
+                    let mut j = k + 1;
+                    while let (Some(Line::Label(l1)), Some(Line::Label(l2))) = (out.get(j), out.get(j + 1)) {
+                        if kept_for_bits(l1, l2, &bit_only) {
+                            out.insert(j + 1, x.clone());
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    k = j;
+                    continue;
+                }
+            }
+            k += 1;
+        }
+    }
     for (a, x) in run_lines {
         let a = map.get(&a).cloned().unwrap_or(a);
         let Some(p) = out.iter().position(|l| matches!(l, Line::Label(n) if *n == a)) else { continue };
