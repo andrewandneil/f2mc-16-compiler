@@ -1940,7 +1940,7 @@ impl<'a> Gen<'a> {
                 let (pt, promoted) = crate::opt::cse_params(&mut b2, &f.params);
                 tmps.extend(pt);
                 self.promoted = promoted;
-                let mut gs = if std::env::var("NOGCSE").is_ok() { vec![] } else { crate::opt::cse_globals(&mut b2, &f.body, &gskip) };
+                let mut gs = if std::env::var("NOGCSE").is_ok() { vec![] } else { crate::opt::cse_globals(&mut b2, if std::env::var("NOGPREOPT").is_err() { &body } else { &f.body }, &gskip) };
                 if std::env::var("NOGPTR").is_err() {
                     gs.extend(crate::opt::cse_gptrs(&mut b2, &gskip));
                 }
@@ -1990,7 +1990,19 @@ impl<'a> Gen<'a> {
                 }
                 // (a late one sharing its register with a named local: not)
                 if std::env::var("NOLATENAMED").is_err() {
-                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| !v.borrow().name.starts_with('.') && rv.get(&std::rc::Rc::as_ptr(v)) == Some(r)))).map(|(_, k, _)| *k).collect();
+                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| (!v.borrow().name.starts_with('.') || std::env::var("NOLATEGG").is_err() && &*v.borrow().name == ".g" && !std::rc::Rc::ptr_eq(v, t) && {
+                        // (another kept global read past where this one is set)
+                        let (tk, vk) = (crate::opt::vkey(t), crate::opt::vkey(v));
+                        let (mut i, mut first_t, mut last_v) = (0usize, usize::MAX, 0usize);
+                        crate::opt::each_expr(&b2, &mut |e| {
+                            i += 1;
+                            let (mut ht, mut hv) = (false, false);
+                            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(y) = &x.kind { let k = crate::opt::vkey(y); ht |= k == tk; hv |= k == vk; });
+                            if ht && first_t == usize::MAX { first_t = i; }
+                            if hv { last_v = i; }
+                        });
+                        last_v > first_t
+                    }) && rv.get(&std::rc::Rc::as_ptr(v)) == Some(r)))).map(|(_, k, _)| *k).collect();
                     if !bad.is_empty() {
                         gskip.extend(bad);
                         continue;
@@ -7706,6 +7718,16 @@ impl<'a> Gen<'a> {
                     }
                 }
                 if let Some(m) = self.mem_operand(base) {
+                    // (a kept global's address: through its register)
+                    let mut bb = base;
+                    while let ExprKind::Cast(y, _) = &bb.kind { bb = y; }
+                    if let (Mem::Rv(r), true, ExprKind::Var(v)) = (&m, std::env::var("NOGARR3").is_err(), &bb.kind) {
+                        if &*v.borrow().name == ".g" {
+                            let r = *r;
+                            self.use_reg(r as usize);
+                            return Mem::Vp(r, disp);
+                        }
+                    }
                     // (a long is not reached through @A)
                     let wreg = std::env::var("NOWDEREFR").is_err() && self.level() >= 1 && e.ty.size(&self.m) == 2 && matches!(m, Mem::Frame(_));
                     if disp != 0 || e.ty.size(&self.m) == 4 && !e.ty.is_struct() || wreg {
@@ -10016,6 +10038,19 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a register set from the one it shares, less a word in memory:
+        // subtracted in place)
+        if op.is_none() && !want && std::env::var("NOREGSELF").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 {
+            if let ExprKind::Bin(bop @ BinOp::Sub, a, b) = &strip_casts(r).kind {
+                if let (Some(Mem::Rv(x)), Some(Mem::Rv(y)), Some(Mem::Sym(..))) = (self.mem_operand(l), self.mem_operand(strip_casts(a)), self.mem_operand(strip_casts(b))) {
+                    if x == y && !same_lvalue(l, strip_casts(a)) && strip_casts(a).ty.size(&self.m) == 2 && strip_casts(b).ty.size(&self.m) == 2 {
+                        let bop = *bop;
+                        let b = (**b).clone();
+                        return self.assign(Some(bop), l, &b, want);
+                    }
+                }
+            }
+        }
         // (a byte register local set from a wider value: extended)
         let narrow = op.is_none() && l.ty.size(&self.m) == 1 && {
             let c = strip_casts(r);
@@ -13432,7 +13467,12 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 match self.mem_operand(sr).filter(|_| sr.ty.size(&self.m) == 1 && l.ty.size(&self.m) == 1 && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_)))) {
-                    Some(m) => self.load_mem(&m, &Ty::base(Base::UChar)),
+                    Some(m) => {
+                        self.load_mem(&m, &Ty::base(Base::UChar));
+                        if matches!(m, Mem::Rv(_)) && std::env::var("NOCQBF").is_err() {
+                            self.emit0("ZEXT");
+                        }
+                    }
                     None => self.ev_narrow(r, &l.ty),
                 }
                 self.emit("AND", "A, #1");

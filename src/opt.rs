@@ -1160,11 +1160,12 @@ fn cond_temp(s: &mut Stmt) {
     }
     let reuse = std::env::var("NOCONDRE").is_err()
         && matches!(&cv.kind, ExprKind::Cond(c, a, b) if matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, x, y) if const_val(y).is_some() && const_val(b).is_some() && crate::codegen::same_lvalue(strip_casts(x), strip_casts(a))));
-    if cv.ty.is_float() || cv.ty.size(&Default::default()) > 2 || !cv.ty.is_integer() || l.ty.is_float() || l.ty.size(&Default::default()) > 2 || is_bitfield(l) && !reuse {
+    if cv.ty.is_float() || cv.ty.size(&Default::default()) > 2 || !cv.ty.is_integer() || l.ty.is_float() || l.ty.size(&Default::default()) > 2 || is_bitfield(l) && !reuse && std::env::var("NOCQBF").is_ok() {
         return;
     }
     let tty = match &cv.kind {
         ExprKind::Cond(_, a, _) if reuse && std::env::var("NOCRTY").is_err() => strip_casts(a).ty.clone(),
+        _ if is_bitfield(l) && std::env::var("NOCQBF").is_err() => l.ty.clone(),
         _ => cv.ty.clone(),
     };
     let mut t = atemp(&tty);
@@ -7311,6 +7312,17 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                     rec(&mut w, v, f, false);
                 }
             }
+            if std::env::var("NOGARR3").is_err() {
+                if let ExprKind::Cast(y, _) = &x.kind {
+                    let mut y = &**y;
+                    if let ExprKind::Addr(z) = &y.kind { y = z; }
+                    if let ExprKind::Var(v) = &y.kind {
+                        if is_g(v) && v.borrow().ty.is_array() && x.ty.is_ptr() && x.ty.pointee().map_or(false, |t| t.size(&Default::default()) != v.borrow().ty.pointee().map_or(0, |e| e.size(&Default::default()))) {
+                            rec(&mut w, v, f, false);
+                        }
+                    }
+                }
+            }
         });
     }
     // (a switch on a global compares in turn, reading it for each case)
@@ -7390,6 +7402,19 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                 }
                 if is_bitfield(x) && matches!(&x.kind, ExprKind::Member(b, ..) if matches!(&strip_casts(b).kind, ExprKind::Var(v) if Rc::ptr_eq(v, &g))) {
                     return true;
+                }
+                // (an array cast to another pointer: the kept address cast)
+                if std::env::var("NOGARR3").is_err() {
+                    if let ExprKind::Cast(y, _) = &mut x.kind {
+                        if matches!(&y.kind, ExprKind::Var(v) if Rc::ptr_eq(v, &g) && v.borrow().ty.is_array()) {
+                            let line = y.line;
+                            let ty = y.ty.clone();
+                            **y = tvar.clone();
+                            y.line = line;
+                            y.ty = ty;
+                            return true;
+                        }
+                    }
                 }
                 if let ExprKind::Addr(y) = &x.kind {
                     if matches!(&y.kind, ExprKind::Var(v) if Rc::ptr_eq(v, &g)) {
