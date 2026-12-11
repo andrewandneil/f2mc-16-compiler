@@ -10,6 +10,11 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
         stmts(&mut body, &mut implied_elif);
     }
+    LEAD_END.with(|m| m.borrow_mut().clear());
+    LEAD_DUP.with(|m| m.borrow_mut().clear());
+    if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOLEADCONJ").is_err() {
+        lead_conj(&mut body);
+    }
     if OPT_LEVEL.with(|l| l.get()) >= 3 && (std::env::var("NOKNOWNC").is_err() || std::env::var("DBGKC").is_ok()) {
         let mut has_goto = false;
         stmts(&mut body, &mut |s| has_goto |= matches!(s, Stmt::Goto(..) | Stmt::Label(..)));
@@ -5326,6 +5331,14 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             *w.entry(*v).or_insert(0) += f;
         }
     }
+    // (a chain's kept lead value: ahead of the others)
+    if std::env::var("NOLTW").is_err() {
+        for v in live.iter().filter(|v| &*v.borrow().name == ".lt") {
+            if let Some(x) = w.get_mut(&vkey(v)) {
+                *x += 1_000_000;
+            }
+        }
+    }
     // (stores merged past a join: counted as written)
     SUNK_W.with(|m| {
         for (k, x) in m.borrow().iter() {
@@ -9386,6 +9399,110 @@ fn kc_sub(e: &mut Expr, f: &Facts, top: bool) -> usize {
     n
 }
 
+thread_local! {
+    /// else-if chains whose first test's leading part fails to the end
+    pub static LEAD_END: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// the later arms of such a chain: their test's line twice
+    pub static LEAD_DUP: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
+/// A chain of && without its leftmost operand.
+fn drop_lead(e: &mut Expr) {
+    let ExprKind::Bin(BinOp::LAnd, a, b) = &mut e.kind else { return };
+    if matches!(a.kind, ExprKind::Bin(BinOp::LAnd, ..)) {
+        drop_lead(a);
+    } else {
+        let r = (**b).clone();
+        *e = r;
+    }
+}
+
+/// The leftmost operand of a chain of &&.
+fn lead_of(e: &mut Expr) -> &mut Expr {
+    match e.kind {
+        ExprKind::Bin(BinOp::LAnd, ..) => match &mut e.kind {
+            ExprKind::Bin(BinOp::LAnd, a, _) => lead_of(a),
+            _ => unreachable!(),
+        },
+        _ => e,
+    }
+}
+
+/// Optimized (-O 3): an else-if chain, no last else, each test led by the
+/// same pure test `a && ...`: a tested once, its failure to the chain's
+/// end; the later arms' copies made true (their lines kept).
+fn lead_conj(s: &mut Stmt) {
+    match s {
+        Stmt::Block(v, ..) => {
+            for x in v.iter_mut() {
+                lead_conj(x);
+            }
+            return;
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => {
+            lead_conj(b);
+            return;
+        }
+        Stmt::If(..) => {}
+        _ => return,
+    }
+    // (the chain's tests)
+    let mut keys = vec![];
+    let mut ok = true;
+    {
+        let mut cur: &Stmt = s;
+        loop {
+            let Stmt::If(c, _, b, _) = cur else { break };
+            if !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd, ..)) {
+                ok = false;
+                break;
+            }
+            let mut x: &Expr = c;
+            while let ExprKind::Bin(BinOp::LAnd, a, _) = &strip_casts(x).kind {
+                x = a;
+            }
+            keys.push(sx(x));
+            match b {
+                None => break,
+                Some(b) if matches!(**b, Stmt::If(..)) => cur = b,
+                Some(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    let pure_lead = |s: &mut Stmt| {
+        let Stmt::If(c, ..) = s else { return false };
+        let a = lead_of(c);
+        let mut v = vec![];
+        let mut m = false;
+        kc_writes(a, &mut v, &mut m);
+        !m && v.is_empty() && !matches!(a.kind, ExprKind::Call(..)) && !matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..) | ExprKind::Un(UnOp::LNot, _))
+    };
+    if ok && keys.len() >= 2 && keys.iter().all(|k| *k == keys[0]) && pure_lead(s) {
+        if let Stmt::If(_, _, _, l) = s {
+            LEAD_END.with(|m| m.borrow_mut().insert(*l));
+        }
+        let Stmt::If(_, a, b, _) = s else { unreachable!() };
+        lead_conj(a);
+        let mut cur = b.as_deref_mut();
+        while let Some(Stmt::If(c, a, b, l)) = cur {
+            drop_lead(c);
+            LEAD_DUP.with(|m| m.borrow_mut().insert(*l));
+            lead_conj(a);
+            cur = b.as_deref_mut();
+        }
+        return;
+    }
+    if let Stmt::If(_, a, b, _) = s {
+        lead_conj(a);
+        if let Some(b) = b {
+            lead_conj(b);
+        }
+    }
+}
+
 fn known_conds(s: &mut Stmt, f: &mut Facts) {
     match s {
         Stmt::Block(v, ..) => {
@@ -10169,7 +10286,11 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         }
         match s {
             Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
-            Stmt::If(c, a, b, _) => {
+            Stmt::If(c, a, b, l) => {
+                if b.is_some() && std::env::var("NOLEADCSE").is_err() && LEAD_END.with(|m| m.borrow().contains(l)) {
+                    lead_cse(s, out);
+                }
+                let Stmt::If(c, a, b, _) = s else { unreachable!() };
                 if let Some(b) = b {
                     try_else_step(c, b, out);
                 } else if std::env::var("NOCSEIFT").is_err() {
@@ -10873,6 +10994,101 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
     }
     go(body, &mut out);
     out
+}
+
+/// A chain sharing a lead test: a value the first arm's second test
+/// computes, computed again by later arms' tests: kept from the first.
+fn lead_cse(s: &mut Stmt, out: &mut Vec<VarRef>) {
+    let Stmt::If(c, _, b, _) = s else { return };
+    // (the test right after the lead)
+    let mut x: &Expr = c;
+    loop {
+        match &strip_casts(x).kind {
+            ExprKind::Bin(BinOp::LAnd, l, r) => {
+                if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd, ..)) {
+                    x = l;
+                } else {
+                    x = r;
+                    break;
+                }
+            }
+            _ => return,
+        }
+    }
+    let mut x: &Expr = x;
+    while let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) = &strip_casts(x).kind {
+        x = l;
+    }
+    // (its operation: one arithmetic on a variable and a constant)
+    let mut cand: Option<Expr> = None;
+    crate::ast::walk_expr(x, &mut |y| {
+        if cand.is_none() {
+            if let ExprKind::Bin(op, p, q) = &y.kind {
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr | BinOp::Add | BinOp::Sub) && matches!(strip_casts(p).kind, ExprKind::Var(_)) && const_val(strip_casts(q)).is_some() && y.ty.is_integer() && y.ty.size(&Default::default()) == 2 {
+                    cand = Some(y.clone());
+                }
+            }
+        }
+    });
+    let Some(k) = cand else { return };
+    let key = sx(&k);
+    // (read again by a later arm's test)
+    let mut again = false;
+    {
+        let mut cur = b.as_deref();
+        while let Some(Stmt::If(c2, _, b2, _)) = cur {
+            crate::ast::walk_expr(c2, &mut |y| again |= sx(y) == key);
+            cur = b2.as_deref();
+        }
+    }
+    if !again {
+        return;
+    }
+    let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+        name: ".lt".into(),
+        ty: k.ty.unqual(),
+        storage: Storage::Auto,
+        global: false,
+        defined: true,
+        has_init: false,
+        offset: 0,
+        param: false,
+        id: 0,
+        used: true,
+        label: None,
+        line: 0,
+        file: 0,
+        init: None,
+        addr_taken: false,
+        ord: 0,
+        referenced: true,
+        implicit: false,
+        implicit_read: 0,
+    }));
+    let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: k.ty.unqual(), line: k.line };
+    let mut done = false;
+    walk_mut(c, &mut |y| {
+        if !done && sx(y) == key {
+            let line = y.line;
+            *y = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(y.clone())), ty: y.ty.clone(), line };
+            done = true;
+            return true;
+        }
+        false
+    });
+    let mut cur = b.as_deref_mut();
+    while let Some(Stmt::If(c2, _, b2, _)) = cur {
+        walk_mut(c2, &mut |y| {
+            if sx(y) == key {
+                let line = y.line;
+                *y = Expr { line, ..tvar.clone() };
+                return true;
+            }
+            false
+        });
+        cur = b2.as_deref_mut();
+    }
+    out.push(tv);
 }
 
 /// An if leaving by a jump only (no else): its test as a plain statement.

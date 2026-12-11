@@ -350,6 +350,8 @@ pub struct Gen<'a> {
     /// a loop led by `if (c) break;`: its break label made by that if
     brk_mid: bool,
     brk_aft: bool,
+    /// the false target of the next leaf test (a chain's shared lead)
+    lead_fail: Option<String>,
     /// a loop's break label placed at its end
     end_brk: Option<(*const Stmt, String)>,
     /// loops whose first test is made (by their bodies)
@@ -426,6 +428,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pre_step: None,
             brk_mid: false,
             brk_aft: false,
+            lead_fail: None,
             end_brk: None,
             tail_loops: Default::default(),
             ret_known: Default::default(),
@@ -3410,6 +3413,10 @@ impl<'a> Gen<'a> {
                 let was_else = std::mem::take(&mut self.else_if);
                 if *line != crate::opt::NOLINE {
                     self.line(*line);
+                    // (a shared lead test dropped: its line kept)
+                    if crate::opt::LEAD_DUP.with(|m| m.borrow().contains(line)) {
+                        self.out.push(Line::Dbg(format!("._LINE\t0, {}", line)));
+                    }
                 }
                 // (a then arm made only to jump over the else: no label of
                 // its own)
@@ -3446,7 +3453,16 @@ impl<'a> Gen<'a> {
                 } else {
                     lelse
                 };
+                let lead = b.is_some() && crate::opt::LEAD_END.with(|m| m.borrow().contains(line));
+                if lead {
+                    self.lead_fail = Some("L_LEADPH".to_string());
+                }
                 self.cond_with(c, false, &lelse, &lthen);
+                self.lead_fail = None;
+                // (the dropped lead test's label still taken)
+                if crate::opt::LEAD_DUP.with(|m| m.borrow().contains(line)) {
+                    self.new_label();
+                }
                 if !keepj {
                     self.label(&lthen);
                 }
@@ -3495,6 +3511,15 @@ impl<'a> Gen<'a> {
                         Some(l) => l,
                         None => self.new_label(),
                     };
+                    if lead {
+                        for x in self.out.iter_mut() {
+                            if let Line::Br(_, _, t) = x {
+                                if t == "L_LEADPH" {
+                                    *t = lend.clone();
+                                }
+                            }
+                        }
+                    }
                     // (the conditional's third label: after the others)
                     if keepj {
                         self.new_label();
@@ -4991,6 +5016,9 @@ impl<'a> Gen<'a> {
 
     /// An operation applied to a (promoted) byte value.
     fn byte_op(&self, e: &Expr) -> bool {
+        if let Some(x) = strip_fd_assign(e).filter(|_| std::env::var("NOLTBYTE").is_err()) {
+            return self.byte_op(&x);
+        }
         match &strip_casts(e).kind {
             // (optimized: two unsigned bytes compared as they are)
             ExprKind::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, y, z)
@@ -5184,6 +5212,13 @@ impl<'a> Gen<'a> {
     }
 
     fn cond_inner(&mut self, e: &Expr, when: bool, target: &str) {
+        let lf;
+        let target = if self.lead_fail.is_some() && !matches!(strip_casts(e).kind, ExprKind::Bin(BinOp::LAnd, ..)) {
+            lf = self.lead_fail.take().unwrap();
+            if when { target } else { lf.as_str() }
+        } else {
+            target
+        };
         if self.float_cond(e, when, target) {
             return;
         }
@@ -16863,7 +16898,7 @@ fn first_test_passes(init: &Expr, c: &Expr) -> bool {
 fn strip_fd_assign(e: &Expr) -> Option<Expr> {
     if let ExprKind::Bin(op, a, k) = &strip_casts(e).kind {
         if let ExprKind::Assign(None, t, x) = &a.kind {
-            if is_fd(t) {
+            if is_fd(t) || matches!(&strip_casts(t).kind, ExprKind::Var(v) if &*v.borrow().name == ".lt") {
                 return Some(Expr { kind: ExprKind::Bin(*op, x.clone(), k.clone()), ty: e.ty.clone(), line: e.line });
             }
         }
