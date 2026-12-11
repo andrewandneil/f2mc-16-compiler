@@ -2869,7 +2869,16 @@ impl<'a> Gen<'a> {
                     match s {
                         Stmt::Block(v, ..) => v.iter().all(empty),
                         Stmt::Empty(_) => true,
-                        Stmt::If(c, a, b, _) => expr_pure(c) && !matches!(c.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && empty(a) && b.as_ref().map_or(true, |b| empty(b)),
+                        Stmt::If(c, a, b, _) => {
+                            // (a chain over a bit field kept)
+                            let mut bf = false;
+                            crate::ast::walk_expr(c, &mut |x| bf |= is_bitfield(x));
+                            let chain = matches!(c.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..));
+                            expr_pure(c) && !(chain && (bf || std::env::var("EMPTYNOCHAIN").is_ok())) && empty(a) && b.as_ref().map_or(true, |b| empty(b))
+                        }
+                        // (a variable stored to itself)
+                        Stmt::Expr(e) if std::env::var("NOEMPTYSELF").is_err() => matches!(&e.kind, ExprKind::Assign(None, l, r)
+                            if expr_pure(r) && matches!((&l.kind, &r.kind), (ExprKind::Var(x), ExprKind::Var(y)) if Rc::ptr_eq(x, y))),
                         _ => false,
                     }
                 }
@@ -2881,6 +2890,11 @@ impl<'a> Gen<'a> {
                 self.stmt(s);
                 self.empty_if = was;
                 self.out.truncate(at);
+                if let Stmt::If(_, _, _, line) = s {
+                    if *line != crate::opt::NOLINE && std::env::var("NOEMPTYLINE").is_err() {
+                        self.line(*line);
+                    }
+                }
             }
             Stmt::If(c, a, _b, _line) if std::env::var("NOIFKLIT").is_err() && self.level() >= 1 && {
                 // (a test constant as written, or by a local's constant: not a
