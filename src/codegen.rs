@@ -341,6 +341,7 @@ pub struct Gen<'a> {
     in_late: bool,
     /// loops made whose first test is known to pass
     known_loops: u32,
+    empty_if: bool,
     /// placeholder labels of guarded loops so far
     guard_ph: u32,
     m: Model,
@@ -397,6 +398,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             late_ph0: 0,
             in_late: false,
             known_loops: 0,
+            empty_if: false,
             guard_ph: 0,
             rw0_skip: false,
             reuse_ok: false,
@@ -2861,6 +2863,24 @@ impl<'a> Gen<'a> {
                     self.line(*line);
                 }
                 let _ = a;
+            }
+            Stmt::If(..) if std::env::var("NOEMPTYIF").is_err() && !self.empty_if && self.level() >= 1 && {
+                fn empty(s: &Stmt) -> bool {
+                    match s {
+                        Stmt::Block(v, ..) => v.iter().all(empty),
+                        Stmt::Empty(_) => true,
+                        Stmt::If(c, a, b, _) => expr_pure(c) && !matches!(c.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && empty(a) && b.as_ref().map_or(true, |b| empty(b)),
+                        _ => false,
+                    }
+                }
+                empty(s)
+            } => {
+                // (an if with nothing to do: its labels taken, no code)
+                let at = self.out.len();
+                let was = std::mem::replace(&mut self.empty_if, true);
+                self.stmt(s);
+                self.empty_if = was;
+                self.out.truncate(at);
             }
             Stmt::If(c, a, _b, _line) if std::env::var("NOIFKLIT").is_err() && self.level() >= 1 && {
                 // (a test constant as written, or by a local's constant: not a
