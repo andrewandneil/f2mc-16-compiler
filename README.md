@@ -53,11 +53,11 @@ column.
 | `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
-| **`-O 1`** (optimiser) | 1374 / 1659 (82.8%) | 1403 / 1659 (84.6%) | in progress |
-| `-K SIZE` | 1369 / 1659 (82.5%) | 1400 / 1659 (84.4%) | in progress |
-| `-O 3` | 1315 / 1659 (79.3%) | 1385 / 1659 (83.5%) | in progress |
-| `-O 4` | 1315 / 1659 (79.3%) | 1387 / 1659 (83.6%) | in progress |
-| `-K SPEED` | 1314 / 1659 (79.2%) | 1386 / 1659 (83.5%) | in progress |
+| **`-O 1`** (optimiser) | 1400 / 1659 (84.4%) | 1406 / 1659 (84.7%) | in progress |
+| `-K SIZE` | 1397 / 1659 (84.2%) | 1403 / 1659 (84.6%) | in progress |
+| `-O 3` | 1341 / 1659 (80.8%) | 1388 / 1659 (83.7%) | in progress |
+| `-O 4` | 1341 / 1659 (80.8%) | 1390 / 1659 (83.8%) | in progress |
+| `-K SPEED` | 1340 / 1659 (80.8%) | 1389 / 1659 (83.7%) | in progress |
 
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
