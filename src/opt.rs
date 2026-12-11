@@ -1063,7 +1063,7 @@ fn konst(k: i64, ty: &Ty) -> Expr {
 }
 
 fn is_line(l: &Line) -> bool {
-    matches!(l, Line::Dbg(s) if s.trim_start_matches(['\u{0}', '\u{7}', '\u{8}', '\u{6}']).starts_with("._LINE"))
+    matches!(l, Line::Dbg(s) if s.trim_start_matches(['\u{0}', '\u{7}', '\u{8}', '\u{6}', '\u{e}']).starts_with("._LINE"))
 }
 
 /// Single-bit stores of one value to one byte in consecutive statements:
@@ -2023,7 +2023,7 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
         if let Line::Label(n) = &body[i] {
             if n.starts_with("L_") && !jumped.contains(n) {
                 let mut j = i + 1;
-                while matches!(body.get(j), Some(l) if is_line(l)) {
+                while matches!(body.get(j), Some(l) if is_line(l) || matches!(l, Line::Dbg(d) if d.starts_with("\u{0}elb"))) {
                     j += 1;
                 }
                 if j > i + 1 {
@@ -2058,10 +2058,17 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
         if let Line::Label(n) = &body[i] {
             if n.starts_with("L_") && !used.contains(n) {
                 let mut j = i + 1;
-                while matches!(body.get(j), Some(Line::Dbg(d)) if is_line(&Line::Dbg(d.clone()))) {
+                while matches!(body.get(j), Some(Line::Dbg(d)) if is_line(&Line::Dbg(d.clone())) || d.starts_with("\u{0}elb")) {
                     j += 1;
                 }
                 if j > i + 1 && matches!(body.get(j), Some(Line::Label(_))) {
+                    // (a line marked as a block's close: kept, after the label)
+                    if std::env::var("NOKEEPELB").is_err() && matches!(&body[i + 1], Line::Dbg(d) if d == "\u{0}elb") && body[i + 2..j].iter().all(|l| is_line(l)) && j > i + 2 && matches!(body.get(j + 1), Some(Line::Label(_))) {
+                        out.push(body[j].clone());
+                        out.extend(body[i + 1..j].iter().cloned());
+                        i = j + 1;
+                        continue;
+                    }
                     i = j;
                     continue;
                 }

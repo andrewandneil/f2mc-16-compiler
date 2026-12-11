@@ -282,6 +282,8 @@ pub struct Gen<'a> {
     in_a_wide: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     /// the statement being made is an if's else branch (else if)
     else_if: u32,
+    /// an else-if chain's last else block: its closing line, for the chain's end
+    elb_pend: Option<u32>,
     /// the statement being made is the last of its block
     last_stmt: bool,
     /// An indexed element's index: a register variable used as it is.
@@ -432,6 +434,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             ina_ext: usize::MAX,
             in_a_wide: Default::default(),
             else_if: 0,
+            elb_pend: None,
             last_stmt: false,
             rv_narrow: false,
             far_member_off: None,
@@ -3159,6 +3162,32 @@ impl<'a> Gen<'a> {
                         self.inf_sync(e);
                     }
                     self.label(&lend);
+                    // (the last of an else-if chain, with an else block: that
+                    // block's closing line after its end)
+                    if was_else == 0 {
+                        if let Some(e) = self.elb_pend.take() {
+                            self.line(e);
+                        }
+                    }
+                    if let (Ok(m), true) = (std::env::var("ELB").or_else(|_| if std::env::var("NOELB").is_err() { Ok("1".to_string()) } else { Err(std::env::VarError::NotPresent) }), was_else >= 1 && self.level() >= 1) {
+                        if let Stmt::Block(v, e, _) = &**b {
+                            let last = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_)));
+                            let ok = match m.as_str() {
+                                "1" => true,
+                                "2" => matches!(last, Some(Stmt::If(..))),
+                                "3" => !matches!(last, Some(Stmt::If(..))),
+                                _ => false,
+                            };
+                            if ok {
+                                if std::env::var("ELBFAR").is_err() {
+                                    self.out.push(Line::Dbg(if was_else == 1 { "\u{0}elb".into() } else { "\u{0}elbn".into() }));
+                                    self.line(*e);
+                                } else {
+                                    self.elb_pend = Some(*e);
+                                }
+                            }
+                        }
+                    }
                     // (an else-if whose arm ends in an if of its own: the
                     // chain's closing line after its end too)
                     // (or the first of the chain, its arm's last if over a bit field)
@@ -16212,7 +16241,7 @@ fn render(lines: &[Line]) -> String {
             Line::Dbg(d) if d.starts_with('\u{2}') => {
                 let _ = writeln!(s, "{}", &d[1..]);
             }
-            Line::Dbg(d) if d.starts_with('\u{7}') || d.starts_with('\u{8}') || d.starts_with('\u{6}') => {
+            Line::Dbg(d) if d.starts_with('\u{7}') || d.starts_with('\u{8}') || d.starts_with('\u{6}') || d.starts_with('\u{e}') => {
                 let _ = writeln!(s, "\t{}", &d[1..]);
             }
             Line::Dbg(d) => {
