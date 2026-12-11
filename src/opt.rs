@@ -2718,6 +2718,31 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
 
 /// A store through `@VWn+sym` (n a variable's register, dead after):
 /// the element's address made in VWn first, by MOVEA.
+/// A register plus a symbol's address, pushed or stored as it is: made
+/// with MOVEA through the register.
+pub fn addr_movea(body: Vec<Line>) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if let (Line::Ins(o1, a1), Some(Line::Ins(o2, a2))) = (&body[i], body.get(i + 1)) {
+            let r = a1.strip_prefix("A, ").filter(|r| o1 == "MOVW" && (r.starts_with("VW") || r.starts_with("RW")) && matches!(&r[2..], "0" | "1" | "2" | "3"));
+            let sym = a2.strip_prefix("A, #_").filter(|_| o2 == "ADDW");
+            if let (Some(r), Some(sym)) = (r, sym) {
+                let next = body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_)));
+                let used = matches!(next, Some(Line::Ins(o, a)) if o == "PUSHW" && a == "A" || o == "MOVW" && a.ends_with(", A") && !a.starts_with('A'));
+                if used {
+                    out.push(Line::Ins("MOVEA".into(), format!("A, @{}+_{}", r, sym)));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(body[i].clone());
+        i += 1;
+    }
+    out
+}
+
 fn dead_index_movea(mut body: Vec<Line>) -> Vec<Line> {
     let mentions = |a: &str, r: &str| {
         let mut k = 0;

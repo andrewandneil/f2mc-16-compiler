@@ -2547,6 +2547,10 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (a register plus a symbol's address, pushed or stored: MOVEA)
+        if std::env::var("NOADDRMOVEA").is_err() && self.level() >= 1 {
+            body = crate::opt::addr_movea(body);
+        }
         // (a field's other bits kept in RW4 in a function using RW0 anyway:
         // RW0, when free there)
         if std::env::var("NOBF4R0").is_err() && body.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}bf4")) {
