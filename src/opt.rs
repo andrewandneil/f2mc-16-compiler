@@ -1778,6 +1778,11 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             && (std::env::var("INVLREACH").is_err() || reaches(&body, k + 1, k + q)));
                         for l in &body[i + 1..k] {
                             if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) {
+                                // (kept only for the target's repeat: gone if
+                                // the branch turns out far)
+                                if std::env::var("NOFARLINE").is_err() && next == Some(l) && !(back && cur.as_ref() != Some(l)) {
+                                    out.push(Line::Dbg("\u{0}fline".into()));
+                                }
                                 out.push(l.clone());
                             }
                         }
@@ -1939,6 +1944,8 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
                     }
                     let anchor = match body.get(i + 1) {
                         Some(Line::Label(b)) if !bit_before => Some(b.clone()),
+                        // (a run going on past its label: from it)
+                        Some(Line::Label(b)) if std::env::var("NORUNBB").is_err() && matches!(body.get(i + 2), Some(Line::Label(_))) => { run_lines.push((b.clone(), d.replace('\u{f}', ""), true)); continue; }
                         _ => None,
                     };
                     if let Some(a) = anchor {
@@ -4107,7 +4114,39 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         let mut pairs = std::collections::HashMap::new();
         let mut defs = std::collections::HashMap::new();
         pair_defs(body, &mut pairs, &mut defs);
-        in_a.retain(|k| !(n.get(k).copied() == Some(1) && defs.get(k).copied().unwrap_or(0) > 1));
+        // (constant settings never read not counted)
+        let mut kdefs: std::collections::HashMap<VKey, usize> = Default::default();
+        if std::env::var("NOR1KDEAD").is_err() {
+            each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                if let ExprKind::Assign(None, l, r) = &x.kind {
+                    if let (ExprKind::Var(v), Some(_)) = (&l.kind, const_val(r)) {
+                        *kdefs.entry(vkey(v)).or_default() += 1;
+                    }
+                }
+            }));
+        }
+        in_a.retain(|k| !(n.get(k).copied() == Some(1) && defs.get(k).copied().unwrap_or(0) - kdefs.get(k).copied().unwrap_or(0) > 1));
+        // (those constant settings dropped)
+        let gone: std::collections::HashSet<VKey> = in_a.iter().filter(|k| n.get(k).copied() == Some(1) && kdefs.get(k).copied().unwrap_or(0) > 0 && defs.get(k).copied().unwrap_or(0) > 1).copied().collect();
+        if !gone.is_empty() {
+            fn drop_k(s: &mut Stmt, gone: &std::collections::HashSet<VKey>) {
+                match s {
+                    Stmt::Block(v, ..) => v.iter_mut().for_each(|x| drop_k(x, gone)),
+                    Stmt::If(_, a, b, _) => { drop_k(a, gone); if let Some(b) = b { drop_k(b, gone); } }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => drop_k(b, gone),
+                    Stmt::Expr(e) => {
+                        if let ExprKind::Assign(None, l, r) = &e.kind {
+                            if matches!(&l.kind, ExprKind::Var(v) if gone.contains(&vkey(v))) && const_val(r).is_some() {
+                                let k = (**r).clone();
+                                *e = k;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            drop_k(body, &gone);
+        }
     }
     if std::env::var("DBGINA").is_ok() {
         for l in locals {
@@ -6021,6 +6060,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     if std::env::var("DBGLIVE").is_ok() {
         eprintln!("ORDER {:?}", order.iter().map(|(_, v)| v.borrow().name.to_string()).collect::<Vec<_>>());
     }
+    ALLOC_ORDER.with(|m| *m.borrow_mut() = order.iter().map(|(_, v)| vkey(v)).collect());
     for (_, v) in order {
         let k = vkey(v);
         let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
@@ -6493,11 +6533,20 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
         for (k, r) in temps.iter().enumerate() {
             if matches!(r, Reg::L(_)) && words(*r).iter().all(|w| !vars.contains(w)) {
                 let sp = span[r];
-                if temps[..k].iter().any(|q| matches!(q, Reg::W(_)) && words(*q).iter().any(|w| vars.contains(w)) && { let s2 = span[q]; s2.0 < sp.0 && sp.0 <= s2.1 }) {
+                let starts: Vec<usize> = if std::env::var("NOLDEFSEG").is_err() { segments(r).unwrap_or(vec![sp]).iter().map(|x| x.0).collect() } else { vec![sp.0] };
+                // (only the last setting's)
+                let starts: Vec<usize> = if std::env::var("NOLDEFSEG").is_err() && std::env::var("NOLDEFLAST").is_err() { vec![sp.0, *starts.last().unwrap()] } else { starts };
+                let before = if std::env::var("NOLDEFSEG").is_err() && temps[k + 1..].iter().all(|q| !matches!(q, Reg::L(_)) || words(*q).iter().any(|w| vars.contains(w))) { &temps[..] } else { &temps[..k] };
+                if before.iter().any(|q| matches!(q, Reg::W(_)) && words(*q).iter().any(|w| vars.contains(w)) && { let s2 = span[q]; starts.iter().any(|&st| s2.0 < st && st <= s2.1) }) {
                     defer.insert(*r);
                 }
             }
         }
+    }
+    // (deferred longs placed after the words)
+    if std::env::var("NOLDEFSEG").is_err() && !defer.is_empty() {
+        let (a, b): (Vec<Reg>, Vec<Reg>) = temps.iter().partition(|r| !defer.contains(r));
+        temps = a.into_iter().chain(b).collect();
     }
     for r in &temps {
         if words(*r).iter().all(|w| !vars.contains(w)) && !defer.contains(r) {
@@ -8057,6 +8106,86 @@ pub fn cse_ifrow(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// Optimized: a kept index plus a constant read in an if's test and again
+/// in its then arm: made once, in the test.
+pub fn cse_ifplus(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    IFP_SPLIT.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOIFPLUS").is_ok() {
+        return out;
+    }
+    // ((p + v) + k: the index part v + k)
+    fn key(x: &Expr) -> Option<(VKey, i64)> {
+        let ExprKind::Bin(BinOp::Add, pa, k) = &x.kind else { return None };
+        let k = const_val(k)?;
+        if !x.ty.is_ptr() || k == 0 { return None; }
+        let ExprKind::Bin(BinOp::Add, p, a) = &pa.kind else { return None };
+        if !p.ty.is_ptr() || a.ty.size(&Default::default()) != 2 { return None; }
+        let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+        if !v.borrow().name.starts_with(".cs") { return None; }
+        Some((vkey(v), k))
+    }
+    fn split(x: &Expr, t: &Expr) -> Expr {
+        let ExprKind::Bin(_, pa, _) = &x.kind else { unreachable!() };
+        let ExprKind::Bin(_, p, _) = &pa.kind else { unreachable!() };
+        Expr { kind: ExprKind::Bin(BinOp::Add, p.clone(), Box::new(t.clone())), ty: x.ty.clone(), line: x.line }
+    }
+    fn idx(x: &Expr) -> Expr {
+        let ExprKind::Bin(_, pa, k) = &x.kind else { unreachable!() };
+        let ExprKind::Bin(_, _, a) = &pa.kind else { unreachable!() };
+        Expr { kind: ExprKind::Bin(BinOp::Add, a.clone(), Box::new(konst(const_val(k).unwrap(), &a.ty))), ty: a.ty.clone(), line: x.line }
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::If(c, a, b, line) => {
+                let line = *line;
+                let mut cands: Vec<((VKey, i64), Expr)> = vec![];
+                crate::ast::walk_expr(c, &mut |x| if let Some(k) = key(x) { if !cands.iter().any(|y| y.0 == k) { cands.push((k, x.clone())); } });
+                for (k, m) in cands {
+                    let mut n = 0;
+                    let mut w = false;
+                    each_expr(a, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                        if key(x) == Some(k) { n += 1; }
+                        if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { if matches!(&strip_casts(l).kind, ExprKind::Var(y) if vkey(y) == k.0) { w = true; } }
+                    }));
+                    if n == 0 || w { continue; }
+                    let ix = idx(&m);
+                    let mut t = atemp(&ix.ty);
+                    if let ExprKind::Var(x) = &t.kind { x.borrow_mut().name = ".cp".into(); }
+                    t.line = m.line;
+                    let mut first = true;
+                    walk_mut(c, &mut |x| {
+                        if first && key(x) == Some(k) {
+                            first = false;
+                            let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(idx(x))), ty: ix.ty.clone(), line: x.line };
+                            *x = split(x, &set);
+                            return true;
+                        }
+                        false
+                    });
+                    stmt_exprs_mut(a, &mut |e| walk_mut(e, &mut |x| {
+                        if key(x) == Some(k) { *x = split(x, &t); return true; }
+                        false
+                    }));
+                    if let ExprKind::Var(x) = &t.kind { out.push(x.clone()); }
+                    let mut cl = &*c;
+                    while let ExprKind::Comma(_, r) = &cl.kind { cl = r; }
+                    if matches!(&cl.kind, ExprKind::Bin(BinOp::LAnd, ..)) && std::env::var("NOIFPLAB").is_err() {
+                        IFP_SPLIT.with(|m| m.borrow_mut().insert(line));
+                    }
+                }
+                go(a, out);
+                if let Some(b) = b { go(b, out); }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
+    out
+}
+
 pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
     let mut out = vec![];
     if std::env::var("NOLCSE").is_ok() {
@@ -8890,7 +9019,8 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let b = g.borrow();
         let elem = if b.ty.is_array() { b.ty.pointee().cloned() } else { Some(b.ty.clone()) };
         let ptr_ok = b.ty.is_ptr() && (written.contains(&gk) || pstore) && std::env::var("NOGPTR").is_err();
-        let plain = elem.as_ref().map_or(false, |t| !t.is_struct() && !t.is_array() && (!t.is_ptr() || ptr_ok) && !t.is_float() && t.size(&Default::default()) <= 4)
+        let g2d = std::env::var("NOG2D").is_err();
+        let plain = elem.as_ref().map_or(false, |t| !t.is_struct() && (!t.is_array() || g2d && t.pointee().map_or(false, |e| e.is_integer() && e.size(&Default::default()) == 1)) && (!t.is_ptr() || ptr_ok) && !t.is_float() && t.size(&Default::default()) <= 4)
             && !b.ty.is_struct() && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0;
         // (an array reached only at computed indexes: by the index register)
         let only_ix = std::env::var("NOGIXALL").is_err() && ixcnt.get(&gk).copied() == Some(wt);
@@ -9672,6 +9802,11 @@ thread_local! {
     pub static LEAD_END: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// the later arms of such a chain: their test's line twice
     pub static LEAD_DUP: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// ifs whose test's later part shares a value with the then arm: a
+    /// label numbered for the split test
+    /// the last allocation's order of trial
+    pub static ALLOC_ORDER: std::cell::RefCell<Vec<VKey>> = Default::default();
+    pub static IFP_SPLIT: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
 }
 
 /// A chain of && without its leftmost operand.
@@ -10604,7 +10739,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                         Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
                         s => Some(s),
                     };
-                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..))) {
+                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..)) || std::env::var("NOCSEIFTINC").is_err() && matches!(&e.kind, ExprKind::IncDec(..))) {
                         let n = out.len();
                         try_else_step(c, a, out);
                         if out.len() > n {
