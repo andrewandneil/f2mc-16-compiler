@@ -3643,6 +3643,7 @@ impl<'a> Gen<'a> {
                     Line::Ins(o, _) if (o == "CALLP" || o == "CALL") && std::env::var("BLKCALL").is_ok() => return true,
                     Line::Ins(o, a) if !o.starts_with("CMP") && !o.starts_with("PUSH") && !o.starts_with("POP") => {
                         let dest = a.split(", ").next().unwrap_or("");
+                        let dest = if std::env::var("NOBLKDIR").is_err() { dest.strip_prefix("S:").unwrap_or(dest) } else { dest };
                         if (self.scalars.contains(dest) || self.gscalar_regs.iter().any(|r| dest == format!("@RW{}", r) || dest == format!("@VW{}", r))) && std::env::var("NOBLKMEM").is_err() {
                             return false;
                         }
@@ -3705,7 +3706,23 @@ impl<'a> Gen<'a> {
         };
         let o3_skip = o3 && (known || guard.is_some());
         let tail = self.tail_loops.contains(&(body as *const Stmt));
-        let skip_first = always || o3_skip || !other_live && blk_first && !tail && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        // (a loop holding another directly: entered at its test)
+        let nested = std::env::var("NONESTBRA").is_err() && self.level() == 1 && match body {
+            Stmt::Block(v, ..) => v.iter().any(|s| matches!(s, Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..))) && {
+                // (not one left by a break of its own)
+                fn brk(s: &Stmt) -> bool {
+                    match s {
+                        Stmt::Break(_) => true,
+                        Stmt::Block(v, ..) => v.iter().any(brk),
+                        Stmt::If(_, a, b, _) => brk(a) || b.as_ref().map_or(false, |b| brk(b)),
+                        _ => false,
+                    }
+                }
+                !brk(body)
+            },
+            _ => false,
+        };
+        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
         if std::env::var("DBGLOOP").is_ok() {
