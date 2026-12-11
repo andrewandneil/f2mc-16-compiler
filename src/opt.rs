@@ -2156,7 +2156,11 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
                 moved.insert(0, Line::Dbg("\u{5}".into()));
             }
             // (the stored register read back next: A holds it)
-            if std::env::var("NOXJDROP").is_err() && moved.iter().filter(|l| !matches!(l, Line::Dbg(_))).count() == 1 {
+            // (not within one statement: the arms on the join's own line)
+            let line_at = |k: usize| -> Option<String> { (0..k).rev().find_map(|j| match &body[j] { Line::Dbg(d) if d.contains("._LINE") => Some(d.trim_start_matches(|c: char| c < ' ').to_string()), _ => None }) };
+            let join_line = match body.get(i + 1) { Some(Line::Dbg(d)) if d.contains("._LINE") => Some(d.trim_start_matches(|c: char| c < ' ').to_string()), _ => None };
+            let same_line = std::env::var("NOXJSAME").is_err() && join_line.is_some() && preds.iter().all(|&p| line_at(p) == join_line);
+            if std::env::var("NOXJDROP").is_err() && !same_line && moved.iter().filter(|l| !matches!(l, Line::Dbg(_))).count() == 1 {
                 if let Some(Line::Ins(o, a)) = moved.last() {
                     if o == "MOVW" && a.ends_with(", A") && (a.starts_with("VW") || a.starts_with("RW") && std::env::var("XJDROPRW").is_ok()) {
                         let load = format!("A, {}", &a[..a.len() - 3]);
