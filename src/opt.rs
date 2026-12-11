@@ -2719,7 +2719,8 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                 let src_any = a1.strip_prefix("A, ").filter(|x| std::env::var("NOMDIRECT").is_err() && (x.starts_with('_') && !x.contains(':') || x.starts_with("@RW") && x.len() >= 4 || (x.starts_with("RW") || x.starts_with("VW")) && x[2..].parse::<u32>().is_ok()));
                 if let (Some(src), Some(r), false) = (src_any, a2.strip_suffix(", A"), a1.starts_with("A, @RW3+")) {
                     let reg = (r.starts_with("VW") || r.starts_with("RW")) && r[2..].parse::<u32>().is_ok();
-                    let mut ins = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)));
+                    let lab = std::env::var("NOPDLAB").is_err();
+                    let mut ins = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)) && !(lab && matches!(x, Line::Label(_))));
                     let next = ins.next();
                     // (a load into A then an operation on both: the old A read)
                     let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.next(), Some(Line::Ins(_, a)) if a == "A");
@@ -4880,7 +4881,15 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
         let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
-        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
+        la.cmp(&lb).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { a.0.cmp(&b.0) } else { std::cmp::Ordering::Equal }).then_with(|| {
+            // (named locals still tied: the one first referenced later
+            // first, as probed)
+            if std::env::var("NOTIEFIRST").is_ok() || a.1.borrow().name.starts_with('.') || b.1.borrow().name.starts_with('.') {
+                return std::cmp::Ordering::Equal;
+            }
+            let first = |k: VKey| fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)).unwrap_or(0);
+            first(vkey(b.1)).cmp(&first(vkey(a.1)))
+        }).then(b.0.cmp(&a.0))
     });
     // (a switch's temporary before the named local it copies)
     if std::env::var("NOSWTFIRST").is_err() {
@@ -5100,6 +5109,11 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     let mut vmap: std::collections::HashMap<u8, u8> = Default::default();
     let mut keep4: Option<(Vec<Reg>, u8)> = None;
     let temp_words: std::collections::HashSet<u8> = temps.iter().flat_map(|r| words(*r)).collect();
+    // (RW4's local moved with RW5's also there: the pair moved, RW5's
+    // first)
+    let pair = std::env::var("NOR45PAIR").is_err() && vars.contains(&4) && vars.contains(&5);
+    let mut moved4 = false;
+    let mut pend5 = false;
     for v in [4u8, 5] {
         if !vars.contains(&v) {
             continue;
@@ -5147,13 +5161,23 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 }
             }
         }
-        if busy || indexes {
+        if pair && v == 4 && (busy || indexes) {
+            moved4 = true;
+            continue;
+        }
+        if pair && v == 5 && (moved4 || busy || indexes) {
+            pend5 = true;
+        }
+        if busy || indexes || pend5 {
             let order: &[u8] = &[0, 1, 2, 6, 7];
             let _ = &temp_words;
-            if let Some(to) = order.iter().find(|w| !vars.contains(w)) {
-                vars.remove(&v);
-                vars.insert(*to);
-                vmap.insert(v, *to);
+            let todo: Vec<u8> = if pend5 { vec![4, 5] } else { vec![v] };
+            for v in todo {
+                if let Some(to) = order.iter().find(|w| !vars.contains(w)) {
+                    vars.remove(&v);
+                    vars.insert(*to);
+                    vmap.insert(v, *to);
+                }
             }
         }
     }
