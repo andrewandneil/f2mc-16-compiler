@@ -1470,6 +1470,8 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         out[..p].iter().any(|x| is_line(x))
                     } || matches!(it.next(), Some(Line::Label(_))))
                 };
+                // (or stored there, only compares and their branches since)
+                let in_prologue = in_prologue || std::env::var("NOSWPRO").is_err() && cmp_between && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, q) if o == "MOVW" && *q == format!("{}, A", r)) && !out[..p].iter().any(|x| is_line(x)));
                 let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue && !joined;
                 let prev = if crosses_line { None } else { prev };
                 // (after a label reached only by one branch on a compare of
