@@ -348,6 +348,9 @@ pub struct Gen<'a> {
     brk_mid: bool,
     /// loops whose first test is made (by their bodies)
     tail_loops: std::collections::HashSet<*const Stmt>,
+    ret_known: std::collections::HashMap<*const Stmt, i64>,
+    loop_first: Option<*const Stmt>,
+    this_loop: Option<*const Stmt>,
     /// the late labels' count before this function
     late_ph0: u32,
     /// generating a function in the late pass
@@ -410,6 +413,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pre_step: None,
             brk_mid: false,
             tail_loops: Default::default(),
+            ret_known: Default::default(),
+            loop_first: None,
+            this_loop: None,
             late_ph0: 0,
             in_late: false,
             known_loops: 0,
@@ -1877,6 +1883,7 @@ impl<'a> Gen<'a> {
         self.if_mid.clear();
         self.if_post.clear();
         self.tail_loops.clear();
+        self.ret_known.clear();
         self.gscalar_regs.clear();
         self.frame_tmps.clear();
         self.sw_regs.clear();
@@ -1912,6 +1919,7 @@ impl<'a> Gen<'a> {
             crate::opt::GLATE.with(|m| m.borrow_mut().clear());
             crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
+            let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
             let fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
             self.far_base = fb.map(|v| v.borrow().label.clone().unwrap_or_else(|| format!("_{}", v.borrow().name)));
@@ -1942,7 +1950,8 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
-                let (pt, promoted) = crate::opt::cse_params(&mut b2, &f.params);
+                let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
+                let (pt, promoted) = crate::opt::cse_params(&mut b2, &pparams);
                 tmps.extend(pt);
                 self.promoted = promoted;
                 let mut gs = if std::env::var("NOGCSE").is_ok() { vec![] } else { crate::opt::cse_globals(&mut b2, if std::env::var("NOGPREOPT").is_err() { &body } else { &f.body }, &gskip) };
@@ -2085,6 +2094,15 @@ impl<'a> Gen<'a> {
                     self.frame_tmps = tmps.iter().filter(|t| &*t.borrow().name == ".lc" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     self.reg_vars = rv;
                     break;
+                }
+                // (a parameter's stand-in with no register: the parameter
+                // left in the frame)
+                if std::env::var("NOPSKIP").is_err() {
+                    let pm: Vec<_> = miss.iter().filter_map(|t| self.promoted.iter().find(|(a, _)| *a == crate::opt::vkey(t)).map(|(_, p)| *p)).collect();
+                    if !pm.is_empty() {
+                        pskip.extend(pm);
+                        continue;
+                    }
                 }
                 // (a test's value with no register: read again)
                 if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct") {
@@ -2312,6 +2330,9 @@ impl<'a> Gen<'a> {
                 }
             }
             walk(&f.body, &mut self.noelse_tail);
+        }
+        if self.level() >= 1 && std::env::var("NORETK").is_err() {
+            self.ret_known = ret_known_consts(&f.body);
         }
         self.stmt_t(&f.body, true);
         // the closing line only when control can reach the end
@@ -3338,7 +3359,7 @@ impl<'a> Gen<'a> {
                     }
                     let rel = matches!(last.kind, ExprKind::Bin(BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, ..));
                     let mut bfc = false;
-                    crate::ast::walk_expr(last, &mut |x| bfc |= is_bitfield(x));
+                    crate::ast::walk_expr(last, &mut |x| bfc |= is_bitfield(x) && !(std::env::var("INVWIDE").is_ok() && !matches!(last.kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && matches!(x.kind, ExprKind::Member(_, _, _, Some((_, w))) if w > 16)));
                     if bfc && !rel {
                         self.out.push(Line::Dbg("\u{0}noinv".into()));
                     }
@@ -3533,6 +3554,7 @@ impl<'a> Gen<'a> {
                 self.line(*line);
                 self.loop_defs = block_defs.clone();
                 self.init_at = prev_stmt.as_ref().map(|_| self.expr_at);
+                self.this_loop = Some(s as *const Stmt);
                 self.rotated_loop(prev_stmt.as_ref(), Some(c), None, body, *cline, *bend);
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
@@ -3542,6 +3564,7 @@ impl<'a> Gen<'a> {
                     self.effect(i);
                 }
                 self.loop_defs = block_defs.clone();
+                self.this_loop = Some(s as *const Stmt);
                 self.rotated_loop(init.as_ref(), c.as_ref(), step.as_ref(), body, *cline, *bend);
             }
             Stmt::While(c, body, line, cline, bend) => {
@@ -3867,7 +3890,14 @@ impl<'a> Gen<'a> {
             Stmt::Return(e, line) => {
                 self.line(*line);
                 if let Some(e) = e {
-                    self.ret_value(e);
+                    // (a local still holding the constant it was set to
+                    // first: that constant)
+                    if let Some(k) = self.ret_known.get(&(s as *const Stmt)).copied() {
+                        let c = Expr { kind: ExprKind::Const(k), ty: e.ty.clone(), line: e.line };
+                        self.ret_value(&c);
+                    } else {
+                        self.ret_value(e);
+                    }
                 }
                 let l = self.exit_label();
                 self.br("BRA", &l);
@@ -4096,7 +4126,9 @@ impl<'a> Gen<'a> {
             },
             _ => false,
         };
-        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        // (the first statement of another loop's body: entered at its test)
+        let inner_first = std::env::var("INNERFIRST").is_ok() && self.this_loop.is_some() && self.this_loop == self.loop_first;
+        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && !inner_first && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
         if std::env::var("DBGLOOP").is_ok() {
@@ -4182,7 +4214,10 @@ impl<'a> Gen<'a> {
             self.line(l);
         }
         let saved_pre = std::mem::replace(&mut self.pre_at, lazy_at);
+        let saved_first = self.loop_first;
+        self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
         self.stmt(body);
+        self.loop_first = saved_first;
         self.pre_at = saved_pre;
         let (lcont, cont_used, lbrk, brk) = self.pop_loop();
         let lcont = match lcont {
@@ -15968,6 +16003,8 @@ fn ends_open_if(s: &Stmt) -> bool {
         match s {
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(..) | Stmt::Goto(..) => true,
             Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, jumps),
+            // (an if/else left by a jump from both arms)
+            Stmt::If(_, a, Some(b), _) if std::env::var("ENTMX").is_ok() => jumps(a) && jumps(b),
             _ => false,
         }
     }
@@ -17388,4 +17425,103 @@ fn step_key(e: &Expr) -> Option<(*const std::cell::RefCell<Var>, bool)> {
         },
         _ => None,
     }
+}
+
+/// Returns of a local whose only setting before them (in the text, outside
+/// loops) is a constant at the body's top level: that constant.
+fn ret_known_consts(body: &Stmt) -> std::collections::HashMap<*const Stmt, i64> {
+    let mut out = std::collections::HashMap::new();
+    let Stmt::Block(v, ..) = body else { return out };
+    let mut gotos = false;
+    fn any_goto(s: &Stmt, g: &mut bool) {
+        match s {
+            Stmt::Goto(..) | Stmt::Label(..) | Stmt::Asm(..) => *g = true,
+            Stmt::Block(v, ..) => v.iter().for_each(|x| any_goto(x, g)),
+            Stmt::If(_, a, b, _) => { any_goto(a, g); if let Some(b) = b { any_goto(b, g); } }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => any_goto(b, g),
+            _ => {}
+        }
+    }
+    any_goto(body, &mut gotos);
+    if gotos {
+        return out;
+    }
+    fn var_of(e: &Expr) -> Option<*const std::cell::RefCell<crate::ast::Var>> {
+        match &e.kind {
+            ExprKind::Var(v) => Some(Rc::as_ptr(v)),
+            ExprKind::Cast(x, _) => var_of(x),
+            _ => None,
+        }
+    }
+    // (each local's settings: the line of each, and whether its address is taken)
+    let mut sets: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, Vec<u32>> = Default::default();
+    let mut addr: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
+    crate::ast::walk_stmt(body, &mut |e| match &e.kind {
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+            if let ExprKind::Var(x) = &l.kind {
+                sets.entry(Rc::as_ptr(x)).or_default().push(e.line);
+            }
+        }
+        ExprKind::Addr(x) => {
+            if let ExprKind::Var(x) = &x.kind {
+                addr.insert(Rc::as_ptr(x));
+            }
+        }
+        _ => {}
+    });
+    fn decls(s: &Stmt, d: &mut std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>) {
+        match s {
+            Stmt::Decl(x, _) => { if x.borrow().has_init || x.borrow().init.is_some() { d.insert(Rc::as_ptr(x)); } }
+            Stmt::Block(v, ..) => v.iter().for_each(|x| decls(x, d)),
+            Stmt::If(_, a, b, _) => { decls(a, d); if let Some(b) = b { decls(b, d); } }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => decls(b, d),
+            _ => {}
+        }
+    }
+    let mut dd = Default::default();
+    decls(body, &mut dd);
+    let mut known: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, (i64, u32)> = Default::default();
+    for (p, st) in v.iter().enumerate() {
+        if let Stmt::Expr(e) = st {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let (ExprKind::Var(x), Some(k)) = (&l.kind, const_of(strip_casts(r))) {
+                    let k = &k;
+                    let x = Rc::as_ptr(x);
+                    let xb = unsafe { &*x }.borrow();
+                    let local = !xb.global && !xb.param && !matches!(xb.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern);
+                    drop(xb);
+                    if local && !addr.contains(&x) && !dd.contains(&x) && !known.contains_key(&x) {
+                        known.insert(x, (*k, e.line));
+                    }
+                }
+            }
+        }
+        let _ = p;
+    }
+    fn rets(s: &Stmt, in_loop: bool, f: &mut dyn FnMut(&Stmt, bool)) {
+        match s {
+            Stmt::Return(..) => f(s, in_loop),
+            Stmt::Block(v, ..) => v.iter().for_each(|x| rets(x, in_loop, f)),
+            Stmt::If(_, a, b, _) => { rets(a, in_loop, f); if let Some(b) = b { rets(b, in_loop, f); } }
+            Stmt::Switch(_, b, _) => rets(b, in_loop, f),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => rets(b, true, f),
+            _ => {}
+        }
+    }
+    rets(body, false, &mut |s, in_loop| {
+        let Stmt::Return(Some(e), rl) = s else { return };
+        if in_loop {
+            return;
+        }
+        let Some(x) = var_of(e) else { return };
+        let Some(&(k, kl)) = known.get(&x) else { return };
+        if kl >= *rl {
+            return;
+        }
+        if sets.get(&x).map_or(false, |ls| ls.iter().any(|&l| l != kl && l <= *rl)) {
+            return;
+        }
+        out.insert(s as *const Stmt, k);
+    });
+    out
 }

@@ -1656,6 +1656,36 @@ pub fn invert(op: &str) -> Option<&'static str> {
 }
 
 /// Bcc L1; BRA L2; L1:  ->  B!cc L2; L1:
+/// Whether control from `from` (falling through, following branches) gets
+/// to the line `to`.
+fn reaches(body: &[Line], from: usize, to: usize) -> bool {
+    let pos: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+    let mut seen = vec![false; body.len() + 1];
+    let mut st = vec![from];
+    while let Some(i) = st.pop() {
+        if i >= body.len() || seen[i] {
+            continue;
+        }
+        if i == to {
+            return true;
+        }
+        seen[i] = true;
+        match &body[i] {
+            Line::Br(o, a, t) => {
+                if let Some(&p) = pos.get(t.as_str()) {
+                    st.push(p);
+                }
+                if !(o.starts_with("BRA") && a.is_empty()) {
+                    st.push(i + 1);
+                }
+            }
+            Line::Ins(o, _) if matches!(o.as_str(), "RET" | "RETP" | "JMP" | "JMPP" | "RETI") => {}
+            _ => st.push(i + 1),
+        }
+    }
+    false
+}
+
 fn invert_over(body: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(body.len());
     let mut i = 0;
@@ -1695,7 +1725,9 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         let cur = out.iter().rev().find(|l| is_line(l)).cloned();
                         // (within a loop's body: the lines kept too)
                         // (but not for a jump on within it)
-                        let inloop = std::env::var("INVLOOP").is_ok() && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q));
+                        let inloop = std::env::var("INVLOOP").is_ok() && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q)
+                            // (and the code after it reaching that jump back)
+                            && (std::env::var("INVLREACH").is_err() || reaches(&body, k + 1, k + q)));
                         for l in &body[i + 1..k] {
                             if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) {
                                 out.push(l.clone());
@@ -1995,6 +2027,10 @@ fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
                     j += 1;
                 }
                 if hit {
+                    // (its line marker, after another with no code between: gone too)
+                    if std::env::var("JNLINE").is_ok() && out.len() >= 2 && is_line(&out[out.len() - 1]) && is_line(&out[out.len() - 2]) {
+                        out.pop();
+                    }
                     continue;
                 }
             }
@@ -2705,6 +2741,12 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         if let Line::Ins(o, a) = l {
             if pass == 1 && o == ".DATA.H" && std::env::var("NOTBLTHR").is_err() {
                 *a = resolve(a);
+                // (and on past a label falling into another)
+                if std::env::var("NOTBLLL").is_err() {
+                    if let Some(m) = map_ll.get(a.as_str()) {
+                        *a = resolve_nb(m);
+                    }
+                }
             }
         }
     }
@@ -2717,7 +2759,8 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         let mut changed = false;
         while i < body.len() {
             if let Line::Label(n) = &body[i] {
-                let after_jump = matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty());
+                let after_jump = matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty())
+                    || std::env::var("NOTBLLL").is_err() && matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, _)) if o == ".DATA.H");
                 if n.starts_with("L_") && !used.contains(n) && after_jump {
                     i += 1;
                     while i < body.len() && !matches!(body[i], Line::Label(_)) {
