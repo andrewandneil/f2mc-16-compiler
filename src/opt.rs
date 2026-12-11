@@ -2413,7 +2413,9 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {
             *t = if (field_cmp[i] && std::env::var("NOFLDNOTHR").is_err() || o.starts_with("BB") && std::env::var("NOBBNOTHR").is_err() || std::env::var("NOCCNOTHR").is_err() && o != "BRA") && thru_label.contains(t.as_str()) { t.clone() } else if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
-            if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) {
+            let kept = o != "BRA" && ST_KEEP.with(|m| m.borrow().contains(t.as_str()));
+            if kept {
+            } else if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
                 }
@@ -2554,6 +2556,11 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
 }
 
 fn ptrace(k: usize, body: &[Line]) {
+    if let Ok(n) = std::env::var("PTDUMP") {
+        if let Some(i) = body.iter().position(|l| matches!(l, Line::Label(x) if *x == n)) {
+            eprintln!("PD {} {:?}", k, &body[i.saturating_sub(4)..(i + 5).min(body.len())]);
+        }
+    }
     if let Ok(n) = std::env::var("PTRACE") {
         let c = body.iter().filter(|l| format!("{:?}", l).contains(&n)).count();
         eprintln!("PT {} {}", k, c);
@@ -2575,6 +2582,8 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(2, &body);
     let body = reuse_stored_byte(body);
     ptrace(3, &body);
+    ST_KEEP.with(|m| m.borrow_mut().clear());
+    let body = if std::env::var("NOSTOPP").is_err() { same_test_k(body, true) } else { body };
     let body = drop_unused_labels(body);
     ptrace(4, &body);
     let body = merge_bits(body);
@@ -4829,9 +4838,18 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let gloop = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)) && (std::env::var("NOGLOOPV").is_ok() || n.expr.map_or(true, |e| {
             // (read through, not only an array's base)
             let mut rd = false;
+            let (mut nd, mut ns) = (0, 0);
             crate::ast::walk_expr(unsafe { &*e }, &mut |x| {
                 if let ExprKind::Deref(p) = &x.kind {
-                    rd |= matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v));
+                    if matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v)) {
+                        nd += 1;
+                    }
+                }
+                // (only stored to: not read through)
+                if let ExprKind::Assign(None, l, _) = &x.kind {
+                    if matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v))) {
+                        ns += 1;
+                    }
                 }
                 if let ExprKind::Member(p, ..) = &x.kind {
                     rd |= matches!(&strip_casts(p).kind, ExprKind::Deref(q) if matches!(&strip_casts(q).kind, ExprKind::Var(y) if vkey(y) == vkey(v)));
@@ -4847,7 +4865,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                     }
                 }
             });
-            rd
+            rd || nd > if std::env::var("NOGLOOPRD").is_err() { ns } else { 0 }
         })));
         let ga = gf && gloop(a.1);
         let gb = gf && gloop(b.1);
@@ -6730,12 +6748,15 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             _ => {}
         })
     });
+    // (a store through some pointer: an unwritten pointer's value not
+    // kept (cse_gptrs), its address kept instead)
+    let pstore = std::env::var("NOGPSTA").is_err() && has_ptr_store(body);
     let mut out = vec![];
     for (g, wt, bad) in w {
         let gk = vkey(&g);
         let b = g.borrow();
         let elem = if b.ty.is_array() { b.ty.pointee().cloned() } else { Some(b.ty.clone()) };
-        let ptr_ok = b.ty.is_ptr() && written.contains(&gk) && std::env::var("NOGPTR").is_err();
+        let ptr_ok = b.ty.is_ptr() && (written.contains(&gk) || pstore) && std::env::var("NOGPTR").is_err();
         let plain = elem.as_ref().map_or(false, |t| !t.is_struct() && !t.is_array() && (!t.is_ptr() || ptr_ok) && !t.is_float() && t.size(&Default::default()) <= 4)
             && !b.ty.is_struct() && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0;
         // (an array reached only at computed indexes: by the index register)
@@ -6871,6 +6892,27 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         out.push((tv, gk, wt.saturating_sub(std::env::var("GPEN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(4))));
     }
     out
+}
+
+fn has_ptr_store(body: &Stmt) -> bool {
+    let mut ptr_store = false;
+    each_expr(body, &mut |e| {
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                let mut b = strip_casts(l);
+                while let ExprKind::Member(y, ..) = &b.kind {
+                    b = strip_casts(y);
+                }
+                if let ExprKind::Deref(a) = &b.kind {
+                    let (base, _) = crate::codegen::split_disp(a);
+                    if !matches!(strip_casts(base).kind, ExprKind::Addr(_)) {
+                        ptr_store = true;
+                    }
+                }
+            }
+        })
+    });
+    ptr_store
 }
 
 /// A global pointer read often and never written in the function: its
@@ -7865,6 +7907,9 @@ thread_local! {
     /// The tests of ifs given an else by sink_to_else, in the order made
     /// (their late labels numbered so).
     pub static SINK_ORDER: std::cell::RefCell<Vec<u32>> = Default::default();
+    /// Labels a known test's branch was sent on to (same_test_k, early):
+    /// not passed on again to a label falling after them.
+    pub static ST_KEEP: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     pub static R0145: std::cell::Cell<bool> = std::cell::Cell::new(std::env::var("NOR0145").is_err());
 }
 
@@ -7939,7 +7984,11 @@ fn red_test(body: Vec<Line>) -> Vec<Line> {
     body.into_iter().zip(drop).filter(|(_, d)| !d).map(|(l, _)| l).collect()
 }
 
-fn same_test(mut body: Vec<Line>) -> Vec<Line> {
+fn same_test(body: Vec<Line>) -> Vec<Line> {
+    same_test_k(body, false)
+}
+
+fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
     let pos: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.clone(), i)) } else { None }).collect();
     // (followed to the end: each branch again until none changes)
     let rounds = if std::env::var("NOSTFIX").is_err() { 8 } else { 1 };
@@ -7995,10 +8044,28 @@ fn same_test(mut body: Vec<Line>) -> Vec<Line> {
             continue;
         }
         if let Some(Line::Br(op2, pre2, y)) = body.get(j) {
-            if op2 == op && pre2.is_empty() && y != x {
+            if op2 == op && pre2.is_empty() && y != x && (!opp_only || zt) {
                 let y = y.clone();
+                if opp_only {
+                    ST_KEEP.with(|m| m.borrow_mut().insert(y.clone()));
+                }
                 let op = op.clone();
                 body[i] = Line::Br(op, String::new(), y);
+            } else if opp_only && pre2.is_empty() && zt && op2.trim_end_matches("16") == if op == "BEQ" { "BNE" } else { "BEQ" } {
+                // (the opposite test: never taken there; on to a label
+                // straight after it, if one is there)
+                let mut k = j + 1;
+                while k < body.len() && matches!(body[k], Line::Dbg(_)) {
+                    k += 1;
+                }
+                if let Some(Line::Label(z)) = body.get(k) {
+                    if z != x {
+                        let z = z.clone();
+                        ST_KEEP.with(|m| m.borrow_mut().insert(z.clone()));
+                        let op = op.clone();
+                        body[i] = Line::Br(op, String::new(), z);
+                    }
+                }
             }
         }
     }
