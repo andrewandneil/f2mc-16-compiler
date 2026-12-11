@@ -2658,12 +2658,13 @@ impl<'a> Gen<'a> {
         if self.level() >= 1 && std::env::var("NODTBRW2").is_err() {
             for l in body.iter_mut() {
                 if let Line::Ins(o, a) = l {
-                    if o != "MOVEA" && a.contains("@RW2") {
+                    let r6 = std::env::var("NODTBRW6").is_err();
+                    if o != "MOVEA" && (a.contains("@RW2") || r6 && a.contains("@RW6")) {
                         let b = a.as_bytes();
                         let mut out = String::new();
                         let mut i = 0;
                         while i < a.len() {
-                            if a[i..].starts_with("@RW2") && !a[i + 4..].starts_with(|c: char| c.is_ascii_digit()) {
+                            if (a[i..].starts_with("@RW2") || r6 && a[i..].starts_with("@RW6")) && !a[i + 4..].starts_with(|c: char| c.is_ascii_digit()) {
                                 let pre = i >= 4 && &a[i - 4..i] == "ADB:" || i >= 4 && &a[i - 4..i] == "DTB:" || i >= 4 && &a[i - 4..i] == "PCB:" || i >= 4 && &a[i - 4..i] == "SPB:" || i >= 4 && &a[i - 4..i] == "USB:";
                                 if !pre {
                                     out.push_str("DTB:");
@@ -8071,6 +8072,30 @@ impl<'a> Gen<'a> {
                             return Mem::Ix(r | 0x80, sym);
                         }
                     }
+                    // (a kept row at an offset: the symbol added to it, in
+                    // place at its last use)
+                    if std::env::var("NOCSBOFF").is_err() {
+                        if let ExprKind::Bin(BinOp::Add, x, kx) = &strip_casts(o).kind {
+                            if let (ExprKind::Var(v), Some(k)) = (&strip_casts(x).kind, const_of(kx)) {
+                                if crate::opt::CSEB_USES.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) {
+                                    if let Some(Mem::Rv(t)) = self.mem_operand(strip_casts(x)) {
+                                        let last = crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), strip_casts(x).line as u32)));
+                                        let total = k as i32 + d;
+                                        if last {
+                                            self.emit("MOVW", &format!("A, #{}", sym));
+                                            self.emit("ADDW", &format!("VW{}, A", t));
+                                            return Mem::Vp(t, total);
+                                        }
+                                        if total == 0 {
+                                            self.emit("MOVW", &format!("A, #{}", sym));
+                                            self.emit("ADDW", &format!("A, VW{}", t));
+                                            return Mem::AtA;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // (a register index plus a constant: the element's
                     // address by MOVEA, the constant as the displacement)
                     if let ExprKind::Bin(bop @ (BinOp::Add | BinOp::Sub), x, k) = &strip_casts(o).kind {
@@ -10276,9 +10301,14 @@ impl<'a> Gen<'a> {
         if std::env::var("DBGCSB").is_ok() {
             eprintln!("cseb {} t={} last={} ptr={:p}", sym, t, last, ov);
         }
+        // (one held in RW6/RW7: never changed in place)
+        let last = last && !(std::env::var("NOCSB67").is_err() && t >= 6);
+        // (the value read through the same kept row, at an offset)
+        let same_row = std::env::var("NOCSBOFF").is_err() && crate::opt::mentions(r, std::rc::Rc::as_ptr(v));
+        let last = last && !same_row;
         if t >= 4 {
             // (no displacement from RW4..: the symbol added through A)
-            if !last && !(self.is_simple(r) || const_of(r).is_some()) {
+            if !last && !(self.is_simple(r) || const_of(r).is_some() || same_row) {
                 return None;
             }
             // (the last use at a displacement: folded into the symbol)
@@ -11294,6 +11324,26 @@ impl<'a> Gen<'a> {
                         self.emit("MOV", "ADB, A");
                         self.emit("MOVL", "A, RL2");
                         self.emit("MOVL", &format!("ADB:@RW0{}, A", if disp == 0 { String::new() } else { format!("+{}", disp) }));
+                        return;
+                    }
+                    // (a kept index and a member's offset: summed before the
+                    // call, the array's address added after it)
+                    if std::env::var("NOCALLIDX").is_err() && disp != 0 && core.ty.size(&self.m) == 4 && sz == 4 && matches!(self.mem_operand(strip_casts(off)), Some(Mem::Rv(_))) {
+                        self.ev(off);
+                        self.load_const(disp as i64, 2, false);
+                        self.emit("ADDW", "A");
+                        self.use_reg(0);
+                        self.emit("MOVW", "RW0, A");
+                        self.rt = 1;
+                        self.ev(core);
+                        self.rt = 0;
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.emit("MOVW", &format!("A, #{}", sym));
+                        self.emit("ADDW", "RW0, A");
+                        self.emit("MOVL", "A, RL2");
+                        self.store_mem(&Mem::Reg(0, 0), &ty);
                         return;
                     }
                     self.ev(off);
