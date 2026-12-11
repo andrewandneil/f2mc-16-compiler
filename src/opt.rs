@@ -1679,8 +1679,14 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         }
                         let at = body.iter().position(|l| matches!(l, Line::Label(n) if n == l2));
                         let next = at.and_then(|p| body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_))));
+                        // (a jump back, a loop's continue: its line kept)
+                        let back = std::env::var("INVBACK").is_ok() && at.map_or(false, |p| p < i);
+                        let cur = out.iter().rev().find(|l| is_line(l)).cloned();
+                        // (within a loop's body: the lines kept too)
+                        // (but not for a jump on within it)
+                        let inloop = std::env::var("INVLOOP").is_ok() && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q));
                         for l in &body[i + 1..k] {
-                            if next == Some(l) {
+                            if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) {
                                 out.push(l.clone());
                             }
                         }
@@ -1822,7 +1828,7 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
         body = b2;
     }
     // (a chain's closing line: after each label of its run but the last)
-    let mut run_lines: Vec<(String, String)> = vec![];
+    let mut run_lines: Vec<(String, String, bool)> = vec![];
     if body.iter().any(|l| matches!(l, Line::Dbg(d) if d.contains('\u{f}'))) {
         let mut b2: Vec<Line> = Vec::with_capacity(body.len());
         for i in 0..body.len() {
@@ -1830,9 +1836,13 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
                 if d.contains('\u{f}') {
                     // (after a label of its own: none)
                     let mut bit_before = false;
+                    let mut any_before = false;
                     for l in b2.iter().rev() {
                         match l {
-                            Line::Label(a) => bit_before |= if bitany { bit_any.contains(a) } else { bit_only.get(a).copied().unwrap_or(false) },
+                            Line::Label(a) => {
+                                bit_before |= if bitany && std::env::var("NORUNBO").is_ok() { bit_any.contains(a) } else { bit_only.get(a).copied().unwrap_or(false) };
+                                any_before |= bit_any.contains(a);
+                            }
                             _ => break,
                         }
                     }
@@ -1841,7 +1851,7 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
                         _ => None,
                     };
                     if let Some(a) = anchor {
-                        run_lines.push((a, d.replace('\u{f}', "")));
+                        run_lines.push((a, d.replace('\u{f}', ""), any_before));
                     }
                     continue;
                 }
@@ -1917,7 +1927,7 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
                     let x = Line::Dbg(d.replace('\u{7}', ""));
                     let mut j = k + 1;
                     while let (Some(Line::Label(l1)), Some(Line::Label(l2))) = (out.get(j), out.get(j + 1)) {
-                        if kept_for_bits(l1, l2, &bit_only) {
+                        if kept_for_bits(l1, l2, &bit_only) && !(std::env::var("NORUN7NB").is_err() && out.iter().any(|l| matches!(l, Line::Br(o, _, t) if t == l1 && o.starts_with("BB")))) {
                             out.insert(j + 1, x.clone());
                             j += 2;
                         } else {
@@ -1931,11 +1941,11 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
             k += 1;
         }
     }
-    for (a, x) in run_lines {
+    for (a, x, from_a) in run_lines {
         let a = map.get(&a).cloned().unwrap_or(a);
         let Some(p) = out.iter().position(|l| matches!(l, Line::Label(n) if *n == a)) else { continue };
         let mut s0 = p;
-        while s0 > 0 && matches!(out[s0 - 1], Line::Label(_)) {
+        while s0 > 0 && !from_a && matches!(out[s0 - 1], Line::Label(_)) {
             s0 -= 1;
         }
         let mut e0 = p;
@@ -2523,6 +2533,7 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
     let mut map_ll: std::collections::HashMap<String, String> = Default::default();
     // (through a function's last closing line: any but a bit test's)
     let mut map_ll6: std::collections::HashMap<String, String> = Default::default();
+    let mut ll_top: std::collections::HashSet<String> = Default::default();
     if std::env::var("NOTHRLL").is_err() {
         for (i, l) in body.iter().enumerate() {
             if let Line::Label(n) = l {
@@ -2543,6 +2554,10 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                 if let Some(m) = last {
                     if own {
                         map_ll6.insert(n.clone(), m.clone());
+                    }
+                    // (a loop's top, jumped back to: not reached past a line)
+                    if std::env::var("LLTOP").is_ok() && body[i + 1..j].iter().any(is_line) && (std::env::var("LLANY").is_ok() || body[j..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == m))) {
+                        ll_top.insert(n.clone());
                     }
                     map_ll.insert(n.clone(), m);
                 }
@@ -2613,12 +2628,59 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
             && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
             && matches!(&body[i - 3], Line::Ins(o, a) if o == "MOV" && a.starts_with("A, _"))
     }).collect();
+    let body_prev = body.clone();
+    let mut held: std::collections::HashSet<String> = Default::default();
+    for pass in 0..2 {
     for (i, l) in body.iter_mut().enumerate() {
         if let Line::Br(o, _, t) = l {
-            *t = if (field_cmp[i] && std::env::var("NOFLDNOTHR").is_err() || o.starts_with("BB") && std::env::var("NOBBNOTHR").is_err() || std::env::var("NOCCNOTHR").is_err() && o != "BRA") && thru_label.contains(t.as_str()) { t.clone() } else if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
+            if (o == "BRA") != (pass == 1) {
+                continue;
+            }
+            let t0 = t.clone();
+            // (a jump to the label next, kept for a bit test's branch:
+            // left for its drop)
+            if std::env::var("NOJNEXTKEEP").is_err() && o == "BRA" && {
+                let mut ok = false;
+                let mut h = false;
+                for l in &body_prev[i + 1..] {
+                    match l {
+                        Line::Dbg(_) => {}
+                        Line::Label(n) => {
+                            h |= held.contains(n.as_str());
+                            if n == t {
+                                ok = h;
+                                break;
+                            }
+                        }
+                        Line::Br(b, a, u) if b == "BRA" && a.is_empty() && u == t => {}
+                        _ => break,
+                    }
+                }
+                ok
+            } {
+                continue;
+            }
+            let fni = field_at[i] && matches!(o.as_str(), "BNE" | "BEQ") && matches!(&body_prev[i.saturating_sub(1)], Line::Ins(p, a) if p == "CMPW" && a == "A");
+            *t = if (field_cmp[i] && std::env::var("NOFLDNOTHR").is_err() || o.starts_with("BB") && std::env::var("NOBBNOTHR").is_err() || std::env::var("NOCCNOTHR").is_err() && o != "BRA") && thru_label.contains(t.as_str()) { t.clone() } else if (o.starts_with("BB") || std::env::var("NOFLDTHRSTOP").is_err() && (fni || field_cmp[i])) && std::env::var("NOBBTHRSTOP").is_err() {
+                // (a bit test's: up to a label reaching its jump past another)
+                let mut t = t.clone();
+                for _ in 0..16 {
+                    match map.get(&t) {
+                        Some(n) => t = n.clone(),
+                        None => break,
+                    }
+                    if thru_label.contains(t.as_str()) {
+                        break;
+                    }
+                }
+                t
+            } else if o.starts_with("BB") || field_cmp[i] { resolve(t) } else { resolve_nb(t) };
+            if pass == 0 && thru_label.contains(t.as_str()) {
+                held.insert(t.clone());
+            }
             let kept = o != "BRA" && ST_KEEP.with(|m| m.borrow().contains(t.as_str()));
             if kept {
-            } else if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) {
+            } else if o == "BRA" || llc && !o.starts_with("BB") && !field_at[i] && !field_cmp[i] && map_ll.contains_key(t.as_str()) && !(ll_top.contains(t.as_str()) && *t == t0) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
                 }
@@ -2630,10 +2692,11 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         }
         // (a jump table's entry for a case that only breaks: to the end)
         if let Line::Ins(o, a) = l {
-            if o == ".DATA.H" && std::env::var("NOTBLTHR").is_err() {
+            if pass == 1 && o == ".DATA.H" && std::env::var("NOTBLTHR").is_err() {
                 *a = resolve(a);
             }
         }
+    }
     }
     // unreachable blocks
     loop {
@@ -2791,6 +2854,38 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(4, &body);
     let body = merge_bits(body);
     ptrace(5, &body);
+    // (an empty loop's jump to its test, over the body's label: gone first)
+    let body = if std::env::var("NOJNEARLY").is_err() {
+        let mut out: Vec<Line> = Vec::with_capacity(body.len());
+        for (i, l) in body.iter().enumerate() {
+            if let Line::Br(op, a, t) = l {
+                if op == "BRA" && a.is_empty() {
+                    let mut j = i + 1;
+                    let mut labs = vec![];
+                    let mut hit = None;
+                    while let Some(x) = body.get(j) {
+                        match x {
+                            Line::Dbg(_) => {}
+                            Line::Label(n) if n == t => {
+                                hit = Some(j);
+                                break;
+                            }
+                            Line::Label(n) => labs.push(n.clone()),
+                            _ => break,
+                        }
+                        j += 1;
+                    }
+                    if let Some(h) = hit {
+                        if !labs.is_empty() && labs.iter().all(|n| body[h..].iter().any(|x| matches!(x, Line::Br(_, _, u) if u == n))) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(l.clone());
+        }
+        drop_unused_labels(out)
+    } else { body };
     let body = if std::env::var("NOMOVJB").is_err() { move_jump_block(body) } else { body };
     let body = if std::env::var("NOTHR0").is_err() { thread_jumps(body) } else { body };
     ptrace(6, &body);
@@ -8553,7 +8648,7 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
             }
         }
         // (or a value loaded and tested for zero)
-        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_")));
+        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_") || std::env::var("STZREG").is_ok() && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
         if zt {
             seq.truncate(1);
         } else if !matches!(seq.first(), Some(Line::Ins(o, _)) if o.starts_with("CMP")) {
@@ -8561,6 +8656,21 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
         }
         seq.reverse();
         let Some(&t) = pos.get(x) else { continue };
+        // (a register's: only within the statement)
+        if zt && matches!(seq.first(), Some(Line::Ins(_, a)) if a.starts_with("A, VW") || a.starts_with("A, RW")) {
+            let cur = body[..i].iter().rev().find(|l| is_line(l));
+            let mut jj = t;
+            let mut same = true;
+            while jj < body.len() && matches!(body[jj], Line::Label(_) | Line::Dbg(_)) {
+                if is_line(&body[jj]) && Some(&body[jj]) != cur {
+                    same = false;
+                }
+                jj += 1;
+            }
+            if !same {
+                continue;
+            }
+        }
         let mut j = t;
         while j < body.len() && matches!(body[j], Line::Label(_) | Line::Dbg(_)) {
             j += 1;

@@ -4173,7 +4173,8 @@ impl<'a> Gen<'a> {
         };
         // (the body's last if joined right before the step: that label
         // named as the step's)
-        if std::env::var("NOSTEPJOIN").is_err() && !cont_used && step.is_some() && matches!(body, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, _, Some(_), _)))) {
+        let step_join = std::env::var("NOSTEPJOIN").is_err() && !cont_used && step.is_some() && matches!(body, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, _, Some(_), _))));
+        if step_join {
             if let Some(Line::Label(x)) = self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))).cloned() {
                 for l in self.out[at_body..].iter_mut() {
                     match l {
@@ -4198,7 +4199,7 @@ impl<'a> Gen<'a> {
                 self.effect(st);
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
-                if !o3_skip && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
+                if !o3_skip && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
                     self.line(bend);
                     self.line(cline);
                 }
