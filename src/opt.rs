@@ -6706,7 +6706,11 @@ fn same_test(mut body: Vec<Line>) -> Vec<Line> {
                 break;
             }
         }
-        if !matches!(seq.first(), Some(Line::Ins(o, _)) if o.starts_with("CMP")) {
+        // (or a value loaded and tested for zero)
+        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_")));
+        if zt {
+            seq.truncate(1);
+        } else if !matches!(seq.first(), Some(Line::Ins(o, _)) if o.starts_with("CMP")) {
             continue;
         }
         seq.reverse();
@@ -6740,7 +6744,40 @@ fn same_test(mut body: Vec<Line>) -> Vec<Line> {
             }
         }
     }
+    if std::env::var("NOSTDEAD").is_err() {
+        body = drop_unreached(body);
+    }
     body
+}
+
+/// Labels no longer jumped to after an unconditional jump: their code
+/// to the next label dropped.
+fn drop_unreached(mut body: Vec<Line>) -> Vec<Line> {
+    loop {
+        let used = used_labels(&body);
+        let mut out: Vec<Line> = Vec::with_capacity(body.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < body.len() {
+            if let Line::Label(n) = &body[i] {
+                let after_jump = matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty());
+                if n.starts_with("L_") && !used.contains(n) && after_jump {
+                    i += 1;
+                    while i < body.len() && !matches!(body[i], Line::Label(_)) {
+                        i += 1;
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push(body[i].clone());
+            i += 1;
+        }
+        body = out;
+        if !changed {
+            return body;
+        }
+    }
 }
 
 /// Optimized: `switch (++g)` on a global: `++g; switch (g)`.
