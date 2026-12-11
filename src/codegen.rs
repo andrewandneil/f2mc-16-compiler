@@ -1885,6 +1885,7 @@ impl<'a> Gen<'a> {
                 let mut tmps = crate::opt::cse_addrs(&mut b2, &skip);
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
+                    tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
