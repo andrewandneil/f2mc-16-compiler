@@ -2026,7 +2026,11 @@ impl<'a> Gen<'a> {
                         (std::cmp::Reverse(n), std::cmp::Reverse(o))
                     };
                     let mut order: Vec<usize> = (0..gs.len()).collect();
-                    order.sort_by_key(|&i| key(&gs[i].1));
+                    // (scalars before arrays, words before bytes: a byte's
+                    // address the lower register)
+                    let gz = std::env::var("NOGSIZE").is_err();
+                    let gsz = |k: &*const std::cell::RefCell<crate::ast::Var>| unsafe { let t = &(**k).borrow().ty; if t.is_array() || t.is_struct() { u32::MAX } else { t.size(&Default::default()) } };
+                    order.sort_by_key(|&i| (std::cmp::Reverse(if gz { gsz(&gs[i].1) } else { 0 }), key(&gs[i].1)));
                     if order.iter().enumerate().any(|(a, &b)| a != b) {
                         let mut all2 = flocals.clone();
                         all2.extend(tmps.iter().cloned());
@@ -2079,6 +2083,27 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 if miss.is_empty() {
+                    let mut shared: std::collections::HashSet<u8> = Default::default();
+                    if std::env::var("NOSETSHARE").is_err() {
+                        let ext = |t: &crate::ast::VarRef| -> Option<(usize, usize)> {
+                            let tk = crate::opt::vkey(t);
+                            let (mut i, mut a, mut b) = (0usize, None, 0usize);
+                            crate::opt::each_expr(&b2, &mut |e| {
+                                i += 1;
+                                let mut hit = false;
+                                crate::ast::walk_expr(e, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(y) if crate::opt::vkey(y) == tk));
+                                if hit { if a.is_none() { a = Some(i); } b = i; }
+                            });
+                            a.map(|a| (a, b))
+                        };
+                        for (t, _, _) in &gs {
+                            let Some(&r) = rv.get(&std::rc::Rc::as_ptr(t)) else { continue };
+                            let Some((ga, gb)) = ext(t) else { continue };
+                            if all.iter().any(|x| !x.borrow().name.starts_with('.') && rv.get(&std::rc::Rc::as_ptr(x)) == Some(&r) && ext(x).map_or(false, |(xa, xb)| xa > ga && xb < gb)) {
+                                shared.insert(r);
+                            }
+                        }
+                    }
                     // (the kept globals set in register order)
                     if let Stmt::Block(v, ..) = &mut b2 {
                         let reg_of = |x: &Stmt| -> Option<u8> {
@@ -2101,7 +2126,8 @@ impl<'a> Gen<'a> {
                             while j < v.len() && reg_of(&v[j]).is_some() {
                                 j += 1;
                             }
-                            v[i..j].sort_by_key(|x| reg_of(x));
+                            // (one whose register a local takes within its extent: set last)
+                            v[i..j].sort_by_key(|x| (reg_of(x).map_or(false, |r| shared.contains(&r)), reg_of(x)));
                         }
                     }
                     self.gscalar_regs = gs.iter().filter_map(|(t, k, _)| {

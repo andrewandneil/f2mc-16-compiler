@@ -1033,7 +1033,53 @@ fn loop_hoist(s: &mut Stmt) {
                 // (a global's read: not past any call or store to memory,
                 // even one leaving the loop)
                 if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHLDEXIT").is_err() && stmt_clobbers(b, v, true) {
-                    continue;
+                    // (only a store to the global itself, when what leaves
+                    // the loop does so by a break)
+                    let own = { let mut w = false; each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { let mut y = strip_casts(l); while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); } w |= matches!(&y.kind, ExprKind::Var(q) if vkey(q) == v); })); w };
+                    let mut ret = false;
+                    fn has_ret(s: &Stmt, r: &mut bool) {
+                        match s {
+                            Stmt::Return(..) => *r = true,
+                            Stmt::Block(v, ..) => v.iter().for_each(|x| has_ret(x, r)),
+                            Stmt::If(_, a, b, _) => { has_ret(a, r); if let Some(b) = b { has_ret(b, r); } }
+                            Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => has_ret(b, r),
+                            _ => {}
+                        }
+                    }
+                    has_ret(b, &mut ret);
+                    // (and read on a way back to the test, not only on the
+                    // way out)
+                    fn ends_out(s: &Stmt) -> bool {
+                        match s {
+                            Stmt::Break(_) | Stmt::Return(..) => true,
+                            Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, ends_out),
+                            Stmt::If(_, a, Some(b), _) => ends_out(a) && ends_out(b),
+                            _ => false,
+                        }
+                    }
+                    fn back_uses(s: &Stmt, key: (VKey, i64), n: &mut usize) {
+                        let mut cnt = |e: &Expr| { let mut e2 = e.clone(); repl(&mut e2, key, None, n); };
+                        match s {
+                            Stmt::Expr(e) => cnt(e),
+                            Stmt::Block(v, ..) => v.iter().for_each(|x| back_uses(x, key, n)),
+                            Stmt::If(c, a, b, _) => {
+                                cnt(c);
+                                if std::env::var("LHBRKARM").is_ok() {
+                                    if !ends_out(a) { back_uses(a, key, n); }
+                                    if let Some(b) = b { if !ends_out(b) { back_uses(b, key, n); } }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut nb = 0;
+                    back_uses(b, (v, k), &mut nb);
+                    // (every read in the loop replaced: none on the way out)
+                    let mut tot = 0;
+                    each_expr(b, &mut |e| { let mut e2 = e.clone(); repl(&mut e2, (v, k), None, &mut tot); });
+                    if std::env::var("NOLHBRK").is_ok() || own || ret || nb == 0 || tot > st.n {
+                        continue;
+                    }
                 }
                 let mut t = atemp(&m.ty);
                 if let ExprKind::Var(x) = &t.kind {
@@ -9556,7 +9602,113 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         }
         let late = has_path && GLATE.with(|m| m.borrow().contains(&gk));
         let mut placed = false;
-        if late {
+        // (its uses in the two arms of an if, the tests between
+        // reading it at most twice: the global read there, set in each arm)
+        if late && std::env::var("NOGSPLIT").is_err() {
+            fn uses_s(s: &Stmt, k: VKey) -> usize {
+                let mut n = 0;
+                each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) { n += 1 }));
+                n
+            }
+            fn ce(e: &Expr, k: VKey) -> usize {
+                let mut n = 0;
+                crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) { n += 1 });
+                n
+            }
+            // (plan: the arms to set it in, the tests to read the global in)
+            fn plan(s: &Stmt, k: VKey, arms: &mut Vec<Vec<(usize, u8)>>, tests: &mut usize, at: &mut Vec<(usize, u8)>) -> bool {
+                let Stmt::Block(v, ..) = s else { return false };
+                let m: Vec<usize> = (0..v.len()).filter(|&i| mentions_s(&v[i], k)).collect();
+                if m.len() != 1 { return false }
+                let i = m[0];
+                let Stmt::If(c, a, b, _) = &v[i] else { return false };
+                let nc = ce(c, k);
+                *tests += nc;
+                if *tests > 2 { return false }
+                for (arm, x) in [(0u8, Some(&**a)), (1u8, b.as_deref())] {
+                    let Some(x) = x else { continue };
+                    if !mentions_s(x, k) { continue }
+                    at.push((i, arm));
+                    let mut a2 = vec![];
+                    let mut t2 = *tests;
+                    if matches!(x, Stmt::Block(..)) && plan(x, k, &mut a2, &mut t2, at) {
+                        *tests = t2;
+                        arms.extend(a2);
+                    } else if matches!(x, Stmt::Block(..)) && uses_s(x, k) >= 2 {
+                        arms.push(at.clone());
+                    } else {
+                        at.pop();
+                        return false;
+                    }
+                    at.pop();
+                }
+                nc > 0 || arms.len() >= 2
+            }
+            let mut arms = vec![];
+            let mut tests = 0usize;
+            let mut at = pth.clone();
+            let root = { let mut b: &Stmt = body; let mut ok = true; for &(i, arm) in &pth { let Stmt::Block(v, ..) = b else { ok = false; break }; b = match &v[i] { Stmt::If(_, a, bb, _) => if arm == 0 { &**a } else { match bb { Some(x) => &**x, None => { ok = false; break } } }, x => x }; } if ok { Some(b) } else { None } };
+            if let Some(root) = root {
+                if plan(root, tk, &mut arms, &mut tests, &mut at) && arms.len() >= 2 {
+                    // (the tests: the global itself)
+                    fn fix_expr(e: &mut Expr, k: VKey, g: &VarRef, pty: &Ty) {
+                        walk_mut(e, &mut |x| {
+                            if let ExprKind::Deref(p) = &x.kind {
+                                if matches!(&p.kind, ExprKind::Var(t) if vkey(t) == k) {
+                                    let ty = x.ty.clone();
+                                    x.kind = ExprKind::Var(g.clone());
+                                    x.ty = ty;
+                                    return true;
+                                }
+                            }
+                            if matches!(&x.kind, ExprKind::Var(t) if vkey(t) == k) {
+                                let gv = Expr { kind: ExprKind::Var(g.clone()), ty: g.borrow().ty.clone(), line: x.line };
+                                x.kind = ExprKind::Addr(Box::new(gv));
+                                x.ty = pty.clone();
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                    // (tests outside the arms: reverted; walk from the root)
+                    fn revert_tests(s: &mut Stmt, k: VKey, g: &VarRef, pty: &Ty, arms: &[Vec<(usize, u8)>], at: &mut Vec<(usize, u8)>) {
+                        let Stmt::Block(v, ..) = s else { return };
+                        for i in 0..v.len() {
+                            if let Stmt::If(c, a, b, _) = &mut v[i] {
+                                fix_expr(c, k, g, pty);
+                                for (arm, x) in [(0u8, Some(&mut **a)), (1u8, b.as_deref_mut())] {
+                                    let Some(x) = x else { continue };
+                                    at.push((i, arm));
+                                    if !arms.iter().any(|p| p == at) {
+                                        revert_tests(x, k, g, pty, arms, at);
+                                    }
+                                    at.pop();
+                                }
+                            }
+                        }
+                    }
+                    let base = pth.clone();
+                    if let Some(rv) = walk_path(body, &pth) {
+                        let mut tmp = Stmt::Block(std::mem::take(rv), Default::default(), 0);
+                        let mut at2 = base.clone();
+                        let rel: Vec<Vec<(usize, u8)>> = arms.iter().map(|p| p[base.len()..].to_vec()).collect();
+                        let mut at3 = vec![];
+                        let _ = &mut at2;
+                        revert_tests(&mut tmp, tk, &g, &pty, &rel, &mut at3);
+                        for p in &rel {
+                            if let Some(v) = walk_path(&mut tmp, p) {
+                                v.insert(0, Stmt::Expr(set.clone()));
+                            }
+                        }
+                        if let (Stmt::Block(v, ..), Some(rv)) = (tmp, walk_path(body, &pth)) {
+                            *rv = v;
+                        }
+                        placed = true;
+                    }
+                }
+            }
+        }
+        if late && !placed {
             if let Some(v) = walk_path(body, &pth) {
                 v.insert(0, Stmt::Expr(set.clone()));
                 placed = true;
