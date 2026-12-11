@@ -3454,7 +3454,15 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                let at = self.out.len();
                 self.stmt(a);
+                // (the test's line after the arm's first branch)
+                if std::env::var("NOKLITLINE").is_err() && _b.as_deref().map_or(true, |x| matches!(x, Stmt::If(..))) && *_line != crate::opt::NOLINE {
+                    if let Some(p) = self.out[at..].iter().position(|l| matches!(l, Line::Br(..))) {
+                        let mark = if self.dbg_on { "" } else { "\u{0}" };
+                        self.out.insert(at + p + 1, Line::Dbg(format!("{}._LINE\t0, {}", mark, _line)));
+                    }
+                }
                 // (the dead arm's labels still taken)
                 if _b.is_some() {
                     let l = self.new_label();
@@ -3805,6 +3813,7 @@ impl<'a> Gen<'a> {
                 self.rotated_loop(prev_stmt.as_ref(), Some(c), None, body, *cline, *bend);
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
+                let at0 = self.out.len();
                 self.line(*line);
                 self.init_at = Some(self.out.len());
                 if let Some(i) = init {
@@ -3813,6 +3822,20 @@ impl<'a> Gen<'a> {
                 self.loop_defs = block_defs.clone();
                 self.this_loop = Some(s as *const Stmt);
                 self.rotated_loop(init.as_ref(), c.as_ref(), step.as_ref(), body, *cline, *bend);
+                // (-O 3, numbered again late: `for (;;)` with nothing to set:
+                // no line of its own ahead of its top)
+                if std::env::var("NOFORINFL").is_err() && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
+                    let mut i = at0;
+                    while i < self.out.len() {
+                        match &self.out[i] {
+                            Line::Dbg(d) if d.trim_start_matches('\u{0}') == format!("._LINE\t0, {}", line) || d.trim_start_matches('\u{0}') == format!("._LINE\t0, {}", cline) => {
+                                self.out.remove(i);
+                            }
+                            Line::Dbg(_) => i += 1,
+                            _ => break,
+                        }
+                    }
+                }
             }
             Stmt::While(c, body, line, cline, bend) => {
                 self.line(*line);
@@ -5226,7 +5249,13 @@ impl<'a> Gen<'a> {
         if let Some(i) = self.extra_at.iter().position(|&(q, _)| q == p) {
             let (_, root) = self.extra_at.remove(i);
             if let Some(k) = self.owner.iter().position(|x| x.1 == root && x.0 == "?") {
-                self.owner[k].0 = self.new_label();
+                // (-O 3, numbered again late: a plain || of two tests: none)
+                let two = matches!(&strip_casts(unsafe { &*root }).kind, ExprKind::Bin(BinOp::LOr, l, r) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)) && !matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)));
+                if std::env::var("NOORXLATE").is_err() && self.in_late && two {
+                    self.owner[k].0.clear();
+                } else {
+                    self.owner[k].0 = self.new_label();
+                }
             }
         }
     }
@@ -8319,10 +8348,10 @@ impl<'a> Gen<'a> {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
                             // MOVEA, the offset as the displacement)
-                            if d != 0 && std::env::var("NOIXMEMB").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && {
+                            if d != 0 && std::env::var("NOIXMEMB").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && (std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
                                 !self.out.iter().any(|l| matches!(l, Line::Ins(_, a) if a.ends_with(&plain) || a.contains(&format!("{},", plain))))
-                            }) {
+                            })) {
                                 let t = self.rt;
                                 self.use_reg(t);
                                 self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
@@ -10682,10 +10711,11 @@ impl<'a> Gen<'a> {
         }
         let Some(Mem::Rv(t)) = self.mem_operand(ov) else { return None };
         // (a row kept in its index's register: addressed through it)
-        if std::env::var("NOCSBIDXS").is_err() && t < 4 && (crate::opt::CSB_IDX.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELS").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))) {
+        if std::env::var("NOCSBIDXS").is_err() && t < 4 && (crate::opt::CSB_IDX.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELS").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) && (d == 0 || std::env::var("NOCSBELSD").is_ok())) {
             return None;
         }
-        let last = crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), ov.line as u32)));
+        let last = crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), ov.line as u32)))
+            && !(std::env::var("NOCSBELSD").is_err() && t < 4 && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))));
         if std::env::var("DBGCSB").is_ok() {
             eprintln!("cseb {} t={} last={} ptr={:p}", sym, t, last, ov);
         }
@@ -16160,6 +16190,12 @@ impl<'a> Gen<'a> {
             self.load_mem(&m, &x.ty);
             let s = if sz == 1 { "" } else { "W" };
             self.emit(&format!("{}{}", if inc { "INC" } else { "DEC" }, s), &m.fmt_pref());
+            return;
+        }
+        if let Some(m) = self.mem_operand(x).filter(|m| std::env::var("NOPREINCW").is_err() && self.level() >= 1 && pre && sz == 2 && step == 1 && x.ty.is_integer() && !matches!(m, Mem::Rv(_))) {
+            // ++x on a word in memory: stepped in place, then read
+            self.emit(if inc { "INCW" } else { "DECW" }, &m.fmt_pref());
+            self.load_mem(&m, &x.ty);
             return;
         }
         if let Some(m) = self.mem_operand(x).filter(|_| !pre && sz <= 2) {
