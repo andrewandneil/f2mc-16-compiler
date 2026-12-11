@@ -4260,7 +4260,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             if t.borrow().name.starts_with(".sw") {
                 let tk = vkey(t);
                 let at = order[..i].iter().position(|(_, x)| !x.borrow().name.starts_with('.') && swt.iter().any(|(k, e, _)| *k == tk && mentions(unsafe { &**e }, vkey(x))));
-                if let Some(j) = at {
+                if let Some(j) = at.filter(|&j| j > 0 || std::env::var("NOSWTF0").is_ok() || across_call.contains(&vkey(order[j].1))) {
                     let it = order.remove(i);
                     order.insert(j, it);
                 }
