@@ -460,6 +460,11 @@ fn gconst_prop(s: &mut Stmt) {
     fn replace_copy(e: &mut Expr, copies: &[(VarRef, VarRef)], ok: bool) {
         walk_mut(e, &mut |x| {
             match &mut x.kind {
+                // (past a chain's first operand: after a branch, not read through)
+                ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) if std::env::var("NOGCPLAND").is_err() => {
+                    replace_copy(a, copies, ok);
+                    true
+                }
                 ExprKind::Assign(_, l, r) => {
                     if !matches!(strip_casts(l).kind, ExprKind::Var(_)) {
                         replace_copy(l, copies, ok);
