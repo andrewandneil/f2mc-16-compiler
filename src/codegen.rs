@@ -2614,6 +2614,9 @@ impl<'a> Gen<'a> {
                 vars.insert(0);
                 vars.insert(1);
             }
+            if self.level() >= 1 {
+                crate::opt::split_copy(&mut body);
+            }
             let (used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
             if (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
                 let gk = crate::opt::G_REGKEYS.with(|m| m.borrow().iter().filter(|(r, _)| *r <= 1).max_by_key(|(r, _)| *r).map(|(_, k)| *k));
@@ -4564,8 +4567,18 @@ impl<'a> Gen<'a> {
                     _ => false,
                 }
             }
+            // (an arm never falling through: its last an if whose arms both jump)
+            fn nofall(s: &Stmt) -> bool {
+                match s {
+                    Stmt::Break(_) | Stmt::Return(..) | Stmt::Continue(..) | Stmt::Goto(..) => true,
+                    Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, nofall),
+                    Stmt::If(_, a, Some(b), _) => nofall(a) && nofall(b),
+                    _ => false,
+                }
+            }
+            let tnf = std::env::var("NOTAILNF").is_err();
             match body {
-                Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).filter(|x| matches!(x, Stmt::If(_, a, None, _) if exits(a) && !matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..) | Stmt::Continue(..) | Stmt::Goto(..)))))).map(|x| x as *const Stmt),
+                Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).filter(|x| matches!(x, Stmt::If(_, a, None, _) if exits(a) && !(tnf && nofall(a)) && !matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..) | Stmt::Continue(..) | Stmt::Goto(..)))))).map(|x| x as *const Stmt),
                 _ => None,
             }
         } else {
@@ -9887,6 +9900,20 @@ impl<'a> Gen<'a> {
                     if let ExprKind::Addr(x) = &strip_casts(a).kind {
                         if let Some(Mem::Frame(o)) = self.mem_operand(x) {
                             let sb = strip_casts(b);
+                            // (the index plus a constant: the constant in the displacement)
+                            if let ExprKind::Bin(BinOp::Add, ix, kx) = &sb.kind {
+                                let ixs = strip_casts(ix);
+                                if let (Some(k), true) = (const_of(kx), std::env::var("NOFRIDXK").is_err() && self.level() >= 1) {
+                                    if let Some(m) = self.mem_operand(ixs).filter(|m| ixs.ty.size(&self.m) == 2 || matches!(m, Mem::Rv(_))) {
+                                        if let Mem::Rv(r) = m {
+                                            self.use_reg(r as usize);
+                                        }
+                                        self.emit("MOVEA", &format!("A, {}", Mem::Frame(o + k as i32).fmt()));
+                                        self.emit("ADDW", &format!("A, {}", m.fmt()));
+                                        return;
+                                    }
+                                }
+                            }
                             if let Some(m) = self.mem_operand(sb).filter(|m| sb.ty.size(&self.m) == 2 || matches!(m, Mem::Rv(_))) {
                                 if let Mem::Rv(r) = m {
                                     self.use_reg(r as usize);
