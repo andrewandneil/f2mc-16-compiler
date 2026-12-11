@@ -10739,6 +10739,27 @@ impl<'a> Gen<'a> {
                 let rmw = matches!(op, Some(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor))
                     && sz == 2
                     && (const_of(r).is_some() || op != Some(BinOp::Sub) && self.mem_operand(sr).is_some());
+                // (*p++ with p and the index in registers: the value read
+                // and p stepped first, then the address formed)
+                if postinc && std::env::var("NOPIREG").is_err() && self.level() >= 1 && d == 0 {
+                    if let (ExprKind::Deref(pp), Some(Mem::Rv(ix))) = (&sr.kind, self.mem_operand(strip_casts(idx))) {
+                        if let ExprKind::IncDec(inc, false, x) = &pp.kind {
+                            if let (Some(Mem::Rv(pr)), Some(1)) = (self.mem_operand(x), x.ty.pointee().map(|t| t.size(&self.m))) {
+                                self.load_mem(&Mem::Vp(pr, 0), &sr.ty);
+                                let v = self.to_reg();
+                                self.bump(1);
+                                self.emit(if *inc { "INCW" } else { "DECW" }, &format!("VW{}", pr));
+                                self.emit("MOVEA", &format!("A, {}", Mem::Frame(fo).fmt()));
+                                self.emit("ADDW", &format!("A, VW{}", ix));
+                                let a = self.to_reg();
+                                self.unbump(1);
+                                self.emit("MOVW", &format!("A, RW{}", v));
+                                self.store_mem(&Mem::Reg(a as u8, 0), &ty);
+                                return;
+                            }
+                        }
+                    }
+                }
                 if call || postinc || rmw {
                     // the index kept in a register, the element's address
                     // formed from it after the right side's preparation
