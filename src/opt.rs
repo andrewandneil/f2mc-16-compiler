@@ -1481,6 +1481,16 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let in_prologue = in_prologue || std::env::var("NOSWPRO").is_err() && cmp_between && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, q) if o == "MOVW" && *q == format!("{}, A", r)) && !out[..p].iter().any(|x| is_line(x)));
                 let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue && !joined;
                 let prev = if crosses_line { None } else { prev };
+                // (a parameter's prologue copy, zero tested at once: read again)
+                let ptest = std::env::var("NOPZTEST").is_err() && !swk
+                    && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, p, _)) if matches!(o.as_str(), "BEQ" | "BNE") && p.is_empty())
+                    && {
+                        let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                        matches!(it.next(), Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r))
+                            && matches!(it.next(), Some(Line::Ins(o, q)) if (o == "MOV" || o == "MOVW") && q.starts_with("A, @RW3+"))
+                    }
+                    && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)));
+                let prev = if ptest { None } else { prev };
                 // (a switch's value stored, then compared: read again for
                 // the next compare)
                 let prev = if std::env::var("NOSWSTCMP").is_err() && swk && cmp_between && !in_prologue && matches!(prev, Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r)) { None } else { prev };
