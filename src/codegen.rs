@@ -9148,7 +9148,7 @@ impl<'a> Gen<'a> {
                     // (or a byte index in a register, a pointer in a register too)
                     let breg = std::env::var("NOBREGIX").is_err() && self.level() >= 1
                         && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_)))
-                        && matches!(self.mem_operand(a), Some(Mem::Rv(_)));
+                        && matches!(self.mem_operand(a), Some(Mem::Rv(_)) | Some(Mem::Frame(_)) if !matches!(self.mem_operand(a), Some(Mem::Frame(_))) || std::env::var("NOBREGFR").is_err());
                     if (strip_casts(b).ty.size(&self.m) == 2 || breg) && (self.mem_operand(a).is_some() || self.sym_address(a).is_some()) {
                         if let Some(m) = self.mem_operand(strip_casts(b)) {
                             self.ev(a);
