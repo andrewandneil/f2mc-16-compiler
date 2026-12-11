@@ -1895,8 +1895,10 @@ fn reuse_stored_byte(body: Vec<Line>) -> Vec<Line> {
                     let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                     if sym.starts_with('_') && matches!(prev, Some(Line::Ins(o, p)) if o == "MOV" && *p == format!("{}, A", sym)) {
                         if let Ok(m) = a2[4..].parse::<i64>() {
+                            // (for a test: the field's own mask)
+                            let test = std::env::var("NORSBTST").is_err() && matches!(body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(b, ..)) if b == "BEQ" || b == "BNE");
                             out.push(Line::Ins("ZEXT".into(), String::new()));
-                            out.push(Line::Ins("ANDW".into(), format!("A, #{}", (m | 0xFF00) as u16 as i16)));
+                            out.push(Line::Ins("ANDW".into(), format!("A, #{}", if test { m } else { (m | 0xFF00) as u16 as i16 as i64 })));
                             i += 2;
                             continue;
                         }
