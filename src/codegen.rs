@@ -2591,6 +2591,9 @@ impl<'a> Gen<'a> {
         if std::env::var("NOADDRMOVEA").is_err() && self.level() >= 1 {
             body = crate::opt::addr_movea(body);
         }
+        if std::env::var("NOIXKD").is_err() && self.level() >= 1 {
+            body = crate::opt::movea_twice(body);
+        }
         // (a field's other bits kept in RW4 in a function using RW0 anyway:
         // RW0, when free there)
         if std::env::var("NOBF4R0").is_err() && body.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}bf4")) {
@@ -7751,6 +7754,13 @@ impl<'a> Gen<'a> {
                     if let ExprKind::Bin(bop @ (BinOp::Add | BinOp::Sub), x, k) = &strip_casts(o).kind {
                         if let (Some(Mem::Rv(r)), Some(k), true) = (self.mem_operand(strip_casts(x)), const_of(k), std::env::var("NOIXK").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2) {
                             let k = if *bop == BinOp::Sub { -k } else { k };
+                            // (a member's offset: in the displacement too)
+                            if d != 0 && std::env::var("NOIXKD").is_err() {
+                                let t = self.rt;
+                                self.use_reg(t);
+                                self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                                return Mem::Reg(t as u8, k as i32 + d);
+                            }
                             let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
                             let t = self.rt;
                             self.use_reg(t);

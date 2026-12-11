@@ -3024,6 +3024,43 @@ pub fn addr_movea(body: Vec<Line>) -> Vec<Line> {
     out
 }
 
+/// `MOVEA RWa, X` then `MOVEA RWb, X` (a, b of RW4, RW5): the second
+/// gone, RWb read as RWa up to the statement's end.
+pub fn movea_twice(mut body: Vec<Line>) -> Vec<Line> {
+    let mut i = 0;
+    while i + 1 < body.len() {
+        if let (Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&body[i], &body[i + 1]) {
+            if o1 == "MOVEA" && o2 == "MOVEA" {
+                if let (Some((ra, x1)), Some((rb, x2))) = (a1.split_once(", "), a2.split_once(", ")) {
+                    if x1 == x2 && ra != rb && matches!(ra, "RW4" | "RW5") && matches!(rb, "RW4" | "RW5") && !x1.contains(ra) {
+                        let (ra, rb) = (ra.to_string(), rb.to_string());
+                        let mut j = i + 2;
+                        let mut ok = true;
+                        while j < body.len() {
+                            match &body[j] {
+                                Line::Ins(_, a) if a.starts_with(&format!("{},", rb)) || a.starts_with(&format!("{},", ra)) => { ok = false; break; }
+                                Line::Ins(..) => {}
+                                _ => break,
+                            }
+                            j += 1;
+                        }
+                        if ok {
+                            body.remove(i + 1);
+                            for l in &mut body[i + 1..j - 1] {
+                                if let Line::Ins(_, a) = l {
+                                    *a = a.replace(&format!("@{}", rb), &format!("@{}", ra));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    body
+}
+
 fn dead_index_movea(mut body: Vec<Line>) -> Vec<Line> {
     let mentions = |a: &str, r: &str| {
         let mut k = 0;
