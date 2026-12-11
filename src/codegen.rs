@@ -2507,6 +2507,45 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (optimized: an element's field compared with a frame operand:
+        // the element's address in a register, the field at its
+        // displacement)
+        if self.level() >= 1 && std::env::var("NOCMPREG").is_err() {
+            let var_regs: std::collections::HashSet<u8> = body.iter().filter_map(|l| match l {
+                Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW") => d.rsplit("\"RW").next().and_then(|x| x.trim_end_matches('"').parse::<u8>().ok()),
+                _ => None,
+            }).collect();
+            let refd = |body: &[Line], r: u8| body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("RW{}", r)) || r <= 1 && (a.contains("RL0") || a.contains(&format!("R{}", 2 * r)) || a.contains(&format!("R{}", 2 * r + 1))) || (r == 4 || r == 5) && a.contains("RL2")));
+            let mut k = 0;
+            while k + 3 < body.len() {
+                let hit = matches!(&body[k], Line::Ins(o, _) if o.starts_with("MULU"))
+                    && matches!(&body[k + 1], Line::Ins(o, a) if o == "ADDW" && a.starts_with("A, #_") && a[5..].contains('+'))
+                    && matches!(&body[k + 2], Line::Ins(o, a) if (o == "MOVW" || o == "MOV") && a == "A, @A")
+                    && (matches!(&body[k + 3], Line::Ins(o, a) if (o == "CMPW" || o == "MOV" || o == "MOVW" || o == "CMP") && a.starts_with("A, @RW3+") || matches!(o.as_str(), "CBNE" | "CWBNE" | "CBEQ" | "CWBEQ"))
+                        || std::env::var("CMPREG").as_deref() == Ok("2") && match &body[k + 3] {
+                            Line::Ins(o, a) => matches!(o.as_str(), "CMPW" | "CMP") && !a.starts_with("A, @RW3+") || matches!(o.as_str(), "CBNE" | "CWBNE" | "CBEQ" | "CWBEQ"),
+                            Line::Br(o, _, _) => o != "BRA",
+                            _ => false,
+                        } || std::env::var("CMPREG").as_deref() == Ok("2") && matches!(&body[k + 3], Line::Ins(o, a) if (o == "MOVN" || o == "MOV" || o == "MOVW") && a.starts_with("A, ")) && matches!(body.get(k + 4), Some(Line::Ins(o, _)) if o == "CMPW" || o == "CMP"));
+                if hit {
+                    let Line::Ins(_, a1) = &body[k + 1] else { unreachable!() };
+                    let (sym, d) = a1[4..].split_once('+').unwrap();
+                    let (sym, d) = (sym.to_string(), d.to_string());
+                    let pick = [0u8, 1, 4, 5].into_iter().find(|&r| !var_regs.contains(&r) && (r >= 4 || !refd(&body, r)) && !body[k..(k + 6).min(body.len())].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("RW{}", r)))));
+                    if let Some(r) = pick {
+                        let Line::Ins(o2, _) = &body[k + 2] else { unreachable!() };
+                        let o2 = o2.clone();
+                        body[k + 1] = Line::Ins("ADDW".into(), format!("A, #{}", sym));
+                        body[k + 2] = Line::Ins("MOVW".into(), format!("RW{}, A", r));
+                        body.insert(k + 3, Line::Ins(o2, format!("A, @RW{}+{}", r, d)));
+                        if let Some(f) = self.f.as_mut() {
+                            f.used[r as usize] = true;
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
         let fs = self.f.take().unwrap();
         self.last_exit = fs.exit.clone();
 
