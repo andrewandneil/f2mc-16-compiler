@@ -7671,6 +7671,14 @@ impl<'a> Gen<'a> {
                 if let Some((sym, o, d)) = self.sym_offset(e) {
                     if let ExprKind::Var(_) = &strip_casts(o).kind {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
+                            // (a member's offset: the element's address by
+                            // MOVEA, the offset as the displacement)
+                            if d != 0 && std::env::var("NOIXMEMB").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                                let t = self.rt;
+                                self.use_reg(t);
+                                self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                                return Mem::Reg(t as u8, d);
+                            }
                             let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
                             return Mem::Ix(r | 0x80, sym);
                         }
