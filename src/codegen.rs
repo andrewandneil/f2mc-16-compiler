@@ -265,6 +265,9 @@ pub struct Gen<'a> {
     switch_line: Option<u32>,
     /// A switch's cases that go where no case does (tests trimmed).
     sw_brk: std::collections::HashSet<i64>,
+    /// an indexed element at a kept array address, its index in memory:
+    /// the index's load, and the address register
+    ix_gmem: Option<(String, String, String)>,
     /// Case labels no compare reaches.
     sw_dead: std::collections::HashSet<String>,
     /// optimized: stores moved past a join, made at the next line
@@ -433,6 +436,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             prev_stmt: None,
             switch_line: None,
             sw_brk: Default::default(),
+            ix_gmem: None,
             sw_dead: Default::default(),
             sunk: vec![],
             promoted: vec![],
@@ -12397,6 +12401,23 @@ impl<'a> Gen<'a> {
     /// next. Returns the next register.
     fn ix_prologue(&mut self, base: &IxBase, off: &Expr, disp: i32) -> usize {
         self.ix_var = None;
+        self.ix_gmem = None;
+        // (a kept array address, indexed by a variable in memory: the
+        // index read and added to it each time)
+        if let (IxBase::Ptr(b), true) = (base, std::env::var("NOGCMP2").is_err() && disp == 0) {
+            if b.starts_with("VW") {
+                let o = strip_casts(off);
+                if let Some(m @ Mem::Sym(..)) = self.mem_operand(o) {
+                    let sz = o.ty.size(&self.m);
+                    if sz <= 2 {
+                        let ld = if sz == 2 { ("MOVW", format!("A, {}", m.fmt())) } else if o.ty.is_signed() { ("MOVX", format!("A, {}", m.fmt())) } else { ("MOV", format!("A, {}", m.fmt())) };
+                        self.ix_gmem = Some((ld.0.to_string(), ld.1, b.clone()));
+                        let reg = self.rt;
+                        return next_reg(reg);
+                    }
+                }
+            }
+        }
         if let (IxBase::Frame(_), Some(Mem::Rv(r)), true) = (base, self.mem_operand(strip_casts(off)), disp == 0 && self.level() >= 1) {
             // optimized: an index in a register as it is
             self.ix_var = Some(r);
@@ -12491,6 +12512,11 @@ impl<'a> Gen<'a> {
     }
 
     fn ix_sum(&mut self, reg: usize) {
+        if let Some((o, a, b)) = self.ix_gmem.clone() {
+            self.emit(&o, &a);
+            self.emit("ADDW", &format!("A, {}", b));
+            return;
+        }
         self.emit("MOVW", &format!("A, RW{}", reg));
         self.emit("ADDW", &format!("A, RW{}", next_reg(reg)));
     }

@@ -6377,6 +6377,27 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                         rec(&mut w, v, f, false);
                     }
                 }
+                // (an element at an index not in a register: its address
+                // made twice, for the read and for the write)
+                if std::env::var("NOGCMP2").is_err() {
+                    if let ExprKind::Deref(p) = &strip_casts(y).kind {
+                        if let ExprKind::Bin(BinOp::Add, a, i) = &strip_casts(p).kind {
+                            if let ExprKind::Addr(av) = &strip_casts(a).kind {
+                                if let ExprKind::Var(v) = &av.kind {
+                                    let mut ii = strip_casts(i);
+                                    if let ExprKind::Bin(BinOp::Add | BinOp::Sub, a2, k2) = &ii.kind {
+                                        if const_val(strip_casts(k2)).is_some() {
+                                            ii = strip_casts(a2);
+                                        }
+                                    }
+                                    if is_g(v) && const_val(strip_casts(i)).is_none() && !matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
+                                        rec(&mut w, v, f, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if let ExprKind::Var(v) = &x.kind {
                 if is_g(v) {
