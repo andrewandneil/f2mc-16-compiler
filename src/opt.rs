@@ -3953,6 +3953,13 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         });
     }
     forward(body, &cands, &n, &mut in_a);
+    // (read once but set more than once: a variable of its own)
+    if std::env::var("NOFWD1DEF").is_err() {
+        let mut pairs = std::collections::HashMap::new();
+        let mut defs = std::collections::HashMap::new();
+        pair_defs(body, &mut pairs, &mut defs);
+        in_a.retain(|k| !(n.get(k).copied() == Some(1) && defs.get(k).copied().unwrap_or(0) > 1));
+    }
     if std::env::var("DBGINA").is_ok() {
         for l in locals {
             if in_a.contains(&vkey(l)) {
