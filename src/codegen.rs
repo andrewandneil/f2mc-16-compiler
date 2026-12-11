@@ -3446,7 +3446,13 @@ impl<'a> Gen<'a> {
             _ => None,
         });
         let defs = std::mem::take(&mut self.loop_defs);
-        let other_live = defs.iter().any(|k| Some(*k) != lv && self.var_lines.get(k).map_or(false, |(_, u)| *u >= cline));
+        // (a register set to a constant just before: its value known too)
+        let kset = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOOLK").is_err() && self.reg_vars.get(k).map_or(false, |r| {
+            let lim = self.init_at.unwrap_or(self.out.len()).min(self.out.len());
+            let d = format!("VW{}, ", r);
+            self.out[..lim].iter().rev().take_while(|x| !matches!(x, Line::Label(_) | Line::Br(..))).find(|x| matches!(x, Line::Ins(_, a) if a.starts_with(&d))).map_or(false, |x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a[d.len()..].starts_with('#')))
+        });
+        let other_live = std::env::var("OLOFF").is_err() && defs.iter().any(|k| Some(*k) != lv && !kset(k) && self.var_lines.get(k).map_or(false, |(_, u)| *u >= if std::env::var("OLEND").is_ok() { bend.max(cline) + 1 } else { cline }));
         // (the init's constant stored to memory before it in the block: the
         // variable taken as a copy of that, its value not known)
         let copied = init.and_then(|i| match &i.kind {
@@ -6902,6 +6908,27 @@ impl<'a> Gen<'a> {
                                 }
                                 m => m.offset(disp),
                             };
+                        }
+                    }
+                }
+                // (a register index plus the address of an element: the
+                // element's address by MOVEA, its offset as the displacement)
+                if let (ExprKind::Deref(p), true) = (&e.kind, self.level() >= 1 && e.ty.size(&self.m) <= 2 && std::env::var("NOIXK2").is_err()) {
+                    let (p0, d) = split_disp(p);
+                    if let ExprKind::Bin(BinOp::Add, x, y) = &p0.kind {
+                        for (s, o) in [(x, y), (y, x)] {
+                            if let ExprKind::Bin(BinOp::Add, a, k) = &s.kind {
+                                if let (Some(k), true) = (const_of(k), matches!(&a.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && !o.ty.is_ptr() && const_of(o).is_none()) {
+                                    if let (ExprKind::Var(_), Some(Mem::Rv(r))) = (&strip_casts(o).kind, self.mem_operand(strip_casts(o))) {
+                                        if let Some(sym) = self.sym_address(a) {
+                                            let t = self.rt;
+                                            self.use_reg(t);
+                                            self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                                            return Mem::Reg(t as u8, k as i32 + d);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
