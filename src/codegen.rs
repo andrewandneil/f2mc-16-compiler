@@ -2775,7 +2775,41 @@ impl<'a> Gen<'a> {
                 if is_struct_discard(e) {
                     self.struct_discard(e);
                 } else {
+                    let at = self.out.len();
                     self.effect(e);
+                    // -K SIZE: p->m = (x = v): the pointer loaded after the
+                    // inner assignment, just before the value stored
+                    let chain = matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(strip_casts(l).kind, ExprKind::Member(..) | ExprKind::Deref(_)) && matches!(strip_casts(r).kind, ExprKind::Assign(None, ..)));
+                    if chain && std::env::var("NOKSPTR").is_err() && self.cfg.kopts.iter().any(|k| k == "SIZE") {
+                        let ins: Vec<usize> = (at..self.out.len()).filter(|&k| matches!(self.out[k], Line::Ins(..))).collect();
+                        if let (Some(&f), Some(&last)) = (ins.first(), ins.last()) {
+                            if let (Line::Ins(o, a), Line::Ins(_, sa)) = (self.out[f].clone(), self.out[last].clone()) {
+                                let r = a.split(',').next().unwrap_or("").trim().to_string();
+                                let src = a.splitn(2, ", ").nth(1).unwrap_or("").to_string();
+                                let ptr_load = o == "MOVW" && (r.starts_with("RW") || r.starts_with("VW")) && r.len() == 3 && !src.starts_with('#') && !src.starts_with("RW") && !src.starts_with("VW") && src != "A";
+                                let stores = sa.starts_with(&format!("@{}", r)) && sa.ends_with(", A");
+                                let k = ins.len();
+                                let used_between = ins[1..k - 1].iter().any(|&j| matches!(&self.out[j], Line::Ins(_, x) if x.contains(&r)));
+                                if ptr_load && stores && k >= 3 && !used_between {
+                                    let before = ins[k - 2];
+                                    let l = self.out.remove(f);
+                                    self.out.insert(before - 1, l);
+                                    // (the value's register given out first)
+                                    let tmp = self.out[at..].iter().find_map(|x| match x {
+                                        Line::Ins(o, a) if o == "MOVW" && a.ends_with(", A") && a.len() == 6 && (a.starts_with("RW") || a.starts_with("VW")) => Some(a[..3].to_string()),
+                                        _ => None,
+                                    });
+                                    if let Some(t) = tmp.filter(|t| *t != r && t[..2] == r[..2] && std::env::var("NOKSPSWAP").is_err()) {
+                                        for x in self.out[at..].iter_mut() {
+                                            if let Line::Ins(_, a) = x {
+                                                *a = a.replace(&r, "\u{1}").replace(&t, &r).replace('\u{1}', &t);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // (an address put aside: the statement it was taken for on the same line)
                 if matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".pa")) {
