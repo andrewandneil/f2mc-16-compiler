@@ -15818,6 +15818,16 @@ fn branch_op(op: BinOp, uns: bool) -> &'static str {
 fn first_test_passes(init: &Expr, c: &Expr) -> bool {
     let ExprKind::Assign(None, l, r) = &strip_casts(init).kind else { return false };
     let (ExprKind::Var(v), Some(k)) = (&strip_casts(l).kind, const_of(strip_casts(r))) else { return false };
+    // (`!x` and `x`: against zero)
+    if std::env::var("NOFTPNOT").is_err() {
+        let (x, want_zero) = match &strip_casts(c).kind {
+            ExprKind::Un(UnOp::LNot, x) => (strip_casts(x), true),
+            _ => (strip_casts(c), false),
+        };
+        if let ExprKind::Var(w) = &x.kind {
+            return std::rc::Rc::ptr_eq(v, w) && ((k == 0) == want_zero);
+        }
+    }
     let ExprKind::Bin(op, a, b) = &strip_casts(c).kind else { return false };
     let (ExprKind::Var(w), Some(m)) = (&strip_casts(a).kind, const_of(strip_casts(b))) else { return false };
     if !std::rc::Rc::ptr_eq(v, w) {
