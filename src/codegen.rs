@@ -3362,7 +3362,7 @@ impl<'a> Gen<'a> {
                     }
                     let rel = matches!(last.kind, ExprKind::Bin(BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, ..));
                     let mut bfc = false;
-                    crate::ast::walk_expr(last, &mut |x| bfc |= is_bitfield(x) && !(std::env::var("INVWIDE").is_ok() && !matches!(last.kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && matches!(x.kind, ExprKind::Member(_, _, _, Some((_, w))) if w > 16)));
+                    crate::ast::walk_expr(last, &mut |x| bfc |= is_bitfield(x) && !(std::env::var("NOINVWIDE").is_err() && !matches!(last.kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && matches!(x.kind, ExprKind::Member(_, _, _, Some((_, w))) if w > 16)));
                     if bfc && !rel {
                         self.out.push(Line::Dbg("\u{0}noinv".into()));
                     }
@@ -3371,6 +3371,7 @@ impl<'a> Gen<'a> {
                 if let Stmt::Block(_, _, st) = **a {
                     if st == crate::opt::KEEP_JUMP {
                         self.out.push(Line::Dbg("\u{0}noinv".into()));
+                    } else if st == crate::opt::DUP_ARMS {
                     } else {
                         self.inf_sync(st);
                     }
@@ -3381,6 +3382,12 @@ impl<'a> Gen<'a> {
                 }
                 if let Some(b) = b {
                     self.if_mid.insert(s as *const Stmt, self.label_n);
+                    // (the arms of the same test moved in: its labels taken)
+                    if matches!(**a, Stmt::Block(_, _, st) if st == crate::opt::DUP_ARMS) {
+                        for _ in 0..3 {
+                            self.new_label();
+                        }
+                    }
                     let lend = match lend_pre.clone() {
                         Some(l) => l,
                         None => self.new_label(),
@@ -3955,7 +3962,9 @@ impl<'a> Gen<'a> {
         // (-O 3, a loop entered past a test of its own: two labels first,
         // the others after its body's)
         let known_pass = self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOKNLAB").is_err() && !always && init.map_or(false, |i| first_test_passes(i, c.unwrap()));
-        let guarded = known_pass || self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
+        // (an empty while: guarded too)
+        let empty_w = std::env::var("NOEMPTYWG").is_err() && self.loops_late() && !always && step.is_none() && stmt_empty(body);
+        let guarded = known_pass || empty_w || self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
             && !init.map_or(false, |i| first_test_passes(i, c.unwrap()))
             && init.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
                 let mut hit = false;
@@ -4111,6 +4120,7 @@ impl<'a> Gen<'a> {
         } else {
             None
         };
+        let guard = if guard.is_none() && empty_w && o3 { Some(c.unwrap().clone()) } else { guard };
         let o3_skip = o3 && (known || guard.is_some());
         let tail = self.tail_loops.contains(&(body as *const Stmt));
         // (a loop holding another directly: entered at its test)
@@ -4173,7 +4183,7 @@ impl<'a> Gen<'a> {
                 brk(a2) || b2.as_ref().map_or(false, |b| brk(b))
             }))))
         };
-        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
+        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
         // (otherwise taken just before the body's first if without an
         // else)
         let lazy_at: Option<*const Stmt> = if std::env::var("NOLAZYPRE").is_err() && pre.is_none() && step.is_some() && !o3_few && !ret_if && self.level() == 1 {
@@ -4309,7 +4319,7 @@ impl<'a> Gen<'a> {
             self.line(x);
         }
         // (an empty body's closing line once more)
-        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) {
+        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !(empty_w && o3_skip) && matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) {
             self.line(x);
         }
         // the value the test loaded still in A for the body's first use
@@ -16024,7 +16034,7 @@ fn ends_open_if(s: &Stmt) -> bool {
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(..) | Stmt::Goto(..) => true,
             Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, jumps),
             // (an if/else left by a jump from both arms)
-            Stmt::If(_, a, Some(b), _) if std::env::var("ENTMX").is_ok() => jumps(a) && jumps(b),
+            Stmt::If(_, a, Some(b), _) if std::env::var("NOENTMX").is_err() => jumps(a) && jumps(b),
             _ => false,
         }
     }

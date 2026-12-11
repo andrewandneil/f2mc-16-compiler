@@ -18,6 +18,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
             KC_ADDR.with(|c| c.set(false));
         }
     }
+    if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIFDUP").is_err() {
+        stmts(&mut body, &mut dup_arms);
+    }
     SINK_ORDER.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOSINKELSE").is_err() {
         stmts(&mut body, &mut sink_to_else);
@@ -1721,11 +1724,11 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         let at = body.iter().position(|l| matches!(l, Line::Label(n) if n == l2));
                         let next = at.and_then(|p| body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_))));
                         // (a jump back, a loop's continue: its line kept)
-                        let back = std::env::var("INVBACK").is_ok() && at.map_or(false, |p| p < i);
+                        let back = std::env::var("NOINVBACK").is_err() && at.map_or(false, |p| p < i);
                         let cur = out.iter().rev().find(|l| is_line(l)).cloned();
                         // (within a loop's body: the lines kept too)
                         // (but not for a jump on within it)
-                        let inloop = std::env::var("INVLOOP").is_ok() && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q)
+                        let inloop = std::env::var("NOINVLOOP").is_err() && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q)
                             // (and the code after it reaching that jump back)
                             && (std::env::var("INVLREACH").is_err() || reaches(&body, k + 1, k + q)));
                         for l in &body[i + 1..k] {
@@ -2028,7 +2031,7 @@ fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
                 }
                 if hit {
                     // (its line marker, after another with no code between: gone too)
-                    if std::env::var("JNLINE").is_ok() && out.len() >= 2 && is_line(&out[out.len() - 1]) && is_line(&out[out.len() - 2]) {
+                    if std::env::var("NOJNLINE").is_err() && out.len() >= 2 && is_line(&out[out.len() - 1]) && is_line(&out[out.len() - 2]) {
                         out.pop();
                     }
                     continue;
@@ -2603,7 +2606,7 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                         map_ll6.insert(n.clone(), m.clone());
                     }
                     // (a loop's top, jumped back to: not reached past a line)
-                    if std::env::var("LLTOP").is_ok() && body[i + 1..j].iter().any(is_line) && (std::env::var("LLANY").is_ok() || body[j..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == m))) {
+                    if std::env::var("NOLLTOP").is_err() && body[i + 1..j].iter().any(is_line) && (std::env::var("LLANY").is_ok() || body[j..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == m))) {
                         ll_top.insert(n.clone());
                     }
                     map_ll.insert(n.clone(), m);
@@ -8601,12 +8604,42 @@ fn sink_to_else(s: &mut Stmt) {
                 continue;
             }
             let lhs = strip_casts_mut(lhs);
+            // (`++x` and `x op= e` as `x = x op e`)
+            let mut compound = false;
+            if std::env::var("NOSINKCOMP").is_err() {
+                let conv = match &lhs.kind {
+                    ExprKind::IncDec(inc, true, l) => Some((if *inc { BinOp::Add } else { BinOp::Sub }, l.clone(), Box::new(Expr { kind: ExprKind::Const(1), ty: Ty::int(), line: lhs.line }))),
+                    ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub)), l, r) => Some((*op, l.clone(), r.clone())),
+                    _ => None,
+                };
+                // (only when the then arm sets x first)
+                let sets_first = |l: &Expr| {
+                    let ExprKind::Var(x) = &strip_casts(l).kind else { return false };
+                    let k = vkey(x);
+                    let first = match a.as_ref() {
+                        Stmt::Block(xs, ..) => xs.iter().find(|y| !matches!(y, Stmt::Empty(_))),
+                        y => Some(y),
+                    };
+                    matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, l2, r2) if matches!(&strip_casts(l2).kind, ExprKind::Var(y) if vkey(y) == k) && !mentions(r2, k)))
+                };
+                if let Some((op, l, r)) = conv {
+                    if sets_first(&l) && const_val(&r).is_some() {
+                        let lt = l.ty.clone();
+                        let wide = if lt.size(&Model::default()) < 2 { Expr { kind: ExprKind::Cast(l.clone(), true), ty: Ty::int(), line: l.line } } else { (*l).clone() };
+                        let ty = lt.clone();
+                        let rv = Expr { kind: ExprKind::Bin(op, Box::new(wide), r), ty, line: lhs.line };
+                        lhs.kind = ExprKind::Assign(None, l, Box::new(rv));
+                        lhs.ty = lt;
+                        compound = true;
+                    }
+                }
+            }
             let ExprKind::Assign(None, l, r) = &mut lhs.kind else { continue };
             let ExprKind::Var(x) = &strip_casts(&**l).kind else { continue };
             let k = vkey(x);
             {
                 let xb = x.borrow();
-                if xb.ty.q & Q_VOLATILE != 0 || xb.addr_taken || !xb.ty.is_integer() || mentions(r, k) {
+                if xb.ty.q & Q_VOLATILE != 0 || xb.addr_taken || !xb.ty.is_integer() || mentions(r, k) && !compound {
                     continue;
                 }
             }
@@ -9027,7 +9060,7 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
             }
         }
         // (or a value loaded and tested for zero)
-        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_") || std::env::var("STZREG").is_ok() && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
+        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_") || std::env::var("NOSTZREG").is_err() && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
         if zt {
             seq.truncate(1);
         } else if !matches!(seq.first(), Some(Line::Ins(o, _)) if o.starts_with("CMP")) {
@@ -9719,4 +9752,72 @@ fn sx_mut(s: &mut Stmt) -> Option<&mut Expr> {
         Stmt::Expr(e) => Some(e),
         _ => None,
     }
+}
+
+/// The then arm of an if/else given the arms of the same test right after
+/// it (its labels still taken, before the end's).
+pub const DUP_ARMS: u32 = u32::MAX - 13;
+
+/// Optimized (-O 3): `if (c) A else B; if (c) C else D;` with c a test of
+/// locals that neither A nor B writes: C and D moved into the first arms.
+fn dup_arms(s: &mut Stmt) {
+    let Stmt::Block(v, ..) = s else { return };
+    let mut i = 0;
+    while i < v.len() {
+        let Some(j) = (i + 1..v.len()).find(|&j| !matches!(v[j], Stmt::Empty(_))) else { break };
+        let ok = match (&v[i], &v[j]) {
+            (Stmt::If(c1, a, Some(b), _), Stmt::If(c2, c, Some(d), _)) => {
+                let mut vars = vec![];
+                let mut bad = sx(c1) != sx(c2) || !expr_simple_test(c1);
+                walk_expr(c1, &mut |x| {
+                    if let ExprKind::Var(x) = &x.kind {
+                        let xb = x.borrow();
+                        bad |= xb.global || xb.addr_taken || xb.ty.q & Q_VOLATILE != 0 || matches!(xb.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern);
+                        vars.push(vkey(x));
+                    }
+                });
+                fn plain(s: &Stmt, deep: bool) -> bool {
+                    match s {
+                        Stmt::Expr(_) | Stmt::Empty(_) => true,
+                        Stmt::Block(v, ..) => v.iter().all(|x| plain(x, deep)),
+                        Stmt::If(_, a, b, _) if deep => plain(a, deep) && b.as_ref().map_or(true, |b| plain(b, deep)),
+                        _ => false,
+                    }
+                }
+                let writes = |s: &Stmt| {
+                    let mut w = false;
+                    crate::ast::walk_stmt(s, &mut |e| {
+                        if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &e.kind {
+                            let mut b = strip_casts(l);
+                            while let ExprKind::Member(y, _, _, _) = &b.kind {
+                                b = strip_casts(y);
+                            }
+                            if let ExprKind::Var(x) = &b.kind {
+                                w |= vars.contains(&vkey(x));
+                            }
+                        }
+                    });
+                    w
+                };
+                !bad && plain(a, true) && plain(b, false) && plain(c, false) && plain(d, false) && !writes(a) && !writes(b)
+            }
+            _ => false,
+        };
+        if ok {
+            let second = std::mem::replace(&mut v[j], Stmt::Empty(0));
+            let Stmt::If(_, c, Some(d), _) = second else { unreachable!() };
+            let Stmt::If(_, a, Some(b), _) = &mut v[i] else { unreachable!() };
+            let a0 = std::mem::replace(a.as_mut(), Stmt::Empty(0));
+            **a = Stmt::Block(vec![a0, *c], u32::MAX, DUP_ARMS);
+            let b0 = std::mem::replace(b.as_mut(), Stmt::Empty(0));
+            **b = Stmt::Block(vec![b0, *d], u32::MAX, u32::MAX);
+        }
+        i += 1;
+    }
+}
+
+fn expr_simple_test(e: &Expr) -> bool {
+    let mut ok = true;
+    walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Builtin(..)));
+    ok
 }
