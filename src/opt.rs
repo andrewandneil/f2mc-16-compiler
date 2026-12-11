@@ -2421,6 +2421,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(15, &body);
     let body = if std::env::var("NOINV2").is_err() { invert_over(body) } else { body };
     ptrace(16, &body);
+    let body = if std::env::var("NOPDEARLY").is_err() && std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
     let body = if std::env::var("NOXJUMP").is_err() { drop_reload(cross_jump(body)) } else { body };
     ptrace(17, &body);
     let body = if std::env::var("NORSBX").is_err() { reuse_stored_byte(body) } else { body };
