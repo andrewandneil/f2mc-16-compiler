@@ -5659,6 +5659,100 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// A global's scaled index used again within one test with no calls: kept
+/// in a temporary set where first used.
+pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOGCOND").is_ok() {
+        return out;
+    }
+    fn key_of(x: &Expr) -> Option<(VKey, i64)> {
+        let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
+        let ExprKind::Const(k) = c.kind else { return None };
+        if k < 2 || x.ty.size(&Default::default()) != 2 {
+            return None;
+        }
+        let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+        let vb = v.borrow();
+        if vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || !vb.global || !vb.ty.is_integer() {
+            return None;
+        }
+        Some((vkey(v), k))
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::If(c, a, b, _) => {
+                let mut calls = false;
+                let mut keys: Vec<((VKey, i64), usize, Expr)> = vec![];
+                crate::ast::walk_expr(c, &mut |x| {
+                    calls |= matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..));
+                    if let Some(k) = key_of(x) {
+                        match keys.iter_mut().find(|y| y.0 == k) {
+                            Some(y) => y.1 += 1,
+                            None => keys.push((k, 1, x.clone())),
+                        }
+                    }
+                });
+                if !calls {
+                    for (k, n, m) in keys {
+                        if n < 2 {
+                            continue;
+                        }
+                        let mut t = atemp(&m.ty);
+                        if let ExprKind::Var(x) = &t.kind {
+                            x.borrow_mut().name = ".cse".into();
+                        }
+                        t.line = m.line;
+                        let tv = match &t.kind { ExprKind::Var(v) => v.clone(), _ => unreachable!() };
+                        walk_mut(c, &mut |x| {
+                            if key_of(x) == Some(k) {
+                                let line = x.line;
+                                *x = t.clone();
+                                x.line = line;
+                                return true;
+                            }
+                            false
+                        });
+                        let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(m.clone())), ty: m.ty.clone(), line: m.line };
+                        // (the temporary now stands in each use: found by it)
+                        let tk = vkey(&tv);
+                        fn has_t(e: &Expr, tk: VKey) -> bool {
+                            let mut h = false;
+                            crate::ast::walk_expr(e, &mut |x| h |= matches!(&x.kind, ExprKind::Var(v) if vkey(v) == tk));
+                            h
+                        }
+                        fn wrap_t(e: &mut Expr, tk: VKey, set: &Expr) {
+                            match &mut e.kind {
+                                ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) => {
+                                    if has_t(a, tk) { wrap_t(a, tk, set) } else { wrap_t(b, tk, set) }
+                                }
+                                ExprKind::Un(UnOp::LNot, a) if matches!(a.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => wrap_t(a, tk, set),
+                                _ => {
+                                    let line = e.line;
+                                    let ty = e.ty.clone();
+                                    let old = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                                    *e = Expr { kind: ExprKind::Comma(Box::new(set.clone()), Box::new(old)), ty, line };
+                                }
+                            }
+                        }
+                        wrap_t(c, tk, &set);
+                        out.push(tv);
+                    }
+                }
+                go(a, out);
+                if let Some(b) = b {
+                    go(b, out);
+                }
+            }
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
+    out
+}
+
 thread_local! {
     /// block-local scaled indexes: each temporary's number of reads
     pub static CSEB_USES: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = Default::default();

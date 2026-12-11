@@ -102,8 +102,8 @@ impl Mem {
                 }
             }
             Mem::AtA => "@A".into(),
-            Mem::Ix(r, sym) if *r >= 0x80 => format!("@VW{}+{}", r & 0x7f, sym),
-            Mem::Ix(r, sym) => format!("@RW{}+{}", r, sym),
+            Mem::Ix(r, sym) if *r >= 0x80 => format!("@VW{}+{}", r & 0x7f, fold_sym(sym)),
+            Mem::Ix(r, sym) => format!("@RW{}+{}", r, fold_sym(sym)),
             Mem::Adb(r, d) => {
                 if *d == 0 {
                     format!("ADB:@RW{}", r)
@@ -1881,6 +1881,7 @@ impl<'a> Gen<'a> {
                 let mut tmps = crate::opt::cse_addrs(&mut b2, &skip);
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
+                    tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
@@ -4263,6 +4264,8 @@ impl<'a> Gen<'a> {
             loop {
                 match &strip_casts(lead).kind {
                     ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) => lead = l,
+                    // (a temporary set ahead of the test: the test)
+                    ExprKind::Comma(a, r) if std::env::var("NORCOMMA").is_err() && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.'))) => lead = r,
                     ExprKind::Un(UnOp::LNot, l) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => lead = l,
                     _ => break,
                 }
@@ -4527,6 +4530,8 @@ impl<'a> Gen<'a> {
             loop {
                 match &strip_casts(lead).kind {
                     ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) => lead = l,
+                    // (a temporary set ahead of the test: the test)
+                    ExprKind::Comma(a, r) if std::env::var("NORCOMMA").is_err() && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.'))) => lead = r,
                     ExprKind::Un(UnOp::LNot, l) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => lead = l,
                     _ => break,
                 }
@@ -15876,6 +15881,38 @@ fn first_test_passes(init: &Expr, c: &Expr) -> bool {
         BinOp::Eq => k == m,
         BinOp::Ne => k != m,
         _ => false,
+    }
+}
+
+/// `_sym+32+1`: its offsets summed (`_sym+33`).
+fn fold_sym(s: &str) -> String {
+    let Some(p) = s.find(['+', '-']) else { return s.to_string() };
+    let (name, rest) = s.split_at(p);
+    let mut sum = 0i64;
+    let mut n = 0;
+    let mut cur = String::new();
+    for ch in rest.chars().chain(std::iter::once('+')) {
+        if (ch == '+' || ch == '-') && !cur.is_empty() {
+            match cur.parse::<i64>() {
+                Ok(v) => sum += v,
+                Err(_) => return s.to_string(),
+            }
+            n += 1;
+            cur.clear();
+        }
+        if ch == '-' || ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if ch != '+' {
+            return s.to_string();
+        }
+    }
+    if n < 2 {
+        return s.to_string();
+    }
+    match sum {
+        0 => name.to_string(),
+        v if v > 0 => format!("{}+{}", name, v),
+        v => format!("{}{}", name, v),
     }
 }
 
