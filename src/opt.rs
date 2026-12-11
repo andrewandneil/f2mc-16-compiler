@@ -4664,7 +4664,10 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
             }
         }
         let flat = segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))));
-        if flat { Some(segs) } else { None }
+        // (a word's settings each read only before any label: branching out
+        // leaves nothing to read it again)
+        let nolab = std::env::var("NOSEGBR").is_err() && (matches!(r, Reg::W(_)) || std::env::var("NOSEGBRB").is_err()) && segs.len() >= 2 && segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_))));
+        if flat || nolab { Some(segs) } else { None }
     };
     for r in &temps {
         if words(*r).iter().all(|w| !vars.contains(w)) {
@@ -4725,7 +4728,8 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     _ => segs.push((i, i)),
                 }
             }
-            let flat = segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))));
+            let flat = segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))))
+                || std::env::var("NOSEGBR").is_err() && segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_))));
             if segs.len() < 2 || !flat {
                 continue;
             }
