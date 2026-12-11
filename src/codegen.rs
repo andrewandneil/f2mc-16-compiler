@@ -350,6 +350,8 @@ pub struct Gen<'a> {
     /// a loop led by `if (c) break;`: its break label made by that if
     brk_mid: bool,
     brk_aft: bool,
+    /// the switch being compiled (its line), for its unreached cases
+    sw_cur: Option<u32>,
     /// the false target of the next leaf test (a chain's shared lead)
     lead_fail: Option<String>,
     /// a loop's break label placed at its end
@@ -428,6 +430,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pre_step: None,
             brk_mid: false,
             brk_aft: false,
+            sw_cur: None,
             lead_fail: None,
             end_brk: None,
             tail_loops: Default::default(),
@@ -3839,6 +3842,7 @@ impl<'a> Gen<'a> {
                     .iter()
                     .filter_map(|(p, v)| v.map(|v| (v, f.case_labels.get(p).cloned().unwrap_or_default())))
                     .collect();
+                let labels: Vec<(i64, String)> = labels.into_iter().filter(|(v, _)| !crate::opt::KC_DEADCASE.with(|m| m.borrow().contains(&(*line, *v)))).collect();
                 let with_def_v: Vec<i64> = cs.iter().filter(|(p, _)| with_def.contains(p)).filter_map(|(_, v)| *v).collect();
                 let ldef: Option<String> = cs.iter().find(|(_, v)| v.is_none()).and_then(|(p, _)| f.case_labels.get(p).cloned());
                 let lnodef = self.new_label();
@@ -3939,10 +3943,17 @@ impl<'a> Gen<'a> {
                         None => self.br("BRA", &lnodef),
                     }
                 }
+                // (a case not reached dropped late: the jumps around it kept)
+                let any_dead = crate::opt::KC_DEADCASE.with(|m| m.borrow().iter().any(|x| x.0 == *line));
+                if any_dead {
+                    self.out.push(Line::Dbg("\u{0}dead".into()));
+                }
+                let saved_sw = std::mem::replace(&mut self.sw_cur, Some(*line));
                 let f = self.f.as_mut().unwrap();
                 f.breaks.push(None);
                 f.break_lines.push(None);
                 self.stmt(body);
+                self.sw_cur = saved_sw;
                 let f = self.f.as_mut().unwrap();
                 let lbrk = f.breaks.pop().flatten();
                 let brk = f.break_lines.pop().flatten();
@@ -3972,6 +3983,11 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::Case(..) | Stmt::Default(..) => {
+                if let (Stmt::Case(v, _), Some(sl)) = (s, self.sw_cur) {
+                    if crate::opt::KC_DEADCASE.with(|m| m.borrow().contains(&(sl, *v))) {
+                        self.out.push(Line::Dbg("\u{0}dead".into()));
+                    }
+                }
                 let line = match s {
                     Stmt::Case(_, l) | Stmt::Default(l) => *l,
                     _ => 0,
@@ -17182,7 +17198,7 @@ fn drop_jumps_to_next(lines: Vec<Line>, ends: &std::collections::HashSet<String>
             if op == "BRA" {
                 // a switch's last break, a function's last return: only
                 // labels between
-                let mut next = lines[i + 1..].iter().filter(|x| !matches!(x, Line::Dbg(_))).take_while(|x| matches!(x, Line::Label(_)));
+                let mut next = lines[i + 1..].iter().filter(|x| !matches!(x, Line::Dbg(d) if d != "\u{0}dead")).take_while(|x| matches!(x, Line::Label(_)));
                 if ends.contains(t) && next.any(|x| matches!(x, Line::Label(n) if n == t)) {
                     continue;
                 }

@@ -7,6 +7,7 @@ use crate::codegen::Line;
 /// Statement-level rewrites of a function's body.
 pub fn optimize(mut body: Stmt) -> Stmt {
     KC_FOLDED.with(|m| m.borrow_mut().clear());
+    KC_DEADCASE.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
         stmts(&mut body, &mut implied_elif);
     }
@@ -1730,7 +1731,7 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
             if let Some(Line::Br(b, _, l2)) = body.get(k) {
                 if b == "BRA" {
                     let mut j = k + 1;
-                    while j < body.len() && matches!(body[j], Line::Dbg(_)) {
+                    while j < body.len() && matches!(&body[j], Line::Dbg(d) if d != "\u{0}dead") {
                         j += 1;
                     }
                     if matches!(body.get(j), Some(Line::Label(n)) if n == l1) {
@@ -2062,6 +2063,7 @@ fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
                 let mut hit = false;
                 while let Some(x) = body.get(j) {
                     match x {
+                        Line::Dbg(d) if d == "\u{0}dead" => break,
                         Line::Dbg(_) => {}
                         Line::Label(n) => {
                             if n == t {
@@ -9004,7 +9006,8 @@ pub fn cse_gptrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
 /// compared after the first (none for a jump table).
 fn switch_reads_of(s: &Stmt, k: VKey) -> usize {
     match s {
-        Stmt::Switch(e, b, _) => {
+        Stmt::Switch(e, b, sl) => {
+            let sl = *sl;
             let mut own = 0;
             if matches!(&strip_casts(e).kind, ExprKind::Var(v) if vkey(v) == k) {
                 let mut v = vec![];
@@ -9023,6 +9026,7 @@ fn switch_reads_of(s: &Stmt, k: VKey) -> usize {
                     }
                 }
                 cases(b, &mut v);
+                v.retain(|x| !KC_DEADCASE.with(|m| m.borrow().contains(&(sl, *x))));
                 v.sort();
                 v.dedup();
                 let n = v.len() as i64;
@@ -9067,11 +9071,13 @@ fn count_cases(s: &Stmt) -> u64 {
 
 fn switch_reads(s: &Stmt, out: &mut Vec<(VarRef, u64)>) {
     match s {
-        Stmt::Switch(e, b, _) => {
+        Stmt::Switch(e, b, sl) => {
             let mut n = count_cases(b);
             if (2..6).contains(&n) && std::env::var("NOUNTR").is_err() {
                 n -= untested_cases(b).len() as u64;
             }
+            // (cases known not reached: not compared)
+            n = n.saturating_sub(KC_DEADCASE.with(|m| m.borrow().iter().filter(|x| x.0 == *sl).count()) as u64);
             let mut x = strip_casts(e);
             if let ExprKind::IncDec(_, _, y) = &x.kind {
                 x = strip_casts(y);
@@ -9208,6 +9214,8 @@ struct Range {
 thread_local! {
     /// the lines of ifs whose chain of tests known conditions decided whole
     pub static KC_FOLDED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// switch cases (switch line, value) known not reached
+    pub static KC_DEADCASE: std::cell::RefCell<std::collections::HashSet<(u32, i64)>> = Default::default();
 }
 
 thread_local! {
@@ -9671,6 +9679,40 @@ fn known_conds(s: &mut Stmt, f: &mut Facts) {
             f.kill_stmt(a);
             if let Some(b) = b {
                 f.kill_stmt(b);
+            }
+        }
+        Stmt::Switch(e, b, line) if std::env::var("NOKCCASE").is_err() && {
+            let mut v = vec![];
+            let mut m = false;
+            kc_writes(e, &mut v, &mut m);
+            !m && v.is_empty()
+        } => {
+            // (a case its value cannot reach: not tested)
+            let mut cs = vec![];
+            fn cases(s: &Stmt, out: &mut Vec<i64>) {
+                match s {
+                    Stmt::Case(v, _) => out.push(*v),
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| cases(x, out)),
+                    Stmt::If(_, a, b, _) => {
+                        cases(a, out);
+                        if let Some(b) = b {
+                            cases(b, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cases(b, &mut cs);
+            for k in cs {
+                let t = Expr { kind: ExprKind::Bin(BinOp::Eq, Box::new(e.clone()), Box::new(Expr { kind: ExprKind::Const(k), ty: Ty::int(), line: e.line })), ty: Ty::int(), line: e.line };
+                if f.known(&t) == Some(false) {
+                    KC_DEADCASE.with(|m| m.borrow_mut().insert((*line, k)));
+                }
+            }
+            f.kill_stmt(s);
+            let mut fi = f.clone();
+            if let Stmt::Switch(_, b, _) = s {
+                known_conds(b, &mut fi);
             }
         }
         Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => {
