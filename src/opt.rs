@@ -4139,7 +4139,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let gb = gf && gloop(b.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
-        la.cmp(&lb).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
+        let lf = std::env::var("NOLONGFIRST").is_err();
+        let isl = |v: &VarRef| { let b = v.borrow(); b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() };
+        let l4a = lf && isl(a.1);
+        let l4b = lf && isl(b.1);
+        la.cmp(&lb).then(l4b.cmp(&l4a)).then(gb.cmp(&ga)).then(cb.cmp(&ca)).then(wb.cmp(&wa)).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then(b.0.cmp(&a.0))
     });
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOSWV").is_err() && swt.is_empty() {
