@@ -3912,8 +3912,15 @@ impl<'a> Gen<'a> {
         let asbyte = simple && byte && first && !in_reg;
         let lin = std::env::var("SWLIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(5);
         if vals.len() < if first { 6 } else { lin } {
-            for (v, l) in vals {
+            for (i, (v, l)) in vals.iter().enumerate() {
                 load(self, first);
+                // (-O 1: the last a compare-branch, turned back into a
+                // compare and BEQ unless inverted)
+                if std::env::var("NOSWCWB").is_err() && self.level() >= 1 && i + 1 == vals.len() && *v != 0 && !(1..=15).contains(v) {
+                    let op = if asbyte { "CBEQ" } else { "CWBEQ" };
+                    self.out.push(Line::Br(op.into(), format!("A, #{}, ", v), l.clone()));
+                    continue;
+                }
                 if *v != 0 {
                     cmp(self, *v, asbyte);
                 }

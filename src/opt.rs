@@ -1444,7 +1444,8 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let thru = std::env::var("NORLCMP").is_err();
                 let skip = |x: &Line| match x {
                     Line::Ins(o, p) => matches!(o.as_str(), "CMPW" | "CMP") && (p.starts_with("A, #") || std::env::var("NORLCMPM").is_err() && p.starts_with("A, ")),
-                    Line::Br(o, p, _) => o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"),
+                    Line::Br(o, p, _) => o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW")
+                        || std::env::var("NOSWCWB").is_err() && matches!(o.as_str(), "CWBEQ" | "CBEQ"),
                     _ => false,
                 };
                 // (a bit test's branch: A unchanged)
@@ -1452,7 +1453,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let skip = |x: &Line| skip(x) || bitb && matches!(x, Line::Br(o, _, _) if o.starts_with("BB"));
                 // (through a compare with a constant and its branch: A unchanged)
                 let pi = out.iter().rposition(|x| !matches!(x, Line::Dbg(_)) && !(thru && skip(x)));
-                let cmp_between = pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Ins(o, _) if o.starts_with("CMP"))));
+                let cmp_between = pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Ins(o, _) if o.starts_with("CMP")) || std::env::var("NOSWCWB").is_err() && matches!(x, Line::Br(o, _, _) if o == "CWBEQ" || o == "CBEQ")));
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let bb_between = bitb && pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Br(o, _, _) if o.starts_with("BB"))));
                 // (or a zero test of the register just loaded)
