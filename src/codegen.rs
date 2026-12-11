@@ -235,6 +235,7 @@ pub struct Gen<'a> {
     /// optimized: the register of each tree switch's temporary
     sw_regs: HashMap<*const Expr, u8>,
     sw_reg: String,
+    sw_bf4: bool,
     /// and of the variable holding a value not a variable's
     swv_regs: HashMap<*const Expr, u8>,
     swv_reg: Option<String>,
@@ -457,6 +458,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             str_ls: HashMap::new(),
             sw_regs: HashMap::new(),
             sw_reg: String::new(),
+            sw_bf4: false,
             swv_regs: HashMap::new(),
             swv_reg: None,
             templates: vec![],
@@ -2000,7 +2002,16 @@ impl<'a> Gen<'a> {
                     vec![]
                 };
                 all.extend(swt.iter().map(|(t, _)| t.clone()));
-                let gregs: &[u8] = if swt.is_empty() && std::env::var("NOSW0").is_err() && crate::opt::switch_holds_rw0(&b2) { &[1] } else { &[0, 1] };
+                let hold = swt.is_empty() && std::env::var("NOSW0").is_err() && crate::opt::switch_holds_rw0(&b2);
+                // (a kept global's address and a bitfield's switch: the
+                // address in RW0, the value in RW4)
+                self.sw_bf4 = hold && std::env::var("NOSWBF").is_err() && !gs.is_empty() && {
+                    crate::opt::SWBF_ON.with(|c| c.set(true));
+                    let h2 = crate::opt::switch_holds_rw0(&b2);
+                    crate::opt::SWBF_ON.with(|c| c.set(false));
+                    !h2
+                };
+                let gregs: &[u8] = if hold && !self.sw_bf4 { &[1] } else { &[0, 1] };
                 let mut rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
                 // (kept global addresses of one weight: the lower registers
                 // to those referenced least in the whole file, then to
@@ -4734,8 +4745,9 @@ impl<'a> Gen<'a> {
             self.ev(e);
             // (a variable's register: named as one)
             let r = self.sw_regs.get(&(e as *const Expr)).copied();
-            self.sw_reg = r.map_or("RW0".to_string(), |r| format!("VW{}", r));
-            self.use_reg(r.unwrap_or(0) as usize);
+            let bf4 = r.is_none() && self.sw_bf4 && !tree && is_bitfield(se);
+            self.sw_reg = if bf4 { "RW4".to_string() } else { r.map_or("RW0".to_string(), |r| format!("VW{}", r)) };
+            if !bf4 { self.use_reg(r.unwrap_or(0) as usize); }
             self.swv_reg = None;
             if let (Some(v), true) = (self.swv_regs.get(&(e as *const Expr)).copied(), r.is_some()) {
                 let vr = format!("VW{}", v);
@@ -4791,7 +4803,10 @@ impl<'a> Gen<'a> {
                 vals = &vals[..vals.len() - 1];
             }
             for (i, (v, l)) in vals.iter().enumerate() {
-                load(self, first);
+                // (a value just put in RW4: A still holds it)
+                if !(i == 0 && root && !simple && self.sw_bf4 && self.sw_reg == "RW4") {
+                    load(self, first);
+                }
                 // (-O 1: the last a compare-branch, turned back into a
                 // compare and BEQ unless inverted)
                 if std::env::var("NOSWCWB").is_err() && self.level() >= 1 && i + 1 == vals.len() && *v != 0 && !(1..=15).contains(v) {
