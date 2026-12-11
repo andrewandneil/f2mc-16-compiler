@@ -1936,7 +1936,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
                     if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
-                            for x in v.iter().take(4) {
+                            for x in v.iter().take(if std::env::var("DBGB2").as_deref() == Ok("all") { 999 } else { 4 }) {
                                 if let Stmt::Expr(e) = x {
                                     eprintln!("B2 {}", crate::opt::sx(e));
                                 }
@@ -7484,6 +7484,19 @@ impl<'a> Gen<'a> {
         if std::env::var("NOFOLDLOOP").is_err() && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
             return disp;
         }
+        // (a long register's index after the symbol: the index first, the
+        // symbol with the displacement added)
+        if n >= 2 {
+            if let (Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&self.out[n - 2], &self.out[n - 1]) {
+                if o1 == "MOVL" && a1.starts_with("A, #_") && !a1[4..].contains(['+', '-']) && o2 == "ADDL" && (a2.starts_with("A, VL") || a2.starts_with("A, RL")) {
+                    let sym = a1[3..].to_string();
+                    let r = a2[3..].to_string();
+                    self.out[n - 2] = Line::Ins("MOVL".into(), format!("A, {}", r));
+                    self.out[n - 1] = Line::Ins("ADDL".into(), format!("A, {}+{}", sym, disp));
+                    return 0;
+                }
+            }
+        }
         if let Some(Line::Ins(op, a)) = self.out.last_mut() {
             if (op == "ADDW" || op == "ADDL") && a.starts_with("A, #_") && !a[4..].contains(['+', '-']) {
                 *a = format!("{}+{}", a, disp);
@@ -8879,6 +8892,14 @@ impl<'a> Gen<'a> {
                             let imm = if k == 0 { sym } else if k > 0 { format!("{}+{}", sym, k) } else { format!("{}{}", sym, k) };
                             self.emit("MOVL", &format!("A, #{}", imm));
                             return;
+                        }
+                        // (a long kept in a register: the symbol first)
+                        if std::env::var("NOLROW1").is_err() && self.level() >= 1 {
+                            if let Some(m @ Mem::RvL(_)) = self.mem_operand(strip_casts(b)) {
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit(&format!("{}L", ins), &format!("A, {}", m.fmt()));
+                                return;
+                            }
                         }
                         self.ev(b);
                         self.emit(&format!("{}L", ins), &format!("A, #{}", sym));
@@ -13679,16 +13700,26 @@ impl<'a> Gen<'a> {
                     return;
                 }
             }
+            // (the index set into a long register variable: read from it)
+            let kept = match &strip_casts(idx).kind {
+                ExprKind::Assign(None, v, _) if std::env::var("NOLROW1").is_err() => match self.mem_operand(strip_casts(v)) {
+                    Some(m @ Mem::RvL(_)) => Some(m.fmt()),
+                    _ => None,
+                },
+                _ => None,
+            };
             self.ev(idx);
-            self.use_reg(0);
-            self.use_reg(1);
-            self.emit("MOVL", "RL0, A");
+            if kept.is_none() {
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+            }
             self.load_unit(&f);
             self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
             self.use_reg(4);
             self.emit("MOVW", "RW4, A");
             self.emit("MOVL", &format!("A, #{}", sym));
-            self.emit("ADDL", "A, RL0");
+            self.emit("ADDL", &format!("A, {}", kept.as_deref().unwrap_or("RL0")));
             let rty = strip_casts(r).ty.clone();
             self.far_read(d, &rty);
             self.field_insert(&f, is_ubyte_load(strip_casts(r)));

@@ -5727,7 +5727,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
             continue;
         }
-        if is_long && LROW_T.with(|m| m.borrow().contains(&k)) && !LROW_H.with(|c| c.get()) && !across_call.contains(&k) && std::env::var("NOLROWRL2").is_err() {
+        // (live out of no call: an argument's use alone is not across)
+        let strict = std::env::var("NOLROW1S").is_err() && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k));
+        if is_long && LROW_T.with(|m| m.borrow().contains(&k)) && !LROW_H.with(|c| c.get()) && (!across_call.contains(&k) || strict) && std::env::var("NOLROWRL2").is_err() {
             out.insert(k, 4);
             longs.insert(k);
             continue;
@@ -7168,6 +7170,19 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
     // (a long product of a plain local by a constant, a power of two:
     // no helper's operand in RL2)
     fn term(x: &Expr) -> Option<VKey> {
+        // (a local widened, a byte table's index)
+        if std::env::var("NOLROW1").is_err() {
+            if let ExprKind::Cast(a, _) = &x.kind {
+                if x.ty.size(&Default::default()) == 4 && a.ty.size(&Default::default()) <= 2 && a.ty.is_integer() {
+                    if let ExprKind::Var(v) = &strip_casts(a).kind {
+                        let b = v.borrow();
+                        if !(b.global || b.storage == Storage::Static || b.addr_taken || b.ty.q & Q_VOLATILE != 0 || b.name.starts_with('.')) {
+                            return Some(vkey(v));
+                        }
+                    }
+                }
+            }
+        }
         let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
         if x.ty.size(&Default::default()) != 4 || !const_val(strip_casts(c)).is_some_and(|k| k > 0 && k & (k - 1) == 0 || std::env::var("NOLROWP2").is_ok() || std::env::var("NOLROWH").is_err()) {
             return None;
