@@ -2229,6 +2229,7 @@ impl<'a> Gen<'a> {
                         tmps.extend(crate::opt::cse_scaled_tail2(&mut b2, true));
                     }
                     crate::opt::lh_cse_merge(&mut b2);
+                    tmps.extend(crate::opt::cse_rowsum(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
                     tmps.extend(crate::opt::cse_iflrow(&mut b2));
@@ -2262,6 +2263,8 @@ impl<'a> Gen<'a> {
                     crate::opt::CSEB_USES.with(|m| m.borrow_mut().clear());
                     crate::opt::CSB_ELSE.with(|m| m.borrow_mut().clear());
                     crate::opt::CSB_HI.with(|m| m.borrow_mut().clear());
+                    crate::opt::RSUM_T.with(|m| m.borrow_mut().clear());
+                    crate::opt::RSUM_REGS.with(|m| m.borrow_mut().clear());
                 }
                 if !no_ct {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
@@ -2549,6 +2552,15 @@ impl<'a> Gen<'a> {
                         }
                     }
                     body = b2;
+                    crate::opt::RSUM_REGS.with(|m| {
+                        let mut m = m.borrow_mut();
+                        m.clear();
+                        for t in &tmps {
+                            if let Some(r) = rv.get(&std::rc::Rc::as_ptr(t)).filter(|_| crate::opt::RSUM_T.with(|s| s.borrow().contains(&std::rc::Rc::as_ptr(t)))) {
+                                m.insert(*r);
+                            }
+                        }
+                    });
                     crate::opt::CSB_HI.with(|m| {
                         let mut m = m.borrow_mut();
                         m.clear();
@@ -10206,7 +10218,7 @@ impl<'a> Gen<'a> {
                                         if let ExprKind::Bin(BinOp::Add, sa, y) = &strip_casts(pb).kind {
                                             // (the row a kept register, the index a register less a
                                             // constant: the index, the negation, the row (NOIXSUBKR))
-                                            if let (Some(sym), Some(Mem::Rv(yr)), ExprKind::Bin(BinOp::Sub, x, k)) = (self.sym_address(sa), self.mem_operand(strip_casts(y)).filter(|_| std::env::var("NOIXSUBKR").is_err() && matches!(&strip_casts(y).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh")), &strip_casts(idx).kind) {
+                                            if let (Some(sym), Some(Mem::Rv(yr)), ExprKind::Bin(BinOp::Sub, x, k)) = (self.sym_address(sa), self.mem_operand(strip_casts(y)).filter(|_| std::env::var("NOIXSUBKR").is_err() && matches!(&strip_casts(y).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh" || rsum_t(v))), &strip_casts(idx).kind) {
                                                 if let (Some(Mem::Rv(xr)), Some(k)) = (self.mem_operand(strip_casts(x)).filter(|_| matches!(strip_casts(x).kind, ExprKind::Var(_))), const_of(k).filter(|k| (1..=15).contains(k))) {
                                                     self.emit("MOVW", &format!("A, VW{}", xr));
                                                     self.emit("ADDW", &format!("A, #-{}", k));
@@ -10216,6 +10228,15 @@ impl<'a> Gen<'a> {
                                                 }
                                             }
                                             if let (Some(sym), Some(Mem::Rv(r))) = (self.sym_address(sa), self.mem_operand(strip_casts(idx)).filter(|_| idx.ty.size(&self.m) == 2 && strip_casts(idx).ty.size(&self.m) <= 2)) {
+                                                // (a statement's kept row sum: the index, then the row)
+                                                if let (ExprKind::Var(v), Some(Mem::Rv(yr))) = (&strip_casts(y).kind, self.mem_operand(strip_casts(y))) {
+                                                    if rsum_t(v) {
+                                                        self.emit("MOVW", &format!("A, VW{}", r));
+                                                        self.emit("ADDW", &format!("A, VW{}", yr));
+                                                        self.emit("ADDW", &format!("A, #{}", sym));
+                                                        return Mem::AtA;
+                                                    }
+                                                }
                                                 // (the row's two parts computed: the second first (NOSYMSWAP))
                                                 let mut sw = None;
                                                 if let ExprKind::Bin(BinOp::Add, p, q) = &y.kind {
@@ -22324,6 +22345,10 @@ fn r0_shift(e: &Expr) -> bool {
 /// A statement's kept row (.csb) taken as a hoisted one for an element's
 /// address: the index and offset summed, the row, then the array's
 /// address added (NOCSBLH)
+fn rsum_t(v: &crate::ast::VarRef) -> bool {
+    crate::opt::RSUM_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))
+}
+
 fn csb_lh(v: &crate::ast::VarRef) -> bool {
     std::env::var("NOCSBLH").is_err() && &*v.borrow().name == ".csb"
 }

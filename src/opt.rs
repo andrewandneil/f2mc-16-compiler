@@ -7252,6 +7252,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a statement's kept row sum: no register of any other local's
+    // (NOCSBRSUMI))
+    if std::env::var("NOCSBRSUMI").is_err() {
+        let rs: Vec<VKey> = live.iter().map(|v| vkey(v)).filter(|k| RSUM_T.with(|m| m.borrow().contains(k))).collect();
+        for k in &rs {
+            for o in live.iter().map(|v| vkey(v)) {
+                if o != *k && !RSUM_T.with(|m| m.borrow().contains(&o)) {
+                    inter.insert((*k, o));
+                    inter.insert((o, *k));
+                }
+            }
+        }
+    }
     // (a bit-field's read-back value and a later one: not shared)
     if std::env::var("NOCSENOSHARE").is_err() {
         let sh: Vec<VKey> = live.iter().filter(|v| { let n = v.borrow().name.clone(); &*n == ".cse2" || &*n == ".fd" }).map(|v| vkey(v)).collect();
@@ -7974,6 +7987,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 if let (ExprKind::Var(h), ExprKind::Var(c)) = (&strip_casts(p).kind, &strip_casts(q).kind) { if lhprod.contains(&vkey(h)) { lhadd.insert(vkey(c)); } }
             }
         });
+        // (-O 4, the row's products made in the sum itself (NOCSRADD))
+        if std::env::var("NOCSRADD").is_err() {
+            if let ExprKind::Bin(BinOp::Add, a, b) = &r.kind {
+                let mut pr = false;
+                crate::ast::walk_expr(a, &mut |y| pr |= matches!(&y.kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, _, k) if const_val(k).is_some()));
+                if let (true, ExprKind::Var(c)) = (pr, &strip_casts(b).kind) { lhadd.insert(vkey(c)); }
+            }
+        }
     }));
     LHSUB.with(|m| *m.borrow_mut() = lhsub.clone());
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
@@ -8228,7 +8249,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let regs: &[u8] = if std::env::var("NOPSTLOW").is_err() && !psmoved.contains(&k) && regs == &[0, 1, 2, 6, 7] && (!fl.nodes.iter().any(|n| n.call) || std::env::var("NOPSTLOWC").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k))) && PSTAND.with(|m| m.borrow().contains(&k))
             // (but for an index, no named local it meets still to place
             // (NOPSTLOWN))
-            && !(std::env::var("NOPSTLOWN").is_err() && indexing.contains(&k) && !live.iter().any(|x| vkey(x) != k && !x.borrow().name.starts_with('.') && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
+            && !(std::env::var("NOPSTLOWN").is_err() && indexing.contains(&k) && !live.iter().any(|x| vkey(x) != k && !x.borrow().name.starts_with('.') && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x))))
+            // (nor one only read, -O 4 (NOPSTLOWRO))
+            // (but not before an index stand-in it meets still to place)
+            && !(std::env::var("NOPSTLOWRO").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 && !fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k))
+                && !live.iter().any(|x| vkey(x) != k && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && indexing.contains(&vkey(x)) && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOLVBREGS").is_err() && LVB.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".lf" { &[] } else { regs };
         let regs: &[u8] = if CT_LOW.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6, 7] } else { regs };
@@ -9123,7 +9148,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     let mut moved4 = false;
     let mut pend5 = false;
     for v in [4u8, 5] {
-        if !vars.contains(&v) || bltkeep.contains(&v) || swsp_x > 0 {
+        if !vars.contains(&v) || bltkeep.contains(&v) || swsp_x > 0 || std::env::var("NOCSBRSUMK").is_err() && RSUM_REGS.with(|m| m.borrow().contains(&v)) {
             continue;
         }
         let indexes = body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("@VW{}+", v)) && a.split(&format!("@VW{}+", v)).nth(1).map_or(false, |d| d.starts_with('_') || d.split(',').next().unwrap_or(d).trim().parse::<i32>().map_or(true, |k| !(-128..=127).contains(&k)))));
@@ -11875,6 +11900,8 @@ thread_local! {
     pub static LH_GDEF: std::cell::RefCell<Vec<VKey>> = Default::default();
     /// the high registers holding one
     pub static CSB_HI: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
+    /// (registers of cse_rowsum's temporaries, kept where placed)
+    pub static RSUM_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// and each one's last read
     pub static CSEB_LAST: std::cell::RefCell<std::collections::HashSet<(VKey, u32)>> = Default::default();
     /// a kept row and the row at an offset made from it in its place (NOCSBOFFROW)
@@ -13496,6 +13523,8 @@ pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
 thread_local! {
     /// (cse_block's keys that are globals)
     static CSB_GLOB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (cse_rowsum's temporaries)
+    pub static RSUM_T: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 /// A global's product by a constant read in an if's test (where the then
 /// arm is reached only through it) and again by the then arm's first
@@ -13696,6 +13725,116 @@ pub fn cse_iflrow(body: &mut Stmt) -> Vec<VarRef> {
                 if let Some(b) = b { go(b, out); }
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
+    out
+}
+
+/// -O 4: a 2-D row not hoisted, a sum of products (`g*k + n*m`), read
+/// twice in one statement: kept in a block temporary (.csb), its terms
+/// made last first (NOCSBRSUM).
+pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
+    RSUM_T.with(|m| m.borrow_mut().clear());
+    RSUM_REGS.with(|m| m.borrow_mut().clear());
+    let mut out = vec![];
+    if std::env::var("NOCSBRSUM").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 {
+        return out;
+    }
+    fn term(e: &Expr) -> bool {
+        let ExprKind::Bin(BinOp::Mul, g, k) = &strip_casts(e).kind else { return false };
+        if const_val(k).is_none() || e.ty.size(&Default::default()) != 2 {
+            return false;
+        }
+        let ExprKind::Var(v) = &strip_casts(g).kind else { return false };
+        let vb = v.borrow();
+        vb.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && vb.ty.is_integer() && !vb.addr_taken && !vb.name.starts_with('.')
+    }
+    fn is_sum(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Bin(BinOp::Add, a, b) if term(a) && term(b)) && e.ty.size(&Default::default()) == 2
+    }
+    // (only as a row: `&sym + sum`)
+    fn rows(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+        crate::ast::walk_expr(e, &mut |x| if let ExprKind::Bin(BinOp::Add, s, l) = &x.kind {
+            if matches!(&strip_casts(s).kind, ExprKind::Addr(_)) && is_sum(l) { f(l); }
+        });
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::If(_, a, b, _) => {
+                go(a, out);
+                if let Some(b) = b { go(b, out); }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            Stmt::Expr(e) => {
+                // (`(&sym + p) + q`, a row's two products: the row summed
+                // first (NOCSBRSUMN))
+                // (a store's target only)
+                // (at a nonzero offset in the member (NOCSBRSUMD))
+                let dok = |l: &Expr| std::env::var("NOCSBRSUMD").is_ok() || matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, a, k) if matches!(&strip_casts(a).kind, ExprKind::Addr(_)) && const_val(k).map_or(false, |k| k != 0)));
+                if let (Err(_), ExprKind::Assign(_, lhs, _)) = (std::env::var("NOCSBRSUMN"), &mut e.kind) {
+                  if dok(lhs) {
+                    walk_mut(lhs, &mut |m| {
+                        // (a struct's base only: `(*(..)).m`)
+                        let ExprKind::Member(d, ..) = &mut m.kind else { return false };
+                        let ExprKind::Deref(x) = &mut d.kind else { return false };
+                        let ExprKind::Bin(BinOp::Add, a, q) = &mut x.kind else { return false };
+                        if !term(q) { return false; }
+                        let ExprKind::Bin(BinOp::Add, s, p) = &mut a.kind else { return false };
+                        if !matches!(&strip_casts(s).kind, ExprKind::Addr(_)) || !term(p) { return false; }
+                        let (sv, pv, qv) = ((**s).clone(), (**p).clone(), (**q).clone());
+                        let line = x.line;
+                        let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(qv), Box::new(pv.clone())), ty: pv.ty.clone(), line };
+                        x.kind = ExprKind::Bin(BinOp::Add, Box::new(sv), Box::new(sum));
+                        false
+                    });
+                }
+                  }
+                let mut cnt: Vec<(String, Expr, usize)> = vec![];
+                rows(e, &mut |l| { let k = sx(l); if let Some(c) = cnt.iter_mut().find(|c| c.0 == k) { c.2 += 1; } else { cnt.push((k, l.clone(), 1)); } });
+                let Some((key, sum, _)) = cnt.into_iter().find(|c| c.2 >= 2) else { return };
+                let mut bad = false;
+                let mut vs = vec![];
+                crate::ast::walk_expr(&sum, &mut |y| if let ExprKind::Var(v) = &y.kind { vs.push(vkey(v)); });
+                crate::ast::walk_expr(e, &mut |x| {
+                    bad |= matches!(x.kind, ExprKind::Call(..));
+                    if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                        bad |= matches!(&strip_casts(l).kind, ExprKind::Var(v) if vs.contains(&vkey(v)));
+                    }
+                });
+                if bad {
+                    return;
+                }
+                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: sum.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5600 - out.len() as u32, used: true, label: None, line: sum.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: sum.ty.clone(), line: sum.line };
+                walk_mut(e, &mut |x| {
+                    if let ExprKind::Bin(BinOp::Add, s, l) = &mut x.kind {
+                        if matches!(&strip_casts(s).kind, ExprKind::Addr(_)) && is_sum(l) && sx(l) == key {
+                            let line = l.line;
+                            **l = tvar.clone();
+                            l.line = line;
+                        }
+                    }
+                    false
+                });
+                let mut sum = sum;
+                if let ExprKind::Bin(BinOp::Add, p, q) = &mut sum.kind {
+                    std::mem::swap(p, q);
+                }
+                let line = e.line;
+                let ty = e.ty.clone();
+                // (made in place: the first term set, the second added)
+                let ExprKind::Bin(_, p, q) = sum.kind else { unreachable!() };
+                let s1 = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), p), ty: tvar.ty.clone(), line };
+                let s2 = Expr { kind: ExprKind::Assign(Some(BinOp::Add), Box::new(tvar.clone()), q), ty: tvar.ty.clone(), line };
+                let set = Expr { kind: ExprKind::Comma(Box::new(s1), Box::new(s2)), ty: tvar.ty.clone(), line };
+                RSUM_T.with(|m| m.borrow_mut().insert(vkey(&tv)));
+                let old = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                *e = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(old)), ty, line };
+                out.push(tv);
+            }
             _ => {}
         }
     }
@@ -16866,6 +17005,39 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         }
         lh_of(l)
     }
+    // (-O 4, a 2-D row not hoisted: `&(*(&sym + (g*k + n*m))).m`, a sum
+    // of products as the row (NOCSRSUM))
+    fn row_sum(x: &Expr) -> Option<&Expr> {
+        if std::env::var("NOCSRSUM").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 {
+            return None;
+        }
+        let ExprKind::Addr(m) = &x.kind else { return None };
+        let ExprKind::Member(d, _, _, None) = &m.kind else { return None };
+        let ExprKind::Deref(p) = &d.kind else { return None };
+        let ExprKind::Bin(BinOp::Add, s, l) = &p.kind else { return None };
+        if !matches!(&strip_casts(s).kind, ExprKind::Addr(_)) {
+            return None;
+        }
+        fn terms(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Bin(BinOp::Add, a, b) => terms(a) && terms(b),
+                _ => grow(e).is_some(),
+            }
+        }
+        if !matches!(&l.kind, ExprKind::Bin(BinOp::Add, ..)) || !terms(l) {
+            return None;
+        }
+        Some(&**l)
+    }
+    fn sum_key(l: &Expr) -> VKey {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sx(l).hash(&mut h);
+        let mut vs = vec![];
+        crate::ast::walk_expr(l, &mut |y| if let ExprKind::Var(v) = &y.kind { vs.push(vkey(v) as usize); });
+        vs.hash(&mut h);
+        (h.finish() as usize | 1) as VKey
+    }
     // (-O 4, rows not hoisted: a global times a constant as the row)
     fn grow(e: &Expr) -> Option<(VKey, i64)> {
         if std::env::var("NOCSROWG").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 {
@@ -16903,8 +17075,11 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         if std::env::var("NOCSROWM").is_ok() || !x.ty.is_ptr() || x.ty.pointee().map_or(true, |t| t.size(&Default::default()) != 1) {
             return None;
         }
-        let l = row_lh(a)?;
-        Some((vkey(l), idx_ok(b)?, 0))
+        if let Some(l) = row_lh(a) {
+            return Some((vkey(l), idx_ok(b)?, 0));
+        }
+        let l = row_sum(a)?;
+        Some((sum_key(l), idx_ok(b)?, -1))
     }
     // (the sum kept, and what a use becomes)
     fn parts(x: &Expr, t: &Expr) -> (Expr, Expr) {
@@ -16924,6 +17099,29 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         if lh_of(a).is_some() || grow(a).is_some() {
             return (x.clone(), t.clone());
         }
+        if let Some(l) = row_sum(a) {
+            // (the row's terms made last first, as in the address)
+            let mut l = l.clone();
+            if std::env::var("NOCSRSWAP").is_err() {
+                if let ExprKind::Bin(BinOp::Add, p, q) = &mut l.kind {
+                    std::mem::swap(p, q);
+                }
+            }
+            let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(l.clone()), b.clone()), ty: l.ty.clone(), line: x.line };
+            let mut r = (**a).clone();
+            if let ExprKind::Addr(m) = &mut r.kind {
+                if let ExprKind::Member(d, ..) = &mut m.kind {
+                    if let ExprKind::Deref(p) = &mut d.kind {
+                        if let ExprKind::Bin(BinOp::Add, _, l2) = &mut p.kind {
+                            let line = l2.line;
+                            **l2 = t.clone();
+                            l2.line = line;
+                        }
+                    }
+                }
+            }
+            return (sum, r);
+        }
         let l = row_lh(a).unwrap();
         let lk = vkey(l);
         let lt = l.borrow().ty.clone();
@@ -16941,11 +17139,13 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         });
         (sum, r)
     }
+    thread_local! { static SUMV: std::cell::RefCell<Vec<VKey>> = Default::default(); }
     fn writes(e: &Expr, k: (VKey, VKey, i64)) -> bool {
         let mut w = false;
+        let sv = SUMV.with(|m| m.borrow().clone());
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
-                if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k.0 || vkey(v) == k.1) {
+                if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k.0 || vkey(v) == k.1 || sv.contains(&vkey(v))) {
                     w = true;
                 }
             }
@@ -16975,6 +17175,16 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
                 Stmt::If(c, ..) if jmp(&v[i]) => {
                     let mut f = None;
                     crate::ast::walk_expr(c, &mut |y| if f.is_none() { if let Some(k) = key(y) { f = Some((k, y.clone())); } });
+                    SUMV.with(|m| m.borrow_mut().clear());
+                    if let Some((_, y)) = &f {
+                        if let ExprKind::Bin(BinOp::Add, a, _) = &y.kind {
+                            if let Some(l) = row_sum(a) {
+                                let mut vs = vec![];
+                                crate::ast::walk_expr(l, &mut |z| if let ExprKind::Var(v) = &z.kind { vs.push(vkey(v)); });
+                                SUMV.with(|m| *m.borrow_mut() = vs);
+                            }
+                        }
+                    }
                     match f { Some(f) if !writes(c, f.0) => f, _ => { i += 1; continue; } }
                 }
                 _ => { i += 1; continue; }
@@ -17000,7 +17210,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
                 i += 1;
                 continue;
             }
-            let lt = if let Some((l, ..)) = row_flat(&x) { match &l.kind { ExprKind::Var(l) => l.borrow().ty.clone(), _ => l.ty.clone() } } else { match &x.kind { ExprKind::Bin(_, a, _) => match lh_of(a).or_else(|| row_lh(a)) { Some(l) => l.borrow().ty.clone(), None => x.ty.clone() }, _ => x.ty.clone() } };
+            let lt = if let Some(l) = match &x.kind { ExprKind::Bin(BinOp::Add, a, _) if row_flat(&x).is_none() => row_sum(a), _ => None } { l.ty.clone() } else if let Some((l, ..)) = row_flat(&x) { match &l.kind { ExprKind::Var(l) => l.borrow().ty.clone(), _ => l.ty.clone() } } else { match &x.kind { ExprKind::Bin(_, a, _) => match lh_of(a).or_else(|| row_lh(a)) { Some(l) => l.borrow().ty.clone(), None => x.ty.clone() }, _ => x.ty.clone() } };
             let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csr".into(), ty: lt.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7000 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: lt.clone(), line: x.line };
             let (sum, _) = parts(&x, &tvar);
