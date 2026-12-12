@@ -3174,9 +3174,23 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
             };
             let tails: Vec<Vec<usize>> = preds.iter().map(|&e| tail(e)).collect();
             let mut m = 0;
+            // (a mask as a byte after a byte load, as a word elsewhere: the
+            // same once the high byte is zero; merged as the word's
+            // (NOXJANDW))
+            let mut andw_at: Option<usize> = None;
             loop {
                 let Some(&k0) = tails[0].get(m) else { break };
                 if tails.iter().all(|t| t.get(m).map_or(false, |&k| body[k] == body[k0])) {
+                    m += 1;
+                } else if andw_at.is_none() && std::env::var("NOXJANDW").is_err() && {
+                    let kk = match &body[k0] { Line::Ins(o, a) if (o == "AND" || o == "ANDW") && a.starts_with("A, #") => Some(a.clone()), _ => None };
+                    kk.map_or(false, |kk| kk[4..].parse::<i64>().map_or(false, |v| (0..=255).contains(&v)) && tails.iter().all(|t| match t.get(m).map(|&k| &body[k]) {
+                        Some(Line::Ins(o, a)) if o == "ANDW" && *a == kk => true,
+                        Some(Line::Ins(o, a)) if o == "AND" && *a == kk => matches!(t.get(m + 1).map(|&k| &body[k]), Some(Line::Ins(o2, a2)) if o2 == "MOV" && a2.starts_with("A, ") && !a2.starts_with("A, #") && !a2.starts_with("A, R") && !a2.contains("@A")),
+                        _ => false,
+                    }) && tails.iter().any(|t| matches!(t.get(m).map(|&k| &body[k]), Some(Line::Ins(o, _)) if o == "ANDW")))
+                } {
+                    andw_at = Some(m);
                     m += 1;
                 } else {
                     break;
@@ -3186,6 +3200,10 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
                 continue;
             }
             let mut moved: Vec<Line> = tails[0][..m].iter().rev().map(|&k| body[k].clone()).collect();
+            if let Some(am) = andw_at {
+                let ix = m - 1 - am;
+                if let Line::Ins(o, _) = &mut moved[ix] { *o = "ANDW".into(); }
+            }
             let mut gone: Vec<usize> = tails.iter().flat_map(|t| t[..m].iter().copied()).collect();
             // (a register reloaded on some paths, just stored from A on the
             // others: the reload merged too)
@@ -8501,6 +8519,73 @@ pub fn split_copy(body: &mut Vec<Line>) {
     }
 }
 
+/// A scratch word's settings (each from a plain store to its last read
+/// before the next) joined where a jump reaches into one: a jump from
+/// within or after one into another merges the two and all between; a
+/// label inside a merged run reached from outside it must find the register
+/// set by a plain store before any read, branch or label. None if not so.
+fn seg_merge(body: &[Line], segs: &[(usize, usize)], r: Reg, name: &str) -> Option<Vec<(usize, usize)>> {
+    let mut segs: Vec<(usize, usize)> = segs.to_vec();
+    let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+    // (every place naming a label: jumps, and tables naming it)
+    let mut refs: Vec<(usize, usize)> = vec![];
+    for (j, l) in body.iter().enumerate() {
+        match l {
+            Line::Br(_, _, t) => {
+                if let Some(&ti) = labels.get(t.as_str()) { refs.push((j, ti)); }
+            }
+            Line::Ins(_, a) => {
+                for w in a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if let Some(&ti) = labels.get(w) { refs.push((j, ti)); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mentions = |l: &Line| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == r));
+    let set_afresh = |ti: usize| -> bool {
+        for l in &body[ti + 1..] {
+            match l {
+                Line::Label(_) | Line::Br(..) => return false,
+                Line::Ins(o, a) if mentions(l) => {
+                    return matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with(&format!("{}, ", name)) && !reg_tokens(&a[name.len()..]).iter().any(|t| t.2 == r);
+                }
+                Line::Ins(o, _) if o.starts_with("RET") || o.starts_with("JMP") || o.starts_with("CALL") => return false,
+                _ => {}
+            }
+        }
+        false
+    };
+    loop {
+        let mut changed = false;
+        'outer: for &(j, ti) in &refs {
+            let Some(k) = segs.iter().position(|&(a, b)| a < ti && ti <= b) else { continue };
+            if segs[k].0 <= j && j <= segs[k].1 || set_afresh(ti) {
+                continue;
+            }
+            // (the run the jump leaves: the one it is in, else the last
+            // before it)
+            let m = segs.iter().position(|&(a, b)| a <= j && j <= b).or_else(|| segs.iter().rposition(|&(_, b)| b < j));
+            match m {
+                Some(m) if m != k || j > segs[k].1 => {
+                    let (lo, hi) = (m.min(k), m.max(k));
+                    // (to the jump itself when past them: a jump back)
+                    let merged = (segs[lo].0, segs[hi].1.max(j));
+                    segs.drain(lo..=hi);
+                    segs.insert(lo, merged);
+                    changed = true;
+                    break 'outer;
+                }
+                _ => return None,
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Some(segs)
+}
+
 pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
     // (a scratch word kept over a library helper's call: RW7; so too
     // over any other call)
@@ -9045,6 +9130,18 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             }
             let flat = segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))))
                 || std::env::var("NOSEGBR").is_err() && segs.iter().all(|&(a, b)| !body[a..=b].iter().any(|l| matches!(l, Line::Label(_))));
+            // (settings joined by a jump into one: merged, so that a label
+            // reached from outside them finds the register set afresh
+            // there (NOSEGLAB))
+            let mut flat = flat;
+            if !flat && segs.len() >= 2 && std::env::var("NOSEGLAB").is_err() {
+                let mm = seg_merge(body, &segs, *r, &format!("RW{}", n));
+                if std::env::var("DBGSEGLAB").is_ok() { eprintln!("SEGLAB {:?} {:?} -> {:?}", r, segs, mm); }
+                if let Some(m) = mm {
+                    segs = m;
+                    flat = true;
+                }
+            }
             if segs.len() < 2 || !flat {
                 continue;
             }
@@ -16935,6 +17032,24 @@ pub fn cse_ifexitval(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+thread_local! {
+    /// cse_iftest run early for its compared elements alone (IFMK)
+    static IFMK_ONLY: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// An element at a computed index compared with a constant, the then arm
+/// storing it first: kept from the test, before any scaled index is made
+/// of it (NOIFMKEARLY).
+pub fn cse_iftest_mk(body: &mut Stmt) -> Vec<VarRef> {
+    if std::env::var("NOIFMKEARLY").is_ok() || std::env::var("NOCSEIFMK").is_ok() {
+        return vec![];
+    }
+    IFMK_ONLY.with(|c| c.set(true));
+    let r = cse_iftest(body);
+    IFMK_ONLY.with(|c| c.set(false));
+    r
+}
+
 pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
     let mut out = vec![];
     if std::env::var("NOCSEIF").is_ok() {
@@ -16956,6 +17071,21 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        if IFMK_ONLY.with(|c| c.get()) {
+            match s {
+                Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+                Stmt::If(c, a, b, _) => {
+                    try_if(c, a, out);
+                    go(a, out);
+                    if let Some(b) = b {
+                        go(b, out);
+                    }
+                }
+                Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+                _ => {}
+            }
+            return;
+        }
         if let Stmt::Block(v, ..) = s {
             if std::env::var("NOPINCT").is_err() {
                 pinc_then_test(v, out);
@@ -17762,6 +17892,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         // (an element at a computed index compared with a local the arm
         // then sets to it)
         let mut elem: Option<Expr> = None;
+        let mut elem_k = false;
         if std::env::var("NOCSEIFM").is_err() {
             if let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) = &strip_casts(c).kind {
                 for (lv, x) in [(l, r), (r, l)] {
@@ -17770,13 +17901,17 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     let is_local = matches!(&lv.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) });
                     let mut ix = false;
                     crate::ast::walk_expr(x, &mut |y| ix |= matches!(&y.kind, ExprKind::Bin(BinOp::Add, p, q) if matches!(strip_casts(p).kind, ExprKind::Addr(_)) && const_val(strip_casts(q)).is_none()));
-                    if is_local && ix && x.ty.is_integer() && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && matches!(x.kind, ExprKind::Member(..) | ExprKind::Deref(_)) {
+                    // (or with a constant, the arm then storing it anywhere
+                    // (NOCSEIFMK))
+                    let konst = std::env::var("NOCSEIFMK").is_err() && const_val(lv).is_some();
+                    if (is_local || konst) && ix && x.ty.is_integer() && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && matches!(x.kind, ExprKind::Member(..) | ExprKind::Deref(_)) {
                         let first = match &*a {
                             Stmt::Block(v, ..) => v.iter().find(|y| !matches!(y, Stmt::Empty(_))),
                             s => Some(s),
                         };
-                        if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ll, rr) if sx(strip_casts(ll)) == sx(lv) && sx(strip_casts(rr)) == sx(x))) {
+                        if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ll, rr) if (konst || sx(strip_casts(ll)) == sx(lv)) && sx(strip_casts(rr)) == sx(x))) {
                             elem = Some(x.clone());
+                            elem_k = konst && !is_local;
                         }
                     }
                 }
@@ -17784,6 +17919,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         }
         if let Some(x) = elem {
             cands = vec![x];
+        }
+        if IFMK_ONLY.with(|c| c.get()) && !elem_k {
+            return;
         }
         // (or, a bit field of a global, the first statement reading it
         // after statements that neither mention its variable nor call)

@@ -2169,6 +2169,7 @@ impl<'a> Gen<'a> {
             crate::opt::CSB_SKIP.with(|m| m.borrow_mut().clear());
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
+            let (mut gct_tried, mut gct_off) = (Vec::new(), false);
             let mut fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
             // (not where a kept global is read more than the table)
             if fb.is_some() && std::env::var("NOFBG").is_err() {
@@ -2189,6 +2190,9 @@ impl<'a> Gen<'a> {
             loop {
                 let mut b2 = body.clone();
                 let mut tmps = if no_ct { vec![] } else { crate::opt::cse_xload(&mut b2) };
+                if !no_ct && self.level() >= 1 {
+                    tmps.extend(crate::opt::cse_iftest_mk(&mut b2));
+                }
                 tmps.extend(crate::opt::cse_lhprev(&mut b2));
                 tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
                 if !no_scse {
@@ -2408,8 +2412,16 @@ impl<'a> Gen<'a> {
                 if !gmiss.is_empty() {
                     // (a test's value holding the register: read again
                     // instead, the global's address kept)
-                    if std::env::var("NOGCTFIRST").is_err() && !no_ct && tmps.iter().any(|t| &*t.borrow().name == ".ct" && rv.contains_key(&std::rc::Rc::as_ptr(t)) && t.borrow().ty.size(&Default::default()) == 2) {
+                    // (unless the global still misses without them: the
+                    // test values kept after all (NOGCTBACK))
+                    if no_ct && !gct_off && !gct_tried.is_empty() && std::env::var("NOGCTBACK").is_err() && gct_tried.iter().all(|k| gmiss.contains(k)) {
+                        no_ct = false;
+                        gct_off = true;
+                        continue;
+                    }
+                    if std::env::var("NOGCTFIRST").is_err() && !no_ct && !gct_off && tmps.iter().any(|t| &*t.borrow().name == ".ct" && rv.contains_key(&std::rc::Rc::as_ptr(t)) && t.borrow().ty.size(&Default::default()) == 2) {
                         no_ct = true;
+                        gct_tried = gmiss.clone();
                         continue;
                     }
                     // (-O 1: one with no register from entry, its uses in one
