@@ -8695,6 +8695,21 @@ impl<'a> Gen<'a> {
                         let r = self.to_reg();
                         Mem::Reg(r as u8, off)
                     }
+                    // (a row kept for an if, at a member's offset: the
+                    // element's address by MOVEA, the offset as the
+                    // displacement)
+                    Mem::Ix(r, sym) if r >= 0x80 && *off != 0 && (r & 0x7f) < 4 && std::env::var("NOCSBELSM").is_err() && {
+                        let mut hit = false;
+                        if let ExprKind::Deref(p) = &strip_casts(b).kind {
+                            crate::ast::walk_expr(p, &mut |x| if let ExprKind::Var(v) = &x.kind { if &*v.borrow().name == ".csb" && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) { hit = true; } });
+                        }
+                        hit
+                    } => {
+                        let t = self.rt;
+                        self.use_reg(t);
+                        self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r & 0x7f, sym));
+                        Mem::Reg(t as u8, *off as i32)
+                    }
                     m => m.offset(*off as i32),
                 }
             }
@@ -16799,6 +16814,31 @@ impl<'a> Gen<'a> {
                                 d => format!("{}+{}", sym, d),
                             };
                             self.emit("MOVW", &format!("A, #{}", at));
+                        } else if let Some((r, gsym)) = (|| {
+                            // (a row kept for an if: the element's address by
+                            // MOVEA into RW5, RW4 left for RW0)
+                            if std::env::var("NOCSBELSA").is_err() && self.level() >= 1 {
+                                if let ExprKind::Bin(BinOp::Add, x, y) = &strip_casts(pe).kind {
+                                    for (g, o) in [(x, y), (y, x)] {
+                                        if let (ExprKind::Var(v), Some(gs)) = (&strip_casts(o).kind, if matches!(&strip_casts(g).kind, ExprKind::Addr(_)) { self.sym_address(g) } else { None }) {
+                                            if &*v.borrow().name == ".csb" && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) {
+                                                if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
+                                                    if r < 4 {
+                                                        return Some((r, gs));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            None
+                        })() {
+                            self.use_reg(5);
+                            self.emit("MOVEA", &format!("RW5, @VW{}+{}", r, gsym));
+                            self.emit("ADDSP", &format!("#-{}", n));
+                            self.emit("MOVW", "A, SP");
+                            self.emit("MOVEA", &format!("A, {}", Mem::Reg(5, d).fmt()));
                         } else {
                             // the struct's pointer first
                             self.use_reg(0);
