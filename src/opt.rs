@@ -6570,6 +6570,13 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         // RW5, they RW4)
         let regs: &[u8] = if std::env::var("NOTSWLV5").is_err() && leafsw && &*v.borrow().name == ".tsw" && live.iter().any(|x| &*x.borrow().name == ".lv") { &[5, 4, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw" && regs.first() == Some(&0) && out.iter().any(|(o, r)| *r == 0 && live.iter().any(|x| vkey(x) == *o && !x.borrow().name.starts_with('.'))) && !fl.nodes.iter().any(|n| n.defs.contains(&k) || n.uses.contains(&k)) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOLOC1G").is_err() && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') && fl.nodes.iter().any(|n| n.call) && live.iter().filter(|x| &*x.borrow().name == ".g").count() >= 2 && {
+            let span = |k: VKey| (fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)), fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)));
+            let (vf, _) = span(vkey(v));
+            fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 3 &&
+            live.iter().any(|x| &*x.borrow().name == ".g" && matches!((span(vkey(x)).1, vf), (Some(l), Some(f)) if l < f))
+                && live.iter().any(|x| &*x.borrow().name == ".g" && matches!((span(vkey(x)), vf), ((Some(a), Some(l)), Some(f)) if a < f && l > f))
+        } { &[1, 0, 2, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
@@ -6973,11 +6980,14 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
         if busy || indexes || pend5 {
             let order: &[u8] = &[0, 1, 2, 6, 7];
             let _ = &temp_words;
-            let todo: Vec<u8> = if pend5 { vec![4, 5] } else { vec![v] };
             let vspan = |w: u8| -> Option<(usize, usize)> {
                 let ix: Vec<usize> = body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(w)))).map(|(i, _)| i).collect();
                 Some((*ix.first()?, *ix.last()?))
             };
+            // (the pair: RW5's local first when its run covers RW4's)
+            let rev = std::env::var("NOP54N").is_err() && match (vspan(5), vspan(4)) { (Some((a, b)), Some((c, d))) => a < c && b > d, _ => false };
+            if std::env::var("DBGP54").is_ok() && pend5 { eprintln!("P54 rev={} {:?} {:?}", rev, vspan(5), vspan(4)); }
+            let todo: Vec<u8> = if pend5 { if rev { vec![5, 4] } else { vec![4, 5] } } else { vec![v] };
             let mspan = std::env::var("NOMOVESPAN").is_err();
             for v in todo {
                 let sv = vspan(v);
@@ -9736,6 +9746,18 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                                     }
                                     if is_g(v) && const_val(strip_casts(i)).is_none() && !matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
                                         rec(&mut w, v, f, false);
+                                        // (a global index: read twice too)
+                                        if std::env::var("NOGCIX2").is_err() && matches!(&x.kind, ExprKind::Assign(Some(_), _, r) if const_val(strip_casts(r)).is_none()) {
+                                            if let ExprKind::Var(gi) = &ii.kind {
+                                                if is_g(gi) { rec(&mut w, gi, f, false); }
+                                                // (and a global on the right: once more)
+                                                if std::env::var("NOGCIXR").is_err() {
+                                                    if let ExprKind::Assign(_, _, r) = &x.kind {
+                                                        if let ExprKind::Var(gr) = &strip_casts(r).kind { if is_g(gr) { rec(&mut w, gr, f, false); } }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

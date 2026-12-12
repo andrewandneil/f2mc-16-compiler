@@ -36,6 +36,8 @@ pub enum Space {
     Far,
 }
 
+thread_local! { static NO_IXMEMB: std::cell::Cell<bool> = std::cell::Cell::new(false); }
+
 /// A memory operand reachable by one instruction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mem {
@@ -599,6 +601,7 @@ impl<'a> Gen<'a> {
                 self.r0_k = None;
             }
         }
+        if std::env::var("DBGEMIT").is_ok() { eprintln!("EMIT {} {}", op, args); }
         if let Some(t) = std::env::var_os("FCC_TRACE") {
             if t.to_str() == Some(&format!("{} {}", op, args)) {
                 eprintln!("{}", std::backtrace::Backtrace::force_capture());
@@ -2099,7 +2102,13 @@ impl<'a> Gen<'a> {
                         all2.extend(swt.iter().map(|(t, _)| t.clone()));
                         let rv2 = crate::opt::allocate_w(&b2, &all2, &self.dead_locals, &given, gregs);
                         let held = |r: &std::collections::HashMap<_, u8>| gs.iter().map(|(t, _, _)| r.contains_key(&std::rc::Rc::as_ptr(t))).collect::<Vec<bool>>();
-                        if held(&rv2) == held(&rv) {
+                        if held(&rv2) == held(&rv) || std::env::var("NOGHELDN").is_err() && held(&rv2).iter().filter(|x| **x).count() == held(&rv).iter().filter(|x| **x).count() && {
+                            // (only between ones the whole file reads alike)
+                            let (h1, h2) = (held(&rv), held(&rv2));
+                            let rc = |k: &*const std::cell::RefCell<crate::ast::Var>| crate::parse::REF_COUNT.with(|m| m.borrow().get(&(*k as usize)).copied().unwrap_or(0));
+                            let ch: Vec<u32> = (0..gs.len()).filter(|&i| h1[i] != h2[i]).map(|i| rc(&gs[i].1)).collect();
+                            ch.windows(2).all(|w| w[0] == w[1])
+                        } {
                             rv = rv2;
                         }
                     }
@@ -8728,7 +8737,7 @@ impl<'a> Gen<'a> {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
                             // MOVEA, the offset as the displacement)
-                            if d != 0 && std::env::var("NOIXMEMB").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && (std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
+                            if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && (std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
                                 !self.out.iter().any(|l| matches!(l, Line::Ins(_, a) if a.ends_with(&plain) || a.contains(&format!("{},", plain))))
                             })) {
@@ -12995,7 +13004,12 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                // (a byte global stored: the element's member read at the
+                // index register plus symbol, no MOVEA)
+                let dirg = std::env::var("NOSTDIRG").is_err() && sz == 1 && matches!(&strip_casts(r).kind, ExprKind::Var(v) if v.borrow().global);
+                if dirg { NO_IXMEMB.with(|c| c.set(true)); }
                 let m = self.address_operand(l);
+                if dirg { NO_IXMEMB.with(|c| c.set(false)); }
                 let m = match m {
                     Mem::AtA => {
                         let r = self.to_reg();
@@ -13915,6 +13929,31 @@ impl<'a> Gen<'a> {
         let sz = ty.size(&self.m);
         if disp != 0 && (sz != 1 || !(0..=15).contains(&disp)) {
             return false;
+        }
+        // (optimized: a byte element at a kept global's value, OR'd with
+        // another kept global: the address summed twice, once kept)
+        if std::env::var("NOIXGREL").is_err() && sz == 1 && disp == 0 && self.level() >= 1 && matches!(bop, BinOp::Or | BinOp::And | BinOp::Xor | BinOp::Add) {
+            if let IxBase::Sym(sym) = &base {
+                let gdx = matches!(&strip_casts(off).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g"));
+                let rm = self.mem_operand(strip_casts(r)).filter(|m| matches!(m, Mem::Vp(..)) && strip_casts(r).ty.size(&self.m) == 1);
+                if gdx {
+                    if let Some(m) = rm {
+                        let sym = sym.clone();
+                        let t = self.rt;
+                        self.use_reg(t);
+                        self.ev(off);
+                        self.emit("ADDW", &format!("A, #{}", sym));
+                        self.emit("MOVW", &format!("RW{}, A", t));
+                        self.ev(off);
+                        self.emit("ADDW", &format!("A, #{}", sym));
+                        self.emit("MOV", "A, @A");
+                        self.emit("MOV", &format!("A, {}", m.fmt()));
+                        self.emit(rmw_ins(bop, 2), "A");
+                        self.emit("MOV", &format!("@RW{}, A", t));
+                        return true;
+                    }
+                }
+            }
         }
         if sz == 4 {
             // a long: the element's address in two registers, the
