@@ -7454,6 +7454,24 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             order[p] = it;
         }
     }
+    // (a hoisted value copied for a loop inside, made from a named local
+    // at its last read: ahead of the copy when the two outweigh it (NOLHSRCW))
+    if std::env::var("NOLHSRCW").is_err() {
+        for (c, src) in LH_NEST.with(|m| m.borrow().clone()) {
+            let Some(ps) = order.iter().position(|(_, x)| vkey(x) == src) else { continue };
+            if !order.iter().any(|(_, x)| vkey(x) == c) { continue; }
+            let Some(d) = fl.nodes.iter().position(|n| n.defs.contains(&src)) else { continue };
+            let us: Vec<VKey> = fl.nodes[d].uses.iter().copied().filter(|u| *u != src && !fl.live_out[d].contains(u) && live.iter().any(|x| vkey(x) == *u && !x.borrow().name.starts_with('.'))).collect();
+            if us.len() != 1 { continue; }
+            let wt = |k: VKey| w.get(&k).copied().unwrap_or(0);
+            let eff = wt(src) + wt(us[0]);
+            let pc = order.iter().position(|(_, x)| vkey(x) == c).unwrap();
+            if pc < ps && eff > wt(c) {
+                let it = order.remove(ps);
+                order.insert(pc, it);
+            }
+        }
+    }
     let mut sw0: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOSWV").is_err() && swt.is_empty() {
         switch_rw0_vars(body, &mut sw0);
@@ -7562,6 +7580,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a leaf function's local read rarely, never in a loop, live
         // through one and long: kept in the frame)
         let regs: &[u8] = if std::env::var("NOLEAFTHRU").is_err() && !fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k)) && (0..fl.nodes.len()).any(|i| fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&k)) && (0..fl.nodes.len()).filter(|&i| fl.live_out[i].contains(&k)).count() >= 100 && w.get(&k).copied().unwrap_or(0) <= 20 { &[] } else { regs };
+        // (in a function with calls, a named local set in a loop, read once
+        // and never in one, live through a loop node not setting it: kept
+        // low or not at all (NOTHRU1; af_store_freq's flag))
+        let regs: &[u8] = if std::env::var("NOTHRU1").is_err() && fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k)) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k)) && (0..fl.nodes.len()).any(|i| fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&k) && !fl.nodes[i].defs.contains(&k)) && fl.nodes.iter().filter(|n| n.uses.contains(&k)).count() == 1 { &[0, 1, 2] } else { regs };
         // (a leaf function's parameter stand-in in a loop, the low ones
         // taken: not kept)
         let regs: &[u8] = if std::env::var("NOPSTLOW").is_err() && regs == &[0, 1, 2, 6, 7] && (!fl.nodes.iter().any(|n| n.call) || std::env::var("NOPSTLOWC").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k))) && PSTAND.with(|m| m.borrow().contains(&k)) { &[0, 1, 2] } else { regs };
