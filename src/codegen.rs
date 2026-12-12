@@ -450,6 +450,10 @@ pub struct Gen<'a> {
     aw_pend: Vec<String>,
     m: Model,
     out: Vec<Line>,
+    /// -K SIZE: a kept long row in the frame just set, its value still in RL0 (from this line)
+    lcf_carry: Option<(*const std::cell::RefCell<crate::ast::Var>, usize)>,
+    /// -K SIZE: the frame slot of such a row, if any in this function
+    lcf_slot: Option<i32>,
     label_n: u32,
     local_n: u32,
     f: Option<Fn>,
@@ -470,6 +474,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
         cfg,
         m: m.clone(),
         out: vec![],
+        lcf_carry: None,
+        lcf_slot: None,
         label_n: 20,
             extra_at: vec![],
             cond_depth: 0,
@@ -2157,6 +2163,8 @@ impl<'a> Gen<'a> {
                 }
             }
             self.far_base = fb.map(|v| v.borrow().label.clone().unwrap_or_else(|| format!("_{}", v.borrow().name)));
+            self.lcf_slot = None;
+            self.lcf_carry = None;
             crate::opt::RESV01.with(|c| c.set(self.far_base.is_some()));
             loop {
                 let mut b2 = body.clone();
@@ -2181,6 +2189,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_exitload(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
+                    crate::opt::lc_hoist(&mut b2);
                     if self.level() >= 1 { tmps.extend(crate::opt::cse_bfrow(&mut b2)); }
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
@@ -3099,7 +3108,41 @@ impl<'a> Gen<'a> {
             crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
             crate::opt::LSPILL_BASE.with(|c| c.set(self.f.as_ref().map_or(0, |f| f.frame)));
             let (mut used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
+            if std::env::var("DBGFIN2").is_ok() { for l in body.iter() { eprintln!("FIN2 {:?}", l); } }
             let sx = crate::opt::LSPILL_EXTRA.with(|c| c.replace(0));
+            // (-K SIZE: a kept long row in the frame, the last slot made: the
+            // words saved about a long scratch first, two bytes each, the
+            // row after them (NOLCFSLOT))
+            let b0 = self.f.as_ref().map_or(0, |f| f.frame);
+            let mut sx = sx;
+            if let (Some(fo), true) = (self.lcf_slot.take(), sx > 0 && std::env::var("NOLCFSLOT").is_err()) {
+                if fo == -b0 {
+                    let off = |a: &str| -> Vec<i32> { let mut v = vec![]; let mut i = 0; while let Some(j) = a[i..].find("@RW3+") { let st = i + j + 5; let e = a[st..].find(|c: char| !(c == '-' || c.is_ascii_digit())).map_or(a.len(), |k| st + k); if let Ok(n) = a[st..e].parse::<i32>() { v.push(n); } i = e; } v };
+                    let mut sw: Vec<i32> = vec![];
+                    for l in body.iter() { if let Line::Ins(_, a) = l { for n in off(a) { if n < -b0 && !sw.contains(&n) { sw.push(n); } } } }
+                    let mut m: std::collections::HashMap<i32, i32> = Default::default();
+                    let top = -(b0 - 4);
+                    for (i, n) in sw.iter().enumerate() { m.insert(*n, top - 2 * (i as i32 + 1)); }
+                    let lc = top - 2 * sw.len() as i32 - 4;
+                    for k in 0..4 { m.insert(fo + k, lc + k); }
+                    for l in body.iter_mut() {
+                        if let Line::Ins(_, a) = l {
+                            let mut o = String::new();
+                            let mut i = 0;
+                            while let Some(j) = a[i..].find("@RW3+") {
+                                let st = i + j + 5;
+                                let e = a[st..].find(|c: char| !(c == '-' || c.is_ascii_digit())).map_or(a.len(), |k| st + k);
+                                o.push_str(&a[i..st]);
+                                match a[st..e].parse::<i32>().ok().and_then(|n| m.get(&n)) { Some(t) => o.push_str(&t.to_string()), None => o.push_str(&a[st..e]) }
+                                i = e;
+                            }
+                            o.push_str(&a[i..]);
+                            *a = o;
+                        }
+                    }
+                    sx = 2 * sw.len() as i32;
+                }
+            }
             if sx > 0 {
                 if let Some(f) = self.f.as_mut() { f.frame += sx; }
             }
@@ -8612,6 +8655,20 @@ impl<'a> Gen<'a> {
                 let one = Expr { kind: ExprKind::Const(1), ty: crate::ast::Ty::int(), line: x.line };
                 self.assign(Some(if *inc { BinOp::Add } else { BinOp::Sub }), x, &one, false);
             }
+            // (-K SIZE: a kept long row put in the frame: made in RL0 too,
+            // its first read from there (NOLCF4))
+            ExprKind::Assign(None, l, r) if self.lcf_frame(l).is_some() => {
+                let fo = self.lcf_frame(l).unwrap();
+                self.ev(r);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.emit("MOVL", &format!("{}, A", Mem::Frame(fo).fmt()));
+                if let ExprKind::Var(v) = &strip_casts(l).kind {
+                    self.lcf_carry = Some((std::rc::Rc::as_ptr(v), self.out.len()));
+                }
+                self.lcf_slot = Some(fo);
+            }
             ExprKind::Assign(op, l, r) => self.assign(*op, l, r, false),
             ExprKind::IncDec(inc, _, x) if self.far_elem_rmw(x, if *inc { BinOp::Add } else { BinOp::Sub }, None) => {}
             ExprKind::IncDec(inc, pre, x) => {
@@ -12617,6 +12674,13 @@ impl<'a> Gen<'a> {
     fn level(&self) -> u32 {
         self.level_over.unwrap_or_else(|| self.cfg.level())
     }
+    /// A kept long row put in the frame at -K SIZE beside a kept scaled index: its slot
+    fn lcf_frame(&mut self, l: &Expr) -> Option<i32> {
+        if self.level() < 1 { return None; }
+        let ExprKind::Var(v) = &strip_casts(l).kind else { return None };
+        if &*v.borrow().name != ".lc" || !crate::opt::LCF4.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) { return None; }
+        match self.mem_operand(strip_casts(l)) { Some(Mem::Frame(fo)) => Some(fo), _ => None }
+    }
     /// -O 3 and up (not -K SIZE): loops generated in a second pass
     fn loops_late(&self) -> bool {
         self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE")
@@ -14341,6 +14405,83 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             let rty = strip_casts(r).ty.clone();
                             self.load_mem(&Mem::RegL(2, d), &rty);
                             self.store_mem(&Mem::RegL(0, ld), &ty);
+                            return;
+                        }
+                    }
+                    // (-K SIZE: a kept long row in the frame: the element's
+                    // address first, then the symbol, the row added from RL0
+                    // where it was just made, else from the frame (NOLCF4))
+                    if sz <= 2 && self.rt == 0 {
+                        if let Some(fo) = self.lcf_frame(idx) {
+                            let vk = match &strip_casts(idx).kind { ExprKind::Var(v) => std::rc::Rc::as_ptr(v), _ => std::ptr::null() };
+                            let carried = matches!(self.lcf_carry, Some((k, at)) if k == vk && self.out[at..].iter().all(|x| match x {
+                                Line::Ins(o, a) => !o.starts_with("CALL") && !a.contains("RL0") && !a.contains("RW0") && !a.contains("RW1") && !a.contains("R0") && !a.contains("R1"),
+                                Line::Dbg(_) | Line::Raw(_) => true,
+                                _ => false,
+                            }));
+                            // (the address's register: where the row is still
+                            // in RL0, RW7 with RW6 and RW7 free, else RW2)
+                            let free67 = !self.reg_vars.values().any(|r| *r >= 6);
+                            let t: usize = if carried && std::env::var("NOLCFRW2").is_err() { if free67 { 7 } else if !self.reg_vars.values().any(|r| *r == 2) { 2 } else { 4 } } else { 4 };
+                            let saved = self.rt;
+                            self.rt = 4;
+                            let at0 = self.out.len();
+                            let mut xd = 0;
+                            let mut m = self.rmw_address(l);
+                            self.rt = saved;
+                            // (made by MOVEA: the element's address into the register)
+                            if self.out.len() == at0 + 1 {
+                                let mv = match &self.out[at0] { Line::Ins(o, x) if o == "MOVEA" && x.starts_with("RW4, @VW") => Some(x[8..].to_string()), _ => None };
+                                if let (Some(x), Mem::Reg(4, d0)) = (mv, &m) {
+                                    let d0 = *d0;
+                                    let r = x.as_bytes()[0] - b'0';
+                                    let sy = x.splitn(2, '+').nth(1).unwrap_or("").to_string();
+                                    if r < 4 {
+                                        self.out.pop();
+                                        self.pend &= !0x30;
+                                        self.use_reg(t);
+                                        self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sy));
+                                        m = Mem::Reg(t as u8, d0);
+                                    } else if sy.starts_with('_') {
+                                        self.out.pop();
+                                        self.pend &= !0x30;
+                                        m = Mem::Ix(0x80 | r, sy);
+                                        xd = d0;
+                                    }
+                                }
+                            }
+                            if let Mem::Ix(r, s) = &m {
+                                let r = *r;
+                                if r >= 0x80 {
+                                    let s = fold_sym(s);
+                                    let (b, d) = match s[1..].find(|c| c == '+' || c == '-') { Some(p) => (s[..p + 1].to_string(), s[p + 1..].parse::<i32>().unwrap_or(0)), None => (s.clone(), 0) };
+                                    let r = r & 0x7f;
+                                    self.use_reg(t);
+                                    if r >= 4 {
+                                        self.emit("MOVW", &format!("A, #{}", b));
+                                        self.emit("ADDW", &format!("A, VW{}", r));
+                                        self.emit("MOVW", &format!("RW{}, A", t));
+                                        m = Mem::Reg(t as u8, d + xd);
+                                    } else {
+                                        self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, s));
+                                        m = Mem::Reg(t as u8, 0);
+                                    }
+                                }
+                            }
+                            self.lcf_carry = None;
+                            self.emit("MOVL", &format!("A, #{}", sym));
+                            if carried {
+                                self.emit("ADDL", "A, RL0");
+                            } else {
+                                self.emit("ADDL", &format!("A, {}", Mem::Frame(fo).fmt()));
+                            }
+                            let rty = strip_casts(r).ty.clone();
+                            self.far_read(d, &rty);
+                            self.store_mem(&m, &ty);
+                            // (RW2 addressed through DTB, as gold writes it)
+                            if matches!(m, Mem::Reg(2, _)) {
+                                if let Some(Line::Ins(_, x)) = self.out.last_mut() { if !x.contains("DTB:") { *x = x.replace("@RW2", "DTB:@RW2"); } }
+                            }
                             return;
                         }
                     }

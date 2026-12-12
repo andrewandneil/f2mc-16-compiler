@@ -7573,6 +7573,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (a far array of three dimensions indexed through two helper products:
     // RL3 kept for the first, so no local in RW6/RW7)
     let far3 = std::env::var("NOFAR3SP").is_err() && crate::codegen::has_far_sum3(body);
+    let lcf4 = std::env::var("NOLCF4").is_err() && std::env::var("NOLCRL3").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4;
     let fes: Vec<VarRef> = order.iter().filter(|(_, v)| &*v.borrow().name == ".fe").map(|(_, v)| (*v).clone()).collect();
     for (_, v) in order {
         let k = vkey(v);
@@ -7588,6 +7589,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let strict = std::env::var("NOLROW1S").is_err() && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k));
         if is_long && LROW_T.with(|m| m.borrow().contains(&k)) && !LROW_A.with(|m| m.borrow().contains(&k)) && (!LROW_H.with(|c| c.get()) || LROW_S.with(|m| m.borrow().contains(&k))) && (!across_call.contains(&k) || strict) && std::env::var("NOLROWRL2").is_err() {
             let l3 = std::env::var("NOLCRL3").is_err() && live.iter().any(|x| &*x.borrow().name == ".csb" && inter.contains(&(k, vkey(x))));
+            // (-K SIZE / -O 4: the frame, its first read from RL2 where it
+            // was made (NOLCF4))
+            if l3 && lcf4 && LCH4.with(|m| m.borrow().contains(&k)) {
+                LCF4.with(|m| m.borrow_mut().insert(k));
+                continue;
+            }
             out.insert(k, if l3 { 6 } else { 4 });
             longs.insert(k);
             continue;
@@ -7737,6 +7744,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
         // (a kept scaled index beside a kept long row in RL3: RW5 before RW4)
         let lc3 = std::env::var("NOLCRL3").is_err() && &*v.borrow().name == ".csb" && longs.iter().any(|o| out.get(o) == Some(&6) && inter.contains(&(k, *o)));
+        // (one beside a kept long row put in the frame at -K SIZE: RW7
+        // before RW4..RW6)
+        let regs_f: Vec<u8>;
+        let regs: &[u8] = if lcf4 && &*v.borrow().name == ".csb" && live.iter().any(|x| &*x.borrow().name == ".lc" && LCH4.with(|m| m.borrow().contains(&vkey(x))) && inter.contains(&(k, vkey(x)))) { regs_f = regs.iter().copied().filter(|r| *r < 4).chain([7, 6]).collect(); &regs_f } else { regs };
         let regs_v: Vec<u8>;
         if lc3 { LC3_CSB.with(|m| m.borrow_mut().insert(k)); }
         let regs: &[u8] = if lc3 { regs_v = regs.iter().map(|r| match r { 4 => 5, 5 => 4, x => *x }).collect(); &regs_v } else { regs };
@@ -7912,6 +7923,21 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if !changed {
                 FE_RELOAD.with(|m| *m.borrow_mut() = reload);
                 break;
+            }
+        }
+    }
+    // (-O 1..3: a kept long row in RL3 set in the statement that sets a kept
+    // scaled index, the index in a low register: the frame, its first read
+    // from RL2 where it was made, as at -K SIZE (NOLCF1))
+    if std::env::var("NOLCF1").is_err() && std::env::var("NOLCF4").is_err() && OPT_LEVEL.with(|l| l.get()) < 4 {
+        let ks: Vec<VKey> = out.iter().filter(|(k, r)| **r == 6 && LCH4.with(|m| m.borrow().contains(*k))).map(|(k, _)| *k).collect();
+        for k in ks {
+            let cs: Vec<VKey> = live.iter().filter(|x| &*x.borrow().name == ".csb" && inter.contains(&(k, vkey(x)))).map(|x| vkey(x)).collect();
+            if cs.iter().any(|c| out.get(c).map_or(false, |r| *r <= 2)) {
+                for c in &cs { LC3_CSB.with(|m| m.borrow_mut().remove(c)); }
+                out.remove(&k);
+                longs.remove(&k);
+                LCF4.with(|m| m.borrow_mut().insert(k));
             }
         }
     }
@@ -10767,6 +10793,10 @@ thread_local! {
     pub static LSPILL_EXTRA: std::cell::Cell<i32> = std::cell::Cell::new(0);
     /// kept scaled indexes put in RW5 beside a kept long row in RL3
     pub static LC3_CSB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// kept long rows put in the frame at -K SIZE beside a kept scaled index
+    pub static LCF4: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// kept long rows set ahead of a kept scaled index at -K SIZE (lc_hoist)
+    pub static LCH4: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 
 /// Optimized: a scaled index (v * k) used again in a run of plain
@@ -11982,6 +12012,55 @@ pub fn cse_lfwd(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// -K SIZE / -O 4: a statement setting a kept scaled index first and a kept
+/// long row within: the row set first (NOLCF4)
+pub fn lc_hoist(body: &mut Stmt) {
+    LCH4.with(|m| m.borrow_mut().clear());
+    let lvl = OPT_LEVEL.with(|l| l.get());
+    if std::env::var("NOLCF4").is_ok() || std::env::var("NOLCRL3").is_ok() || lvl < 1 || lvl < 4 && std::env::var("NOLCF1").is_ok() {
+        return;
+    }
+    fn go(s: &mut Stmt) {
+        match s {
+            Stmt::Expr(e) => {
+                let ExprKind::Comma(a, b) = &mut e.kind else { return };
+                let csb = match &strip_casts(a).kind { ExprKind::Assign(None, l, _) => match &strip_casts(l).kind { ExprKind::Var(v) if &*v.borrow().name == ".csb" => Some(vkey(v)), _ => None }, _ => None };
+                let Some(ck) = csb else { return };
+                let mut found: Option<Expr> = None;
+                let mut n = 0;
+                crate::ast::walk_expr(b, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind { if let ExprKind::Var(v) = &strip_casts(l).kind { if &*v.borrow().name == ".lc" && LROW_T.with(|m| m.borrow().contains(&vkey(v))) && !mentions(r, ck) { n += 1; found = Some(x.clone()); } } });
+                let Some(def) = found.filter(|_| n == 1) else { return };
+                let ExprKind::Assign(_, lv, _) = &def.kind else { return };
+                let lv = (**lv).clone();
+                if let ExprKind::Var(v) = &strip_casts(&lv).kind { LCH4.with(|m| m.borrow_mut().insert(vkey(v))); }
+                walk_mut(b, &mut |x| {
+                    if matches!(&x.kind, ExprKind::Assign(None, l, _) if crate::codegen::same_lvalue(l, &lv)) {
+                        let line = x.line;
+                        *x = lv.clone();
+                        x.line = line;
+                        return true;
+                    }
+                    false
+                });
+                let line = e.line;
+                let ty = e.ty.clone();
+                if OPT_LEVEL.with(|l| l.get()) >= 4 {
+                    let inner = Expr { kind: ExprKind::Comma(a.clone(), b.clone()), ty: ty.clone(), line };
+                    *e = Expr { kind: ExprKind::Comma(Box::new(def), Box::new(inner)), ty, line };
+                } else {
+                    let inner = Expr { kind: ExprKind::Comma(Box::new(def), b.clone()), ty: ty.clone(), line };
+                    *e = Expr { kind: ExprKind::Comma(a.clone(), Box::new(inner)), ty, line };
+                }
+            }
+            Stmt::Block(v, ..) => v.iter_mut().for_each(go),
+            Stmt::If(_, a, b, _) => { go(a); if let Some(b) = b { go(b); } }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b),
+            _ => {}
+        }
+    }
+    go(body);
+}
+
 pub fn cse_ldiv(body: &mut Stmt) -> Vec<VarRef> {
     let mut out = vec![];
     if std::env::var("NOLCSE").is_ok() {
@@ -12289,6 +12368,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     CSB_COPY.with(|m| m.borrow_mut().clear());
     CSB_HI.with(|m| m.borrow_mut().clear());
     LC3_CSB.with(|m| m.borrow_mut().clear());
+    LCF4.with(|m| m.borrow_mut().clear());
     CSB_LOFF.with(|m| m.borrow_mut().clear());
     CSB_LOFFP.with(|m| m.borrow_mut().clear());
     let mut out = vec![];
