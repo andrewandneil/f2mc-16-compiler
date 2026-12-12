@@ -11208,12 +11208,13 @@ fn gcount_prune(s: &Stmt) -> Stmt {
                 return Stmt::Empty(*l);
             }
             let mut b2 = b.as_ref().map(|b| Box::new(gcount_prune(b)));
+            let mut a2 = gcount_prune(a);
             // (a global compared in the test, read again first thing in the
             // else arm: the test's load used, not counted)
-            if let (Some(b2), true) = (b2.as_mut(), std::env::var("NOGELSEREAD").is_err()) {
+            if std::env::var("NOGELSEREAD").is_err() {
                 let mut gs: Vec<VarRef> = vec![];
                 if let ExprKind::Bin(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge), x, y) = &strip_casts(c).kind {
-                    if std::env::var("GELSEALL").is_err() && !matches!(op, BinOp::Eq | BinOp::Ne) { gs.clear(); } else {
+                    if std::env::var("NOGELSEALL").is_ok() && !matches!(op, BinOp::Eq | BinOp::Ne) { gs.clear(); } else {
                     for o in [x, y] {
                         if let ExprKind::Var(v) = &strip_casts(o).kind {
                             let bv = v.borrow();
@@ -11238,6 +11239,13 @@ fn gcount_prune(s: &Stmt) -> Stmt {
                                 _ => {}
                             });
                             if stop { return false; }
+                            let isg = |v: &VarRef| { let b = v.borrow(); b.global || matches!(b.storage, Storage::Extern | Storage::Static) };
+                            if std::env::var("GELSECOPY").is_ok() && matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if isg(v)) && matches!(&strip_casts(r).kind, ExprKind::Var(v) if Rc::ptr_eq(v, g))) {
+                                return true;
+                            }
+                            if std::env::var("NOGELSELOC").is_err() && !matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if !isg(v))) {
+                                return true;
+                            }
                             walk_mut(e, &mut |x| {
                                 if matches!(&x.kind, ExprKind::Var(v) if Rc::ptr_eq(v, g)) {
                                     x.kind = ExprKind::Const(0);
@@ -11251,10 +11259,13 @@ fn gcount_prune(s: &Stmt) -> Stmt {
                     }
                 }
                 for g in &gs {
-                    lead(b2, g);
+                    if let Some(b2) = b2.as_mut() { lead(b2, g); }
+                    if std::env::var("NOGELSETHEN").is_err() {
+                        lead(&mut a2, g);
+                    }
                 }
             }
-            Stmt::If(c.clone(), Box::new(gcount_prune(a)), b2, *l)
+            Stmt::If(c.clone(), Box::new(a2), b2, *l)
         }
         Stmt::Block(v, x, y) => Stmt::Block(v.iter().map(gcount_prune).collect(), *x, *y),
         Stmt::While(c, b, x, y, z) => Stmt::While(c.clone(), Box::new(gcount_prune(b)), *x, *y, *z),
