@@ -2465,7 +2465,7 @@ impl<'a> Gen<'a> {
                         let mut m = m.borrow_mut();
                         m.clear();
                         for t in &tmps {
-                            if &*t.borrow().name == ".csb" {
+                            if &*t.borrow().name == ".csb" || crate::opt::FLD_S.with(|f| f.borrow().contains(&crate::opt::vkey(t))) {
                                 if let Some(r) = rv.get(&std::rc::Rc::as_ptr(t)).filter(|r| **r >= 4) {
                                     m.insert(*r);
                                 }
@@ -3062,7 +3062,7 @@ impl<'a> Gen<'a> {
                 crate::opt::split_copy(&mut body);
             }
             crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
-            let (used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
+            let (mut used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
             // (not where something other than a kept global holds RW0 or RW1)
             let evl = std::env::var("NOGEVLOC").is_err() && self.reg_vars.iter().any(|(k, r)| *r <= 1 && &*unsafe { &**k }.borrow().name != ".g");
             if !evl && (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
@@ -3072,7 +3072,8 @@ impl<'a> Gen<'a> {
                 }
             }
             if std::env::var("NOHIIX").is_err() {
-                body = crate::opt::high_index(body);
+                let fv: std::collections::HashSet<u8> = vars.iter().map(|r| *vmap.get(r).unwrap_or(r)).collect();
+                body = crate::opt::high_index(body, &mut used, &fv);
             }
             for r in self.reg_vars.values_mut() {
                 if let Some(n) = vmap.get(r) {
@@ -18099,10 +18100,50 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         } || std::env::var("NOGPUSH0").is_err() && self.level() >= 1 && self.out.iter().any(|x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW0, #_")))
           // (a register local in RW0 set before the copy and read after it)
           || std::env::var("NORW0LIVE").is_err() && self.level() >= 1 && { let ln = l.line; self.reg_vars.iter().any(|(k, r)| *r == 0 && match self.var_lines.get(k) {
-              Some((a, u)) => *a < ln && *u > ln,
+              Some((a, u)) => (*a < ln || std::env::var("NORW0LIVEU").is_err()) && *u > ln,
               // (a common value: set already)
-              None => std::env::var("NORW0CSE").is_err() && unsafe { (**k).borrow().name.starts_with(".cse") } && self.out.iter().any(|x| matches!(x, Line::Ins(_, a) if a.contains("VW0"))),
+              None => std::env::var("NORW0CSE").is_err() && unsafe { (**k).borrow().name.starts_with(".cse") } && (self.out.iter().any(|x| matches!(x, Line::Ins(_, a) if a.contains("VW0"))) || std::env::var("NORW0LIVEU").is_err() && self.cse_last.get(k).map_or(false, |u| *u > ln)),
           }) };
+        // (both sides rows at offsets indexed by kept registers: each
+        // index plus its offset into a high register, the symbols added
+        // in place, before RW0 is saved (SCIX2))
+        if di && std::env::var("NOSCIX2").is_err() {
+            let sl = self.sym_offset(l).filter(|(_, o, _)| o.ty.size(&self.m) == 2).map(|(a, o, d)| (a, o.clone(), d));
+            let sr = self.sym_offset(r).filter(|(_, o, _)| o.ty.size(&self.m) == 2).map(|(a, o, d)| (a, o.clone(), d));
+            if let (Some(sl), Some(sr)) = (sl, sr) {
+                let rv = |s: &mut Self, o: &Expr| match s.mem_operand(strip_casts(o)) { Some(Mem::Rv(r)) => Some(r), _ => None };
+                if let (Some(xl), Some(xr)) = (rv(self, &sl.1), rv(self, &sr.1)) {
+                    if sl.2 != 0 && sr.2 != 0 && self.const_object_parts(l).is_none() && self.const_object_parts(r).is_none() {
+                        let sz = l.ty.size(&self.m);
+                        for (x, d, t) in [(xl, sl.2, 7), (xr, sr.2, 6)] {
+                            self.emit("MOVW", &format!("A, VW{}", x));
+                            if (0..=15).contains(&d) {
+                                self.emit("MOVN", &format!("A, #{}", d));
+                                self.emit("ADDW", "A");
+                            } else {
+                                self.emit("ADDW", &format!("A, #{}", d));
+                            }
+                            self.use_reg(t);
+                            self.emit("MOVW", &format!("RW{}, A", t));
+                        }
+                        for (sym, t) in [(&sl.0, 7), (&sr.0, 6)] {
+                            self.emit("MOVW", &format!("A, #{}", sym));
+                            self.emit("ADDW", &format!("RW{}, A", t));
+                        }
+                        self.emit("MOVW", "A, RW0");
+                        self.emit("PUSHW", "A");
+                        self.emit("MOVW", "A, RW7");
+                        self.emit("MOVW", "A, RW6");
+                        self.use_reg(0);
+                        self.emit("MOVW", &format!("RW0, #{}", sz));
+                        self.emit("MOVSI", "DTB, DTB");
+                        self.emit("POPW", "A");
+                        self.emit("MOVW", "RW0, A");
+                        return;
+                    }
+                }
+            }
+        }
         if di {
             // (A holding RW0's value already: pushed as it is)
             let in_a = std::env::var("NORW0INA").is_err() && matches!(self.out.iter().rev().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVW" && (a == "RW0, A" || a == "VW0, A"));
