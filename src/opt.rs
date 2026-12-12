@@ -9786,6 +9786,9 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                     _ => None,
                 };
                 let Some(tn) = tn else { return false };
+                if matches!(tn.kind, ExprKind::Assign(..)) {
+                    *total += 1 << 32;
+                }
                 *nb += 1;
                 *total += 1;
                 if let Some(t2) = rep {
@@ -9803,6 +9806,13 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
         };
         let mut cp: Vec<Stmt> = ss.to_vec();
         for s in cp.iter_mut() { stmt_exprs_mut(s, &mut |e| scan(e, None, &mut nb, &mut total)); }
+        // (the set not among the uses with a column: nothing would set the
+        // copy; wrong code)
+        let set_in = total >> 32 != 0;
+        total &= (1 << 32) - 1;
+        if !set_in && std::env::var("NOLRSPLITSET").is_err() {
+            return None;
+        }
         if nb == 0 || nb == total {
             return None;
         }
