@@ -8555,7 +8555,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
             }
             let mut ok = true;
             let mut chosen = vec![];
-            if std::env::var("DBGSEG").is_ok() { eprintln!("SEG {:?} {:?} held={:?}", r, segs, held); }
+            if std::env::var("DBGSEG").is_ok() { eprintln!("SEG {:?} {:?} held={:?} vars={:?} temps={:?} at {:?}", r, segs, held, vars, temps, segs.iter().map(|s| body[s.0].clone()).collect::<Vec<_>>()); }
             // (a local's register, the local first set after the setting,
             // nothing jumping back from within the local's extent)
             let seg_unborn = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
@@ -8564,6 +8564,10 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 }
                 let Some(&vs) = span.get(&Reg::V(w)) else { return false };
                 if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if o == "MOVW" && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
+                    return false;
+                }
+                // (nor one the code's own registers there share: a shift's R0)
+                if std::env::var("NOSEGUBSH").is_err() && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
                     return false;
                 }
                 let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
@@ -8586,11 +8590,20 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                 !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti > vs.0 && ti <= vs.1)))
             };
+            // (a high local's register where the local is not live, by flow)
+            let seglv = std::env::var("NOSEGLV").is_err();
+            let svl = if seglv { vlive(body) } else { vec![] };
+            let seg_lv = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
+                seglv && w >= 4 && vars.contains(&w) && !held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1)
+                    && (sp.0..=sp.1).all(|i| (svl[i].0 | svl[i].1) & (1 << w) == 0)
+                    && !body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w))))
+                    && !body[sp.1..].iter().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE"))).any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("VL{}, ", w & !1)) || a.starts_with(&format!("VW{}, ", w))))
+            };
             for (si, &sp) in segs.iter().enumerate() {
                 // (held over a call: RW7, then RW6, which the callee keeps)
                 let over_call = std::env::var("NOCALLSEG").is_err() && sp.1 > sp.0 && body[sp.0 + 1..sp.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
                 let seqw: &[u8] = if over_call { &[0, 1, 7, 6, 2] } else { &[0, 1, 4, 5, 6, 7, 2] };
-                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp)));
+                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp)));
                 // (an address read through: RW7 before RW6, which names ADB)
                 if std::env::var("NOD7").is_err() && pickw == Some(&6) && free(&held, 7, sp) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))) {
                     pickw = Some(&7);
@@ -8759,7 +8772,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     if std::env::var("NOR0W7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(o, a) if (o.starts_with("LS") || o.starts_with("AS")) && a.ends_with(", R0"))) {
                         pick = Some(Reg::W(7));
                     }
-                    if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?}", r, sp, pick, held); }
+                    if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?} at {:?}", r, sp, pick, held, &body[sp.0]); }
                     if !r4 && matches!(pick, Some(Reg::W(x)) if x >= 5) && dlow(1) { Some(Reg::W(1)) } else { pick }
                 }
                 Reg::L(_) => {
@@ -8813,12 +8826,17 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                             // (nor one set later in the same statement)
                             && !body[s.1..].iter().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE"))).any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("VL{}, ", w & !1)) || a.starts_with(&format!("VW{}, ", w))))
                     };
+                    // (not a local's word the code's own registers there
+                    // share: a shift's R0)
+                    let lsh = |w: u8, s: (usize, usize)| -> bool {
+                        std::env::var("NOLSEGSH").is_err() && vars.contains(&w) && body[s.0..=s.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w))))
+                    };
                     if std::env::var("DBGLSEG").is_ok() { eprintln!("LSEG {:?} flat={} segs={:?} vars={:?}", r, flat, segs, vars); }
                     if segs.len() > 1 && flat && std::env::var("NOLSEG").is_err() {
                         let mut chosen = vec![];
                         let mut hl = held.clone();
                         for s in &segs {
-                            match [0u8, 2, 3].iter().find(|l| (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
+                            match [0u8, 2, 3].iter().find(|l| !lsh(2 * **l, *s) && !lsh(2 * **l + 1, *s) && (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
                                 Some(l) => {
                                     hl.push((2 * *l, *s));
                                     hl.push((2 * *l + 1, *s));
@@ -8854,7 +8872,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                         !body.iter().enumerate().any(|(j, l)| j > s.0 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= s.1 && ti < j)))
                     };
-                    let ok = |w: u8, s: (usize, usize)| free(&held, w, s) || ldead(w, s) || lunborn(w, s) || !vars.contains(&w) && w != 3 && !held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) ;
+                    let ok = |w: u8, s: (usize, usize)| !lsh(w, s) && (free(&held, w, s) || ldead(w, s) || lunborn(w, s) || !vars.contains(&w) && w != 3 && !held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1));
                     let t = [0u8, 2, 3].iter().find(|l| segs.iter().all(|s| ok(2 * **l, *s) && ok(2 * **l + 1, *s))).map(|l| Reg::L(*l));
                     if let (Some(t), true) = (t, segs.len() > 1) {
                         for w in words(t) {
@@ -8874,6 +8892,8 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     held.push((w, sp));
                 }
                 map.insert(*r, t);
+            } else if std::env::var("DBGNONE").is_ok() && !matches!(r, Reg::B(_) | Reg::V(_)) && !map.contains_key(r) {
+                eprintln!("NONE {:?} vars={:?}", r, vars);
             }
         }
     }
