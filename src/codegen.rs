@@ -2161,6 +2161,7 @@ impl<'a> Gen<'a> {
             loop {
                 let mut b2 = body.clone();
                 let mut tmps = if no_ct { vec![] } else { crate::opt::cse_xload(&mut b2) };
+                tmps.extend(crate::opt::cse_lhprev(&mut b2));
                 tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
@@ -2318,7 +2319,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".ilr")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".ilr" | ".lp")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2491,7 +2492,7 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     let ctf = std::env::var("NOCTF").is_err();
-                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (an if's kept far row offset: past the others)
                     self.frame_tmps.sort_by_key(|t| &*t.borrow().name == ".ilr");
                     // (a kept row put in the frame past its elements' addresses)
