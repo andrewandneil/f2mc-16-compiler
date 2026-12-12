@@ -825,6 +825,10 @@ impl<'a> Gen<'a> {
 
     fn emit0(&mut self, op: &str) {
         if std::env::var("TRAP0").map_or(false, |t| t == op) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
+        // (a byte's plain load extends it already: no ZEXT after (NOAXZB))
+        if op == "ZEXT" && std::env::var("NOAXZB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOV" && a.starts_with("A, ") && !a[3..].starts_with('#') && !a[3..].starts_with('R') && !a[3..].starts_with('V')) {
+            return;
+        }
         self.out.push(Line::Ins(op.to_string(), String::new()));
     }
     /// -O 3, late: a label whose only code is a jump to placeholder `ph`:
@@ -3255,7 +3259,10 @@ impl<'a> Gen<'a> {
                     if !ok { continue; }
                     // (the variable in RL0 read just before for the last
                     // time: its register reused)
-                    if std::env::var("NOFBF3DEAD").is_err() && i > 0 && matches!(&body[i - 1], Line::Ins(o, a) if o == "ADDL" && a == "A, RL0") && {
+                    let after_add = i > 0 && matches!(&body[i - 1], Line::Ins(o, a) if o == "ADDL" && a == "A, RL0");
+                    // (or any such read, the variable dead past it, no block
+                    // copy saving RW0 first (NOFBF3DG))
+                    if std::env::var("NOFBF3DEAD").is_err() && i > 0 && (after_add || std::env::var("NOFBF3DG").is_err()) && {
                         let k01 = ["RW0", "RW1", "RL0", "R0", "R1"];
                         let mut dead = true;
                         for (j, l) in body.iter().enumerate().skip(i + 2) {
@@ -3263,7 +3270,7 @@ impl<'a> Gen<'a> {
                                 Line::Ins(o, a) => {
                                     if !mentions(a, &k01[..3]) { continue; }
                                     // (RW0 saved about a block copy: not a read (NOFBF3MOVS))
-                                    if std::env::var("NOFBF3MOVS").is_err() && o == "MOVW" && a.ends_with(", RW0") && body[j + 1..].iter().take(8).any(|x| matches!(x, Line::Ins(o2, _) if o2.starts_with("MOVS"))) {
+                                    if std::env::var("NOFBF3MOVS").is_err() && after_add && o == "MOVW" && a.ends_with(", RW0") && body[j + 1..].iter().take(8).any(|x| matches!(x, Line::Ins(o2, _) if o2.starts_with("MOVS"))) {
                                         continue;
                                     }
                                     let mut p = a.splitn(2, ',');
@@ -9927,6 +9934,16 @@ impl<'a> Gen<'a> {
                                 self.emit("MOVL", "RL2, A");
                                 return Mem::RegL(2, k as i32);
                             }
+                            // (no column: the symbol first, the row added
+                            // from the frame (NOFRK0))
+                            if k == 0 && std::env::var("NOFRK0").is_err() {
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit("ADDL", &format!("A, {}", m0.fmt()));
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                return Mem::RegL(2, 0);
+                            }
                             self.emit("MOVL", &format!("A, {}", m0.fmt()));
                             let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
                             self.emit("ADDL", &format!("A, #{}", s));
@@ -10240,7 +10257,7 @@ impl<'a> Gen<'a> {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
                             // MOVEA, the offset as the displacement)
-                            if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && (crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
+                            if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && !(std::env::var("NOLC3IX").is_err() && crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))) && (crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
                                 !self.out.iter().any(|l| matches!(l, Line::Ins(_, a) if a.ends_with(&plain) || a.contains(&format!("{},", plain))))
                             })) {
@@ -14592,8 +14609,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if op.is_none() {
                     if let Some((sym, idx, d)) = far_indexed(strip_casts(r), &self.m) {
                         if let Some(m) = self.cseb_store(l, r) {
-                            self.ev(idx);
-                            self.emit("ADDL", &format!("A, #{}", sym));
+                            // (a kept row in the frame or a register: the
+                            // symbol first, the row added (NOCSBSYM1))
+                            let im = if matches!(strip_casts(idx).kind, ExprKind::Var(_)) && std::env::var("NOCSBSYM1").is_err() { self.mem_operand(strip_casts(idx)).filter(|m| matches!(m, Mem::Frame(_) | Mem::Rv(_))) } else { None };
+                            if let Some(im) = im {
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit("ADDL", &format!("A, {}", im.fmt()));
+                            } else {
+                                self.ev(idx);
+                                self.emit("ADDL", &format!("A, #{}", sym));
+                            }
                             let rty = strip_casts(r).ty.clone();
                             self.far_read(d, &rty);
                             self.store_mem(&m, &ty);

@@ -7855,7 +7855,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }) {
                 continue;
             }
-            out.insert(k, if l3 { 6 } else { 4 });
+            // (nothing else live beside it, no call: RL0 (NOLROWRL0))
+            let r0 = !l3 && std::env::var("NOLROWRL0").is_err() && !fl.nodes.iter().any(|n| n.call) && !live.iter().any(|x| vkey(x) != k && inter.contains(&(k, vkey(x))) && (&*x.borrow().name != ".lc" || LROW_S.with(|m| m.borrow().contains(&k)))) && !out.iter().any(|(o, r)| *r <= 1 && inter.contains(&(k, *o)));
+            if std::env::var("DBGLRA").is_ok() { eprintln!("LRA0 {} r0={}", v.borrow().name, r0); }
+            out.insert(k, if l3 { 6 } else if r0 { 0 } else { 4 });
             longs.insert(k);
             continue;
         }
@@ -9309,8 +9312,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     // nothing jumping back over it: free there (NOLSEGUB))
                     let lsub = std::env::var("NOLSEGUB").is_err();
                     let vl = if lsub { vlive(body) } else { vec![] };
+                    // (RL0 too, held by a long local alone (NOLUB0))
+                    let lub0 = std::env::var("NOLUB0").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains("VL0"))) && !body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains("VW0") || a.contains("VW1")));
                     let lub = |hl: &Vec<(u8, (usize, usize))>, w: u8, s: (usize, usize)| -> bool {
-                        w >= 4 && vars.contains(&w) && !hl.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1)
+                        (w >= 4 || lub0 && w <= 1) && vars.contains(&w) && !hl.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1)
                             && (s.0..=s.1).all(|i| (vl[i].0 | vl[i].1) & (1 << w) == 0)
                             // (nor one set later in the same statement)
                             && !body[s.1..].iter().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE"))).any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("VL{}, ", w & !1)) || a.starts_with(&format!("VW{}, ", w))))
@@ -9334,6 +9339,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                 None => break,
                             }
                         }
+                        if std::env::var("DBGLSEG").is_ok() { eprintln!("LCHOSEN {:?}", chosen); }
                         if chosen.len() == segs.len() && chosen.iter().any(|c| c.1 != chosen[0].1) {
                             held = hl;
                             split.insert(*r);
@@ -9601,6 +9607,11 @@ fn hi_row_store(body: &mut Vec<Line>) {
         let mut rep: Vec<Line> = vec![];
         let mk = |o: &str, a: String| Line::Ins(o.into(), a);
         if def { rep.push(body[i].clone()); }
+        // (a member's offset: kept as the store's displacement (NOHIRSD))
+        let (t, dd) = match t.split_once('+').and_then(|(b, d)| d.parse::<i32>().ok().map(|d| (b, d))) {
+            Some((b, d)) if std::env::var("NOHIRSD").is_err() && (1..=127).contains(&d) => (b.to_string(), format!("+{}", d)),
+            _ => (t.to_string(), String::new()),
+        };
         rep.push(mk("MOVW", format!("A, #{}", t)));
         rep.push(mk("ADDW", format!("A, VW{}", h)));
         rep.push(mk("MOVW", "RW4, A".into()));
@@ -9608,7 +9619,7 @@ fn hi_row_store(body: &mut Vec<Line>) {
         rep.push(mk("ADDL", format!("A, {}", vl)));
         rep.push(body[i + 4].clone());
         rep.push(body[i + 5].clone());
-        rep.push(mk(&w[6].0, "@RW4, A".into()));
+        rep.push(mk(&w[6].0, format!("@RW4{}, A", dd)));
         let n = rep.len();
         body.splice(i..i + 7, rep);
         i += n;
@@ -11411,6 +11422,10 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
         if nb == 0 || nb == total {
             return None;
         }
+        // (the setting the only use with a column: no copy (NOLRSPLIT1))
+        if set_in && nb == 1 && std::env::var("NOLRSPLIT1").is_err() {
+            return None;
+        }
         let t2 = atemp(&t.ty);
         if let ExprKind::Var(x) = &t2.kind { x.borrow_mut().name = ".lc".into(); }
         let (mut a, mut b) = (0, 0);
@@ -11418,6 +11433,7 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
         let ExprKind::Var(x) = &t2.kind else { return None };
         LROW_T.with(|m| m.borrow_mut().insert(vkey(x)));
         LROW_S.with(|m| m.borrow_mut().insert(vkey(x)));
+        if std::env::var("DBGLRS").is_ok() { eprintln!("LRSPLIT nb={} total={}", nb, total); }
         Some(x.clone())
     }
     fn lrow_and(s: &mut Stmt) -> Option<VarRef> {
