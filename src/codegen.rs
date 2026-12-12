@@ -2322,6 +2322,7 @@ impl<'a> Gen<'a> {
                         }
                     }));
                 }
+                if std::env::var("DBGIG").is_ok() { eprintln!("IGNAME {}", f.var.borrow().name); }
                 let mut rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
                 // (kept global addresses of one weight: the lower registers
                 // to those referenced least in the whole file, then to
@@ -2371,7 +2372,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".ilr" | ".lp")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2569,7 +2570,7 @@ impl<'a> Gen<'a> {
                         let (a, b): (Vec<VarRef>, Vec<VarRef>) = self.frame_tmps.drain(..).partition(|t| &*t.borrow().name == ".fe");
                         self.frame_tmps = a.into_iter().chain(b).collect();
                     }
-                    self.frame_locs = tmps.iter().filter(|t| (&*t.borrow().name == ".cx" || crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) || &*t.borrow().name == ".lp" && std::env::var("NOLPFR").is_err()) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_locs = tmps.iter().filter(|t| (&*t.borrow().name == ".cx" || &*t.borrow().name == ".cxl" || crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) || &*t.borrow().name == ".lp" && std::env::var("NOLPFR").is_err()) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
                     // the pointer)
@@ -2710,6 +2711,13 @@ impl<'a> Gen<'a> {
             for (i, v) in pos.into_iter().zip(vs) {
                 locs[i] = v;
             }
+        }
+        // (a long kept for a conditional's or (NOCONDOPX): past the named
+        // longs)
+        if let Some(i) = locs.iter().position(|l| &*l.borrow().name == ".cxl") {
+            let x = locs.remove(i);
+            let at = locs.iter().rposition(|l| !l.borrow().name.starts_with('.') && l.borrow().ty.size(&self.m) == 4 && !l.borrow().ty.is_array()).map_or(i, |j| j + 1);
+            locs.insert(at.min(locs.len()), x);
         }
         if std::env::var("DBGLOCS").is_ok() { eprintln!("LOCS {:?} FT {:?}", locs.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>(), self.frame_tmps.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>()); }
         // a ?: value is kept in a word temporary ahead of the locals
@@ -6148,7 +6156,10 @@ impl<'a> Gen<'a> {
                 if let Some(t) = first_ins(&self.out, top + 1) {
                     let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && (a.starts_with("A, #") || std::env::var("NOKEEPAVW").is_err() && self.level() >= 1 && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
                     let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))));
-                    if body_first && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) {
+                    // (a register local's value copied into another register
+                    // at once: the load kept (NOKEEPACP; af_sort_list))
+                    let cp = std::env::var("NOKEEPACP").is_err() && matches!(&self.out[b], Line::Ins(_, a) if a.starts_with("A, VW")) && matches!(self.out[b + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A") && a.len() == 6);
+                    if body_first && !cp && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) {
                         // (-O 3: A holding the variable from its setting)
                         let set_from_a = o3_skip && {
                             let src = match &self.out[t] {
@@ -8031,6 +8042,20 @@ impl<'a> Gen<'a> {
                         self.emit("CMPW", &format!("A, {}", bm.fmt()));
                         self.br(branch_op(op, uns), target);
                         return;
+                    }
+                }
+            }
+            // (a local in a register against a byte local's known value: the
+            // local in A, against the constant (NOCMPKB; af_sort_list))
+            if std::env::var("NOCMPKB").is_err() && rv(self, a).is_some() {
+                if let ExprKind::Cast(x, _) = &b.kind {
+                    if let ExprKind::Const(k) = x.kind {
+                        if x.ty.size(&self.m) == 1 && !x.ty.is_signed() && (0..=255).contains(&k) {
+                            self.ev(a);
+                            self.emit("CMPW", &format!("A, #{}", k));
+                            self.br(branch_op(op, uns), target);
+                            return;
+                        }
                     }
                 }
             }
