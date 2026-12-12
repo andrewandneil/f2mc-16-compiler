@@ -6884,8 +6884,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let o = first(vkey(a.1)).cmp(&first(vkey(b.1)));
             if o != std::cmp::Ordering::Equal { return o; }
         }
+        // (not a named pointer referenced in a loop within a loop (NOPMULD2))
         let mul = std::env::var("CSEMUL").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(3);
-        let fa = |v: &VarRef| topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.')) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
+        let fa = |v: &VarRef| topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
         // (a parameter's stand-in live across a call, or in a function with
@@ -7304,6 +7305,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                 continue;
             }
             if *r == 0 && sw0.contains(&k) {
+                continue;
+            }
+            // (a named local not in RW7 with another in RW6, nor the reverse (NO67))
+            if (*r == 7 || *r == 6) && std::env::var("NO67").is_err() && !v.borrow().name.starts_with('.') && out.iter().any(|(o, rr)| *rr == 13 - *r && live.iter().any(|x| vkey(x) == *o && !x.borrow().name.starts_with('.'))) {
                 continue;
             }
             if *r <= 1 && RESV01.with(|c| c.get()) && !(std::env::var("NODEADRV01").is_err() && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.uses.contains(&k))) {
