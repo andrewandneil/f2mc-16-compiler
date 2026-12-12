@@ -6543,7 +6543,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let regs: &[u8] = if solo { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         // (in a leaf function with one kept global address, read fewer than
         // seven times: its named locals kept low)
-        let regs: &[u8] = if std::env::var("NOLEAFGN").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && !v.borrow().name.starts_with('.') && live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 && live.iter().filter(|x| &*x.borrow().name == ".g").all(|x| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(x))).count() < 7) { &[0, 1, 2, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOLEAFGN").is_err() && (regs == &[4, 5, 2, 1, 0, 6, 7] || std::env::var("NOLEAFGN2").is_err() && regs == &[4, 5, 1, 2, 0, 6, 7]) && !v.borrow().name.starts_with('.') && (live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 || std::env::var("NOLEAFGN2").is_err() && live.iter().any(|x| &*x.borrow().name == ".g")) && live.iter().filter(|x| &*x.borrow().name == ".g").all(|x| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(x))).count() < 7) { &[0, 1, 2, 6, 7] } else { regs };
         // (a leaf function with a nested loop, no pointer or common value
         // about: RW6/RW7 before RW1/RW0)
         let regs: &[u8] = if std::env::var("NOLEAFNEST").is_err() && !fl.nodes.iter().any(|n| n.call) && fl.nodes.iter().any(|n| n.depth >= 2) && !v.borrow().name.starts_with('.') && !live.iter().any(|x| deref0.contains(&vkey(x)) || x.borrow().ty.is_ptr() || x.borrow().name.starts_with('.')) { &[4, 5, 2, 6, 7, 1, 0] } else { regs };
@@ -6570,6 +6570,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         // RW5, they RW4)
         let regs: &[u8] = if std::env::var("NOTSWLV5").is_err() && leafsw && &*v.borrow().name == ".tsw" && live.iter().any(|x| &*x.borrow().name == ".lv") { &[5, 4, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw" && regs.first() == Some(&0) && out.iter().any(|(o, r)| *r == 0 && live.iter().any(|x| vkey(x) == *o && !x.borrow().name.starts_with('.'))) && !fl.nodes.iter().any(|n| n.defs.contains(&k) || n.uses.contains(&k)) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
             if l012 && *r > 2 && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
@@ -10309,7 +10310,7 @@ fn switched_on(s: &Stmt, k: VKey) -> bool {
 /// A switch on a computed value (held in a temporary of the code's own).
 fn temp_switch(s: &Stmt) -> bool {
     match s {
-        Stmt::Switch(e, b, _) => !matches!(&strip_casts(e).kind, ExprKind::Var(_)) || temp_switch(b),
+        Stmt::Switch(e, b, _) => !(matches!(&strip_casts(e).kind, ExprKind::Var(_)) || std::env::var("NOLSWTG").is_err() && matches!(&strip_casts(e).kind, ExprKind::Deref(x) if matches!(&x.kind, ExprKind::Var(t) if &*t.borrow().name == ".g"))) || temp_switch(b),
         Stmt::Block(v, ..) => v.iter().any(temp_switch),
         Stmt::If(_, a, b, _) => temp_switch(a) || b.as_ref().map_or(false, |b| temp_switch(b)),
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => temp_switch(b),

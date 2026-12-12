@@ -2111,7 +2111,7 @@ impl<'a> Gen<'a> {
                 }
                 // (a late one sharing its register with a named local: not)
                 if std::env::var("NOLATENAMED").is_err() {
-                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && !(std::env::var("NOGLTONLY").is_err() && crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k))) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| (!v.borrow().name.starts_with('.') || std::env::var("NOLATEGG").is_err() && &*v.borrow().name == ".g" && !std::rc::Rc::ptr_eq(v, t) && {
+                    let bad: Vec<_> = gs.iter().filter(|(t, k, _)| crate::opt::GLATE.with(|m| m.borrow().contains(k)) && !(std::env::var("NOGLTONLY").is_err() && crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k))) && !(std::env::var("NOLATELEAF").is_err() && self.fn_leaf) && rv.get(&std::rc::Rc::as_ptr(t)).map_or(false, |r| all.iter().any(|v| (!v.borrow().name.starts_with('.') || std::env::var("NOLATEGG").is_err() && &*v.borrow().name == ".g" && !std::rc::Rc::ptr_eq(v, t) && {
                         // (another kept global read past where this one is set)
                         let (tk, vk) = (crate::opt::vkey(t), crate::opt::vkey(v));
                         let (mut i, mut first_t, mut last_v) = (0usize, usize::MAX, 0usize);
