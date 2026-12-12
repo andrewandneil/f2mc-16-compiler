@@ -2073,6 +2073,7 @@ impl<'a> Gen<'a> {
             crate::opt::GLATE.with(|m| m.borrow_mut().clear());
             crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
             crate::opt::GLATE_TOP.with(|m| m.borrow_mut().clear());
+            crate::opt::SW_FRAME.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
@@ -2126,6 +2127,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
                     tmps.extend(crate::opt::cse_gpair(&mut b2));
                     tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE")));
+                    tmps.extend(crate::opt::cse_lfwd(&mut b2));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
@@ -2220,7 +2222,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc" | ".csf")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2295,6 +2297,17 @@ impl<'a> Gen<'a> {
                     // (a global's address with no register: used directly)
                     gskip.extend(gmiss);
                     continue;
+                }
+                // (a small switch on a local left in the frame: again, with a
+                // register copy of its value)
+                if miss.is_empty() && std::env::var("NOSWFRAME").is_err() && self.level() >= 1 {
+                    let mut sv = vec![];
+                    crate::opt::small_var_switches(&b2, &mut sv);
+                    let fresh: Vec<_> = sv.iter().filter(|v| !rv.contains_key(&std::rc::Rc::as_ptr(v)) && !crate::opt::SW_FRAME.with(|m| m.borrow().contains(&crate::opt::vkey(v)))).map(|v| crate::opt::vkey(v)).collect();
+                    if !fresh.is_empty() {
+                        crate::opt::SW_FRAME.with(|m| m.borrow_mut().extend(fresh));
+                        continue;
+                    }
                 }
                 if miss.is_empty() {
                     let mut shared: std::collections::HashSet<u8> = Default::default();
@@ -2381,7 +2394,7 @@ impl<'a> Gen<'a> {
                         }
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
-                    self.frame_tmps = tmps.iter().filter(|t| matches!(&*t.borrow().name, ".lc" | ".csf") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| matches!(&*t.borrow().name, ".lc" | ".csf" | ".lf") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
                     // the pointer)
@@ -2496,6 +2509,7 @@ impl<'a> Gen<'a> {
                 locs[i] = v;
             }
         }
+        if std::env::var("DBGLOCS").is_ok() { eprintln!("LOCS {:?} FT {:?}", locs.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>(), self.frame_tmps.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>()); }
         // a ?: value is kept in a word temporary ahead of the locals
         let temps = cond_temps(&f.body);
         // a ?: temporary takes a label number
@@ -5660,7 +5674,13 @@ impl<'a> Gen<'a> {
         let signed = e.ty.is_signed();
         // (a variable read again for each compare)
         let gref = std::env::var("NOSWG").is_err() && matches!(&se.kind, ExprKind::Deref(x) if matches!(&x.kind, ExprKind::Var(t) if &*t.borrow().name == ".g"));
-        let simple = (matches!(se.kind, ExprKind::Var(_)) && self.mem_operand(se).is_some() || gref) && se.ty.q & Q_VOLATILE == 0;
+        let mut simple = (matches!(se.kind, ExprKind::Var(_)) && self.mem_operand(se).is_some() || gref) && se.ty.q & Q_VOLATILE == 0;
+        let mut sw_frame = false;
+        // (optimized: a local in the frame, a register copy compared)
+        if simple && matches!(&se.kind, ExprKind::Var(v) if crate::opt::SW_FRAME.with(|m| m.borrow().contains(&crate::opt::vkey(v)))) {
+            simple = false;
+            sw_frame = true;
+        }
         if n >= 6 && hi - lo + 1 < 2 * n {
             self.ev(e);
             let range = hi - lo + 1;
@@ -5708,7 +5728,7 @@ impl<'a> Gen<'a> {
             }
             self.ev(e);
             // (a variable's register: named as one)
-            let r = self.sw_regs.get(&(e as *const Expr)).copied();
+            let r = self.sw_regs.get(&(e as *const Expr)).copied().or(if sw_frame { Some(0) } else { None });
             let bf4 = r.is_none() && self.sw_bf4 && !tree && is_bitfield(se);
             self.sw_reg = if bf4 { "RW4".to_string() } else { r.map_or("RW0".to_string(), |r| format!("VW{}", r)) };
             if !bf4 { self.use_reg(r.unwrap_or(0) as usize); }
@@ -15260,6 +15280,12 @@ impl<'a> Gen<'a> {
         if sz == 1 && !signed && matches!(bop, BinOp::Add | BinOp::Sub) && matches!(k, Some(0..=15)) {
             self.load_mem(m, &ty);
             self.emit(if bop == BinOp::Add { "ADD" } else { "SUB" }, &format!("A, #{}", k.unwrap()));
+        } else if sz == 1 && !signed && bop == BinOp::Add && k.is_none() && strip_casts(r).ty.size(&self.m) == 1 && std::env::var("NOCVRM").is_err() && matches!(self.mem_operand(strip_casts(r)), Some(rm) if rm.fmt().starts_with('@') && !rm.fmt().starts_with("@RW3")) {
+            // (the right a byte reached through a register: the left loaded
+            // first, the right added from memory)
+            let rm = self.mem_operand(strip_casts(r)).unwrap();
+            self.load_mem(m, &ty);
+            self.emit("ADD", &format!("A, {}", rm.fmt_pref()));
         } else if sz == 1 && !signed && bop == BinOp::Add && k.is_none() && strip_casts(r).ty.size(&self.m) == 1 {
             self.ev(strip_casts(r));
             self.emit("ADD", &format!("A, {}", m.fmt_pref()));
@@ -18644,7 +18670,7 @@ fn ends_open_if(s: &Stmt) -> bool {
     }
 }
 
-fn has_call(e: &Expr) -> bool {
+pub(crate) fn has_call(e: &Expr) -> bool {
     let mut c = false;
     crate::ast::walk_expr(e, &mut |x| c |= matches!(x.kind, ExprKind::Call(..)));
     c
