@@ -9717,7 +9717,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             }));
             good == all
         }
-        let top_at = if !has_path && std::env::var("NOGLATETOP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        let top_at = if !has_path && std::env::var("NOGLATETOP").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOGLTALL").is_err()) {
             if let Stmt::Block(v, ..) = &*body { v.iter().position(|x| mentions_s(x, tk) && !ix_only(x, tk)).filter(|&i| i > 0 && v[..i].iter().any(|x| mentions_s(x, tk))) } else { None }
         } else { None };
         if has_path || top_at.is_some() {
