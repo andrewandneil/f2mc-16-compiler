@@ -2014,7 +2014,7 @@ impl<'a> Gen<'a> {
     }
 
     fn func_once(&mut self, f: &Func) {
-        if std::env::var("DBGL").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
+        if std::env::var("DBGL").is_ok() || std::env::var("DBGPRE").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
         self.loops_left = { let mut v = vec![]; collect_loops(&f.body, &mut v); v.len() as u32 };
         // (statements are keyed by address: none kept from another body)
         self.if_mid.clear();
@@ -2031,6 +2031,20 @@ impl<'a> Gen<'a> {
         self.csb_copy.clear();
         self.frame_tmps.clear();
         self.sw_regs.clear();
+        if std::env::var("NOFNCLR").is_err() {
+            self.swv_regs.clear();
+            self.ctemp_made.clear();
+            self.this_loop = None;
+            self.loop_first = None;
+            self.pre_at = None;
+            self.cont_tail = None;
+            self.end_brk = None;
+            self.orx_cond = std::ptr::null();
+            CHPOST_ON.with(|c| c.set(false));
+            BRKOR_ROOT.with(|c| c.set(0));
+            BRKOR_OWE.with(|c| c.set(0));
+            KEEPNF_AT.with(|c| c.set(0));
+        }
         let mut calls = false;
         crate::opt::each_expr(&f.body, &mut |e| calls |= has_call(e));
         self.fn_leaf = !calls;
@@ -2511,6 +2525,8 @@ impl<'a> Gen<'a> {
         }
         if std::env::var("DBGLOCS").is_ok() { eprintln!("LOCS {:?} FT {:?}", locs.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>(), self.frame_tmps.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>()); }
         // a ?: value is kept in a word temporary ahead of the locals
+        CONDEFF_LINES.with(|m| m.borrow_mut().clear());
+        CONDEFF_TOP.with(|c| c.set(true));
         let temps = cond_temps(&f.body);
         // a ?: temporary takes a label number
         for _ in &temps {
@@ -2977,6 +2993,29 @@ impl<'a> Gen<'a> {
                 for i in 0..body.len().saturating_sub(1) {
                     let ok = matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL0, A") && matches!(&body[i + 1], Line::Ins(_, a) if a.contains("@RL0") && !a.starts_with("RL0") );
                     if !ok { continue; }
+                    // (the variable in RL0 read just before for the last
+                    // time: its register reused)
+                    if std::env::var("NOFBF3DEAD").is_err() && i > 0 && matches!(&body[i - 1], Line::Ins(o, a) if o == "ADDL" && a == "A, RL0") && {
+                        let k01 = ["RW0", "RW1", "RL0", "R0", "R1"];
+                        let mut dead = true;
+                        for l in &body[i + 2..] {
+                            match l {
+                                Line::Ins(o, a) => {
+                                    if !mentions(a, &k01[..3]) { continue; }
+                                    let mut p = a.splitn(2, ',');
+                                    let dst = p.next().unwrap_or("").trim();
+                                    let src = p.next().unwrap_or("");
+                                    dead = matches!(o.as_str(), "MOVW" | "MOVL" | "MOVN" | "MOVX") && mentions(dst, &k01[..3]) && !mentions(src, &k01[..3]) && !dst.starts_with('@');
+                                    break;
+                                }
+                                Line::Br(..) => { dead = false; break; }
+                                _ => {}
+                            }
+                        }
+                        dead
+                    } {
+                        continue;
+                    }
                     // (RW4/RW5 read before written, past the read: held)
                     let mut held = false;
                     for l in &body[i + 2..] {
@@ -3318,7 +3357,12 @@ impl<'a> Gen<'a> {
         }
         if self.pre_at == Some(s as *const Stmt) {
             self.pre_at = None;
-            if matches!(self.f.as_ref().unwrap().conts.last(), Some(None)) {
+            if std::env::var("DBGPRE").is_ok() {
+                if let Stmt::If(c, _, _, line) = s { eprintln!("PREAT {} {} {:?}", self.label_n, line, matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)).then(|| if matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd, ..)) {"and"} else {"or"})); }
+            }
+            let chpost = std::env::var("NOCHPOST").is_err() && matches!(s, Stmt::If(c, ..) if matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)));
+            if chpost { CHPOST_ON.with(|c| c.set(true)); }
+            if !chpost && matches!(self.f.as_ref().unwrap().conts.last(), Some(None)) {
                 let l = self.new_label();
                 *self.f.as_mut().unwrap().conts.last_mut().unwrap() = Some(l);
             }
@@ -3939,8 +3983,13 @@ impl<'a> Gen<'a> {
                 }
                 let baft = std::mem::take(&mut self.brk_aft) && self.brk_mid && b.is_none();
                 if std::mem::take(&mut self.brk_mid) && b.is_none() && !baft {
+                    // (a || chain: the break's label numbered as the chain's own)
+                    if std::env::var("NOBRKOR").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) {
+                        BRKOR_ROOT.with(|r| r.set(strip_casts(c) as *const Expr as usize));
+                    } else {
                     let l = self.new_label();
                     *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                    }
                 }
                 let ne_code = if self.in_late && b.is_none() { self.brk_next.get(&(s as *const Stmt)).copied().unwrap_or(0) } else { 0 };
                 // (-O 3, late: no else, followed by a return: no end label of its own)
@@ -4044,6 +4093,16 @@ impl<'a> Gen<'a> {
                 }
                 if envd("LELX", "2") == "2" && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(v, _, st)) if *st == crate::opt::LATE_ELSE && (std::env::var("LELX3").is_ok() || !matches!(v.first(), Some(Stmt::Expr(Expr { kind: ExprKind::Assign(None, _, r), .. })) if matches!(&strip_casts(r).kind, ExprKind::Var(t) if t.borrow().name.starts_with('.'))))) {
                     self.label_n += 1;
+                }
+                // (the then arm's last statement an if left by its arm, no else: marked)
+                if b.is_none() {
+                    if let Stmt::Block(v, ..) = &**a {
+                        if let Some(x @ Stmt::If(_, a2, None, _)) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) {
+                            if matches!(&**a2, Stmt::Break(..)) || matches!(&**a2, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..)))) {
+                                KEEPNF_AT.with(|k| k.set(x as *const Stmt as usize));
+                            }
+                        }
+                    }
                 }
                 self.stmt_t(a, tail && matches!(**a, Stmt::Return(..)));
                 if let Stmt::Block(_, e, _) = **a {
@@ -4207,6 +4266,11 @@ impl<'a> Gen<'a> {
                 } else {
                     if !tailc {
                         self.label(&lelse);
+                        // (the arm never falls through: its end label kept
+                        // apart from the next)
+                        if std::env::var("NOKEEPNF").is_err() && self.level() >= 1 && !stmt_falls(a) && KEEPNF_AT.with(|k| k.get()) == s as *const Stmt as usize {
+                            self.out.push(Line::Dbg("\u{0}keep".into()));
+                        }
                     }
                     if std::env::var("DBGCL").is_ok() {
                         if let Stmt::Block(_, e, _) = **a {
@@ -5307,7 +5371,11 @@ impl<'a> Gen<'a> {
                 brk(a2) || b2.as_ref().map_or(false, |b| brk(b))
             }))))
         };
-        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
+        if std::env::var("DBGPRE").is_ok() {
+            let fst = match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+            eprintln!("LOOPFIRST {} {:?}", self.label_n, fst.map(|x| { let d = format!("{:?}", x); d.chars().take(300).collect::<String>() }));
+        }
+        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFC").is_err() && stmt_has_cont(a0)) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
         // (otherwise taken just before the body's first if without an
         // else)
         let lazy_at: Option<*const Stmt> = if std::env::var("NOLAZYPRE").is_err() && pre.is_none() && step.is_some() && !o3_few && !ret_if && (self.level() == 1 || std::env::var("NOLAZYKS").is_err() && self.cfg.kopts.iter().any(|k| k == "SIZE")) {
@@ -5322,7 +5390,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                     if std::env::var("NOLAZYLAST").is_err() {
-                        v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).filter(|x| matches!(x, Stmt::If(_, a, None, _) if !exits(a))).map(|x| x as *const Stmt)
+                        v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).filter(|x| matches!(x, Stmt::If(_, a, None, _) if !exits(a) && !(std::env::var("NOPREIFC").is_err() && stmt_has_cont(a)))).map(|x| x as *const Stmt)
                     } else {
                         v.iter().find(|x| matches!(x, Stmt::If(_, a, None, _) if !exits(a))).map(|x| x as *const Stmt)
                     }
@@ -5443,6 +5511,8 @@ impl<'a> Gen<'a> {
         self.loop_first = saved_first;
         self.pre_at = saved_pre;
         let (lcont, cont_used, lbrk, brk) = self.pop_loop();
+        let chpost_on = CHPOST_ON.with(|c| c.replace(false));
+        let mut outstep = false;
         let lcont = match lcont {
             Some(l) if l == "L_CONTPH" => {
                 let n = self.new_label();
@@ -5457,6 +5527,17 @@ impl<'a> Gen<'a> {
             Some(l) => l,
             None if step.is_some() => {
                 let n = self.new_label();
+                // (the body's last if, a chain's test: its end named as the step)
+                if chpost_on && !cont_used {
+                    if let Some(Line::Label(bl)) = self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))).cloned() {
+                        for x in self.out.iter_mut() {
+                            match x {
+                                Line::Label(t) | Line::Br(_, _, t) if *t == bl => *t = n.clone(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 // (the body ending in a loop whose break label is the last
                 // line: that label named as this step's)
                 if std::env::var("NOOUTSTEP").is_err() && !cont_used {
@@ -5466,6 +5547,13 @@ impl<'a> Gen<'a> {
                                 match x {
                                     Line::Label(t) | Line::Br(_, _, t) if *t == bl => *t = n.clone(),
                                     _ => {}
+                                }
+                            }
+                            outstep = true;
+                            // (the inner loop's break line: dropped)
+                            if std::env::var("NOOSBL").is_err() {
+                                while matches!(self.out.last(), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+                                    self.out.pop();
                                 }
                             }
                         }
@@ -5523,7 +5611,7 @@ impl<'a> Gen<'a> {
                 }
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
-                if !o3_skip && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
+                if !o3_skip && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(outstep && std::env::var("NOOSNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
                     self.line(bend);
                     self.line(cline);
                 }
@@ -5617,6 +5705,11 @@ impl<'a> Gen<'a> {
         }
         if copied && !matches!(self.out.get(at_bra), Some(Line::Br(o, _, t)) if o == "BRA" && *t == ltop) {
             self.out.insert(at_bra, Line::Br("BRA".into(), String::new(), ltop.clone()));
+        }
+        if std::env::var("NOBRKOR").is_err() {
+            for _ in 0..BRKOR_OWE.with(|r| r.replace(0)) {
+                let _ = self.new_label();
+            }
         }
         if !o3_few && !aw_nf {
             let _ = self.new_label();
@@ -6037,7 +6130,15 @@ impl<'a> Gen<'a> {
                 let ctx_ok = ctx_ok && !(std::env::var("NOORXTOP").is_err() && !self.orx_cond.is_null() && strip_casts(unsafe { &*root }) as *const Expr != self.orx_cond);
                 let and2 = self.sj_and.contains(&(strip_casts(unsafe { &*root }) as *const Expr as usize)) && matches!(&strip_casts(unsafe { &*root }).kind, ExprKind::Bin(BinOp::LAnd, l, r) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)) && !matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)));
                 if std::env::var("DBGSJ").is_ok() && and2 { eprintln!("SJ hit line {} label_n {}", unsafe { &*root }.line, self.label_n); }
-                if std::env::var("NOORXLATE").is_err() && self.in_late && two && ctx_ok || and2 {
+                if BRKOR_ROOT.with(|r| r.get()) == strip_casts(unsafe { &*root }) as *const Expr as usize {
+                    BRKOR_ROOT.with(|r| r.set(0));
+                    BRKOR_OWE.with(|r| r.set(r.get() + 1));
+                    self.owner[k].0.clear();
+                    let l = self.new_label();
+                    if matches!(self.f.as_ref().unwrap().breaks.last(), Some(None)) {
+                        *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                    }
+                } else if std::env::var("NOORXLATE").is_err() && self.in_late && two && ctx_ok || and2 {
                     self.owner[k].0.clear();
                 } else {
                     self.owner[k].0 = self.new_label();
@@ -7937,7 +8038,9 @@ impl<'a> Gen<'a> {
             }
         }
         if word(self, b) {
-            if let Some(m) = self.mem_operand(b) {
+            // (or a byte variable kept in a register, widened, against a computed value)
+            let rvb = std::env::var("NOCMPRVB").is_err() && !self.is_simple(a) && matches!(&b.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) == 1 && matches!(x.kind, ExprKind::Var(_))) && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_)));
+            if let Some(m) = self.mem_operand(b).or_else(|| if rvb { self.mem_operand(strip_casts(b)) } else { None }) {
                 self.ev(a);
                 self.emit("CMPW", &format!("A, {}", m.fmt()));
                 self.br(branch_op(op, uns), target);
@@ -8181,6 +8284,30 @@ impl<'a> Gen<'a> {
                 self.incdec_prefix = false;
             }
             ExprKind::Cast(x, _) if e.ty.is_void() => self.effect(x),
+            ExprKind::Cast(x, _) if matches!(x.kind, ExprKind::Cond(..)) && self.level() >= 1 && CONDEFF_LINES.with(|m| m.borrow().contains(&e.line)) => {
+                let mut x = (**x).clone();
+                x.line = e.line;
+                self.effect(&x)
+            }
+            // (optimized: a ?: whose value is not used: an if)
+            ExprKind::Cond(c, a, b) if self.level() >= 1 && expr_pure(b) && CONDEFF_LINES.with(|m| m.borrow().contains(&e.line)) => {
+                let skip1 = self.tskip1();
+                if skip1 {
+                    self.label_n += 1;
+                }
+                let _lelse = self.new_label();
+                let lend = self.new_label();
+                if !skip1 {
+                    self.label_n += 1;
+                }
+                let arm_line = if std::env::var("NOARML2").is_err() { self.arm_line() } else { None };
+                self.cond(c, false, &lend);
+                if let Some(n) = arm_line {
+                    self.line(n);
+                }
+                self.effect(strip_casts(a));
+                self.label(&lend);
+            }
             ExprKind::Comma(a, b) => {
                 self.effect(a);
                 self.effect(b);
@@ -12058,7 +12185,12 @@ impl<'a> Gen<'a> {
         // (a register set from a word at a register pointer: loaded
         // straight into it)
         if op.is_none() && !want && std::env::var("NORVLD").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && strip_casts(r).ty.size(&self.m) == 2 {
-            if let (Some(Mem::Rv(x)), ExprKind::Deref(p)) = (self.mem_operand(l), &strip_casts(r).kind) {
+            // (or its member at offset 0)
+            let r0 = match &strip_casts(r).kind {
+                ExprKind::Member(b, _, 0, None) if std::env::var("NORVLDM0").is_err() && matches!(b.kind, ExprKind::Deref(_)) => &**b,
+                _ => strip_casts(r),
+            };
+            if let (Some(Mem::Rv(x)), ExprKind::Deref(p)) = (self.mem_operand(l), &r0.kind) {
                 if let Some(Mem::Rv(y)) = self.mem_operand(strip_casts(p)) {
                     if !p.ty.is_far_ptr(&self.m) && r.ty.q & Q_VOLATILE == 0 {
                         self.use_reg(x as usize);
@@ -18795,6 +18927,28 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
         }
     });
     let mut skip: Vec<*const Expr> = vec![];
+    // (optimized: a ?: whose value is not used, its else arm pure: done
+    // as an if, no temporary)
+    if CONDEFF_TOP.with(|c| c.replace(false)) && std::env::var("NOCONDEFF").is_err() && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 {
+        fn tops(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
+            match s {
+                Stmt::Expr(e) => f(e),
+                Stmt::Block(v, ..) => v.iter().for_each(|x| tops(x, f)),
+                Stmt::If(_, a, b, _) => { tops(a, f); if let Some(b) = b { tops(b, f); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => tops(b, f),
+                Stmt::For(i, _, st, b, ..) => { for e in [i, st].into_iter().flatten() { f(e); } tops(b, f); }
+                _ => {}
+            }
+        }
+        tops(body, &mut |e| {
+            if let ExprKind::Cond(_, _, b) = &strip_casts(e).kind {
+                if expr_pure(b) {
+                    skip.push(strip_casts(e) as *const Expr);
+                    CONDEFF_LINES.with(|m| m.borrow_mut().insert(e.line));
+                }
+            }
+        });
+    }
     // a spill slot that follows a ?: temporary
     let mut spill: Vec<(*const Expr, u32)> = vec![];
     // a ?: with a spill: its own temporaries listed whole, the spill after
@@ -20252,6 +20406,30 @@ fn copy_temp_count(body: &Stmt, m: &Model) -> (usize, usize) {
         }
     });
     (w, n)
+}
+
+thread_local! {
+    /// (CONDEFF: the lines of ?: whose value is not used)
+    static CONDEFF_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// (cond_temps called for a whole body)
+    static CONDEFF_TOP: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+thread_local! {
+    /// (BRKOR: the || test of a body's leading `if (..) break;`)
+    static BRKOR_ROOT: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    /// (BRKOR: label numbers owed at the loop's end)
+    static BRKOR_OWE: std::cell::Cell<u32> = std::cell::Cell::new(0);
+}
+
+thread_local! {
+    /// (KEEPNF: the if whose end label is kept apart)
+    static KEEPNF_AT: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+thread_local! {
+    /// (CHPOST: the step's label taken after the body's last if)
+    static CHPOST_ON: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 thread_local! {
