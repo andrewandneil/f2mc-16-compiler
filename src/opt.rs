@@ -938,6 +938,8 @@ fn if_to_value(s: &mut Stmt) {
 /// a global) or a store to x ends where the value holds; one reaching back
 /// to the loop's test: none.
 thread_local! {
+    /// named locals held to a branch's farther target (BRLIVE)
+    pub static BRL: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// the hoisted candidate is a global's read
     static LH_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -6451,6 +6453,46 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
+    // (in a leaf function without loops, a named word or byte last read
+    // in an if's test: held to the test's farther target, the function's
+    // end for a branch out (NOBRLIVE))
+    BRL.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOBRLIVE").is_err() {
+        let named = |k: VKey| live.iter().any(|x| vkey(x) == k && !x.borrow().name.starts_with('.') && x.borrow().ty.size(&Default::default()) <= 2);
+        let leafok = std::env::var("BRLIVEALL").is_ok() || !fl.nodes.iter().any(|n| n.call || n.depth >= 1);
+        fn ifconds(s: &Stmt, out: &mut Vec<*const Expr>) {
+            match s {
+                Stmt::Block(v, ..) => v.iter().for_each(|x| ifconds(x, out)),
+                Stmt::If(c, a, b, _) => { out.push(c as *const Expr); ifconds(a, out); if let Some(b) = b { ifconds(b, out); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => ifconds(b, out),
+                _ => {}
+            }
+        }
+        let mut conds = vec![];
+        ifconds(body, &mut conds);
+        for i in 0..fl.nodes.len() {
+            let n = &fl.nodes[i];
+            if !leafok || !n.expr.map_or(false, |e| conds.contains(&e)) { continue; }
+            let exit = n.succ.len() < 2 || n.succ.iter().any(|&s| fl.nodes[s].succ.is_empty() && fl.nodes[s].expr.is_none());
+            let t = if exit { fl.nodes.len() } else { n.succ.iter().copied().max().unwrap_or(i) };
+            if t <= i + 1 { continue; }
+            for &k in &n.uses {
+                if fl.live_out[i].contains(&k) || !named(k) { continue; }
+                for j in i + 1..t {
+                    let m = &fl.nodes[j];
+                    let mut others: Vec<VKey> = fl.live_out[j].iter().copied().collect();
+                    others.extend(m.defs.iter().copied());
+                    others.extend(m.uses.iter().copied());
+                    for o in others {
+                        if o != k && named(o) {
+                            if inter.insert((k, o)) { BRL.with(|m| m.borrow_mut().insert(k)); }
+                            inter.insert((o, k));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // (an index into a global array: addressed @RWn+symbol, RW0-RW3 only)
     let mut indexing: std::collections::HashSet<VKey> = Default::default();
     // (a pointer read through with no displacement: @RW0..@RW2 only)
@@ -6678,9 +6720,13 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let mut rop: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOOPRW1").is_err() {
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
-            if let ExprKind::Bin(_, a, b) = &x.kind {
+            if let ExprKind::Bin(op, a, b) = &x.kind {
                 if !matches!(strip_casts(a).kind, ExprKind::Const(..)) {
                     if let ExprKind::Var(v) = &strip_casts(b).kind { rop.insert(vkey(v)); }
+                }
+                // (so too a compare's left operand against a local (NOROPCMP))
+                if std::env::var("NOROPCMP").is_err() && matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne) && matches!(strip_casts(b).kind, ExprKind::Var(..)) {
+                    if let ExprKind::Var(v) = &strip_casts(a).kind { if !v.borrow().name.starts_with('.') { rop.insert(vkey(v)); } }
                 }
             }
         }));
@@ -6720,7 +6766,19 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let jpreds = { let mut p = vec![0usize; fl.nodes.len()]; for n in &fl.nodes { for s in &n.succ { p[*s] += 1; } } p };
     let joinv = |k: VKey| (0..fl.nodes.len()).any(|i| jpreds[i] >= 2 && (fl.nodes[i].uses.contains(&k) || fl.live_out[i].contains(&k)));
     let tiedj = std::env::var("NOTIEDJ").is_err();
+    // (a leaf function without loops: a parameter's stand-in, not a
+    // pointer, index or pointer read through, after the named locals
+    // (NOPSLAST); a named local held to a branch's farther target first
+    // (NOBRFIRST))
+    let leafnl = !fl.nodes.iter().any(|n| n.call || n.depth >= 1);
+    let psl = |v: &VarRef| std::env::var("NOPSLAST").is_err() && leafnl && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !v.borrow().ty.is_ptr() && !indexing.contains(&vkey(v)) && !deref0.contains(&vkey(v));
+    let nlv = |v: &VarRef| !v.borrow().name.starts_with('.');
+    let brf = |v: &VarRef| std::env::var("NOBRFIRST").is_err() && leafnl && BRL.with(|m| m.borrow().contains(&vkey(v)));
     order.sort_by(|a, b| {
+        if psl(a.1) && nlv(b.1) { return std::cmp::Ordering::Greater; }
+        if psl(b.1) && nlv(a.1) { return std::cmp::Ordering::Less; }
+        if brf(a.1) && nlv(b.1) && !brf(b.1) { return std::cmp::Ordering::Less; }
+        if brf(b.1) && nlv(a.1) && !brf(a.1) { return std::cmp::Ordering::Greater; }
         // (a parameter stand-in switched on, across calls: before a kept
         // global's address)
         // (two short common values of one weight: the later first)
@@ -6895,7 +6953,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let lq = |v: &VarRef| std::env::var("NOLEAFLAST").is_err() && !v.borrow().name.starts_with('.') && !live.iter().any(|x| x.borrow().ty.size(&Default::default()) > 2) && !fl.nodes.iter().any(|n| n.call) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
         if lq(a.1) && lq(b.1) && w.get(&vkey(a.1)) == w.get(&vkey(b.1)) && (rop.contains(&vkey(a.1)) || rop.contains(&vkey(b.1))) {
             let last = |k: VKey| fl.nodes.iter().rposition(|n| n.uses.contains(&k) || n.defs.contains(&k)).unwrap_or(0);
-            let o = last(vkey(b.1)).cmp(&last(vkey(a.1))).then(a.0.cmp(&b.0));
+            let first = |k: VKey| fl.nodes.iter().position(|n| n.uses.contains(&k) || n.defs.contains(&k)).unwrap_or(0);
+            let o = last(vkey(b.1)).cmp(&last(vkey(a.1)));
+            // (then the one first referenced later first (NOLLFIRST))
+            let o = if std::env::var("NOLLFIRST").is_err() { o.then(first(vkey(b.1)).cmp(&first(vkey(a.1)))) } else { o };
+            let o = o.then(a.0.cmp(&b.0));
             if o != std::cmp::Ordering::Equal { return o; }
         }
         // (in a function with calls, its only kept global address and only
@@ -7127,9 +7189,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         // (a leaf function's logical value, the function with a loop: kept
         // low)
         let regs: &[u8] = if regs == &[4, 5, 2, 1, 0, 6, 7] && &*v.borrow().name == ".lv" && std::env::var("NOLVLOOP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1) { &[0, 1, 2, 6, 7] } else { regs };
+        // (not a named local held to a branch's target (NOBRHI))
         // (in a leaf function with one kept global address, read fewer than
         // seven times: its named locals kept low)
-        let regs: &[u8] = if std::env::var("NOLEAFGN").is_err() && (regs == &[4, 5, 2, 1, 0, 6, 7] || std::env::var("NOLEAFGN2").is_err() && regs == &[4, 5, 1, 2, 0, 6, 7]) && !v.borrow().name.starts_with('.') && (live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 || std::env::var("NOLEAFGN2").is_err() && live.iter().any(|x| &*x.borrow().name == ".g")) && live.iter().filter(|x| &*x.borrow().name == ".g").all(|x| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(x))).count() < 7) { &[0, 1, 2, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOLEAFGN").is_err() && (regs == &[4, 5, 2, 1, 0, 6, 7] || std::env::var("NOLEAFGN2").is_err() && regs == &[4, 5, 1, 2, 0, 6, 7]) && !v.borrow().name.starts_with('.') && !(std::env::var("NOBRHI").is_err() && BRL.with(|m| m.borrow().contains(&k))) && (live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 || std::env::var("NOLEAFGN2").is_err() && live.iter().any(|x| &*x.borrow().name == ".g")) && live.iter().filter(|x| &*x.borrow().name == ".g").all(|x| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(x))).count() < 7) { &[0, 1, 2, 6, 7] } else { regs };
         // (a leaf function with a nested loop, no pointer or common value
         // about: RW6/RW7 before RW1/RW0)
         let regs: &[u8] = if std::env::var("NOLEAFNEST").is_err() && !fl.nodes.iter().any(|n| n.call) && fl.nodes.iter().any(|n| n.depth >= 2) && !v.borrow().name.starts_with('.') && !live.iter().any(|x| deref0.contains(&vkey(x)) || x.borrow().ty.is_ptr() || x.borrow().name.starts_with('.')) { &[4, 5, 2, 6, 7, 1, 0] } else { regs };
