@@ -3182,6 +3182,10 @@ impl<'a> Gen<'a> {
             {
                 self.if_post.insert(p);
                 self.if_mid.remove(&p);
+                // (-O 3, late: an or-test if, no else, a loop in its then arm: one label more first)
+                if std::env::var("NOLOREX").is_err() && self.in_late && b.is_none() && stmt_has_loop(a) && matches!(s, Stmt::If(c, ..) if matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..))) {
+                    self.label_n += 1;
+                }
                 let n0 = self.label_n;
                 let start = self.out.len();
                 self.stmt_t(s, tail);
@@ -4972,7 +4976,7 @@ impl<'a> Gen<'a> {
         // the labels of its other copies)
         if std::env::var("NOUNRF").is_err() && self.in_late {
             if let Some(f) = unroll_factor(init, c, step).filter(|_| count_loops(body) == 0) {
-                self.label_n += (f - 1) * (self.label_n - nb0 + if std::env::var("NOUNRP1").is_err() { 1 } else { 0 });
+                self.label_n += (f - 1) * (self.label_n - nb0 + if std::env::var("NOUNRP1").is_err() { 1 } else { 0 } + if std::env::var("UNRNC").is_ok() && self.label_n > nb0 && !stmt_has_cont(body) { 1 } else { 0 });
             }
         }
         self.cont_tail = saved_ct;
