@@ -2438,7 +2438,8 @@ impl<'a> Gen<'a> {
                         }
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
-                    self.frame_tmps = tmps.iter().filter(|t| matches!(&*t.borrow().name, ".lc" | ".csf" | ".lf") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    let ctf = std::env::var("NOCTF").is_err();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".csf" | ".lf") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     self.frame_locs = tmps.iter().filter(|t| &*t.borrow().name == ".cx" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
@@ -2469,7 +2470,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 // (a test's value with no register: read again)
-                if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct" || &*t.borrow().name == ".cv") {
+                if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct" && std::env::var("NOCTF").is_ok() || &*t.borrow().name == ".cv") {
                     no_ct = true;
                     continue;
                 }
@@ -8306,6 +8307,28 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        // (the right one an element indexed by a register variable: the
+        // left computed, then the element loaded over it (NOCMPIXR;
+        // lcd_send_seg_a))
+        if std::env::var("NOCMPIXR").is_err() && self.level() >= 1 && !far_a && !self.value_cmp && !self.is_simple(a) && !has_call(a) {
+            let sb = strip_casts(b);
+            let ix = matches!(sb.kind, ExprKind::Deref(_)) && sb.ty.size(&self.m) <= 2 && match self.sym_offset(sb) {
+                Some((_, o, 0)) => matches!(strip_casts(o).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(o)), Some(Mem::Rv(_))),
+                _ => false,
+            };
+            if ix {
+                self.ev(a);
+                let m = self.read_operand(sb);
+                if matches!(m, Mem::Ix(..)) {
+                    self.load_mem(&m, &sb.ty);
+                    self.emit("CMPW", "A");
+                    self.br(branch_op(op, uns), target);
+                    return;
+                }
+                self.emit("???", "cmpix");
+                return;
+            }
+        }
         if !self.is_simple(a) && !self.is_simple(b) || far_a {
             // both computed: the first kept in a register
             // (far data: a far variable against a computed value too)
@@ -10308,6 +10331,25 @@ impl<'a> Gen<'a> {
                 self.emit("ADDW", &format!("A, {}", Mem::Rv(r).fmt()));
                 return;
             }
+            // (two plain locals, one in a register: the other read, the
+            // register added (NOADDRV2; lcd_send_seg_a))
+            if std::env::var("NOADDRV2").is_err() {
+                let plain = |g: &mut Self, x: &Expr| -> bool {
+                    let sx = strip_casts(x);
+                    matches!(&sx.kind, ExprKind::Var(v) if { let vb = v.borrow(); !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && vb.ty.q & Q_VOLATILE == 0 }) && !(sx.ty.size(&g.m) == 1 && sx.ty.is_signed() && x.ty.size(&g.m) == 2) && matches!(g.mem_operand(sx), Some(Mem::Frame(_)))
+                };
+                let pick = match (rv(self, a), rv(self, b)) {
+                    (None, Some(r)) if plain(self, a) => Some((r, a)),
+                    (Some(r), None) if plain(self, b) => Some((r, b)),
+                    _ => None,
+                };
+                if let Some((r, other)) = pick {
+                    self.ev(other);
+                    self.use_reg(r as usize);
+                    self.emit("ADDW", &format!("A, {}", Mem::Rv(r).fmt()));
+                    return;
+                }
+            }
         }
         // (a frame temporary set as the right operand: the left value
         // held, the temporary set, then read as the operand)
@@ -12247,7 +12289,14 @@ impl<'a> Gen<'a> {
             }
             // (the row just set, still in A, a member's offset, a value
             // not constant: the symbol and offset added to it)
-            if !last && !same_row && d != 0 && const_of(r).is_none() && std::env::var("NOCSBOFFB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && *a == format!("VW{}, A", t)) {
+            if !last && !same_row && d != 0 && (const_of(r).is_none() || std::env::var("NOCSBOFFBK").is_err() && {
+                // (a constant (NOCSBOFFBK): only for a row made from the value the
+                // statement before left in A, nothing loaded for it)
+                let st = self.out.iter().rposition(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))).unwrap_or(0);
+let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(o, a) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX") && a.starts_with("A, ") => Some(&a[3..]), _ => None }).collect();
+                let stored = match st.checked_sub(1).map(|i| &self.out[i]) { Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && a.ends_with(", A") => Some(&a[..a.len() - 3]), _ => None };
+                loads.is_empty() || loads.len() == 1 && stored == Some(loads[0])
+            }) && std::env::var("NOCSBOFFB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && *a == format!("VW{}, A", t)) {
                 self.emit("ADDW", &format!("A, #{}+{}", sym, d));
                 let sc = if t == 4 { 5 } else { 4 };
                 self.use_reg(sc as usize);

@@ -5802,6 +5802,42 @@ pub struct Flow {
     pub fin: Vec<usize>,
 }
 
+/// A node expression's variable reads and plain writes, in order:
+/// (is a write, variable).
+fn expr_order(e: &Expr, ev: &mut Vec<(bool, VKey)>) {
+    match &e.kind {
+        ExprKind::Var(v) => ev.push((false, vkey(v))),
+        ExprKind::Assign(op, l, r) => {
+            if let ExprKind::Var(v) = &strip_casts(l).kind {
+                if op.is_some() {
+                    ev.push((false, vkey(v)));
+                }
+                expr_order(r, ev);
+                ev.push((true, vkey(v)));
+            } else {
+                expr_order(l, ev);
+                expr_order(r, ev);
+            }
+        }
+        ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => {
+            expr_order(a, ev);
+            expr_order(b, ev);
+        }
+        ExprKind::Un(_, a) | ExprKind::IncDec(_, _, a) | ExprKind::Cast(a, _) | ExprKind::Deref(a) | ExprKind::Addr(a) | ExprKind::Member(a, ..) => expr_order(a, ev),
+        ExprKind::Cond(a, b, c) => {
+            expr_order(a, ev);
+            expr_order(b, ev);
+            expr_order(c, ev);
+        }
+        ExprKind::Call(g, args) => {
+            expr_order(g, ev);
+            args.iter().for_each(|x| expr_order(x, ev));
+        }
+        ExprKind::Builtin(_, args) => args.iter().for_each(|x| expr_order(x, ev)),
+        _ => {}
+    }
+}
+
 /// (a kept product set where first read, before any read of it, in an
 /// if's test: not live before (NOCSBDEF))
 fn csb_def_first(e: &Expr, n: &mut Node) {
@@ -5829,6 +5865,23 @@ pub fn flow(body: &Stmt) -> Flow {
         }
     }
     let n = g.nodes.len();
+    // (a temporary set inside a node's expression before it is read
+    // there: not live into the node (NOCTUE; lcd_send_seg_a))
+    let mut ue: Vec<Vec<VKey>> = g.nodes.iter().map(|x| x.uses.clone()).collect();
+    if std::env::var("NOCTUE").is_err() {
+        for (k, nd) in g.nodes.iter().enumerate() {
+            let Some(e) = nd.expr else { continue };
+            let e: &Expr = unsafe { &*e };
+            let mut ev = vec![];
+            expr_order(e, &mut ev);
+            let mut cts: Vec<VKey> = vec![];
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") { cts.push(vkey(v)); } });
+            ue[k].retain(|u| {
+                let tmp = cts.contains(u);
+                !(tmp && matches!(ev.iter().find(|x| x.1 == *u), Some((true, _))))
+            });
+        }
+    }
     let mut live_in: Vec<std::collections::HashSet<VKey>> = vec![Default::default(); n];
     let mut live_out: Vec<std::collections::HashSet<VKey>> = vec![Default::default(); n];
     loop {
@@ -5839,7 +5892,7 @@ pub fn flow(body: &Stmt) -> Flow {
                 out.extend(live_in[*s].iter().copied());
             }
             let mut inn: std::collections::HashSet<VKey> = out.iter().filter(|v| !g.nodes[k].defs.contains(v)).copied().collect();
-            inn.extend(g.nodes[k].uses.iter().copied());
+            inn.extend(ue[k].iter().copied());
             if inn != live_in[k] || out != live_out[k] {
                 live_in[k] = inn;
                 live_out[k] = out;
@@ -6240,6 +6293,56 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
+    // (a local stored by one statement and read first by the next, the
+    // value still in A: that read not counted (NOSTW; lcd_send_seg_a))
+    if std::env::var("NOSTW").is_err() {
+        fn lead(e: &Expr) -> Option<&Expr> {
+            match &e.kind {
+                ExprKind::Comma(a, _) => lead(a),
+                ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(t) if t.borrow().name.starts_with('.')) => lead(r),
+                ExprKind::Bin(BinOp::Mul, a, c) if const_val(c).is_some() => lead(a),
+                _ => first_leaf(e),
+            }
+        }
+        fn pairs(s: &Stmt, out: &mut Vec<(*const Expr, VKey)>) {
+            match s {
+                Stmt::Block(v, ..) => {
+                    for k in 0..v.len() {
+                        if let (Stmt::Expr(e), Some(Stmt::Expr(e2))) = (&v[k], v.get(k + 1)) {
+                            if let ExprKind::Assign(None, l, _) = &e.kind {
+                                if let ExprKind::Var(x) = &strip_casts(l).kind {
+                                    if !x.borrow().name.starts_with('.') && matches!(lead(e2).map(|u| &strip_casts(u).kind), Some(ExprKind::Var(y)) if vkey(y) == vkey(x)) {
+                                        out.push((e2 as *const Expr, vkey(x)));
+                                    }
+                                }
+                            }
+                        }
+                        pairs(&v[k], out);
+                    }
+                }
+                Stmt::If(_, a, b, _) => {
+                    pairs(a, out);
+                    if let Some(b) = b {
+                        pairs(b, out);
+                    }
+                }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => pairs(b, out),
+                _ => {}
+            }
+        }
+        let mut ps = vec![];
+        pairs(body, &mut ps);
+        for (e, k) in ps {
+            if let Some(n) = fl.nodes.iter().find(|n| n.expr == Some(e)) {
+                if std::env::var("DBGSTW").is_ok() {
+                    eprintln!("stw {}", unsafe { &*e }.line);
+                }
+                if let Some(x) = w.get_mut(&k) {
+                    *x = x.saturating_sub(10u64.pow(n.wdepth.min(6)));
+                }
+            }
+        }
+    }
     // (stores merged past a join: counted as written)
     SUNK_W.with(|m| {
         for (k, x) in m.borrow().iter() {
@@ -6302,6 +6405,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         }
         // (a value set inside a node's expression: live with what the
         // expression reads after)
+        let ctue = std::env::var("NOCTUE").is_err();
         if let (Some(e), false) = (n.expr, std::env::var("NOINNERDEF").is_ok()) {
             let e: &Expr = unsafe { &*e };
             fn order(e: &Expr, ev: &mut Vec<(bool, VKey)>) {
@@ -6340,7 +6444,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let mut ev = vec![];
             order(e, &mut ev);
             for (i, (isdef, d)) in ev.iter().enumerate() {
-                if !*isdef || !n.defs.contains(d) || !live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".cse2") {
+                if !*isdef || !n.defs.contains(d) || !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
                 for (_, o) in &ev[i + 1..] {
@@ -7339,7 +7443,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                 continue;
             }
             // (a named local not in RW7 with another in RW6, nor the reverse (NO67))
-            if (*r == 7 || *r == 6) && std::env::var("NO67").is_err() && !v.borrow().name.starts_with('.') && out.iter().any(|(o, rr)| *rr == 13 - *r && live.iter().any(|x| vkey(x) == *o && !x.borrow().name.starts_with('.'))) {
+            if (*r == 7 || *r == 6) && std::env::var("NO67").is_err() && (!v.borrow().name.starts_with('.') || std::env::var("NOCT67").is_err() && v.borrow().name.starts_with(".ct")) && out.iter().any(|(o, rr)| *rr == 13 - *r && live.iter().any(|x| vkey(x) == *o && !x.borrow().name.starts_with('.'))) {
                 continue;
             }
             if *r <= 1 && RESV01.with(|c| c.get()) && !(std::env::var("NODEADRV01").is_err() && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.uses.contains(&k))) {
@@ -7849,6 +7953,11 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     }
                 };
                 if let Some(to) = order.iter().find(|w| !vars.contains(w) || mspan && before(**w)) {
+                    // (a kept scaled index moved only for its indexing with
+                    // a symbol: not into RW6/RW7, which cannot either (NOCSBSTAY))
+                    if hi && !busy && indexes && *to >= 6 && std::env::var("NOCSBSTAY").is_err() {
+                        continue;
+                    }
                     vars.remove(&v);
                     vars.insert(*to);
                     vmap.insert(v, *to);
@@ -10747,6 +10856,43 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         }
         Some(((vkey(v), k), d * k))
     }
+    // (two locals' sum, scaled (NOCSB2V; lcd_send_seg_a): keyed by both)
+    fn key3_off(x: &Expr) -> Option<((VKey, VKey, i64), i64)> {
+        if let Some(((v, k), off)) = key_off(x) {
+            return Some(((v, std::ptr::null(), k), off));
+        }
+        if std::env::var("NOCSB2V").is_ok() {
+            return None;
+        }
+        let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
+        let ExprKind::Const(k) = c.kind else { return None };
+        if k < 2 || x.ty.size(&Default::default()) != 2 {
+            return None;
+        }
+        let ExprKind::Bin(BinOp::Add, y, z) = &strip_casts(a).kind else { return None };
+        let ok = |e: &Expr| -> Option<VKey> {
+            let ExprKind::Var(v) = &strip_casts(e).kind else { return None };
+            let vb = v.borrow();
+            if vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || vb.global || vb.storage == Storage::Static || !vb.ty.is_integer() || vb.name.starts_with('.') {
+                return None;
+            }
+            Some(vkey(v))
+        };
+        let (p, q) = (ok(y)?, ok(z)?);
+        if p == q {
+            return None;
+        }
+        Some(((p, q, k), 0))
+    }
+    fn key3(x: &Expr) -> Option<(VKey, VKey, i64)> {
+        if let Some((v, k)) = key_of(x) {
+            return Some((v, std::ptr::null(), k));
+        }
+        key3_off(x).map(|z| z.0)
+    }
+    fn writes3(e: &Expr, k: (VKey, VKey, i64)) -> bool {
+        writes(e, k.0) || !k.1.is_null() && writes(e, k.1)
+    }
     fn key_of(x: &Expr) -> Option<(VKey, i64)> {
         let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
         let ExprKind::Const(k) = c.kind else { return None };
@@ -10795,12 +10941,12 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                 j += 1;
             }
             // the run v[i..j]: each key's statements, up to a write of its variable
-            let mut done: Vec<(VKey, i64)> = vec![];
+            let mut done: Vec<(VKey, VKey, i64)> = vec![];
             for a in i..j {
                 let Some(e) = sx_ref(&v[a]) else { continue };
-                let mut keys: Vec<((VKey, i64), Expr)> = vec![];
+                let mut keys: Vec<((VKey, VKey, i64), Expr)> = vec![];
                 crate::ast::walk_expr(e, &mut |x| {
-                    if let Some(k) = key_of(x) {
+                    if let Some(k) = key3(x) {
                         if !keys.iter().any(|y| y.0 == k) {
                             keys.push((k, x.clone()));
                         }
@@ -10818,12 +10964,12 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     for b in a..j {
                         let Some(e) = sx_ref(&v[b]) else { break };
                         let mut c = 0;
-                        crate::ast::walk_expr(e, &mut |y| c += (key_off(y).map(|z| z.0) == Some(k)) as usize);
+                        crate::ast::walk_expr(e, &mut |y| c += (key3_off(y).map(|z| z.0) == Some(k)) as usize);
                         n += c;
                         if c > 0 {
                             last = b;
                         }
-                        if writes(e, k.0) {
+                        if writes3(e, k) {
                             wrote = true;
                             break;
                         }
@@ -10834,7 +10980,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     if !wrote && j < v.len() && std::env::var("NOCSBXIF").is_err() && matches!(v[j], Stmt::If(..)) {
                         let mut w = false;
                         let mut c = 0;
-                        each_expr(&v[j], &mut |e| { w |= writes(e, k.0); crate::ast::walk_expr(e, &mut |y| c += (key_off(y).map(|z| z.0) == Some(k)) as usize); });
+                        each_expr(&v[j], &mut |e| { w |= writes3(e, k); crate::ast::walk_expr(e, &mut |y| c += (key3_off(y).map(|z| z.0) == Some(k)) as usize); });
                         if !w && c > 0 {
                             n += c;
                             ext = true;
@@ -10869,7 +11015,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     for b in a..=last {
                         if let Some(e) = sx_mut(&mut v[b]) {
                             walk_mut(e, &mut |y| {
-                                if let Some((kk, off)) = key_off(y) {
+                                if let Some((kk, off)) = key3_off(y) {
                                     if kk == k {
                                         let line = y.line;
                                         let ty = y.ty.clone();
@@ -10887,7 +11033,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     }
                     if ext {
                         stmt_exprs_mut(&mut v[j], &mut |e| walk_mut(e, &mut |y| {
-                            if let Some((kk, off)) = key_off(y) {
+                            if let Some((kk, off)) = key3_off(y) {
                                 if kk == k {
                                     let line = y.line;
                                     let ty = y.ty.clone();
