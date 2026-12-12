@@ -64,8 +64,9 @@ matches. The remaining file differs only outside the functions.
 
 ### Optimiser status
 
-The non-optimising code generator covers everything the corpus uses. Current
-work is on the optimiser (`-O 1` and up).
+The non-optimising code generator covers everything the corpus uses, and
+`-O 1` now matches the original on every function and file. Current work is
+on `-K SIZE`, then `-O 3`, `-O 4` and `-K SPEED`.
 
 Done so far:
 
