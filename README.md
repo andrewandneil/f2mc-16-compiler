@@ -119,3 +119,9 @@ python3 tools/compare.py foo              # first differing function in foo.c
 
 `golden/` holds output derived from the reference sources. It is gitignored
 and never committed.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). The licence covers this repository's code only:
+it grants nothing in Softune or in any reference sources or output used to test
+against it.
