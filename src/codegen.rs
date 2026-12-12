@@ -11204,7 +11204,7 @@ impl<'a> Gen<'a> {
         }
         let Some(Mem::Rv(t)) = self.mem_operand(ov) else { return None };
         // (a row kept in its index's register: addressed through it)
-        if std::env::var("NOCSBIDXS").is_err() && t < 4 && (crate::opt::CSB_IDX.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELS").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) && (d == 0 || std::env::var("NOCSBELSD").is_ok())) {
+        if std::env::var("NOCSBIDXS").is_err() && t < 4 && (crate::opt::CSB_IDX.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) || crate::opt::CSB_LOFF.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELS").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) && (d == 0 || std::env::var("NOCSBELSD").is_ok())) {
             return None;
         }
         let last = crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), ov.line as u32)))
