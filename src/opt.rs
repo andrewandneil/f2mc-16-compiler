@@ -1128,9 +1128,11 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 st.clob |= clobbers(c, key.0, global);
                 let mut sa = St { clob: st.clob, term: false, bad: false, n: 0 };
                 let xa = global && LH_XD.with(|c| c.get()) >= 0 && std::env::var("NOLHXARM").is_err() && OPT_LEVEL.with(|l| l.get()) < 3 && {
+                    // (or by return (NOLHXRET; gold probe lx x5))
                     fn ends_break(s: &Stmt) -> bool {
                         match s {
                             Stmt::Break(_) => true,
+                            Stmt::Return(..) => std::env::var("NOLHXRET").is_err(),
                             Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, ends_break),
                             _ => false,
                         }
@@ -1169,7 +1171,12 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
             let Stmt::For(Some(init), ..) = &v[i] else { continue };
             let mut hits: Vec<((VKey, i64), Expr, bool)> = vec![];
             // (-O 1: a global's too, the loop calling nothing (NOLHAFTG))
-            let gok = LH_TD.with(|c| c.get()) && std::env::var("NOLHAFTG").is_err() && !stmt_has_call(&v[i]) && !stmt_stores_mem(&v[i]);
+            // (a store to a named scalar global no store to memory here
+            // (NOLHAFTGX; gold probe lx a3/a4))
+            let gok = LH_TD.with(|c| c.get()) && std::env::var("NOLHAFTG").is_err() && !stmt_has_call(&v[i]) && !(if std::env::var("NOLHAFTGX").is_err() { stmt_stores_mem_ind(&v[i]) } else { stmt_stores_mem(&v[i]) });
+            // (products only: no global read's key left from the loops' pass
+            // (NOLHAFTLD; gold probe lx a6))
+            if std::env::var("NOLHAFTLD").is_err() { LH_LOAD.with(|c| c.set(false)); }
             crate::ast::walk_expr(init, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
                 if matches!(&l.kind, ExprKind::Var(w) if &*w.borrow().name == ".lh") {
                     if let Some(k) = cand(r) {
@@ -7924,8 +7931,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let regs: &[u8] = if std::env::var("NOSWV45").is_err() && &*v.borrow().name == ".swv" && !across_call.contains(&k) && regs == &[0, 1, 2, 6, 7] { &[0, 1, 4, 5, 2, 6, 7] } else { regs };
         // (a conditional's read-modify-write temporaries: low only)
         // (a leaf function's loop local, the low ones taken: RW4/RW5 after;
-        // not one live out of more than five nodes (NOLL45S))
-        let regs: &[u8] = if std::env::var("NOLEAFLOOP45").is_err() && regs == &[0, 1, 2, 6, 7] && !fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && !(std::env::var("NOLL45S").is_err() && fl.live_out.iter().filter(|o| o.contains(&k)).count() > 5) { &[0, 1, 2, 6, 7, 4, 5] } else { regs };
+        // not one live out of more than five nodes (NOLL45S), unless set
+        // once and read once (NOLL451; gold probe sl t0/t1))
+        let regs: &[u8] = if std::env::var("NOLEAFLOOP45").is_err() && regs == &[0, 1, 2, 6, 7] && !fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && !(std::env::var("NOLL45S").is_err() && fl.live_out.iter().filter(|o| o.contains(&k)).count() > 5 && !(std::env::var("NOLL451").is_err() && fl.nodes.iter().filter(|n| n.defs.contains(&k)).count() == 1 && fl.nodes.iter().filter(|n| n.uses.contains(&k)).count() == 1)) { &[0, 1, 2, 6, 7, 4, 5] } else { regs };
         // (a leaf function's local read rarely, never in a loop, live
         // through one and long: kept in the frame)
         let regs: &[u8] = if std::env::var("NOLEAFTHRU").is_err() && !fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k)) && (0..fl.nodes.len()).any(|i| fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&k)) && (0..fl.nodes.len()).filter(|&i| fl.live_out[i].contains(&k)).count() >= 100 && w.get(&k).copied().unwrap_or(0) <= 20 { &[] } else { regs };
@@ -18572,6 +18580,15 @@ fn stmt_has_call(s: &Stmt) -> bool {
 }
 
 /// A statement storing to anything but a plain local.
+/// A store to memory other than to a named scalar global (or a local).
+fn stmt_stores_mem_ind(s: &Stmt) -> bool {
+    let mut c = false;
+    each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+        c |= !matches!(&strip_casts(l).kind, ExprKind::Var(w) if { let b = w.borrow(); !b.addr_taken && !b.ty.is_array() && !b.ty.is_struct() && b.ty.q & (Q_VOLATILE | Q_IO) == 0 });
+    }));
+    c
+}
+
 fn stmt_stores_mem(s: &Stmt) -> bool {
     let mut c = false;
     each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
