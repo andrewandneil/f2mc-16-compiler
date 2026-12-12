@@ -2401,12 +2401,16 @@ impl<'a> Gen<'a> {
             }
         }
         locs.reverse();
-        // (locals tried for a register and given none: the last tried first)
+        // (locals tried for a register and given none: the last tried first;
+        // named locals in declaration order, the first nearest (NOSPILLDECL))
         if std::env::var("NOSPILLORD").is_err() && self.level() >= 1 {
             let ord = crate::opt::ALLOC_ORDER.with(|m| m.borrow().clone());
             let pos: Vec<usize> = (0..locs.len()).filter(|&i| ord.contains(&crate::opt::vkey(&locs[i]))).collect();
             let mut vs: Vec<VarRef> = pos.iter().map(|&i| locs[i].clone()).collect();
             vs.sort_by_key(|v| std::cmp::Reverse(ord.iter().position(|k| *k == crate::opt::vkey(v)).unwrap()));
+            if std::env::var("NOSPILLDECL").is_err() {
+                vs.sort_by_key(|v| f.locals.iter().position(|l| std::rc::Rc::ptr_eq(l, v)).unwrap_or(usize::MAX));
+            }
             for (i, v) in pos.into_iter().zip(vs) {
                 locs[i] = v;
             }
@@ -7162,8 +7166,9 @@ impl<'a> Gen<'a> {
                     self.br(branch_op(swap(op), uns), target);
                     return;
                 }
-                // (or an element of a far table: read, then against the register)
-                let far_el = |g: &Self, x: &Expr| std::env::var("NOCMPFE").is_err() && !has_call(x) && matches!(strip_casts(x).kind, ExprKind::Deref(_)) && g.m.far_data == false && strip_casts(x).ty.size(&g.m) == 1 && {
+                // (or an element of a far table: read, then against the register;
+                // a member of one too (NOFELMEM))
+                let far_el = |g: &Self, x: &Expr| std::env::var("NOCMPFE").is_err() && !has_call(x) && (matches!(strip_casts(x).kind, ExprKind::Deref(_)) || std::env::var("NOFELMEM").is_err() && matches!(strip_casts(x).kind, ExprKind::Member(_, _, _, None))) && g.m.far_data == false && strip_casts(x).ty.size(&g.m) == 1 && {
                     let mut far = false;
                     crate::ast::walk_expr(x, &mut |y| far |= y.ty.is_far_ptr(&g.m));
                     far
@@ -8964,6 +8969,20 @@ impl<'a> Gen<'a> {
                 // two cancelled)
                 let mut disp = disp;
                 let mut nb: Option<Expr> = None;
+                // (an index plus a kept global's address and a constant,
+                // X + (.g + k): .g + X, the constant the displacement)
+                if self.level() >= 1 && std::env::var("NOGIDXK").is_err() {
+                    if let ExprKind::Bin(BinOp::Add, x, gk) = &base.kind {
+                        if let ExprKind::Bin(BinOp::Add, g, k) = &gk.kind {
+                            if let (Some(k), true) = (const_of(k), matches!(&strip_casts(g).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")) {
+                                if k > 0 && !x.ty.is_ptr() && const_of(x).is_none() {
+                                    nb = Some(Expr { kind: ExprKind::Bin(BinOp::Add, g.clone(), x.clone()), ty: base.ty.clone(), line: base.line });
+                                    disp += k as i32;
+                                }
+                            }
+                        }
+                    }
+                }
                 if disp > 0 && self.level() >= 1 && std::env::var("NOSUBDISP").is_err() {
                     if let ExprKind::Bin(BinOp::Add, p, q) = &base.kind {
                         for (a, ix) in [(p, q), (q, p)] {
