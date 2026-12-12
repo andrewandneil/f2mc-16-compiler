@@ -489,6 +489,7 @@ fn switch_excluded(body: &mut Stmt) {
                             let has_label = { let mut h = false; stmts(&mut w[i], &mut |y| h |= matches!(y, Stmt::Label(..))); h };
                             if drop_it && after_exit && !has_label {
                                 let Some(Stmt::Case(_, line)) = lead(&w[i]) else { unreachable!() };
+                                if std::env::var("DBGIF").is_ok() { eprintln!("DCASE block line {}", line); }
                                 w[i] = Stmt::Label(format!("\u{0}case{}", line).into(), line);
                                 i += 1;
                                 // (its own break)
@@ -523,6 +524,12 @@ fn switch_excluded(body: &mut Stmt) {
                             w.drain(i..j);
                             if let Some(Stmt::Case(_, l) | Stmt::Default(l)) = w.get_mut(i) {
                                 *l = line;
+                            }
+                            // (its label's number still taken)
+                            if std::env::var("DBGIF").is_ok() { eprintln!("DCASE drain line {}", line); }
+                            if std::env::var("DCASEL").is_ok() {
+                                w.insert(i, Stmt::Label("\u{0}take1".into(), line));
+                                i += 1;
                             }
                             continue;
                         }
