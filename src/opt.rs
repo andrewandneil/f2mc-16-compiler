@@ -4106,6 +4106,41 @@ fn index_distribute(body: Vec<Line>) -> Vec<Line> {
 }
 
 /// A stored to two registers in a row: the second copied from the first.
+/// A register copied to itself (marked by codegen): dropped, when what
+/// follows sets A afresh.
+pub fn drop_selfcp(body: &mut Vec<Line>) {
+    let mut i = 0;
+    while i < body.len() {
+        if !matches!(&body[i], Line::Dbg(d) if d == "\u{0}selfcp") { i += 1; continue; }
+        let ins: Vec<usize> = (i + 1..body.len()).filter(|&j| !matches!(body[j], Line::Dbg(_))).take(2).collect();
+        let pair = ins.len() == 2 && match (&body[ins[0]], &body[ins[1]]) {
+            (Line::Ins(o1, a1), Line::Ins(o2, a2)) => o1 == "MOVW" && o2 == "MOVW" && a1.strip_prefix("A, ").map_or(false, |r| r.starts_with("RW") && *a2 == format!("{}, A", r)),
+            _ => false,
+        };
+        // (what follows: A set afresh, through a jump and labels)
+        let fresh = pair && {
+            let mut j = ins[1] + 1;
+            let mut hops = 0;
+            loop {
+                match body.get(j) {
+                    Some(Line::Dbg(_)) | Some(Line::Label(_)) => j += 1,
+                    Some(Line::Br(o, a, t)) if o == "BRA" && a.is_empty() && hops == 0 => {
+                        hops += 1;
+                        match body.iter().position(|l| matches!(l, Line::Label(n) if n == t)) { Some(k) => j = k + 1, None => break false }
+                    }
+                    Some(Line::Ins(o, a)) => break matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVL") && a.starts_with("A, ") && !a.contains("@A") && body.iter().skip(j + 1).filter(|l| !matches!(l, Line::Dbg(_))).next().map_or(false, |n| matches!(n, Line::Ins(o2, a2) if matches!(o2.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVL") && a2.starts_with("A, ") && !a2.contains("@A") || o2 == "CALLP")),
+                    _ => break false,
+                }
+            }
+        };
+        if fresh {
+            body.remove(ins[1]);
+            body.remove(ins[0]);
+        }
+        body.remove(i);
+    }
+}
+
 pub fn reg_copy(mut body: Vec<Line>) -> Vec<Line> {
     let reg = |x: &str| (x.starts_with("VW") || x.starts_with("RW")) && x[2..].parse::<u32>().is_ok();
     for i in 1..body.len() {

@@ -3216,6 +3216,8 @@ impl<'a> Gen<'a> {
                     *r = *n;
                 }
             }
+            // (NOSELFCP's copies: gone, A read afresh after them)
+            crate::opt::drop_selfcp(&mut body);
             // (RW0 or RW1 holding a variable: a far address read through RL2,
             // or RL3 when RW4 or RW5 holds a value)
             if self.level() >= 1 && std::env::var("NOFBF3").is_err() && self.reg_vars.values().any(|r| *r <= 1) {
@@ -13302,6 +13304,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         let b = (**b).clone();
                         return self.assign(Some(bop), l, &b, want);
                     }
+                }
+            }
+        }
+        // (a word register local copied to another sharing its register:
+        // marked, the copy dropped after the jump passes (NOSELFCP))
+        if op.is_none() && !want && std::env::var("NOSELFCP").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && strip_casts(r).ty.size(&self.m) == 2 && matches!(strip_casts(r).kind, ExprKind::Var(_)) && matches!(l.kind, ExprKind::Var(_)) {
+            if let (Some(Mem::Rv(x)), Some(Mem::Rv(y))) = (self.mem_operand(l), self.mem_operand(strip_casts(r))) {
+                if x == y {
+                    self.out.push(Line::Dbg("\u{0}selfcp".into()));
                 }
             }
         }
