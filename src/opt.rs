@@ -2325,7 +2325,13 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             && !(std::env::var("NOINVRET").is_err() && at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_))))
                                 && (matches!(body[k + 1..].iter().find(|y| !matches!(y, Line::Label(_)) && !matches!(y, Line::Dbg(d) if d.starts_with('\u{0}'))), Some(l) if is_line(l))
                                     && (body[k + 1..].iter().take_while(|y| matches!(y, Line::Label(_)) || matches!(y, Line::Dbg(d) if d.starts_with('\u{0}'))).all(|y| !matches!(y, Line::Label(n) if n != l1)))));
+                        // (the skipped label followed by another's: an
+                        // enclosing if's end; its lines dropped; NOINVLAB)
+                        let lab_next = std::env::var("NOINVLAB").is_err() && matches!(body[j + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_)));
                         for l in &body[i + 1..k] {
+                            if lab_next {
+                                break;
+                            }
                             if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) {
                                 // (kept only for the target's repeat: gone if
                                 // the branch turns out far)
@@ -6341,7 +6347,30 @@ thread_local! {
     pub static CV_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
 }
 
+thread_local! {
+    /// a row-and-index sum in a loop before named locals (the retry)
+    static CSR_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (a named local left in the frame: a loop's row-and-index sums ahead of
+/// the named locals, and allocated again (NOCSRSPILL))
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
+    let r = allocate_w0(body, locals, dead, given, gregs);
+    if std::env::var("NOCSRSPILL").is_ok() {
+        return r;
+    }
+    let cands = candidates(locals);
+    let live: Vec<&VarRef> = locals.iter().filter(|v| cands.contains(&vkey(v)) && !dead.contains(&vkey(v))).collect();
+    if live.iter().any(|v| &*v.borrow().name == ".csr") && live.iter().any(|v| !v.borrow().name.starts_with('.') && v.borrow().ty.size(&Default::default()) <= 2 && !r.contains_key(&vkey(v))) {
+        CSR_FIRST.with(|c| c.set(true));
+        let r2 = allocate_w0(body, locals, dead, given, gregs);
+        CSR_FIRST.with(|c| c.set(false));
+        return r2;
+    }
+    r
+}
+
+fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     let cands = candidates(locals);
     let live: Vec<&VarRef> = locals.iter().filter(|v| cands.contains(&vkey(v)) && !dead.contains(&vkey(v))).collect();
     let fl = flow(body);
@@ -7175,8 +7204,20 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         // (a leaf function whose loops all sit in a switch's arms: no kept
         // global put first for a loop)
         let glx = std::env::var("NOGLFSW").is_err() && !fl.nodes.iter().any(|n| n.call) && loops_in_switch_only(body);
-        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1);
-        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1);
+        // (not when two named locals live across calls, heavier and live
+        // with each other, meet it, one of them not referenced between its
+        // first and last reads: they keep RW0/RW1 and it no register
+        // (NOG2X))
+        let g2x = |v: &VarRef| std::env::var("NOG2X").is_err() && {
+            let q: Vec<VKey> = live.iter().filter(|x| !x.borrow().name.starts_with('.') && across_call.contains(&vkey(x)) && inter.contains(&(vkey(x), vkey(v))) && w.get(&vkey(x)).copied().unwrap_or(0) > w.get(&vkey(v)).copied().unwrap_or(0)).map(|x| vkey(x)).collect();
+            // (referenced between its first and last reads)
+            let gu0 = fl.nodes.iter().position(|n| n.uses.contains(&vkey(v))).unwrap_or(0);
+            let gu1 = fl.nodes.iter().rposition(|n| n.uses.contains(&vkey(v))).unwrap_or(0);
+            let co = |x: &VKey| fl.nodes[gu0..=gu1.max(gu0)].iter().any(|n| n.uses.contains(x) || n.defs.contains(x));
+            q.iter().any(|x| q.iter().any(|y| inter.contains(&(*x, *y)) && !co(y)))
+        };
+        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1) && !g2x(a.1);
+        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1) && !g2x(b.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
@@ -7234,6 +7275,12 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         }
         // (a row-and-index sum kept for a chain of tests: before a
         // parameter's stand-in weighing less for each node it is live out of)
+        if CSR_FIRST.with(|c| c.get()) {
+            let c = |v: &VarRef| &*v.borrow().name == ".csr" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
+            if c(a.1) && nl(b.1) { return std::cmp::Ordering::Less; }
+            if c(b.1) && nl(a.1) { return std::cmp::Ordering::Greater; }
+        }
         if std::env::var("NOCSRPS").is_err() {
             let lc = |v: &VarRef| fl.live_out.iter().filter(|o| o.contains(&vkey(v))).count().max(1) as u64;
             let wt = |v: &VarRef| w.get(&vkey(v)).copied().unwrap_or(0);
@@ -14509,6 +14556,8 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         let Stmt::If(_, a, None, _) = s else { return false };
         let w: Vec<&Stmt> = match &**a { Stmt::Block(v, ..) => v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(), s => vec![s] };
         w.len() == 1 && matches!(w[0], Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None, _))
+            // (or stores of constants to named locals before the jump)
+            || std::env::var("NOCSRJMP").is_err() && w.len() >= 2 && matches!(w[w.len() - 1], Stmt::Break(_) | Stmt::Continue(_)) && w[..w.len() - 1].iter().all(|x| matches!(x, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') && !v.borrow().global) && const_val(r).is_some())))
     }
     fn test_mut(s: &mut Stmt) -> Option<&mut Expr> {
         match s { Stmt::If(c, ..) => Some(c), _ => None }

@@ -395,6 +395,8 @@ pub struct Gen<'a> {
     /// -O 3: a loop init's hoisted values' sets, made past its guard
     pending_lh: Vec<Expr>,
     bab_skip: bool,
+    bab_brk: bool,
+    bab_defer: u32,
     ne_none: std::collections::HashSet<*const Stmt>,
     if_cond_end: std::collections::HashMap<*const Stmt, u32>,
     def_brk: std::collections::HashSet<*const Stmt>,
@@ -498,6 +500,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             sj_and: Default::default(),
             pending_lh: Vec::new(),
             bab_skip: false,
+            bab_brk: false,
+            bab_defer: 0,
             ne_none: Default::default(),
             if_cond_end: Default::default(),
             def_brk: Default::default(),
@@ -831,6 +835,7 @@ impl<'a> Gen<'a> {
         Some(x)
     }
     fn label(&mut self, l: &str) {
+        if std::env::var("DBGL").is_ok() { eprintln!("emit {}", l); }
         self.out.push(Line::Label(l.to_string()));
     }
     fn br(&mut self, op: &str, l: &str) {
@@ -844,7 +849,7 @@ impl<'a> Gen<'a> {
             // a jump that cannot be reached: the original numbers a label for it
             let prev = self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
             if let Some(Line::Br(p, _, t0)) = prev {
-                if p == "BRA" && !(std::env::var("NOEXITLEND").is_err() && self.in_late && t0 == l && self.f.as_ref().map_or(false, |f| f.exit == l)) && !(std::env::var("NODEFBRK").is_err() && self.in_late && t0 == l && l == "L_69998") && !(l == "L_66998") && !(std::mem::take(&mut self.bab_skip) && (self.f.as_ref().map_or(false, |f| f.exit == *t0))) {
+                if p == "BRA" && !(std::env::var("NOEXITLEND").is_err() && self.in_late && t0 == l && self.f.as_ref().map_or(false, |f| f.exit == l)) && !(std::env::var("NODEFBRK").is_err() && self.in_late && t0 == l && l == "L_69998") && !(l == "L_66998") && !(std::mem::take(&mut self.bab_skip) && (self.f.as_ref().map_or(false, |f| f.exit == *t0) || std::mem::take(&mut self.bab_brk) && { self.bab_defer += 1; true })) {
                     if std::env::var("DBGL").is_ok() { eprintln!("label {} BRA-after-BRA {}", self.label_n, l); }
                     self.label_n += 1;
                 }
@@ -2048,6 +2053,7 @@ impl<'a> Gen<'a> {
 
     fn func_once(&mut self, f: &Func) {
         if std::env::var("DBGL").is_ok() || std::env::var("DBGPRE").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
+        self.bab_defer = 0;
         self.loops_left = { let mut v = vec![]; collect_loops(&f.body, &mut v); v.len() as u32 };
         // (statements are keyed by address: none kept from another body)
         self.if_mid.clear();
@@ -3514,7 +3520,10 @@ impl<'a> Gen<'a> {
                 let lor = std::env::var("NOLORTHEN").is_err() && b.is_none() && matches!(s, Stmt::If(c, ..) if matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) || self.in_late && match envd("LANDOR", "1").as_str() { "1" => matches!(&strip_casts(c).kind, ExprKind::Un(UnOp::LNot, x) if matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::LOr, ..))), "2" => matches!(&strip_casts(c).kind, ExprKind::Un(UnOp::LNot, x) if matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::LOr, l, r) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)))), _ => false }) && ce.map_or(false, |ce| ce > n0 + 2 && ce <= n1);
                 // (no else label of its own: in place)
                 let ne_none = std::env::var("NONENOMAP").is_err() && self.ne_none.remove(&p);
-                let elast = std::env::var("NOELAST").is_err() && mid.is_some() && self.brk_next.get(&p) != Some(&5) && self.in_late && stmt_falls(a) && b.as_ref().map_or(false, |b| !stmt_falls(b));
+                if std::env::var("DBGL").is_ok() { eprintln!("IFPOST n0={} n1={} ce={:?} mid={:?} lor={} ne_none={}", n0, n1, ce, mid, lor, ne_none); }
+                let elast = std::env::var("NOELAST").is_err() && mid.is_some() && self.brk_next.get(&p) != Some(&5) && self.in_late && stmt_falls(a) && b.as_ref().map_or(false, |b| !stmt_falls(b))
+                    // (not an else left by a break; NOELBRK)
+                    && !(std::env::var("NOELBRK").is_err() && b.as_ref().map_or(false, |b| matches!(&**b, Stmt::Break(..)) || matches!(&**b, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Break(..))))));
                 if n1 >= n0 + 2 && !ne_none {
                     let map0 = |k: u32| -> u32 {
                         if k < n0 || k >= n1 {
@@ -3600,6 +3609,7 @@ impl<'a> Gen<'a> {
                         }
                         map0(k)
                     };
+                    if std::env::var("DBGL").is_ok() { eprintln!("IFMAP {} {:?}", n0, (n0..n1).map(|k| map(k)).collect::<Vec<_>>()); }
                     let fix = |t: &str| -> String {
                         let mut out = String::new();
                         let mut rest = t;
@@ -4289,8 +4299,11 @@ impl<'a> Gen<'a> {
                     // (-O 3, late: the else arm falling: a jump after the
                     // then arm's return not numbered)
                     self.bab_skip = std::env::var("NOBABX").is_err() && self.in_late && stmt_falls(b);
+                    // (or after its then arm's closing break, the arm more than it; NOBABBRK)
+                    self.bab_brk = std::env::var("NOBABBRK").is_err() && matches!(&**a, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2 && matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Break(..))));
                     self.br("BRA", &lend);
                     self.bab_skip = false;
+                    self.bab_brk = false;
                     if let Some(i) = self.kf_tail.take() {
                         let n = self.out.len();
                         if i + 2 == n && matches!(self.out[i], Line::Dbg(_)) && matches!(self.out[n - 1], Line::Br(..)) {
@@ -5804,6 +5817,8 @@ impl<'a> Gen<'a> {
                 for _ in 0..n {
                     names.push(self.new_label());
                 }
+                // (a jump after a break not reached: its label numbered now)
+                self.label_n += std::mem::take(&mut self.bab_defer);
                 let (nt, ne) = (names[0].clone(), names[names.len() - 1].clone());
                 for l in self.out.iter_mut() {
                     match l {
