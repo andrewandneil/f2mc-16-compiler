@@ -1202,7 +1202,7 @@ impl<'a> Gen<'a> {
         }
     }
     fn use_reg(&mut self, r: usize) {
-        if let Some(f) = self.f.as_mut() {
+        if let (Some(f), true) = (self.f.as_mut(), r < 8) {
             f.used[r] = true;
         }
     }
@@ -2066,6 +2066,8 @@ impl<'a> Gen<'a> {
         // function made again)
         crate::opt::PRIXK_OFF.with(|m| m.borrow_mut().clear());
         crate::opt::PRIXK_FAIL.with(|c| c.set(None));
+        crate::opt::SWSP_OFF.with(|c| c.set(false));
+        crate::opt::SWSP_FAIL.with(|c| c.set(false));
         if self.level() < 1 || std::env::var("NOGEVICT").is_ok() {
             self.func_once(f);
             return;
@@ -2075,6 +2077,10 @@ impl<'a> Gen<'a> {
         self.func_once(f);
         let (mut nev, mut npx) = (0, 0);
         loop {
+            // (the swap-loop rule's code not of the forms handled: made
+            // again without it)
+            let swf = crate::opt::SWSP_FAIL.with(|c| c.replace(false));
+            if swf { crate::opt::SWSP_OFF.with(|c| c.set(true)); }
             let px = crate::opt::PRIXK_FAIL.with(|c| c.take());
             if let Some(n) = px {
                 // (a PRIXK site with no register: made the old way; after
@@ -2084,7 +2090,7 @@ impl<'a> Gen<'a> {
                 crate::opt::EVICT_NEED.with(|c| c.set(None));
             }
             let ev = if px.is_some() || nev >= 4 { None } else { crate::opt::EVICT_NEED.with(|c| c.take()) };
-            if px.is_none() && ev.is_none() { break; }
+            if px.is_none() && ev.is_none() && !swf { break; }
             if ev.is_some() { nev += 1; }
             if npx > 7 { break; }
             let k = ev;

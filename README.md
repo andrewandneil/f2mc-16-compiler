@@ -53,8 +53,8 @@ column.
 | `-K` ADDSP, EOPT, FCONST, LIB, NOALIAS, NOUNROLL, NOVOLATILE, SBIT, SCHAR | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
-| **`-O 1`** (optimiser) | 1658 / 1659 (99.9%) | 1658 / 1659 (99.9%) | in progress |
-| `-K SIZE` | 1653 / 1659 (99.6%) | 1653 / 1659 (99.6%) | in progress |
+| **`-O 1`** (optimiser) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
+| `-K SIZE` | 1654 / 1659 (99.7%) | 1654 / 1659 (99.7%) | in progress |
 | `-O 3` | 1593 / 1659 (96.0%) | 1624 / 1659 (97.9%) | in progress |
 | `-O 4` | 1589 / 1659 (95.8%) | 1620 / 1659 (97.6%) | in progress |
 | `-K SPEED` | 1586 / 1659 (95.6%) | 1616 / 1659 (97.4%) | in progress |

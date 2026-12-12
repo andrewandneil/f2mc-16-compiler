@@ -8488,6 +8488,51 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a named loop local left without a register, set and read only in
+    // its loop with two words and at most a byte beside it, a kept row
+    // among them, no call there: the words in RW5 and RW7 in the order
+    // they are set, the byte in RW6 if no local holds it and the function
+    // calls, else the frame; the row in the frame, kept in a scratch
+    // register after its setting (swsp_apply) (NOSWSP))
+    SWSP.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOSWSP").is_err() && !SWSP_OFF.with(|c| c.get()) {
+        let nm = |k: VKey| live.iter().find(|x| vkey(x) == k).map(|x| x.borrow().name.to_string()).unwrap_or_default();
+        let refs = |k: VKey| -> Vec<usize> { (0..fl.nodes.len()).filter(|&i| fl.nodes[i].defs.contains(&k) || fl.nodes[i].uses.contains(&k)).collect() };
+        let inloop = |k: VKey| -> bool { let r = refs(k); !r.is_empty() && r.iter().all(|&i| fl.nodes[i].depth >= 1) && fl.nodes[r[0]].defs.contains(&k) && !fl.nodes[r[0]].uses.contains(&k) };
+        let seed = live.iter().map(|x| vkey(x)).find(|k| !nm(*k).starts_with('.') && !out.contains_key(k) && inloop(*k));
+        if let Some(l) = seed {
+            let mut grp: Vec<VKey> = live.iter().map(|x| vkey(x)).filter(|k| *k == l || !nm(*k).starts_with('.') && inter.contains(&(l, *k)) && inloop(*k)).collect();
+            grp.sort_by_key(|k| refs(*k)[0]);
+            let size = |k: VKey| live.iter().find(|x| vkey(x) == k).map_or(0, |x| x.borrow().ty.size(&Default::default()));
+            let words: Vec<VKey> = grp.iter().copied().filter(|k| size(*k) == 2 && !live.iter().any(|x| vkey(x) == *k && x.borrow().ty.is_ptr())).collect();
+            let bytes: Vec<VKey> = grp.iter().copied().filter(|k| size(*k) == 1).collect();
+            let csbs: Vec<VKey> = live.iter().map(|x| vkey(x)).filter(|k| nm(*k) == ".csb" && grp.iter().any(|g| inter.contains(&(*g, *k))) && refs(*k).iter().all(|&i| fl.nodes[i].depth >= 1)).collect();
+            let lo = grp.iter().chain(csbs.iter()).flat_map(|k| refs(*k)).min().unwrap_or(0);
+            let hi = grp.iter().chain(csbs.iter()).flat_map(|k| refs(*k)).max().unwrap_or(0);
+            let calls = fl.nodes.iter().any(|n| n.call);
+            let others: Vec<u8> = out.iter().filter(|(k, _)| !grp.contains(k) && !csbs.contains(k)).map(|(_, r)| *r).collect();
+            if words.len() == 2 && bytes.len() <= 1 && grp.len() == words.len() + bytes.len() && csbs.len() == 1 && calls
+                && !(lo..=hi).any(|i| fl.nodes[i].call) && !others.iter().any(|r| [4u8, 5, 7].contains(r)) && !longs.iter().any(|k| out.contains_key(k)) {
+                for k in grp.iter().chain(csbs.iter()) {
+                    out.remove(k);
+                }
+                out.insert(words[0], 5);
+                out.insert(words[1], 7);
+                let mut sp = vec![];
+                if let Some(&b) = bytes.first() {
+                    if !others.contains(&6) {
+                        out.insert(b, 6);
+                    } else {
+                        out.insert(b, 8);
+                        sp.push((8u8, false));
+                    }
+                }
+                out.insert(csbs[0], 9);
+                sp.push((9, true));
+                SWSP.with(|m| *m.borrow_mut() = sp);
+            }
+        }
+    }
     BLT_REGS.with(|m| *m.borrow_mut() = blt.iter().filter_map(|k| out.get(k).copied()).collect());
     if let Ok(f) = std::env::var("DBGFORCE") {
         for kv in f.split(',') {
@@ -8791,6 +8836,16 @@ fn prixk_sites(body: &[Line]) -> Vec<usize> {
 }
 
 pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
+    // (the swap-loop rule's frame-held words: made first (NOSWSP))
+    let vars_sw: std::collections::HashSet<u8> = vars.iter().copied().filter(|r| *r < 8).collect();
+    let vars = &vars_sw;
+    let swsp_x = if SWSP.with(|m| !m.borrow().is_empty()) {
+        match swsp_apply(body, vars, LSPILL_BASE.with(|c| c.get())) {
+            Some(x) => x,
+            None => { SWSP_FAIL.with(|c| c.set(true)); 0 }
+        }
+    } else { 0 };
+    SWSP.with(|m| m.borrow_mut().clear());
     // (a scratch word kept over a library helper's call: RW7; so too
     // over any other call)
     // (above -O 1, only one that would otherwise go past RW2)
@@ -8949,7 +9004,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     // code's registers only)
     if std::env::var("NOVSEG").is_err() {
         for v in [4u8, 5] {
-            if !vars.contains(&v) { continue; }
+            if !vars.contains(&v) || swsp_x > 0 { continue; }
             let tok = format!("VW{}", v);
             let has = |l: &Line| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(v)));
             if body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("@{}", tok)) || a.contains(&format!("VL{}", v)))) { continue; }
@@ -9068,7 +9123,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     let mut moved4 = false;
     let mut pend5 = false;
     for v in [4u8, 5] {
-        if !vars.contains(&v) || bltkeep.contains(&v) {
+        if !vars.contains(&v) || bltkeep.contains(&v) || swsp_x > 0 {
             continue;
         }
         let indexes = body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("@VW{}+", v)) && a.split(&format!("@VW{}+", v)).nth(1).map_or(false, |d| d.starts_with('_') || d.split(',').next().unwrap_or(d).trim().parse::<i32>().map_or(true, |k| !(-128..=127).contains(&k)))));
@@ -10017,6 +10072,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         let extra = lspill_apply(body, &lspill, LSPILL_BASE.with(|c| c.get()));
         LSPILL_EXTRA.with(|c| c.set(extra));
     }
+    LSPILL_EXTRA.with(|c| c.set(c.get() + swsp_x));
     (used.into_iter().collect(), vmap)
 }
 
@@ -10260,6 +10316,323 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
     }
     // (only the slots used: a pair whose words held nothing live adds none)
     4 * slot_used.iter().filter(|u| **u).count() as i32
+}
+
+/// (NOSWSP) The frame-held virtual words of allocate_w0's swap-loop rule
+/// (VW8, VW9): each setting a store to a word slot, each read the slot;
+/// a kept row also set in a scratch register and read from it until a
+/// store to memory, a jump or label, or another scratch register set
+/// (one scratch register free); a load through a row into RW5 or RW7
+/// made through the local's own register; a scratch register set over
+/// another one's setting with one free: saved to a slot and read back
+/// before its use. Slots below the frame, the last made first.
+/// Returns the bytes added, or None if the code is not of the forms
+/// handled (nothing changed then).
+fn swsp_apply(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>, base: i32) -> Option<i32> {
+    let sp: Vec<(u8, bool)> = SWSP.with(|m| m.borrow().clone());
+    if sp.is_empty() {
+        return Some(0);
+    }
+    let mut b: Vec<Line> = body.clone();
+    let isv = |n: u8| sp.iter().any(|(v, _)| *v == n);
+    let toks = |a: &str| -> Vec<(usize, usize, Reg)> { reg_tokens(a) };
+    let ops = |a: &str| -> Vec<String> { a.split(", ").map(|s| s.trim().to_string()).collect() };
+    let ment_a = |a: &str| -> bool { a.is_empty() || ops(a).iter().any(|x| x == "A" || x.starts_with("@A")) };
+    // (A not read from line j on before a plain setting of it)
+    let a_dead = |b: &[Line], j: usize| -> bool {
+        let mut j = j;
+        while j < b.len() {
+            match &b[j] {
+                Line::Ins(o, a) => {
+                    if o.starts_with("CALL") || o.starts_with("RET") { return false; }
+                    if o == "MOVEA" && !ment_a(a) { return true; }
+                    if ment_a(a) {
+                        let p = ops(a);
+                        let w = matches!(o.as_str(), "MOVW" | "MOV" | "MOVN") && p.len() == 2 && p[0] == "A" && !(p[1] == "A" || p[1].starts_with("@A"));
+                        let nxt_ok = matches!(b.get(j + 1), Some(Line::Ins(_, a2)) if a2.contains(", "));
+                        return w && nxt_ok;
+                    }
+                }
+                Line::Raw(_) | Line::Dbg(_) => {}
+                _ => return false,
+            }
+            j += 1;
+        }
+        false
+    };
+    let wname = |r: Reg| -> String { match r { Reg::W(k) => format!("RW{}", k), Reg::V(k) => format!("VW{}", k), Reg::L(k) => format!("RL{}", k), Reg::B(k) => format!("R{}", k) } };
+    // (a scratch word's next mention from j: a plain setting)
+    let w_dead = |b: &[Line], j: usize, r: Reg| -> bool {
+        for l in &b[j..] {
+            match l {
+                Line::Ins(o, a) => {
+                    let t = toks(a);
+                    if !t.iter().any(|x| x.2 == r || matches!((x.2, r), (Reg::L(l), Reg::W(w)) if l * 2 == w || l * 2 + 1 == w)) { continue; }
+                    return matches!(o.as_str(), "MOVW" | "MOVEA") && t.len() >= 1 && t[0].0 == 0 && t[0].2 == r && t.iter().filter(|x| x.2 == r).count() == 1;
+                }
+                Line::Raw(_) | Line::Dbg(_) => {}
+                _ => return false,
+            }
+        }
+        false
+    };
+    let used_w: std::collections::HashSet<u8> = b.iter().flat_map(|l| match l { Line::Ins(_, a) | Line::Br(_, a, _) => toks(a).into_iter().flat_map(|t| match t.2 { Reg::W(k) => vec![k], Reg::L(k) => vec![2 * k, 2 * k + 1], _ => vec![] }).collect::<Vec<_>>(), _ => vec![] }).collect();
+    let mut fresh: Vec<u8> = (0u8..8).filter(|k| *k != 3 && !used_w.contains(k)).collect();
+    fresh.reverse();
+    let free: Vec<u8> = (0u8..8).filter(|k| *k != 3 && !vars.contains(k)).collect();
+    if free.len() != 1 {
+        return None;
+    }
+    let _ = &free;
+    let is_spill_base = |a: &str| -> Option<u8> { toks(a).iter().find_map(|t| if let Reg::V(n) = t.2 { if isv(n) && a[t.1..].starts_with('+') && a[..t.0].ends_with('@') { Some(n) } else { None } } else { None }) };
+    // 1. a load through a frame-held row into RW5 or RW7: through it
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let mv = if let Line::Ins(o, a) = &b[i] { if o == "MOVEA" { let p = ops(a); if p.len() == 2 && is_spill_base(&p[1]).is_some() { toks(&p[0]).first().filter(|t| matches!(t.2, Reg::W(_)) && t.1 == p[0].len()).map(|t| (t.2, p[1].clone())) } else { None } } else { None } } else { None };
+        if let Some((s, x)) = mv {
+            let sn = wname(s);
+            let pre = format!("@{}+", sn);
+            let two = match (&b[i + 1], b.get(i + 2)) {
+                (Line::Ins(o1, a1), Some(Line::Ins(o2, a2))) if o1 == "MOVW" && a1.starts_with("A, ") && a1[3..].starts_with(&pre) && o2 == "MOVW" && a2.ends_with(", A") && a2.len() == 6 && a2.starts_with("VW") => {
+                    let t = a2.as_bytes()[2] - b'0';
+                    if (t == 5 || t == 7) && vars.contains(&t) && w_dead(&b, i + 3, s) && a_dead(&b, i + 3) { Some((t, a1[3 + pre.len()..].to_string(), 3)) } else { None }
+                }
+                (Line::Ins(o1, a1), _) if o1 == "MOVW" && a1.starts_with("VW") && a1[3..].starts_with(&format!(", {}", pre)) => {
+                    let t = a1.as_bytes()[2] - b'0';
+                    if (t == 5 || t == 7) && vars.contains(&t) && w_dead(&b, i + 2, s) { Some((t, a1[5 + pre.len()..].to_string(), 2)) } else { None }
+                }
+                _ => None,
+            };
+            if let Some((t, d, n)) = two {
+                let rep = vec![Line::Ins("MOVEA".into(), format!("VW{}, {}", t, x)), Line::Ins("MOVW".into(), format!("VW{}, @VW{}+{}", t, t, d))];
+                b.splice(i..i + n, rep);
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // 2. an address made from one (MOVEA), or a sum into it in place: by A
+    let mut i = 0;
+    while i < b.len() {
+        let (o, a) = match &b[i] { Line::Ins(o, a) => (o.clone(), a.clone()), _ => { i += 1; continue; } };
+        if o == "MOVEA" {
+            let p = ops(&a);
+            if p.len() == 2 {
+                if let Some(n) = is_spill_base(&p[1]) {
+                    let sym = &p[1][5..];
+                    if !a_dead(&b, i + 1) { return None; }
+                    let rep = vec![Line::Ins("MOVW".into(), format!("A, #{}", sym)), Line::Ins("ADDW".into(), format!("A, VW{}", n)), Line::Ins("MOVW".into(), format!("{}, A", p[0]))];
+                    b.splice(i..i + 1, rep);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if o == "ADDW" && a.len() == 6 && a.starts_with("VW") && a.ends_with(", A") && isv(a.as_bytes()[2] - b'0') {
+            let n = a.as_bytes()[2] - b'0';
+            let f = fresh.pop()?;
+            b[i] = Line::Ins("ADDW".into(), format!("A, VW{}", n));
+            b.insert(i + 1, Line::Ins("MOVW".into(), format!("RW{}, A", f)));
+            let mut j = i + 2;
+            while j < b.len() {
+                match &mut b[j] {
+                    Line::Ins(o2, a2) => {
+                        if o2 == "MOVW" && *a2 == format!("VW{}, A", n) { break; }
+                        for tk in reg_tokens(a2).iter().rev() {
+                            if tk.2 == Reg::V(n) { a2.replace_range(tk.0..tk.1, &format!("RW{}", f)); }
+                        }
+                    }
+                    Line::Raw(_) | Line::Dbg(_) => {}
+                    _ => break,
+                }
+                j += 1;
+            }
+            // (none read past a jump or label)
+            if b[j..].iter().take_while(|l| !matches!(l, Line::Ins(o2, a2) if o2 == "MOVW" && *a2 == format!("VW{}, A", n))).any(|l| matches!(l, Line::Ins(_, a2) | Line::Br(_, a2, _) if toks(a2).iter().any(|t| t.2 == Reg::V(n)))) {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    // 3. settings and reads; the kept row's scratch copy
+    let slot = |n: u8| format!("@RW3+-\u{13}{}\u{13}", n);
+    let mut order: Vec<u8> = vec![];
+    let mut cache: Option<(u8, u8)> = None;
+    let mut i = 0;
+    let memdst = |o: &str, a: &str| -> bool {
+        let p = ops(a);
+        let d = p.first().map(|s| s.as_str()).unwrap_or("");
+        !o.starts_with("CMP") && !o.starts_with("PUSH") && (d.starts_with('@') || d.starts_with('_') || d.contains(':')) && !d.starts_with("@RW3+-\u{13}")
+    };
+    while i < b.len() {
+        let (o, a) = match &b[i] {
+            Line::Ins(o, a) => (o.clone(), a.clone()),
+            Line::Raw(_) | Line::Dbg(_) => { i += 1; continue; }
+            _ => { cache = None; i += 1; continue; }
+        };
+        if o.starts_with("CALL") || o.starts_with("RET") || o.starts_with("JMP") {
+            cache = None;
+        }
+        let t = toks(&a);
+        // (a scratch word set: the copy ends unless read just before)
+        if let (Some((_, c)), Some(f)) = (cache, t.first()) {
+            if let Reg::W(k) = f.2 {
+                if f.0 == 0 && k != c && matches!(o.as_str(), "MOVW" | "MOVEA") {
+                    cache = None;
+                }
+            }
+        }
+        if o == "MOVW" && a.len() == 6 && a.starts_with("VW") && a.ends_with(", A") && isv(a.as_bytes()[2] - b'0') {
+            let n = a.as_bytes()[2] - b'0';
+            if !order.contains(&n) { order.push(n); }
+            let kept = sp.iter().any(|(v, k)| *v == n && *k);
+            cache = None;
+            let mut rep = vec![];
+            if kept {
+                // (no scratch word live over it)
+                let mut live = false;
+                let mut seen: std::collections::HashSet<Reg> = Default::default();
+                for l in &b[i + 1..] {
+                    match l {
+                        Line::Ins(o2, a2) => {
+                            let t2 = toks(a2);
+                            for (x, tk) in t2.iter().enumerate() {
+                                if let Reg::W(3) = tk.2 { continue; }
+                                if let Reg::W(_) = tk.2 {
+                                    if seen.insert(tk.2) && !(x == 0 && tk.0 == 0 && matches!(o2.as_str(), "MOVW" | "MOVEA") && t2.iter().filter(|y| y.2 == tk.2).count() == 1) { live = true; }
+                                }
+                            }
+                        }
+                        Line::Raw(_) | Line::Dbg(_) => {}
+                        _ => break,
+                    }
+                }
+                if !live {
+                    if let Some(f) = fresh.pop() {
+                        rep.push(Line::Ins("MOVW".into(), format!("RW{}, A", f)));
+                        cache = Some((n, f));
+                    }
+                }
+            }
+            rep.push(Line::Ins("MOVW".into(), format!("{}, A", slot(n))));
+            let k = rep.len();
+            b.splice(i..i + 1, rep);
+            i += k;
+            continue;
+        }
+        let mut na = a.clone();
+        for tk in t.iter().rev() {
+            if let Reg::V(n) = tk.2 {
+                if isv(n) {
+                    if a[..tk.0].ends_with('@') { return None; }
+                    if !order.contains(&n) { order.push(n); }
+                    let r = match cache { Some((cn, c)) if cn == n => format!("RW{}", c), _ => slot(n) };
+                    na.replace_range(tk.0..tk.1, &r);
+                }
+            }
+        }
+        if memdst(&o, &na) {
+            cache = None;
+        }
+        // (the copy's last read a sum into a scratch word: made in place)
+        if let (Some((cn, c)), true) = (cache, o == "ADDW" && t.len() == 1 && a == format!("A, VW{}", cache.map_or(0, |x| x.0))) {
+            let x = match b.get(i + 1) { Some(Line::Ins(o2, a2)) if o2 == "MOVW" && a2.len() == 6 && a2.starts_with("RW") && a2.ends_with(", A") && a2.as_bytes()[2] != b'3' => Some(Reg::W(a2.as_bytes()[2] - b'0')), _ => None };
+            if let Some(x) = x {
+                let mut j = i + 2;
+                let mut ends = false;
+                while j < b.len() {
+                    match &b[j] {
+                        Line::Ins(o2, a2) => {
+                            let t2 = toks(a2);
+                            if t2.first().map_or(false, |y| y.0 == 0 && y.2 == x) && matches!(o2.as_str(), "MOVW" | "MOVEA") && t2.iter().filter(|y| y.2 == x).count() == 1 { ends = true; break; }
+                            if t2.iter().any(|y| y.2 == Reg::W(c)) { break; }
+                        }
+                        Line::Raw(_) | Line::Dbg(_) => {}
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if ends && a_dead(&b, i + 2) {
+                    let _ = cn;
+                    b[i] = Line::Ins("ADDW".into(), format!("RW{}, A", c));
+                    b.remove(i + 1);
+                    for k in i + 1..j - 1 {
+                        if let Line::Ins(_, a2) = &mut b[k] {
+                            for tk in reg_tokens(a2).iter().rev() {
+                                if tk.2 == x { a2.replace_range(tk.0..tk.1, &format!("RW{}", c)); }
+                            }
+                        }
+                    }
+                    cache = None;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        b[i] = Line::Ins(o, na);
+        i += 1;
+    }
+    // 4. a scratch word set over another's setting, read once after it:
+    // saved to a slot, read back just before
+    let mut tslot = false;
+    let mut i = 0;
+    while i < b.len() {
+        let s = match &b[i] { Line::Ins(o, a) if o == "MOVW" && a.len() == 6 && a.starts_with("RW") && a.ends_with(", A") && a.as_bytes()[2] != b'3' => Reg::W(a.as_bytes()[2] - b'0'), _ => { i += 1; continue; } };
+        let mut j = i + 1;
+        let mut inner = false;
+        let mut uses = vec![];
+        while j < b.len() {
+            match &b[j] {
+                Line::Ins(o, a) => {
+                    let t = toks(a);
+                    if t.first().map_or(false, |x| x.0 == 0 && x.2 == s) && matches!(o.as_str(), "MOVW" | "MOVEA") && t.iter().filter(|x| x.2 == s).count() == 1 { break; }
+                    if t.iter().any(|x| x.2 == s) { uses.push(j); }
+                    else if t.first().map_or(false, |x| x.0 == 0 && matches!(x.2, Reg::W(k) if k != 3)) && matches!(o.as_str(), "MOVW" | "MOVEA") && uses.is_empty() { inner = true; }
+                }
+                Line::Raw(_) | Line::Dbg(_) => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        // (a register beside the code's own free over its extent: no need)
+        let room = inner && uses.len() == 1 && {
+            let lv = vlive(&b);
+            let busy: u8 = (i..=uses[0]).fold(0u8, |m, k| m | lv[k].0 | lv[k].1);
+            (0u8..8).filter(|k| *k != 3 && busy & (1 << k) == 0 && (!vars.contains(k) || *k == 5 || *k == 7)).count() >= 2
+        };
+        if inner && uses.len() == 1 && !room {
+            b[i] = Line::Ins("MOVW".into(), format!("{}, A", slot(0)));
+            b.insert(uses[0], Line::Ins("MOVW".into(), format!("{}, {}", wname(s), slot(0))));
+            if !tslot { tslot = true; order.push(0); }
+        }
+        i += 1;
+    }
+    // slots: the last made at the top
+    let top = base + (base & 1);
+    let mut offs: std::collections::HashMap<u8, i32> = Default::default();
+    for (x, n) in order.iter().rev().enumerate() {
+        offs.insert(*n, top + 2 * (x as i32 + 1));
+    }
+    for l in b.iter_mut() {
+        if let Line::Ins(_, a) = l {
+            while let Some(p) = a.find('\u{13}') {
+                let e = p + 1 + a[p + 1..].find('\u{13}')?;
+                let n: u8 = a[p + 1..e].parse().ok()?;
+                a.replace_range(p..=e, &offs.get(&n)?.to_string());
+            }
+        }
+        if let Line::Dbg(d) = l {
+            if d.contains("R, \"VW8\"") { *d = d.replace("R, \"VW8\"", "R, \"RW5\""); }
+        }
+    }
+    if b.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| matches!(t.2, Reg::V(n) if isv(n))))) {
+        return None;
+    }
+    *body = b;
+    Some(top + 2 * order.len() as i32 - base)
 }
 
 fn swap45(body: &mut [Line]) {
@@ -11512,6 +11885,12 @@ thread_local! {
     /// the frame's size before finalize_regs, and the bytes its spills add
     pub static LSPILL_BASE: std::cell::Cell<i32> = std::cell::Cell::new(0);
     pub static LSPILL_EXTRA: std::cell::Cell<i32> = std::cell::Cell::new(0);
+    /// (NOSWSP) the frame-held virtual words (VW8, VW9) and whether each is kept
+    /// in a scratch register after its setting
+    pub static SWSP: std::cell::RefCell<Vec<(u8, bool)>> = Default::default();
+    /// (its code not of the forms handled: the function made again without it)
+    pub static SWSP_FAIL: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    pub static SWSP_OFF: std::cell::Cell<bool> = std::cell::Cell::new(false);
     /// kept scaled indexes put in RW5 beside a kept long row in RL3
     pub static LC3_CSB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// kept long rows put in the frame at -K SIZE beside a kept scaled index
