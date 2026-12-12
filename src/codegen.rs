@@ -153,6 +153,8 @@ impl Mem {
 // ---------------------------------------------------------------- state
 
 struct Fn {
+    /// a far bitfield element's spilled parts (word, long), past the frame
+    fbf_slot: Option<(i32, i32)>,
     /// ?: temporaries: used so far, and their sizes
     temp_next: usize,
     temp_sizes: Vec<u32>,
@@ -1971,7 +1973,19 @@ impl<'a> Gen<'a> {
             let mut no_scse = false;
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
-            let fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
+            let mut fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
+            // (not where a kept global is read more than the table)
+            if fb.is_some() && std::env::var("NOFBG").is_err() {
+                let n = crate::opt::FB_N.with(|c| c.get()) as u64;
+                let mut b3 = body.clone();
+                let gs = crate::opt::cse_globals(&mut b3, if std::env::var("NOGPREOPT").is_err() { &body } else { &f.body }, &gskip);
+                crate::opt::GLATE.with(|m| m.borrow_mut().clear());
+                crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
+                crate::opt::GLATE_TOP.with(|m| m.borrow_mut().clear());
+                if gs.iter().any(|g| g.2 >= n) {
+                    fb = None;
+                }
+            }
             self.far_base = fb.map(|v| v.borrow().label.clone().unwrap_or_else(|| format!("_{}", v.borrow().name)));
             crate::opt::RESV01.with(|c| c.set(self.far_base.is_some()));
             loop {
@@ -2099,6 +2113,35 @@ impl<'a> Gen<'a> {
                         });
                         last_v > first_t
                     }) && rv.get(&std::rc::Rc::as_ptr(v)) == Some(r)))).map(|(_, k, _)| *k).collect();
+                    let mut bad = bad;
+                    // (a top-level late one: not in another kept global's register)
+                    let ltcopy = std::env::var("NOLTCOPY").is_err();
+                    let copies = ltcopy && {
+                        let mut cp = false;
+                        crate::opt::each_expr(&b2, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                            ExprKind::Assign(_, l, _) if l.ty.is_struct() => cp = true,
+                            ExprKind::Call(_, args) if args.iter().any(|a| a.ty.is_struct()) => cp = true,
+                            _ => {}
+                        }));
+                        cp
+                    };
+                    if ltcopy {
+                        for (t, k, _) in &gs {
+                            if copies && crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k)) && crate::opt::GLATE.with(|m| m.borrow().contains(k)) && rv.get(&std::rc::Rc::as_ptr(t)) == Some(&0) && !bad.contains(k) {
+                                bad.push(*k);
+                            }
+                        }
+                    } else if std::env::var("NOLTNOG").is_err() {
+                        for (t, k, _) in &gs {
+                            if crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k)) && crate::opt::GLATE.with(|m| m.borrow().contains(k)) {
+                                if let Some(r) = rv.get(&std::rc::Rc::as_ptr(t)) {
+                                    if gs.iter().any(|(t2, _, _)| !std::rc::Rc::ptr_eq(t2, t) && rv.get(&std::rc::Rc::as_ptr(t2)) == Some(r)) && !bad.contains(k) {
+                                        bad.push(*k);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !bad.is_empty() {
                         gskip.extend(bad);
                         continue;
@@ -2425,6 +2468,7 @@ impl<'a> Gen<'a> {
         }
         let exit = String::new();
         self.f = Some(Fn {
+            fbf_slot: None,
             case_labels,
             temp_next: 0,
             copy_temps,
@@ -2737,6 +2781,52 @@ impl<'a> Gen<'a> {
             for r in self.reg_vars.values_mut() {
                 if let Some(n) = vmap.get(r) {
                     *r = *n;
+                }
+            }
+            // (RW0 or RW1 holding a variable: a far address read through RL2,
+            // or RL3 when RW4 or RW5 holds a value)
+            if self.level() >= 1 && std::env::var("NOFBF3").is_err() && self.reg_vars.values().any(|r| *r <= 1) {
+                fn mentions(a: &str, ks: &[&str]) -> bool {
+                    ks.iter().any(|k| {
+                        let mut i = 0;
+                        while let Some(j) = a[i..].find(k) {
+                            let at = i + j;
+                            let after = a[at + k.len()..].chars().next();
+                            let before = a[..at].chars().last();
+                            if !after.map_or(false, |c| c.is_ascii_alphanumeric()) && !before.map_or(false, |c| c.is_ascii_alphanumeric() || c == '_') {
+                                return true;
+                            }
+                            i = at + k.len();
+                        }
+                        false
+                    })
+                }
+                let k45 = ["RW4", "RW5", "RL2", "R0", "R1", "R2", "R3"];
+                for i in 0..body.len().saturating_sub(1) {
+                    let ok = matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL0, A") && matches!(&body[i + 1], Line::Ins(_, a) if a.contains("@RL0") && !a.starts_with("RL0") );
+                    if !ok { continue; }
+                    // (RW4/RW5 read before written, past the read: held)
+                    let mut held = false;
+                    for l in &body[i + 2..] {
+                        match l {
+                            Line::Ins(o, a) => {
+                                if !mentions(a, &k45) { if o == "CALLP" || o == "CALL" { break; } continue; }
+                                let mut p = a.splitn(2, ',');
+                                let dst = p.next().unwrap_or("").trim();
+                                let src = p.next().unwrap_or("");
+                                let plain = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX");
+                                held = mentions(src, &k45) || !(plain && mentions(dst, &k45));
+                                break;
+                            }
+                            Line::Label(_) | Line::Br(..) => break,
+                            _ => {}
+                        }
+                    }
+                    let r = if held { "RL3" } else { "RL2" };
+                    body[i] = Line::Ins("MOVL".into(), format!("{}, A", r));
+                    if let Line::Ins(_, a) = &mut body[i + 1] {
+                        *a = a.replace("@RL0", &format!("@{}", r));
+                    }
                 }
             }
             if let Some(f) = self.f.as_mut() {
@@ -10536,6 +10626,18 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                // (commutative, an unsigned byte's register on the right of
+                // a computed left side: the register the operand)
+                if std::env::var("NORVOR").is_err() && self.level() >= 1 && matches!(op, BinOp::Or | BinOp::And | BinOp::Xor) && sz == 2 && !self.is_simple(a) && !matches!(strip_casts(a).kind, ExprKind::Call(..)) {
+                    let sb = strip_casts(b);
+                    if let Some(mb @ Mem::Rv(_)) = self.mem_operand(sb) {
+                        if sb.ty.size(&self.m) == 1 && !sb.ty.is_signed() {
+                            self.ev(a);
+                            self.emit(&format!("{}W", ins), &format!("A, {}", mb.fmt()));
+                            return;
+                        }
+                    }
+                }
                 // (commutative, an unsigned byte's register on the left, a
                 // global byte on the right: the global read, the register
                 // its operand)
@@ -14820,6 +14922,68 @@ impl<'a> Gen<'a> {
                     // two index parts in RL0 and RL2, the unit in RW7
                     let helper = |x: &Expr| matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::Mul, _, ref q) if !matches!(const_of(q), Some(c) if c > 0 && c & (c - 1) == 0));
                     let (p1, p2) = if helper(e1) { (e1, i2) } else { (i2, e1) };
+                    // (RW0 or RW1 holding a variable: the parts in RL2 and
+                    // RL3, the unit in RW2, read through RL2)
+                    let held01 = self.level() >= 1 && std::env::var("NOFBF2").is_err() && self.reg_vars.values().any(|r| *r <= 1);
+                    if held01 && !self.reg_vars.values().any(|r| *r == 2) && self.is_simple(strip_casts(p2)) && !calls_helper(p2) {
+                        self.ev(p1);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        let tm = self.taken_mask;
+                        self.taken_mask |= 0x30;
+                        self.ev(p2);
+                        self.use_reg(6);
+                        self.use_reg(7);
+                        self.emit("MOVL", "RL3, A");
+                        self.load_unit(&f);
+                        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                        self.use_reg(2);
+                        self.emit("MOVW", "RW2, A");
+                        self.taken_mask = tm;
+                        self.emit("MOVL", "A, RL2");
+                        self.emit("ADDL", "A, RL3");
+                        self.emit("ADDL", &format!("A, #{}", sym));
+                        let rty = strip_casts(r).ty.clone();
+                        self.emit("MOVL", "RL2, A");
+                        self.load_mem(&Mem::RegL(2, d), &rty);
+                        self.field_insert(&f, is_ubyte_load(strip_casts(r)));
+                        self.emit("ORW", "A, RW2");
+                        self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+                        return;
+                    }
+                    // (RW2 too: the first part and the unit in the frame)
+                    if held01 && std::env::var("NOFBF3").is_err() && self.is_simple(strip_casts(p2)) && !calls_helper(p2) {
+                        let (ws, ls) = {
+                            let fr = self.f.as_mut().unwrap();
+                            if fr.fbf_slot.is_none() {
+                                fr.fbf_slot = Some((-(fr.frame + 2), -(fr.frame + 6)));
+                                fr.frame += 6;
+                            }
+                            fr.fbf_slot.unwrap()
+                        };
+                        self.ev(p1);
+                        self.emit("MOVL", &format!("@RW3+{}, A", ls));
+                        self.ev(p2);
+                        self.use_reg(6);
+                        self.use_reg(7);
+                        self.emit("MOVL", "RL3, A");
+                        self.load_unit(&f);
+                        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                        self.emit("MOVW", &format!("@RW3+{}, A", ws));
+                        self.emit("MOVL", &format!("A, @RW3+{}", ls));
+                        self.emit("ADDL", "A, RL3");
+                        self.emit("ADDL", &format!("A, #{}", sym));
+                        let rty = strip_casts(r).ty.clone();
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.load_mem(&Mem::RegL(2, d), &rty);
+                        self.field_insert(&f, is_ubyte_load(strip_casts(r)));
+                        self.emit("ORW", &format!("A, @RW3+{}", ws));
+                        self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+                        return;
+                    }
                     self.ev(p1);
                     self.use_reg(0);
                     self.use_reg(1);
@@ -14851,6 +15015,24 @@ impl<'a> Gen<'a> {
                 },
                 _ => None,
             };
+            // (RW0 or RW1 holding a variable: the unit first, then the index)
+            if kept.is_none() && self.level() >= 1 && std::env::var("NOFBF3").is_err() && self.reg_vars.values().any(|r| *r <= 1) && self.is_simple(strip_casts(idx)) && !calls_helper(idx) {
+                self.load_unit(&f);
+                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.use_reg(4);
+                self.emit("MOVW", "RW4, A");
+                let tm = self.taken_mask;
+                self.taken_mask |= 0x10;
+                self.ev(idx);
+                self.taken_mask = tm;
+                self.emit("ADDL", &format!("A, #{}", sym));
+                let rty = strip_casts(r).ty.clone();
+                self.far_read(d, &rty);
+                self.field_insert(&f, is_ubyte_load(strip_casts(r)));
+                self.emit("ORW", "A, RW4");
+                self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+                return;
+            }
             self.ev(idx);
             if kept.is_none() {
                 self.use_reg(0);

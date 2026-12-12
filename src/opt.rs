@@ -5595,12 +5595,23 @@ pub fn far_base_pick(body: &Stmt) -> Option<VarRef> {
         })
     });
     let mut best: Option<(VarRef, usize)> = None;
+    if std::env::var("DBGFB").is_ok() {
+        for (v, n) in &cnt {
+            if *n >= 3 { eprintln!("FB {} {}", v.borrow().name, n); }
+        }
+    }
     for (v, n) in cnt {
         if n >= min && best.as_ref().map_or(true, |b| n > b.1) {
             best = Some((v, n));
         }
     }
+    FB_N.with(|c| c.set(best.as_ref().map_or(0, |b| b.1)));
     best.map(|b| b.0)
+}
+
+thread_local! {
+    /// the far base's read count (the last pick)
+    pub static FB_N: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 thread_local! {
@@ -6112,6 +6123,15 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
             if g(a.1) && nl(b.1) { return std::cmp::Ordering::Less; }
             if g(b.1) && nl(a.1) { return std::cmp::Ordering::Greater; }
+            // (a kept global's address of over a third a named local's weight: first)
+            if std::env::var("NOGFR").is_err() {
+                let k: u64 = std::env::var("GFR").ok().and_then(|t| t.parse().ok()).unwrap_or(3);
+                let gmin: u64 = std::env::var("GFRMIN").ok().and_then(|t| t.parse().ok()).unwrap_or(17);
+                let wv = |v: &VarRef| w.get(&vkey(v)).copied().unwrap_or(0);
+                let gg = |v: &VarRef, o: &VarRef| &*v.borrow().name == ".g" && wv(v) >= gmin && nl(o) && wv(v) * k > wv(o);
+                if gg(a.1, b.1) { return std::cmp::Ordering::Less; }
+                if gg(b.1, a.1) { return std::cmp::Ordering::Greater; }
+            }
         }
         // (a parameter stand-in switched on, not across calls: after named
         // locals not across calls)
@@ -6264,6 +6284,18 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             // (named locals still tied: a byte before a word)
             if std::env::var("NOSZTIE").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') {
                 let sz = |v: &VarRef| v.borrow().ty.size(&Default::default()); let o = sz(a.1).cmp(&sz(b.1));
+                if o != std::cmp::Ordering::Equal { return o; }
+            }
+            // (named locals still tied: one across a call first)
+            if std::env::var("NOACRTIE").is_err() && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') {
+                let n: usize = std::env::var("ACRN").ok().and_then(|t| t.parse().ok()).unwrap_or(3);
+                let calls = |k: VKey| {
+                    let f = fl.nodes.iter().position(|x| x.defs.contains(&k) || x.uses.contains(&k));
+                    let l = fl.nodes.iter().rposition(|x| x.defs.contains(&k) || x.uses.contains(&k));
+                    match (f, l) { (Some(f), Some(l)) => fl.nodes[f..=l].iter().filter(|x| x.call).count(), _ => 0 }
+                };
+                let ac = |v: &VarRef| across_call.contains(&vkey(v)) && calls(vkey(v)) >= n;
+                let o = ac(b.1).cmp(&ac(a.1));
                 if o != std::cmp::Ordering::Equal { return o; }
             }
             // (named locals still tied: the one first referenced later
@@ -6756,7 +6788,9 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
         let busy = if hi { busy_hi } else { match (refs.first(), refs.last()) {
             (Some(&a), Some(&b)) => {
                 let is_line = |l: &Line| matches!(l, Line::Dbg(d) if d.contains("._LINE"));
-                let a = (0..a).rev().find(|&i| is_line(&body[i])).unwrap_or(0);
+                // (set first by a plain store: the code before it not counted)
+                let def0 = std::env::var("NOC4DEF").is_err() && body.iter().any(|l| matches!(l, Line::Ins(o, x) if o.starts_with("CALL") && x.starts_with('_'))) && matches!(&body[a], Line::Ins(o, x) if o == "MOVW" && *x == format!("VW{}, A", v));
+                let a = if def0 { a } else { (0..a).rev().find(|&i| is_line(&body[i])).unwrap_or(0) };
                 let b = (b..body.len()).find(|&i| is_line(&body[i])).unwrap_or(body.len());
                 body[a..b].iter().any(|l| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != Reg::W(3))))
             }
@@ -9916,7 +9950,13 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         }
         if top_at.is_some() && GLATE.with(|m| m.borrow().contains(&gk)) {
             if let Stmt::Block(v, ..) = body {
-                let at = top_at.unwrap();
+                let mut at = top_at.unwrap();
+                // (at the start of the straight run of statements it is in)
+                if std::env::var("NOLTBB").is_err() {
+                    while at > 0 && matches!(&v[at - 1], Stmt::Expr(_)) && !mentions_s(&v[at - 1], tk) {
+                        at -= 1;
+                    }
+                }
                 for x in v[..at].iter_mut() {
                     stmt_exprs_mut(x, &mut |e| walk_mut(e, &mut |y| {
                         if let ExprKind::Deref(p) = &y.kind {
