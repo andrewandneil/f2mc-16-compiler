@@ -6600,13 +6600,14 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let leafswt = std::env::var("NOLEAFSWT").is_err() && !leafsw && !fl.nodes.iter().any(|n| n.call) && temp_switch(body) && {
         // (two named locals or more set before the switch, at the body's top)
         let mut set: Vec<VKey> = vec![];
+        let top = std::env::var("NOLSWTOP").is_ok() || matches!(body, Stmt::Block(v, ..) if v.iter().any(|s| matches!(s, Stmt::Switch(..)) && temp_switch(s)));
         if let Stmt::Block(v, ..) = body {
             for st in v {
                 if matches!(st, Stmt::Switch(..)) { break; }
                 each_stmt_expr(st, &mut |e| if let ExprKind::Assign(None, l, _) = &e.kind { if let ExprKind::Var(x) = &strip_casts(l).kind { if !x.borrow().name.starts_with('.') && live.iter().any(|y| vkey(y) == vkey(x)) && !set.contains(&vkey(x)) { set.push(vkey(x)); } } });
             }
         }
-        set.len() >= 2
+        top && set.len() >= 2
     };
     if leafsw {
         if let Some(i) = order.iter().position(|(_, v)| &*v.borrow().name == ".tsw") {
@@ -6668,7 +6669,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let mut has_far = false;
     if std::env::var("NOFARNO45").is_err() && !has_long && !RESV01.with(|c| c.get()) {
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| has_long |= x.ty.is_ptr() && x.ty.size(&Default::default()) == 4));
-        has_far = has_long && std::env::var("NOFAR012").is_err();
+        has_far = has_long && std::env::var("FAR012").is_ok();
     }
     if std::env::var("DBGLIVE").is_ok() {
         eprintln!("ORDER {:?}", order.iter().map(|(_, v)| v.borrow().name.to_string()).collect::<Vec<_>>());
@@ -6770,6 +6771,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             live.iter().any(|x| &*x.borrow().name == ".g" && matches!((span(vkey(x)).1, vf), (Some(l), Some(f)) if l < f))
                 && live.iter().any(|x| &*x.borrow().name == ".g" && matches!((span(vkey(x)), vf), ((Some(a), Some(l)), Some(f)) if a < f && l > f))
         } { &[1, 0, 2, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOCSHORT").is_err() && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') && indexing.contains(&k) && !fl.nodes.iter().any(|n| n.call) && { let k = vkey(v); let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
@@ -7064,6 +7066,73 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     }
     // (RW4's local moved with RW5's also there: the pair moved, RW5's
     // first)
+    // (RW4's or RW5's register shared by locals set afresh in straight
+    // code: each one moved on its own, those whose statements use the
+    // code's registers only)
+    if std::env::var("NOVSEG").is_err() {
+        for v in [4u8, 5] {
+            if !vars.contains(&v) { continue; }
+            let tok = format!("VW{}", v);
+            let has = |l: &Line| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(v)));
+            if body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("@{}", tok)) || a.contains(&format!("VL{}", v)))) { continue; }
+            let pos: Vec<usize> = (0..body.len()).filter(|&i| has(&body[i])).collect();
+            let mut segs: Vec<(usize, usize)> = vec![];
+            for &i in &pos {
+                let pure = matches!(&body[i], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX") && a.starts_with(&format!("{}, ", tok)) && !reg_tokens(&a[tok.len()..]).iter().any(|t| t.2 == Reg::V(v)));
+                match segs.last_mut() {
+                    Some(s) if !pure => s.1 = i,
+                    _ => segs.push((i, i)),
+                }
+            }
+            if segs.len() < 2 { continue; }
+            // (labels inside a segment reached only from within it)
+            let labels: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.clone(), i)) } else { None }).collect();
+            let safe = body.iter().enumerate().all(|(j, l)| match l {
+                Line::Br(_, _, t) => labels.get(t).map_or(true, |&ti| segs.iter().all(|&(a, b)| !(a < ti && ti <= b) || (a <= j && j <= b))),
+                _ => true,
+            });
+            if !safe { continue; }
+            let is_line = |l: &Line| matches!(l, Line::Dbg(d) if d.contains("._LINE"));
+            let region = |s: (usize, usize)| {
+                let a = (0..s.0).rev().find(|&i| is_line(&body[i])).unwrap_or(0);
+                let b = (s.1..body.len()).find(|&i| is_line(&body[i])).unwrap_or(body.len());
+                (a, b)
+            };
+            let regions: Vec<(usize, usize)> = segs.iter().map(|&s| region(s)).collect();
+            let scr = |l: &Line| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != Reg::W(3)));
+            let Some(fs) = (segs[0].0..body.len()).find(|&i| scr(&body[i])) else { continue };
+            let busy: Vec<bool> = segs.iter().map(|s| s.1 >= fs).collect();
+            // (the ones kept: their statements free of the code's registers)
+            if segs.iter().zip(&regions).zip(&busy).any(|((_, &(a, b)), &bz)| !bz && body[a..b].iter().any(|l| scr(l))) { continue; }
+            if std::env::var("DBGCSB").is_ok() { eprintln!("vseg v={} {:?} {:?}", v, segs, busy); }
+            if busy.iter().all(|b| *b) || !busy.iter().any(|b| *b) { continue; }
+            let syms: Vec<usize> = (0..body.len()).filter(|&i| matches!(&body[i], Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(&format!("\"{}\"", tok)))).collect();
+            if syms.len() != segs.len() { continue; }
+            for (k, &s) in segs.iter().enumerate() {
+                if !busy[k] { continue; }
+                let (ra, rb) = regions[k];
+                let Some(to) = [0u8, 1, 2, 6, 7].into_iter().find(|w| !vars.contains(w) && !body[ra..rb].iter().any(|l| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| words(t.2).contains(w))))) else { continue };
+                for i in s.0..=s.1 {
+                    if let Line::Ins(_, a) | Line::Br(_, a, _) = &mut body[i] {
+                        let toks = reg_tokens(a);
+                        let mut out = String::new();
+                        let mut at = 0;
+                        for (x, y, r) in toks {
+                            out.push_str(&a[at..x]);
+                            if r == Reg::V(v) { out.push_str(&format!("VW{}", to)); } else { out.push_str(&a[x..y]); }
+                            at = y;
+                        }
+                        out.push_str(&a[at..]);
+                        *a = out;
+                    }
+                }
+                if let Line::Dbg(d) = &mut body[syms[k]] {
+                    *d = d.replace(&format!("\"{}\"", tok), &format!("\"VW{}\"", to));
+                }
+                vars.insert(to);
+            }
+        }
+    }
     let pair = std::env::var("NOR45PAIR").is_err() && vars.contains(&4) && vars.contains(&5);
     let mut moved4 = false;
     let mut pend5 = false;
@@ -7123,6 +7192,17 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     keep4 = Some((others.iter().copied().collect::<Vec<_>>(), *to));
                     continue;
                 }
+            }
+        }
+        // (RW4's local short, the code's RW4 set afresh about it: the local
+        // kept, the code's settings moved instead)
+        if std::env::var("DBGCSB").is_ok() && v == 4 { eprintln!("t4pre vars={:?} tw={:?} k4={}", vars, temp_words, keep4.is_some()); }
+        if busy && !indexes && v == 4 && !hi && std::env::var("NOT4SEG").is_err() && !vars.contains(&5) && keep4.is_none() {
+            let vpos: Vec<usize> = (0..body.len()).filter(|&i| matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(4)))).collect();
+            let short = vpos.len() == 2 && !body[vpos[0]..=*vpos.last().unwrap()].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)));
+            if std::env::var("DBGCSB").is_ok() { eprintln!("t4seg short={} {:?}", short, vpos); }
+            if short {
+                continue;
             }
         }
         // (a parameterless leaf function: RW4's local, busy only with the code's

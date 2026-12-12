@@ -2173,6 +2173,12 @@ impl<'a> Gen<'a> {
                     }
                 }
                 if !gmiss.is_empty() {
+                    // (a test's value holding the register: read again
+                    // instead, the global's address kept)
+                    if std::env::var("NOGCTFIRST").is_err() && !no_ct && tmps.iter().any(|t| &*t.borrow().name == ".ct" && rv.contains_key(&std::rc::Rc::as_ptr(t)) && t.borrow().ty.size(&Default::default()) == 2) {
+                        no_ct = true;
+                        continue;
+                    }
                     // (-O 1: one with no register from entry, its uses in one
                     // block: set late, where that block begins)
                     let gto = std::env::var("NOGLTONLY").is_err() && (gmiss.iter().any(|k| crate::opt::GLATE_TOP.with(|m| m.borrow().contains(k))) || crate::opt::GLATE.with(|m| m.borrow().iter().any(|k| crate::opt::GLATE_TOP.with(|t| t.borrow().contains(k)))));
@@ -10907,7 +10913,9 @@ impl<'a> Gen<'a> {
                 // two loads from memory: a word as the operand
                 if sz == 2 && self.mem_operand(strip_casts(a)).is_some() && self.mem_operand(strip_casts(b)).is_some() {
                     let (sa, sb) = (strip_casts(a), strip_casts(b));
-                    if sb.ty.size(&self.m) == 2 && !matches!(sb.kind, ExprKind::Member(_, _, _, Some(_))) {
+                    // (a byte register local on the right: its word the operand)
+                    let rvb = std::env::var("NORVOPS").is_err() && op != BinOp::Sub && self.level() >= 1 && sb.ty.size(&self.m) == 1 && matches!(self.mem_operand(sb), Some(Mem::Rv(_))) && matches!(self.mem_operand(sa), Some(Mem::Sym(..)));
+                    if (sb.ty.size(&self.m) == 2 || rvb) && !matches!(sb.kind, ExprKind::Member(_, _, _, Some(_))) {
                         let mb = self.mem_operand(sb).unwrap();
                         self.ev(a);
                         self.emit(&format!("{}W", ins), &format!("A, {}", mb.fmt()));
@@ -19040,6 +19048,10 @@ fn ins_size(op: &str, args: &str) -> u32 {
         if let Some((d, src)) = args.split_once(", ") {
             if (d == "A" && at(src)) || (src == "A" && at(d)) {
                 return 3;
+            }
+            // (@RW4 to @RW7 have no plain form: as @RWn+d8, one byte more)
+            if std::env::var("NOSZMOVI").is_err() && at(d) && d.as_bytes()[3] >= b'4' && src.starts_with('#') {
+                return crate::size::size(op, args).unwrap_or(3) + 1;
             }
         }
     }
