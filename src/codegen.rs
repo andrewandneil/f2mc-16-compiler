@@ -9956,7 +9956,7 @@ impl<'a> Gen<'a> {
                             }
                             // (a kept scaled index in RW4..: no displacement
                             // from it, the symbol added in place at its last use)
-                            if r >= 4 && r < 6 && std::env::var("NOCSBLD4").is_err() && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb" && crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), strip_casts(o).line as u32)))) {
+                            if r >= 4 && r < 6 && std::env::var("NOCSBLD4").is_err() && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb" && !crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) && crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), strip_casts(o).line as u32)))) {
                                 self.emit("MOVW", &format!("A, #{}", sym));
                                 self.emit("ADDW", &format!("VW{}, A", r));
                                 return Mem::Vp(r, d);
@@ -9974,6 +9974,16 @@ impl<'a> Gen<'a> {
                                     if let Some(Mem::Rv(t)) = self.mem_operand(strip_casts(x)) {
                                         let last = crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), strip_casts(x).line as u32)));
                                         let total = k as i32 + d;
+                                        // (one put in RW5 beside a kept long row in
+                                        // RL3: the address made in a scratch register)
+                                        if last && crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) {
+                                            self.emit("MOVW", &format!("A, #{}", sym));
+                                            self.emit("ADDW", &format!("A, VW{}", t));
+                                            let tr = self.rt;
+                                            self.use_reg(tr);
+                                            self.emit("MOVW", &format!("RW{}, A", tr));
+                                            return Mem::Reg(tr as u8, total);
+                                        }
                                         if last {
                                             self.emit("MOVW", &format!("A, #{}", sym));
                                             self.emit("ADDW", &format!("VW{}, A", t));
@@ -12615,6 +12625,8 @@ impl<'a> Gen<'a> {
         }
         // (one held in RW6/RW7: never changed in place)
         let last = last && !(std::env::var("NOCSB67").is_err() && t >= 6);
+        // (nor one put in RW5 beside a kept long row in RL3)
+        let last = last && !crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)));
         // (the value read through the same kept row, at an offset)
         let same_row = std::env::var("NOCSBOFF").is_err() && crate::opt::mentions(r, std::rc::Rc::as_ptr(v));
         // (a row in a low register the stored value reads too: copied into

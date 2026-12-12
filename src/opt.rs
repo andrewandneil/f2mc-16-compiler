@@ -7543,7 +7543,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (live out of no call: an argument's use alone is not across)
         let strict = std::env::var("NOLROW1S").is_err() && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k));
         if is_long && LROW_T.with(|m| m.borrow().contains(&k)) && !LROW_A.with(|m| m.borrow().contains(&k)) && (!LROW_H.with(|c| c.get()) || LROW_S.with(|m| m.borrow().contains(&k))) && (!across_call.contains(&k) || strict) && std::env::var("NOLROWRL2").is_err() {
-            let l3 = std::env::var("LCRL3").is_ok() && live.iter().any(|x| &*x.borrow().name == ".csb" && inter.contains(&(k, vkey(x))));
+            let l3 = std::env::var("NOLCRL3").is_err() && live.iter().any(|x| &*x.borrow().name == ".csb" && inter.contains(&(k, vkey(x))));
             out.insert(k, if l3 { 6 } else { 4 });
             longs.insert(k);
             continue;
@@ -7663,10 +7663,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // RW4/RW5 first)
         let regs: &[u8] = if std::env::var("NOFLDREGS").is_err() && FLD_S.with(|m| m.borrow().contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
+        // (a kept scaled index beside a kept long row in RL3: RW5 before RW4)
+        let lc3 = std::env::var("NOLCRL3").is_err() && &*v.borrow().name == ".csb" && longs.iter().any(|o| out.get(o) == Some(&6) && inter.contains(&(k, *o)));
+        let regs_v: Vec<u8>;
+        if lc3 { LC3_CSB.with(|m| m.borrow_mut().insert(k)); }
+        let regs: &[u8] = if lc3 { regs_v = regs.iter().map(|r| match r { 4 => 5, 5 => 4, x => *x }).collect(); &regs_v } else { regs };
         // (a block's kept scaled index: barred from RW4..RW7 only by a long
         // in RL0 or one live where it is (NOCSBL012))
         let l012i = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBL012").is_err() && &*v.borrow().name == ".csb";
-        let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().any(|o| out.get(o) == Some(&0) || !(std::env::var("LCRL3").is_ok() && out.get(o) == Some(&6)) && span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
+        let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().any(|o| out.get(o) == Some(&0) || !(std::env::var("NOLCRL3").is_err() && out.get(o) == Some(&6)) && span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
             if l012 && *r > 2 && !csb_tc && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
                 continue;
@@ -8018,6 +8023,9 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     // over any other call)
     // (above -O 1, only one that would otherwise go past RW2)
     let lvl1 = OPT_LEVEL.with(|l| l.get()) == 1 || ks("hx7");
+    if std::env::var("NOLCRL3").is_err() {
+        hi_row_store(body);
+    }
     if std::env::var("DBGFIN").is_ok() { for l in body.iter() { match l { Line::Ins(o, a) => eprintln!("FIN\t{}\t{}", o, a), Line::Label(n) => eprintln!("FIN {}:", n), Line::Br(o, a, t) => eprintln!("FIN\t{}\t{} {}", o, a, t), _ => {} } } }
     if std::env::var("NOHELPX7").is_err() && !vars.contains(&7) && !vars.contains(&6) && (lvl1 || [0u8, 1, 2].iter().all(|w| vars.contains(w))) {
         let mut i = 0;
@@ -8743,7 +8751,13 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         seq2 = [0u8, 1, 7, 6, 2, 7, 7];
                     }
                     // (of locals dead before it: the last to die first)
-                    if std::env::var("NODEADLAST").is_err() && dead(4) && dead(5) && span.get(&Reg::V(5)).map_or(0, |s| s.1) > span.get(&Reg::V(4)).map_or(0, |s| s.1) {
+                    // (the code's own uses before it counted too (NODEADLASTH))
+                    let dl_end = |w: u8| -> usize {
+                        let v = span.get(&Reg::V(w)).map_or(0, |s| s.1);
+                        if std::env::var("NODEADLASTH").is_ok() { return v; }
+                        held.iter().filter(|(h, x)| *h == w && x.1 < sp.0).map(|(_, x)| x.1).max().unwrap_or(0).max(v)
+                    };
+                    if std::env::var("NODEADLAST").is_err() && dead(4) && dead(5) && dl_end(5) > dl_end(4) {
                         let a = seq2.iter().position(|&x| x == 4).unwrap();
                         let b = seq2.iter().position(|&x| x == 5).unwrap();
                         seq2.swap(a, b);
@@ -8786,7 +8800,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     if std::env::var("NOR0W7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(o, a) if (o.starts_with("LS") || o.starts_with("AS")) && a.ends_with(", R0"))) {
                         pick = Some(Reg::W(7));
                     }
-                    if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?} at {:?}", r, sp, pick, held, &body[sp.0]); }
+                    if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?} at {:?} seq2={:?} d4={} d5={} e4={} e5={} v4={:?} v5={:?}", r, sp, pick, held, &body[sp.0], seq2, dead(4), dead(5), dl_end(4), dl_end(5), span.get(&Reg::V(4)), span.get(&Reg::V(5))); }
                     if !r4 && matches!(pick, Some(Reg::W(x)) if x >= 5) && dlow(1) { Some(Reg::W(1)) } else { pick }
                 }
                 Reg::L(_) => {
@@ -8892,7 +8906,51 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     // saved in the frame about it (NOLSPILL))
                     if t.is_none() && std::env::var("NOLSPILL").is_err() {
                         let inner_var = |l: u8| segs.iter().any(|s| body[s.0..=s.1].iter().any(|x| matches!(x, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::V(_)) && (words(t.2).contains(&(2 * l)) || words(t.2).contains(&(2 * l + 1)))) || a.contains(&format!("VL{}", 2 * l)))));
-                        if let Some(&p) = [2u8, 3, 0].iter().filter(|l| !inner_var(**l)).min_by_key(|l| [2 * **l, 2 * **l + 1].iter().filter(|w| vars.contains(w)).count()) {
+                        let inner_var1 = |l: u8, s: (usize, usize)| body[s.0..=s.1].iter().any(|x| matches!(x, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::V(_)) && (words(t.2).contains(&(2 * l)) || words(t.2).contains(&(2 * l + 1)))) || a.contains(&format!("VL{}", 2 * l))));
+                        // (nor one a temporary already placed is used in
+                        // there, but for a plain setting from A)
+                        let inner_tmp = |l: u8, s: (usize, usize)| (s.0..=s.1).any(|i| match &body[i] {
+                            Line::Ins(o, a) | Line::Br(o, a, _) => reg_tokens(a).iter().any(|t| {
+                                if t.2 == *r || matches!(t.2, Reg::V(_)) { return false; }
+                                let fin = posmap.get(&i).and_then(|v| v.iter().find(|x| x.0 == t.2).map(|x| x.1)).or_else(|| map.get(&t.2).copied()).or_else(|| if words(t.2).iter().all(|w| !vars.contains(w)) { Some(t.2) } else { None });
+                                let Some(fr) = fin else { return false };
+                                let hit = words(fr).iter().any(|w| *w == 2 * l || *w == 2 * l + 1);
+                                hit && !(o == "MOVW" && t.0 == 0 && a[t.1..] == *", A")
+                            }),
+                            _ => false,
+                        });
+                        let spill_pair = |s: (usize, usize)| [2u8, 3, 0].into_iter().filter(|l| !inner_var1(*l, s) && !inner_tmp(*l, s)).min_by_key(|l| [2 * *l, 2 * *l + 1].iter().filter(|w| vars.contains(w)).count());
+                        // (settings in straight code: each the first pair free
+                        // there, the others taken over (NOLSPILLSEG))
+                        if segs.len() > 1 && flat && std::env::var("NOLSPILLSEG").is_err() {
+                            let mut hl = held.clone();
+                            let mut chosen: Vec<((usize, usize), u8, bool)> = vec![];
+                            for s in &segs {
+                                let pf = |hl: &Vec<(u8, (usize, usize))>, w: u8| free(hl, w, *s) || lsd && ldl(w, *s) || lsub && lub(hl, w, *s);
+                                match [0u8, 2, 3].into_iter().find(|l| pf(&hl, 2 * l) && pf(&hl, 2 * l + 1)) {
+                                    Some(l) => chosen.push((*s, l, false)),
+                                    None => match spill_pair(*s) { Some(l) => chosen.push((*s, l, true)), None => break },
+                                }
+                                let l = chosen.last().unwrap().1;
+                                hl.push((2 * l, *s));
+                                hl.push((2 * l + 1, *s));
+                            }
+                            if chosen.len() == segs.len() {
+                                held = hl;
+                                split.insert(*r);
+                                let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
+                                for (sp, l, sv) in chosen {
+                                    for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
+                                        posmap.entry(i).or_default().push((*r, Reg::L(l)));
+                                    }
+                                    if sv {
+                                        lspill.push((vec![sp], l));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(&p) = [2u8, 3, 0].iter().filter(|l| !inner_var(**l) && segs.iter().all(|s| !inner_tmp(**l, *s))).min_by_key(|l| [2 * **l, 2 * **l + 1].iter().filter(|w| vars.contains(w)).count()) {
                             lspill.push((segs.clone(), p));
                             for w in [2 * p, 2 * p + 1] {
                                 for s in &segs {
@@ -9027,6 +9085,49 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     (used.into_iter().collect(), vmap)
 }
 
+/// A store through a kept scaled index in a high register (no 16-bit
+/// displacement from it), the value a word read through a kept long row
+/// plus a symbol: the element's address formed first into a scratch
+/// register, the row then added to the symbol from its own register.
+fn hi_row_store(body: &mut Vec<Line>) {
+    let hi: std::collections::HashSet<u8> = CSB_HI.with(|m| m.borrow().clone());
+    let ins = |l: &Line| -> Option<(String, String)> { if let Line::Ins(o, a) = l { Some((o.clone(), a.clone())) } else { None } };
+    let mut i = 0;
+    while i + 6 < body.len() {
+        let w: Vec<Option<(String, String)>> = (0..7).map(|k| ins(&body[i + k])).collect();
+        if w.iter().any(|x| x.is_none()) { i += 1; continue; }
+        let w: Vec<(String, String)> = w.into_iter().map(|x| x.unwrap()).collect();
+        let vl = if w[0].0 == "MOVL" && w[0].1.starts_with("VL") && w[0].1.ends_with(", A") { Some((w[0].1[..3].to_string(), true)) }
+            else if w[0].0 == "MOVL" && w[0].1.starts_with("A, VL") && w[0].1.len() == 6 { Some((w[0].1[3..].to_string(), false)) } else { None };
+        let Some((vl, def)) = vl else { i += 1; continue };
+        let ry = &w[1].1;
+        let ok = w[1].0 == "MOVL" && ry.starts_with("RL") && ry.ends_with(", A")
+            && w[2].0 == "MOVL" && w[2].1.starts_with("A, #")
+            && w[3].0 == "ADDL" && w[3].1 == format!("A, {}", &ry[..3])
+            && w[4].0 == "MOVL" && w[4].1.starts_with("RL") && w[4].1.ends_with(", A")
+            && matches!(w[5].0.as_str(), "MOVW" | "MOV") && w[5].1 == format!("A, @{}", &w[4].1[..3])
+            && w[6].0 == w[5].0 && w[6].1.starts_with("@VW") && w[6].1.ends_with(", A");
+        if !ok { i += 1; continue; }
+        let h = w[6].1.as_bytes()[3] - b'0';
+        let t = &w[6].1[5..w[6].1.len() - 3];
+        if !hi.contains(&h) || w[6].1.as_bytes()[4] != b'+' || !t.starts_with('_') { i += 1; continue; }
+        let mut rep: Vec<Line> = vec![];
+        let mk = |o: &str, a: String| Line::Ins(o.into(), a);
+        if def { rep.push(body[i].clone()); }
+        rep.push(mk("MOVW", format!("A, #{}", t)));
+        rep.push(mk("ADDW", format!("A, VW{}", h)));
+        rep.push(mk("MOVW", "RW4, A".into()));
+        rep.push(body[i + 2].clone());
+        rep.push(mk("ADDL", format!("A, {}", vl)));
+        rep.push(body[i + 4].clone());
+        rep.push(body[i + 5].clone());
+        rep.push(mk(&w[6].0, "@RW4, A".into()));
+        let n = rep.len();
+        body.splice(i..i + 7, rep);
+        i += n;
+    }
+}
+
 /// A word's value read on some path from `from` before it is set again.
 fn word_live_from(body: &[Line], from: usize, w: u8) -> bool {
     let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
@@ -9049,7 +9150,7 @@ fn word_live_from(body: &[Line], from: usize, w: u8) -> bool {
                 let hit: Vec<&(usize, usize, Reg)> = ts.iter().filter(|t| words(t.2).contains(&w)).collect();
                 if !hit.is_empty() {
                     let pure = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && hit.len() == 1 && hit[0].0 == 0 && a[hit[0].1..].starts_with(", ") && !a.starts_with('@')
-                        && (matches!(hit[0].2, Reg::W(_) | Reg::L(_)));
+                        && (matches!(hit[0].2, Reg::W(_) | Reg::L(_)) || matches!(hit[0].2, Reg::B(_)) && o == "MOV");
                     if pure {
                         continue;
                     }
@@ -9080,76 +9181,145 @@ fn word_live_from(body: &[Line], from: usize, w: u8) -> bool {
 /// the run, and read back before its next read (or just after the run).
 /// Returns the frame bytes added.
 fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: i32) -> i32 {
-    let mut pairs: Vec<u8> = vec![];
-    let mut slot_used: Vec<bool> = vec![];
+    let mut pairs: Vec<u8> = reqs.iter().map(|r| r.1).collect();
+    pairs.sort();
+    pairs.dedup();
+    let mut slot_used = vec![false; pairs.len()];
     // (inserts: position, line; replacements: position, text)
     let mut ins: Vec<(usize, Line)> = vec![];
     let mut rep: Vec<(usize, String)> = vec![];
-    for (segs, p) in reqs {
-        let slot = match pairs.iter().position(|q| q == p) {
-            Some(k) => k,
-            None => { pairs.push(*p); slot_used.push(false); pairs.len() - 1 }
-        };
+    let ment = |l: &Line, w: u8| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| words(t.2).contains(&w)));
+    let straight_end = |l: &Line| matches!(l, Line::Label(_) | Line::Br(..)) || matches!(l, Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("RET"));
+    for (slot, p) in pairs.iter().enumerate() {
+        let p = *p;
         // (adjacent settings: one run)
-        let mut runs: Vec<(usize, usize)> = vec![];
-        let mut ss = segs.clone();
+        let mut ss: Vec<(usize, usize)> = reqs.iter().filter(|r| r.1 == p).flat_map(|r| r.0.iter().copied()).collect();
         ss.sort();
+        let mut runs: Vec<(usize, usize)> = vec![];
         for s in ss {
             match runs.last_mut() {
-                Some(r) if !body[r.1 + 1..s.0].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)) || matches!(l, Line::Ins(_, a) if reg_tokens(a).iter().any(|t| words(t.2).contains(&(2 * p)) || words(t.2).contains(&(2 * p + 1))))) => r.1 = s.1,
+                Some(r) if !body[r.1 + 1..s.0].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)) || ment(l, 2 * p) || ment(l, 2 * p + 1)) => r.1 = s.1,
                 _ => runs.push(s),
             }
         }
-        for (a, b) in runs {
-            for w in [2 * p, 2 * p + 1] {
-                let off = -(base + 4 * (slot as i32 + 1) - 2 * (w as i32 - 2 * *p as i32));
-                let mem = format!("@RW3+{}", off);
-                let pl = Reg::L(*p);
+        let pl = Reg::L(p);
+        for w in [2 * p, 2 * p + 1] {
+            let off = -(base + 4 * (slot as i32 + 1) - 2 * (w as i32 - 2 * p as i32));
+            let mem = format!("@RW3+{}", off);
+            // (the value only in the slot since the last run)
+            let mut in_slot = false;
+            for (ri, &(a, b)) in runs.iter().enumerate() {
                 let inner: Vec<usize> = (a..=b).filter(|&i| matches!(&body[i], Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| t.2 != pl && words(t.2).contains(&w)))).collect();
                 let made_in = match inner.as_slice() {
                     [] => None,
                     [i] if matches!(&body[*i], Line::Ins(o, x) if o == "MOVW" && *x == format!("RW{}, A", w)) => Some(*i),
                     _ => {
                         eprintln!("warning: long spill: RW{} used within the run at {}", w, a);
+                        in_slot = false;
                         continue;
                     }
                 };
                 if !word_live_from(body, b + 1, w) {
+                    in_slot = false;
                     continue;
                 }
                 slot_used[slot] = true;
-                match made_in {
-                    Some(i) => rep.push((i, format!("{}, A", mem))),
-                    None => ins.push((a, Line::Ins("MOVW".into(), format!("{}, RW{}", mem, w)))),
+                if made_in.is_some() || !in_slot {
+                    // (set from A in straight code before the run and not
+                    // read since: stored straight to the frame there
+                    // (NOLSPILLDEF))
+                    let made = made_in.or_else(|| {
+                        if std::env::var("NOLSPILLDEF").is_ok() { return None; }
+                        let mut k = a;
+                        while k > 0 {
+                            k -= 1;
+                            if straight_end(&body[k]) { return None; }
+                            if ment(&body[k], w) {
+                                return if matches!(&body[k], Line::Ins(o, x) if o == "MOVW" && *x == format!("RW{}, A", w)) { Some(k) } else { None };
+                            }
+                        }
+                        None
+                    });
+                    match made {
+                        Some(i) => rep.push((i, format!("{}, A", mem))),
+                        None => ins.push((a, Line::Ins("MOVW".into(), format!("{}, RW{}", mem, w)))),
+                    }
                 }
-                // (read back before its next read in straight code)
-                let mut at = b + 1;
+                in_slot = true;
+                // (its next read in straight code)
+                let mut j = None;
                 let mut k = b + 1;
                 while k < body.len() {
-                    match &body[k] {
-                        Line::Label(_) | Line::Br(..) => break,
-                        Line::Ins(o, x) => {
-                            if o.starts_with("CALL") || o.starts_with("RET") { break; }
-                            if reg_tokens(x).iter().any(|t| words(t.2).contains(&w)) { at = k; break; }
-                        }
-                        _ => {}
-                    }
+                    if straight_end(&body[k]) { break; }
+                    if ment(&body[k], w) { j = Some(k); break; }
                     k += 1;
                 }
+                let next = runs.get(ri + 1).map(|r| r.0);
+                // (none before the next run: left in the slot)
+                if let (Some(jj), Some(n)) = (j, next) {
+                    if jj > n { continue; }
+                }
+                if j.is_none() && next.is_some() && !body[b + 1..next.unwrap()].iter().any(|l| straight_end(l)) {
+                    continue;
+                }
+                // (a plain read, the last or the next run before another:
+                // from the slot (NOLSPILLMEM))
+                if let Some(jj) = j {
+                    let rw = format!("RW{}", w);
+                    let plain = matches!(&body[jj], Line::Ins(o, x) if matches!(o.as_str(), "MOVW" | "ADDW" | "SUBW" | "CMPW" | "ANDW" | "ORW" | "XORW") && *x == format!("A, {}", rw));
+                    let again = (jj + 1..body.len()).take_while(|&q| !straight_end(&body[q]) && next.map_or(true, |n| q < n)).any(|q| ment(&body[q], w));
+                    let last = !word_live_from(body, jj + 1, w);
+                    if std::env::var("NOLSPILLMEM").is_err() && plain && (last || next.map_or(false, |n| jj < n && !again)) {
+                        if let Line::Ins(_, x) = &body[jj] { rep.push((jj, x.replace(&rw, &mem))); }
+                        continue;
+                    }
+                }
+                in_slot = false;
+                let at = j.unwrap_or(b + 1);
                 ins.push((at, Line::Ins("MOVW".into(), format!("RW{}, {}", w, mem))));
+                // (the value read back: its last use's symbol not added to it
+                // in place, the address made in the pair's other word
+                // (NOLSPILLIP))
+                if std::env::var("NOLSPILLIP").is_err() && j.is_some() {
+                    let t = 2 * p + 1 - (w - 2 * p);
+                    let mut k = at;
+                    while k + 1 < body.len() {
+                        if straight_end(&body[k]) { break; }
+                        if let (Line::Ins(o1, x1), Line::Ins(o2, x2)) = (&body[k], &body[k + 1]) {
+                            if o1 == "MOVW" && x1.starts_with("A, #_") && o2 == "ADDW" && *x2 == format!("RW{}, A", w) {
+                                let rw = format!("RW{}", w);
+                                let uses: Vec<usize> = (k + 2..body.len()).take_while(|&q| !matches!(&body[q], Line::Label(_) | Line::Br(..))).filter(|&q| ment(&body[q], w)).collect();
+                                let lastu = uses.last().copied();
+                                let ok = !uses.is_empty() && uses.iter().all(|&q| matches!(&body[q], Line::Ins(_, x) if reg_tokens(x).iter().filter(|r| words(r.2).contains(&w)).all(|r| r.0 > 0 && &x[r.0 - 1..r.0] == "@" && r.2 == Reg::W(w))))
+                                    && lastu.map_or(false, |l| !word_live_from(body, l + 1, w))
+                                    && !(k..=lastu.unwrap_or(k)).any(|q| ment(&body[q], t))
+                                    && !word_live_from(body, k, t);
+                                if ok {
+                                    rep.push((k + 1, format!("A, {}", rw)));
+                                    ins.push((k + 2, Line::Ins("MOVW".into(), format!("RW{}, A", t))));
+                                    for &q in &uses {
+                                        if let Line::Ins(_, x) = &body[q] { rep.push((q, x.replace(&format!("@{}", rw), &format!("@RW{}", t)))); }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
             }
         }
     }
     for (i, t) in rep {
         if let Line::Ins(_, a) = &mut body[i] { *a = t; }
     }
-    // (later positions first; at one position, saves in order)
+    // (later positions first; at one position, in order made)
     ins.sort_by(|x, y| y.0.cmp(&x.0));
     for (i, l) in ins {
         body.insert(i, l);
     }
     // (only the slots used: a pair whose words held nothing live adds none)
-    if slot_used.iter().any(|u| *u) { 4 * pairs.len() as i32 } else { 0 }
+    4 * slot_used.iter().filter(|u| **u).count() as i32
 }
 
 fn swap45(body: &mut [Line]) {
@@ -10390,6 +10560,8 @@ thread_local! {
     /// the frame's size before finalize_regs, and the bytes its spills add
     pub static LSPILL_BASE: std::cell::Cell<i32> = std::cell::Cell::new(0);
     pub static LSPILL_EXTRA: std::cell::Cell<i32> = std::cell::Cell::new(0);
+    /// kept scaled indexes put in RW5 beside a kept long row in RL3
+    pub static LC3_CSB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 
 /// Optimized: a scaled index (v * k) used again in a run of plain
@@ -11906,6 +12078,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     CSB_IDX.with(|m| m.borrow_mut().clear());
     CSEB_LAST.with(|m| m.borrow_mut().clear());
     CSB_HI.with(|m| m.borrow_mut().clear());
+    LC3_CSB.with(|m| m.borrow_mut().clear());
     CSB_LOFF.with(|m| m.borrow_mut().clear());
     CSB_LOFFP.with(|m| m.borrow_mut().clear());
     let mut out = vec![];
