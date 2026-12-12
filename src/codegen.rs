@@ -382,6 +382,7 @@ pub struct Gen<'a> {
     /// loops made whose first test is known to pass
     known_loops: u32,
     loops_left: u32,
+    fold_sz: u32,
     pre_at: Option<*const Stmt>,
     /// a loop body's last if, left by a break: its false branch to the step
     cont_tail: Option<*const Stmt>,
@@ -461,6 +462,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             in_late: false,
             known_loops: 0,
             loops_left: 0,
+            fold_sz: 0,
             pre_at: None,
             cont_tail: None,
             empty_if: false,
@@ -1945,6 +1947,7 @@ impl<'a> Gen<'a> {
                 eprintln!("FUNC {}", f.var.borrow().name);
             }
             crate::opt::OPT_LEVEL.with(|l| l.set(self.level()));
+            crate::opt::KSIZE_ON.with(|c| c.set(self.cfg.kopts.iter().any(|k| k == "SIZE")));
             let mut b0 = f.body.clone();
             if std::env::var("NOFOLDCOMMA").is_err() {
                 crate::opt::fold_commas(&mut b0);
@@ -4850,10 +4853,10 @@ impl<'a> Gen<'a> {
                 brk(a2) || b2.as_ref().map_or(false, |b| brk(b))
             }))))
         };
-        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
+        let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
         // (otherwise taken just before the body's first if without an
         // else)
-        let lazy_at: Option<*const Stmt> = if std::env::var("NOLAZYPRE").is_err() && pre.is_none() && step.is_some() && !o3_few && !ret_if && self.level() == 1 {
+        let lazy_at: Option<*const Stmt> = if std::env::var("NOLAZYPRE").is_err() && pre.is_none() && step.is_some() && !o3_few && !ret_if && (self.level() == 1 || std::env::var("NOLAZYKS").is_err() && self.cfg.kopts.iter().any(|k| k == "SIZE")) {
             match body {
                 Stmt::Block(v, ..) => {
                     fn exits(s: &Stmt) -> bool {
@@ -8381,7 +8384,7 @@ impl<'a> Gen<'a> {
             }
             matches!(&self.out[j], Line::Ins(o, a) if o == "MULUW" && a.starts_with("A, VW") || j < n - 2 && o == "MOVW" && a.starts_with("A, VW"))
         };
-        if std::env::var("NOFOLDLOOP").is_err() && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
+        if std::env::var("NOFOLDLOOP").is_err() && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
             return disp;
         }
         // (a long register's index after the symbol: the index first, the
@@ -8411,6 +8414,7 @@ impl<'a> Gen<'a> {
     }
 
     fn address_operand(&mut self, e: &Expr) -> Mem {
+        self.fold_sz = e.ty.size(&self.m);
         if let ExprKind::Member(b, _, off, None) = &e.kind {
             if let Some(t) = self.ctemp(b) {
                 if !self.ctemp_made.contains(&(strip_casts(b) as *const Expr)) {
@@ -8829,6 +8833,20 @@ impl<'a> Gen<'a> {
                                     self.load_const(disp as i64, 2, false);
                                     self.emit("ADDW", "A");
                                     self.emit("ADDW", &format!("A, {}", ml.fmt()));
+                                    self.emit("ADDW", &format!("A, #{}", sym));
+                                    return Mem::AtA;
+                                }
+                            }
+                            // (-O 4: a row not hoisted, a byte: the row
+                            // into a register first, then the same)
+                            if std::env::var("NOROW4").is_err() && self.level() >= 4 && self.fold_sz == 1 && disp > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Bin(BinOp::Mul, a, k) if const_of(strip_casts(k)).is_some() && matches!(&strip_casts(a).kind, ExprKind::Var(_))) && matches!(&strip_casts(y).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                                if let (Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(y)), self.sym_address(s)) {
+                                    self.ev(o);
+                                    let r = self.to_reg();
+                                    self.emit("MOVW", &format!("A, {}", mj.fmt()));
+                                    self.load_const(disp as i64, 2, false);
+                                    self.emit("ADDW", "A");
+                                    self.emit("ADDW", &format!("A, RW{}", r));
                                     self.emit("ADDW", &format!("A, #{}", sym));
                                     return Mem::AtA;
                                 }
@@ -11391,6 +11409,37 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (level 4: a byte in memory `v = v + k + w`: the others loaded
+        // last first, then v, summed, the constant last)
+        if op.is_none() && !want && self.level() >= 4 && std::env::var("NOASUMB").is_err() && l.ty.size(&self.m) == 1 && l.ty.is_integer() {
+            if let Some(lm @ Mem::Sym(..)) = self.mem_operand(l) {
+                fn terms<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+                    match &e.kind {
+                        ExprKind::Bin(BinOp::Add, a, b) => {
+                            terms(a, out);
+                            terms(b, out);
+                        }
+                        ExprKind::Cast(x, _) if matches!(x.kind, ExprKind::Bin(BinOp::Add, ..)) && x.ty.size(&Model::default()) == 2 => terms(x, out),
+                        _ => out.push(e),
+                    }
+                }
+                let mut ts = vec![];
+                terms(strip_casts(r), &mut ts);
+                let ks: Vec<i64> = ts.iter().filter_map(|t| const_of(t)).collect();
+                let others: Vec<&Expr> = ts.iter().filter(|t| const_of(t).is_none()).copied().collect();
+                let simple = others.iter().all(|t| matches!(self.mem_operand(strip_casts(t)), Some(Mem::Sym(..))) && strip_casts(t).ty.size(&self.m) == 1 && t.ty.size(&self.m) == 2);
+                if ts.len() == 3 && ks.len() == 1 && others.len() == 2 && others.iter().any(|t| same_lvalue(strip_casts(t), l)) && simple && strip_casts(r).ty.size(&self.m) == 2 && !matches!(ts.last().map(|t| const_of(t)), Some(Some(_))) {
+                    for t in others.iter().rev() {
+                        self.ev(t);
+                    }
+                    self.emit("ADDW", "A");
+                    self.load_const(ks[0], 2, false);
+                    self.emit("ADDW", "A");
+                    self.store_mem(&lm, &l.ty);
+                    return;
+                }
+            }
+        }
         // (level 4: `v = k + x + v` just after v was set from A: from A,
         // the others added, the constant last)
         if op.is_none() && !want && self.level() >= 4 && std::env::var("NOASUMA").is_err() {
@@ -12169,6 +12218,31 @@ impl<'a> Gen<'a> {
                         self.emit("MOV", "ADB, A");
                         self.emit("MOVL", "A, RL2");
                         self.emit("MOVL", &format!("ADB:@RW0{}, A", if disp == 0 { String::new() } else { format!("+{}", disp) }));
+                        return;
+                    }
+                    // (-O 4: the call first, then the element's address,
+                    // the member's offset in the symbol)
+                    if std::env::var("NOCALLIDX4").is_err() && self.level() >= 4 && disp != 0 && core.ty.size(&self.m) == 4 && sz == 4 && matches!(self.mem_operand(strip_casts(off)), Some(Mem::Rv(_))) {
+                        // (the index's common value set just before, in
+                        // this statement: set after the call)
+                        let Some(Mem::Rv(rv)) = self.mem_operand(strip_casts(off)) else { unreachable!() };
+                        let st = self.out.iter().rposition(|x| matches!(x, Line::Dbg(d) if d.contains("._LINE"))).map_or(self.out.len(), |p| p + 1);
+                        let tail_ok = self.out.len() > st && self.out[st..].iter().all(|x| matches!(x, Line::Ins(..))) && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && *a == format!("VW{}, A", rv));
+                        let moved: Vec<Line> = if tail_ok { self.out.drain(st..).collect() } else { vec![] };
+                        self.ev(core);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        if moved.is_empty() {
+                            self.ev(off);
+                        } else {
+                            self.out.extend(moved);
+                        }
+                        self.emit("ADDW", &format!("A, #{}+{}", sym, disp));
+                        self.use_reg(0);
+                        self.emit("MOVW", "RW0, A");
+                        self.emit("MOVL", "A, RL2");
+                        self.store_mem(&Mem::Reg(0, 0), &ty);
                         return;
                     }
                     // (a kept index and a member's offset: summed before the

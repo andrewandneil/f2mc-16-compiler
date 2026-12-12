@@ -101,7 +101,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         }
         walk(&body, 0);
     }
-    if std::env::var("NOLHOIST").is_err() && (OPT_LEVEL.with(|l| l.get()) <= 2 || std::env::var("NOLHO3").is_err() && OPT_LEVEL.with(|l| l.get()) == 3) {
+    if std::env::var("NOLHOIST").is_err() && (OPT_LEVEL.with(|l| l.get()) <= 2 || std::env::var("NOLHO3").is_err() && OPT_LEVEL.with(|l| l.get()) == 3 || ks("lh")) {
         loop_hoist(&mut body);
     }
     if std::env::var("NOFDEC").is_err() {
@@ -3412,6 +3412,9 @@ fn dead_index_movea(mut body: Vec<Line>) -> Vec<Line> {
                 match l {
                     Line::Ins(o, a) => {
                         if a.starts_with(&format!("{}, ", r)) && (o == "MOVW" || o == "MOVN" || o == "MOV" || o == "MOVEA") && !mentions(&a[r.len() + 2..], &r) {
+                            if std::env::var("NODEADIXEND").is_err() {
+                                dead = false;
+                            }
                             break;
                         }
                         if mentions(a, &r) {
@@ -4029,7 +4032,7 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
             let before = av.crossed.clone();
             // (a local's constant value, the local set in neither arm:
             // known after the statement too)
-            let lv1 = OPT_LEVEL.with(|l| l.get()) == 1 && std::env::var("NOIFKEEP1").is_err();
+            let lv1 = (OPT_LEVEL.with(|l| l.get()) == 1 || ks("ifk")) && std::env::var("NOIFKEEP1").is_err();
             let keep: Vec<(VKey, Expr, Vec<VKey>, bool)> = if (OPT_LEVEL.with(|l| l.get()) >= 2 || lv1) && std::env::var("NOIFKEEPK").is_err() {
                 let mut vars = vec![];
                 let mut mem = false;
@@ -6734,7 +6737,7 @@ pub fn split_copy(body: &mut Vec<Line>) {
 pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
     // (a scratch word kept over a library helper's call: RW7)
     // (above -O 1, only one that would otherwise go past RW2)
-    let lvl1 = OPT_LEVEL.with(|l| l.get()) == 1;
+    let lvl1 = OPT_LEVEL.with(|l| l.get()) == 1 || ks("hx7");
     if std::env::var("NOHELPX7").is_err() && !vars.contains(&7) && !vars.contains(&6) && (lvl1 || [0u8, 1, 2].iter().all(|w| vars.contains(w))) {
         let mut i = 0;
         while i < body.len() {
@@ -7667,12 +7670,12 @@ fn value_addrs(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             return false;
         }
         // (a frame address plus a constant: an address of its own)
-        if std::env::var("NOADDRK").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOADDRKALL").is_err()) {
+        if std::env::var("NOADDRK").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || ks("addrk") || std::env::var("NOADDRKALL").is_err()) {
             if let ExprKind::Bin(BinOp::Add, a, b) = &mut x.kind {
                 if frame_addr(a).is_some() && const_val(strip_casts(b)).is_some() {
                     return true;
                 }
-                if frame_addr(a).is_some() && std::env::var("NOADDRX").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOADDRKALL").is_err()) {
+                if frame_addr(a).is_some() && std::env::var("NOADDRX").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || ks("addrx") || std::env::var("NOADDRKALL").is_err()) {
                     value_addrs(b, f);
                     return true;
                 }
@@ -9922,7 +9925,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             walk_path(t, &p[1..])
         }
         let mut pth = vec![];
-        let has_path = std::env::var("NOLATEG2").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOLATEGALL").is_err()) && path(body, tk, true, &mut pth) && !pth.is_empty();
+        let has_path = std::env::var("NOLATEG2").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || ks("lateg") || std::env::var("NOLATEGALL").is_err()) && path(body, tk, true, &mut pth) && !pth.is_empty();
         // (experiment: its uses all in the function's own statements, past
         // some first: set late there)
         // (statements before it reaching it only at a local index: the
@@ -9944,7 +9947,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             }));
             good == all
         }
-        let top_at = if !has_path && std::env::var("NOGLATETOP").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOGLTALL").is_err()) {
+        let top_at = if !has_path && std::env::var("NOGLATETOP").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || ks("glt") || std::env::var("NOGLTALL").is_err()) {
             if let Stmt::Block(v, ..) = &*body { v.iter().position(|x| mentions_s(x, tk) && !ix_only(x, tk)).filter(|&i| i > 0 && v[..i].iter().any(|x| mentions_s(x, tk))) } else { None }
         } else { None };
         if has_path || top_at.is_some() {
@@ -10453,6 +10456,8 @@ pub fn dump_globals(fname: &str, body: &Stmt) {
 thread_local! {
     /// the optimization level the function is made at
     pub static OPT_LEVEL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// -K SIZE in effect
+    pub static KSIZE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// a function made in the -O 3 late pass
     pub static IN_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -12920,4 +12925,9 @@ fn switch_default_only(s: &mut Stmt) {
     if hit && v.iter().all(|x| matches!(x, Stmt::Empty(_) | Stmt::Decl(..)) || matches!(x, Stmt::Block(w, ..) if matches!(w.first(), Some(Stmt::Label(n, _)) if &**n == "\u{0}take2"))) {
         v.retain(|x| !matches!(x, Stmt::Decl(d, _) if !d.borrow().has_init && d.borrow().init.is_none()));
     }
+}
+
+/// -K SIZE, with the named -O 1 rule widened to it (WIDEK=tag,tag)
+pub fn ks(tag: &str) -> bool {
+    KSIZE_ON.with(|c| c.get()) && std::env::var("WIDEK").map_or(false, |v| v.split(',').any(|t| t == tag))
 }
