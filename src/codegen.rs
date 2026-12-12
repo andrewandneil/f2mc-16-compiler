@@ -2018,6 +2018,11 @@ impl<'a> Gen<'a> {
         self.loops_left = { let mut v = vec![]; collect_loops(&f.body, &mut v); v.len() as u32 };
         // (statements are keyed by address: none kept from another body)
         self.if_mid.clear();
+        self.cond_defs.clear();
+        self.def_brk.clear();
+        if std::env::var("NOSJCLR").is_err() {
+            self.sj_and.clear();
+        }
         self.if_post.clear();
         self.if_cond_end.clear();
         self.tail_loops.clear();
@@ -4008,7 +4013,9 @@ impl<'a> Gen<'a> {
                     let rel = matches!(last.kind, ExprKind::Bin(BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, ..));
                     let mut bfc = false;
                     crate::ast::walk_expr(last, &mut |x| bfc |= is_bitfield(x) && !(std::env::var("NOINVWIDE").is_err() && !matches!(last.kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && matches!(x.kind, ExprKind::Member(_, _, _, Some((_, w))) if w > 16)));
-                    if bfc && !rel {
+                    // (an empty then arm, two fields compared: inverted)
+                    let two_f = std::env::var("NOBFNI2").is_err() && b.is_some() && stmt_empty(a) && matches!(&last.kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, x, y) if const_of(strip_casts(x)).is_none() && const_of(strip_casts(y)).is_none());
+                    if bfc && !rel && !two_f {
                         self.out.push(Line::Dbg("\u{0}noinv".into()));
                     }
                 }
@@ -5119,6 +5126,42 @@ impl<'a> Gen<'a> {
                                 g = Expr { kind: ExprKind::Bin(f, b.clone(), a.clone()), ty: g.ty.clone(), line: g.line };
                             }
                         }
+                        // (an && chain led by a test the starting value
+                        // passes: that test dropped)
+                        if std::env::var("NOGANDK").is_err() {
+                            loop {
+                                let ExprKind::Bin(BinOp::LAnd, a, b) = &g.kind else { break };
+                                let pass = match &strip_casts(a).kind {
+                                    ExprKind::Bin(op, x, y) => match (const_of(strip_casts(x)), const_of(strip_casts(y))) {
+                                        (Some(x), Some(y)) => match op {
+                                            BinOp::Lt => x < y,
+                                            BinOp::Le => x <= y,
+                                            BinOp::Gt => x > y,
+                                            BinOp::Ge => x >= y,
+                                            BinOp::Eq => x == y,
+                                            BinOp::Ne => x != y,
+                                            _ => false,
+                                        },
+                                        _ => false,
+                                    },
+                                    _ => false,
+                                };
+                                if !pass { break; }
+                                g = (**b).clone();
+                            }
+                            // (a zero added: dropped)
+                            crate::opt::walk_mut(&mut g, &mut |x| {
+                                if let ExprKind::Bin(BinOp::Add, a, b) = &x.kind {
+                                    if const_of(strip_casts(b)) == Some(0) && a.ty.size(&Model::default()) == x.ty.size(&Model::default()) {
+                                        let ty = x.ty.clone();
+                                        *x = (**a).clone();
+                                        x.ty = ty;
+                                        return true;
+                                    }
+                                }
+                                false
+                            });
+                        }
                         // (an unsigned byte widened, against the loop variable's
                         // unsigned byte constant: compared unsigned)
                         if std::env::var("NOGUNS").is_err() {
@@ -5973,6 +6016,7 @@ impl<'a> Gen<'a> {
                 let ctx_ok = !(std::env::var("NOORXIF").is_err() && self.orx_ctx == Some(true));
                 let ctx_ok = ctx_ok && !(std::env::var("NOORXTOP").is_err() && !self.orx_cond.is_null() && strip_casts(unsafe { &*root }) as *const Expr != self.orx_cond);
                 let and2 = self.sj_and.contains(&(strip_casts(unsafe { &*root }) as *const Expr as usize)) && matches!(&strip_casts(unsafe { &*root }).kind, ExprKind::Bin(BinOp::LAnd, l, r) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)) && !matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)));
+                if std::env::var("DBGSJ").is_ok() && and2 { eprintln!("SJ hit line {} label_n {}", unsafe { &*root }.line, self.label_n); }
                 if std::env::var("NOORXLATE").is_err() && self.in_late && two && ctx_ok || and2 {
                     self.owner[k].0.clear();
                 } else {

@@ -2220,7 +2220,7 @@ fn field_cmp_at(body: &[Line], i: usize) -> bool {
     std::env::var("NOFLDKEEP").is_err() && i >= 3
         && matches!(&body[i - 1], Line::Ins(o, a) if o == "CMPW" && a == "A")
         && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
-        && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && a == "A, R0")
+        && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && (a == "A, R0" || std::env::var("NOFLDLSR").is_err() && a == "A"))
 }
 
 fn merge_labels(body: Vec<Line>) -> Vec<Line> {
@@ -2249,9 +2249,10 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
             }
         }
     }
+    // (BITNUM, now opt-out: whichever is numbered first)
     let kept_for_bits = |a: &str, b: &str, bit_only: &std::collections::HashMap<String, bool>| -> bool {
         let num = |x: &str| x.get(2..).and_then(|y| y.parse::<u32>().ok()).unwrap_or(0);
-        (num(a) > num(b) || std::env::var("BITNUM").is_ok()) && if bitany { bit_any.contains(a) } else { bit_only.get(a).copied().unwrap_or(false) }
+        (num(a) > num(b) || std::env::var("NOBITNUM").is_err()) && if bitany { bit_any.contains(a) } else { bit_only.get(a).copied().unwrap_or(false) }
     };
     let mut map_nb: std::collections::HashMap<String, String> = Default::default();
     let num = |x: &str| x.get(2..).and_then(|y| y.parse::<u32>().ok()).unwrap_or(0);
@@ -3136,7 +3137,7 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
         std::env::var("NOTHRFLD").is_err() && i >= 4 && matches!(&body[i], Line::Br(o, a, _) if a.is_empty() && (o == "BNE" || o == "BEQ"))
             && matches!(&body[i - 1], Line::Ins(o, a) if o == "CMPW" && a == "A")
             && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVN" && a.starts_with("A, #"))
-            && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && a == "A, R0")
+            && matches!(&body[i - 3], Line::Ins(o, a) if o == "LSRW" && (a == "A, R0" || std::env::var("NOFLDLSR").is_err() && a == "A"))
         // (or a low field's truth: its bits masked)
         || std::env::var("NOFLDAND").is_err() && i >= 3 && matches!(&body[i], Line::Br(o, a, _) if a.is_empty() && (o == "BNE" || o == "BEQ"))
             && matches!(&body[i - 1], Line::Ins(o, a) if o == "ANDW" && a == "A")
