@@ -337,6 +337,8 @@ pub struct Gen<'a> {
     gscalar_regs: Vec<String>,
     /// long temporaries kept in the frame
     frame_tmps: Vec<VarRef>,
+    // (common values kept in the frame among the locals: .cx)
+    frame_locs: Vec<VarRef>,
     /// O1: the far table whose address RL0 holds
     far_base: Option<String>,
     /// optimized: the function calls nothing
@@ -564,6 +566,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             scalars: Default::default(),
             gscalar_regs: vec![],
             frame_tmps: vec![],
+            frame_locs: vec![],
             far_base: None,
             fn_leaf: false,
             reg_vars: Default::default(),
@@ -768,6 +771,7 @@ impl<'a> Gen<'a> {
     }
 
     fn emit0(&mut self, op: &str) {
+        if std::env::var("TRAP0").map_or(false, |t| t == op) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
         self.out.push(Line::Ins(op.to_string(), String::new()));
     }
     /// -O 3, late: a label whose only code is a jump to placeholder `ph`:
@@ -2040,6 +2044,7 @@ impl<'a> Gen<'a> {
         self.gscalar_regs.clear();
         self.csb_copy.clear();
         self.frame_tmps.clear();
+        self.frame_locs.clear();
         self.sw_regs.clear();
         if std::env::var("NOFNCLR").is_err() {
             self.swv_regs.clear();
@@ -2124,8 +2129,10 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
+                    tmps.extend(crate::opt::cse_ifgprod(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
+                    tmps.extend(crate::opt::cse_exitload(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
@@ -2246,7 +2253,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2419,6 +2426,7 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     self.frame_tmps = tmps.iter().filter(|t| matches!(&*t.borrow().name, ".lc" | ".csf" | ".lf") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_locs = tmps.iter().filter(|t| &*t.borrow().name == ".cx" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
                     // the pointer)
@@ -2512,6 +2520,7 @@ impl<'a> Gen<'a> {
             .filter(|l| l.borrow().storage != Storage::Static && !self.dead_locals.contains(&std::rc::Rc::as_ptr(l)) && !self.reg_vars.contains_key(&std::rc::Rc::as_ptr(l)))
             .cloned()
             .collect();
+        locs.extend(self.frame_locs.iter().cloned());
         locs.splice(0..0, self.frame_tmps.iter().cloned());
         for l in &f.locals {
             if self.dead_locals.contains(&std::rc::Rc::as_ptr(l)) {
@@ -2528,6 +2537,18 @@ impl<'a> Gen<'a> {
             vs.sort_by_key(|v| std::cmp::Reverse(ord.iter().position(|k| *k == crate::opt::vkey(v)).unwrap()));
             if std::env::var("NOSPILLDECL").is_err() {
                 vs.sort_by_key(|v| f.locals.iter().position(|l| std::rc::Rc::ptr_eq(l, v)).unwrap_or(usize::MAX));
+            }
+            // (but hoisted values next to each other: the first tried
+            // nearest (NOLHSWAP; af_mark_heard))
+            if std::env::var("NOLHSWAP").is_err() {
+                let mut i = 0;
+                while i < vs.len() {
+                    let mut j = i;
+                    while j < vs.len() && &*vs[j].borrow().name == ".lh" { j += 1; }
+                    // (of one size (NOLHSWSZ))
+                    let one = std::env::var("NOLHSWSZ").is_ok() || vs[i..j].iter().all(|x| x.borrow().ty.size(&self.m) == vs[i].borrow().ty.size(&self.m));
+                    if j > i + 1 && one { vs[i..j].reverse(); i = j; } else { i += 1; }
+                }
             }
             for (i, v) in pos.into_iter().zip(vs) {
                 locs[i] = v;
@@ -5028,10 +5049,10 @@ impl<'a> Gen<'a> {
         // (a hoisted value's set joined to the init: the loop's own init
         // looked at for its first test)
         let ginit: Option<&Expr> = match init {
-            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".lh")) => {
+            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if matches!(&*t.borrow().name, ".lh" | ".lw"))) => {
                 let mut a: &Expr = a;
                 while let ExprKind::Comma(x, y) = &a.kind {
-                    if !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".lh")) { break; }
+                    if !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if matches!(&*t.borrow().name, ".lh" | ".lw"))) { break; }
                     a = x;
                 }
                 Some(a)
@@ -8347,6 +8368,9 @@ impl<'a> Gen<'a> {
                 self.incdec_prefix = false;
             }
             ExprKind::Cast(x, _) if e.ty.is_void() => self.effect(x),
+            // (optimized: a store's value converted for nothing, the stored
+            // value's dead copy dropped (NOCASTASG))
+            ExprKind::Cast(x, _) if self.level() >= 1 && std::env::var("NOCASTASG").is_err() && matches!(x.kind, ExprKind::Assign(None, ..)) && x.ty.is_integer() && e.ty.is_integer() => self.effect(x),
             ExprKind::Cast(x, _) if matches!(x.kind, ExprKind::Cond(..)) && self.level() >= 1 && CONDEFF_LINES.with(|m| m.borrow().contains(&e.line)) => {
                 let mut x = (**x).clone();
                 x.line = e.line;
@@ -9286,6 +9310,20 @@ impl<'a> Gen<'a> {
                         if let Some(sym) = sym {
                             if member_off.is_some() {
                                 self.far_member_used = true;
+                            }
+                            // (the first a long in the frame: the second
+                            // worked out, the first added from memory
+                            // (NOFAR2MEM))
+                            let m0 = if std::env::var("NOFAR2MEM").is_err() && strip_casts(rest[0]).ty.size(&self.m) == 4 && matches!(strip_casts(rest[0]).kind, ExprKind::Var(_)) { self.mem_operand(strip_casts(rest[0])).filter(|m| m.fmt().starts_with("@RW3")) } else { None };
+                            if let Some(m0) = m0 {
+                                self.ev(rest[1]);
+                                self.emit("ADDL", &format!("A, {}", m0.fmt()));
+                                let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
+                                self.emit("ADDL", &format!("A, #{}", s));
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                return Mem::RegL(2, 0);
                             }
                             let start = self.out.len();
                             self.ev(rest[0]);
@@ -11879,6 +11917,12 @@ impl<'a> Gen<'a> {
             self.ev(r);
             return;
         }
+        // (optimized: a word to a frame slot, A unchanged by the store
+        // (NOSVFRAME))
+        if self.level() >= 1 && ty.size(&self.m) == 2 && std::env::var("NOSVFRAME").is_err() && m.fmt().starts_with("@RW3+") {
+            self.store_mem(m, ty);
+            return;
+        }
         let reg = self.to_reg();
         if !(std::env::var("NOKEEPREG1").is_err() && self.level() >= 1) {
             self.emit("MOVW", &format!("A, RW{}", reg));
@@ -12262,6 +12306,19 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a word in a register times -1: NEGW in place (NOMULNEG))
+        if !want && std::env::var("NOMULNEG").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && l.ty.is_integer() {
+            let neg = match (op, &strip_casts(r).kind) {
+                (Some(BinOp::Mul), _) => const_of(strip_casts(r)) == Some(-1),
+                (None, ExprKind::Bin(BinOp::Mul, a, b)) => same_lvalue(strip_casts(a), l) && const_of(strip_casts(b)) == Some(-1),
+                _ => false,
+            };
+            if let (true, Some(Mem::Rv(x))) = (neg, self.mem_operand(l)) {
+                self.use_reg(x as usize);
+                self.emit("NEGW", &Mem::Rv(x).fmt());
+                return;
+            }
+        }
         // (a register set from a word at a register pointer: loaded
         // straight into it)
         if op.is_none() && !want && std::env::var("NORVLD").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && strip_casts(r).ty.size(&self.m) == 2 {
@@ -12299,6 +12356,13 @@ impl<'a> Gen<'a> {
             let c = strip_casts(r);
             c.ty.size(&self.m) > 1 && (!matches!(c.kind, ExprKind::Const(_) | ExprKind::Call(..) | ExprKind::Var(_) | ExprKind::Member(_, _, _, Some(_)))
                 || std::env::var("NOLVNARROW").is_err() && matches!(&c.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv"))
+            // (a byte variable of the local's signedness, widened by a
+            // cast and narrowed back: as loaded (NOBYTERT))
+            && !(std::env::var("NOBYTERT").is_err() && self.level() >= 1 && {
+                let mut y = c;
+                while let ExprKind::Cast(z, _) = &y.kind { y = z; }
+                matches!(y.kind, ExprKind::Var(_)) && y.ty.size(&self.m) == 1 && y.ty.is_integer() && y.ty.is_signed() == l.ty.is_signed() && y.ty.q & Q_VOLATILE == 0
+            })
         } && std::env::var("NORVX").is_err();
         let save = std::mem::replace(&mut self.rv_narrow, narrow);
         self.assign_in(op, l, r, want);
@@ -19354,7 +19418,7 @@ fn branch_op(op: BinOp, uns: bool) -> &'static str {
 fn first_test_passes(init: &Expr, c: &Expr) -> bool {
     // (a loop's hoisted row offset set after: as without it)
     if let ExprKind::Comma(a, b) = &init.kind {
-        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lh")) {
+        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if matches!(&*v.borrow().name, ".lh" | ".lw"))) {
             return first_test_passes(a, c);
         }
     }
@@ -20302,7 +20366,7 @@ fn envd(name: &str, default: &str) -> String {
 fn only_lh(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Comma(a, b) => only_lh(a) && only_lh(b),
-        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".lh"),
+        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if matches!(&*t.borrow().name, ".lh" | ".lw")),
         _ => false,
     }
 }
