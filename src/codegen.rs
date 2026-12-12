@@ -425,6 +425,8 @@ pub struct Gen<'a> {
     ret_same_e: Option<Expr>,
     loop_first: Option<*const Stmt>,
     this_loop: Option<*const Stmt>,
+    /// the variables set by the inits of the loops being made (NOOUTLV)
+    outer_lvs: Vec<*const std::cell::RefCell<crate::ast::Var>>,
     /// the late labels' count before this function
     late_ph0: u32,
     /// generating a function in the late pass
@@ -520,6 +522,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             ret_same_e: None,
             loop_first: None,
             this_loop: None,
+            outer_lvs: Vec::new(),
             late_ph0: 0,
             in_late: false,
             known_loops: 0,
@@ -671,7 +674,7 @@ impl<'a> Gen<'a> {
                 self.r0_k = None;
             }
         }
-        if std::env::var("DBGEMIT").is_ok() { eprintln!("EMIT {} {}", op, args); }
+        if std::env::var("DBGEMIT").is_ok() { eprintln!("EMIT {} {}", op, args); if std::env::var("DBGBT").map_or(false, |m| args.contains(&m) || op == m) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); } }
         if let Some(t) = std::env::var_os("FCC_TRACE") {
             if t.to_str() == Some(&format!("{} {}", op, args)) {
                 eprintln!("{}", std::backtrace::Backtrace::force_capture());
@@ -5455,7 +5458,16 @@ impl<'a> Gen<'a> {
         };
         // (the first statement of another loop's body: entered at its test)
         let inner_first = std::env::var("NOINNERFIRST").is_err() && self.this_loop.is_some() && self.this_loop == self.loop_first;
-        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && !inner_first && ginit.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        // (inside a loop set by the same variable's init: entered at its test)
+        let glv = ginit.and_then(|i| match &i.kind {
+            ExprKind::Assign(None, l, _) => match &strip_casts(l).kind {
+                ExprKind::Var(v) => Some(std::rc::Rc::as_ptr(v)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let outer_lv = std::env::var("NOOUTLV").is_err() && self.level() >= 1 && glv.is_some_and(|v| self.outer_lvs.contains(&v));
+        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && !inner_first && !outer_lv && ginit.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
         if me_stmt.is_some_and(|p| self.loop_brk.contains(&p)) {
@@ -5466,7 +5478,7 @@ impl<'a> Gen<'a> {
             let pass = init.map_or(false, |i| c.map_or(false, |c| first_test_passes(i, c)));
             let alive = self.var_lines.iter().filter(|(k, (a, u))| Some(**k) != lv && *a < cline && *u >= cline).count();
             let synth: Vec<String> = self.reg_vars.keys().map(|k| unsafe { (**k).borrow().name.to_string() }).filter(|n| n.starts_with('.')).collect();
-            eprintln!("LOOPX {} alive={} synth={}", cline, alive, synth.join(","));
+            eprintln!("LOOPX {} alive={} synth={} lv={:?} outer={:?}", cline, alive, synth.join(","), lv, self.outer_lvs);
             eprintln!("LOOP {} pass={} other_live={} always={} last={} defs={} copied={} inner={} blk_first={} tail={} nested={} skip={}", cline, pass, other_live, always, last, defs.len(), copied, inner_first, blk_first, tail, nested, skip_first);
         }
         // (made as entered past the test, the jump to it put back)
@@ -5661,7 +5673,9 @@ impl<'a> Gen<'a> {
         let saved_first = self.loop_first;
         self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
         let nb0 = self.label_n;
+        self.outer_lvs.extend(glv);
         self.stmt(body);
+        if glv.is_some() { self.outer_lvs.pop(); }
         // (-O 3, numbered again late: a counted loop the original unrolls:
         // the labels of its other copies)
         if std::env::var("NOUNRF").is_err() && self.in_late {
@@ -8465,6 +8479,21 @@ impl<'a> Gen<'a> {
             self.br(branch_op(op, uns), target);
             return;
         }
+        // (the right one an element indexed by a register local, the left a
+        // static: as written (NOCMPIXL; af_store_freq))
+        if std::env::var("NOCMPIXL").is_err() && self.level() >= 1 && matches!(strip_casts(a).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Sym(..))) && {
+            let sb = strip_casts(b);
+            matches!(sb.kind, ExprKind::Deref(_)) && match self.sym_offset(sb) {
+                Some((_, o, _)) => matches!(strip_casts(o).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(o)), Some(Mem::Rv(_))),
+                _ => false,
+            }
+        } {
+            self.ev(a);
+            self.ev(b);
+            self.emit("CMPW", "A");
+            self.br(branch_op(op, uns), target);
+            return;
+        }
         self.ev(b);
         self.ev(a);
         self.emit("CMPW", "A");
@@ -9838,8 +9867,27 @@ impl<'a> Gen<'a> {
                     // (a register index plus a constant: the element's
                     // address by MOVEA, the constant as the displacement)
                     if let ExprKind::Bin(bop @ (BinOp::Add | BinOp::Sub), x, k) = &strip_casts(o).kind {
+                        // (a register index plus a constant 0 (a known index):
+                        // the register's, the symbol as the displacement (NOIXK0))
+                        if const_of(k) == Some(0) && std::env::var("NOIXK0").is_err() && self.level() >= 1 {
+                            let xs = strip_casts(x);
+                            let v = match &xs.kind { ExprKind::Assign(None, v, _) => Some(strip_casts(v)), ExprKind::Var(_) => Some(xs), _ => None };
+                            if let Some(Mem::Rv(r)) = v.filter(|v| matches!(v.kind, ExprKind::Var(_))).and_then(|v| self.mem_operand(v)) {
+                                if matches!(xs.kind, ExprKind::Assign(..)) {
+                                    self.ev(xs);
+                                }
+                                let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
+                                return Mem::Ix(r | 0x80, sym);
+                            }
+                        }
+                        // (not from a cast of an array's address: the constant
+                        // folded into the symbol (NOIXKCAST))
+                        let cast_base = std::env::var("NOIXKCAST").is_err() && matches!(&e.kind, ExprKind::Deref(p) if matches!(&split_disp(p).0.kind, ExprKind::Bin(BinOp::Add, a, b) if [a, b].iter().any(|s| matches!(&s.kind, ExprKind::Cast(z, _) if matches!(z.kind, ExprKind::Addr(_))))));
                         if let (Some(Mem::Rv(r)), Some(k), true) = (self.mem_operand(strip_casts(x)), const_of(k), std::env::var("NOIXK").is_err() && self.level() >= 1 && e.ty.size(&self.m) <= 2) {
                             let k = if *bop == BinOp::Sub { -k } else { k };
+                            if cast_base {
+                                return Mem::Ix(r | 0x80, format!("{}+{}", sym, k as i32 + d));
+                            }
                             // (a member's offset: in the displacement too)
                             if d != 0 && std::env::var("NOIXKD").is_err() {
                                 let t = self.rt;
@@ -12607,7 +12655,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         }
                     }
                     let mok = std::env::var("NOSOMEM").is_err() && self.level() >= 1;
+                    let cok = std::env::var("NOSOCAST").is_err();
                     for (s, o) in [(x, y), (y, x)] {
+                        // ((T *)array)[i]: a near pointer cast of the array's address
+                        let s = match &s.kind {
+                            ExprKind::Cast(z, _) if cok && s.ty.is_ptr() && z.ty.is_ptr() && s.ty.size(&self.m) == z.ty.size(&self.m) && matches!(&z.kind, ExprKind::Addr(_)) => &**z,
+                            _ => s,
+                        };
                         if matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global) || mok && matches!(&v.kind, ExprKind::Member(..)) && gmember(v))
                             && const_of(o).is_none()
                             && !o.ty.is_ptr()

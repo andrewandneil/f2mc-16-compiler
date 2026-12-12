@@ -6606,6 +6606,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a hoisted value's copy for a loop inside: apart from what it copies,
+    // its last read there too (NOLHCPINT))
+    if std::env::var("NOLHCPINT").is_err() && (OPT_LEVEL.with(|l| l.get()) < 3 || KSIZE_ON.with(|c| c.get())) {
+        for (c, src) in LH_NEST.with(|m| m.borrow().clone()) {
+            inter.insert((c, src));
+            inter.insert((src, c));
+        }
+    }
     // (a switch's temporary: live with all live at its switch, and its
     // other)
     for (k, e, _) in &swt {
