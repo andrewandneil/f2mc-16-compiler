@@ -6599,6 +6599,12 @@ thread_local! {
     pub static EVICT: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     pub static EVICT_NEED: std::cell::Cell<Option<VKey>> = std::cell::Cell::new(None);
     pub static CV_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
+    /// a pointer plus an index less a constant summed into a second
+    /// scratch (PRIXK at rt 1): the sites made so far, those to be made the
+    /// old way, and one that found no register (the function made again)
+    pub static PRIXK_N: std::cell::Cell<u32> = std::cell::Cell::new(0);
+    pub static PRIXK_OFF: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    pub static PRIXK_FAIL: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
 }
 
 thread_local! {
@@ -8605,6 +8611,15 @@ fn seg_merge(body: &[Line], segs: &[(usize, usize)], r: Reg, name: &str) -> Opti
     Some(segs)
 }
 
+/// The places PRIXK summed into the second scratch (`MOVW A, VWp; ADDW A,
+/// VWx; MOVW RW1, A; MOV(W) A, @RW1+-k`), in order.
+fn prixk_sites(body: &[Line]) -> Vec<usize> {
+    (2..body.len().saturating_sub(1)).filter(|&i| matches!(&body[i], Line::Ins(o, a) if o == "MOVW" && a == "RW1, A")
+        && matches!(&body[i + 1], Line::Ins(o, a) if (o == "MOV" || o == "MOVW") && a.starts_with("A, @RW1+-"))
+        && matches!(&body[i - 1], Line::Ins(o, a) if o == "ADDW" && a.starts_with("A, VW"))
+        && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVW" && a.starts_with("A, VW"))).collect()
+}
+
 pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
     // (a scratch word kept over a library helper's call: RW7; so too
     // over any other call)
@@ -9667,6 +9682,15 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     held.push((w, sp));
                 }
                 map.insert(*r, t);
+            } else if *r == Reg::W(1) && vars.contains(&1) && !map.contains_key(r) && PRIXK_FAIL.with(|c| c.get().is_none()) {
+                // (a second scratch summed for a read less a constant with
+                // no register for it: that site made the old way)
+                let sites = prixk_sites(body);
+                if let Some(k) = sites.iter().rposition(|&i| i >= sp.0 && i <= sp.1) {
+                    PRIXK_FAIL.with(|c| c.set(Some(k as u32)));
+                } else if !sites.is_empty() {
+                    PRIXK_FAIL.with(|c| c.set(Some(u32::MAX)));
+                }
             } else if std::env::var("DBGNONE").is_ok() && !matches!(r, Reg::B(_) | Reg::V(_)) && !map.contains_key(r) {
                 eprintln!("NONE {:?} vars={:?}", r, vars);
             }

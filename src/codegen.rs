@@ -2063,6 +2063,8 @@ impl<'a> Gen<'a> {
         // (a local put off RW4/RW5 by the code with only kept globals'
         // registers below RW2: the last of those globals dropped, the
         // function made again)
+        crate::opt::PRIXK_OFF.with(|m| m.borrow_mut().clear());
+        crate::opt::PRIXK_FAIL.with(|c| c.set(None));
         if self.level() < 1 || std::env::var("NOGEVICT").is_ok() {
             self.func_once(f);
             return;
@@ -2070,15 +2072,28 @@ impl<'a> Gen<'a> {
         let snap = (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops, self.out.len(), self.strings.len(), self.templates.len(), self.init_res.len(), self.cinit_res.len());
         crate::opt::EVICT_NEED.with(|c| c.set(None));
         self.func_once(f);
-        for _ in 0..4 {
-            let Some(k) = crate::opt::EVICT_NEED.with(|c| c.take()) else { break };
+        let (mut nev, mut npx) = (0, 0);
+        loop {
+            let px = crate::opt::PRIXK_FAIL.with(|c| c.take());
+            if let Some(n) = px {
+                // (a PRIXK site with no register: made the old way; after
+                // a few tries, all of them)
+                crate::opt::PRIXK_OFF.with(|m| { m.borrow_mut().insert(if npx >= 6 { u32::MAX } else { n }); });
+                npx += 1;
+                crate::opt::EVICT_NEED.with(|c| c.set(None));
+            }
+            let ev = if px.is_some() || nev >= 4 { None } else { crate::opt::EVICT_NEED.with(|c| c.take()) };
+            if px.is_none() && ev.is_none() { break; }
+            if ev.is_some() { nev += 1; }
+            if npx > 7 { break; }
+            let k = ev;
             (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops) = (snap.0, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6);
             self.out.truncate(snap.7);
             self.strings.truncate(snap.8);
             self.templates.truncate(snap.9);
             self.init_res.truncate(snap.10);
             self.cinit_res.truncate(snap.11);
-            crate::opt::EVICT.with(|m| m.borrow_mut().insert(k));
+            if let Some(k) = k { crate::opt::EVICT.with(|m| m.borrow_mut().insert(k)); }
             self.func_once(f);
         }
         crate::opt::EVICT.with(|m| m.borrow_mut().clear());
@@ -2086,6 +2101,8 @@ impl<'a> Gen<'a> {
     }
 
     fn func_once(&mut self, f: &Func) {
+        crate::opt::PRIXK_N.with(|c| c.set(0));
+        crate::opt::PRIXK_FAIL.with(|c| c.set(None));
         if std::env::var("DBGL").is_ok() || std::env::var("DBGPRE").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
         self.bab_defer = 0;
         self.loops_left = { let mut v = vec![]; collect_loops(&f.body, &mut v); v.len() as u32 };
@@ -9757,17 +9774,25 @@ impl<'a> Gen<'a> {
         // (optimized: a pointer register plus an index register less a
         // constant, nothing held: their sum into RW4, the constant's
         // negation the displacement)
-        if self.level() >= 1 && self.rt == 0 && std::env::var("NOPRIXK").is_err() {
+        // (one held, RW1 the scratch (NOPRIXK1); where no register is to be
+        // had for it the function is made again with that site the old way)
+        if self.level() >= 1 && (self.rt == 0 || self.rt == 1 && std::env::var("NOPRIXK1").is_err()) && std::env::var("NOPRIXK").is_err() {
             if let ExprKind::Deref(p) = &e.kind {
                 if let ExprKind::Bin(BinOp::Add, pa, ix) = &strip_casts(p).kind {
                     if let ExprKind::Bin(BinOp::Sub, x, k) = &strip_casts(ix).kind {
                         if let (Some(Mem::Rv(pr)), Some(Mem::Rv(xr)), Some(k)) = (self.mem_operand(strip_casts(pa)).filter(|_| pa.ty.is_ptr() && matches!(&strip_casts(pa).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")), self.mem_operand(strip_casts(x)).filter(|_| matches!(strip_casts(x).kind, ExprKind::Var(_))), const_of(k).filter(|k| (1..=127).contains(k))) {
+                            let off = self.rt == 1 && {
+                                let n = crate::opt::PRIXK_N.with(|c| { let n = c.get(); c.set(n + 1); n });
+                                crate::opt::PRIXK_OFF.with(|m| m.borrow().contains(&n) || m.borrow().contains(&u32::MAX))
+                            };
+                            if !off {
                             self.emit("MOVW", &format!("A, VW{}", pr));
                             self.emit("ADDW", &format!("A, VW{}", xr));
                             let t = self.rt;
                             self.use_reg(t);
                             self.emit("MOVW", &format!("RW{}, A", t));
                             return Mem::Reg(t as u8, -(k as i32));
+                            }
                         }
                     }
                 }
@@ -10287,7 +10312,7 @@ impl<'a> Gen<'a> {
                             // MOVEA, the offset as the displacement)
                             if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && !(std::env::var("NOLC3IX").is_err() && crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))) && (crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
-                                !self.out.iter().any(|l| matches!(l, Line::Ins(_, a) if a.ends_with(&plain) || a.contains(&format!("{},", plain))))
+                                !self.out.iter().any(|l| matches!(l, Line::Ins(o, a) if (o != "MOVEA" || std::env::var("NOCSBMVA").is_ok()) && a.ends_with(&plain) || a.contains(&format!("{},", plain))))
                             })) {
                                 let t = self.rt;
                                 self.use_reg(t);
