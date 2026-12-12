@@ -242,6 +242,8 @@ pub struct Gen<'a> {
     fork: u8,
     /// registers above `rt` holding a value across a call (bit n: RWn)
     taken_mask: u8,
+    /// (a store's address being made)
+    st_fold: bool,
     /// the LS_ number of each string literal
     str_ls: HashMap<u32, u32>,
     /// optimized: the register of each tree switch's temporary
@@ -369,6 +371,8 @@ pub struct Gen<'a> {
     if_post: std::collections::HashSet<*const Stmt>,
     /// ifs whose end is followed by a break (late pass)
     brk_next: HashMap<*const Stmt, u8>,
+    /// (loops a break directly follows)
+    loop_brk: std::collections::HashSet<*const Stmt>,
     brk_ph: u32,
     /// a loop's test being made (its bottom one): a signed variable
     /// compare of a variable stepped after it is read takes no label
@@ -475,6 +479,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             loop_pre: Default::default(),
             if_post: Default::default(),
             brk_next: Default::default(),
+            loop_brk: Default::default(),
             brk_ph: 0,
             pd_loop: false,
             orx_ctx: None,
@@ -518,6 +523,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pend: 0,
             fork: 0,
             taken_mask: 0,
+            st_fold: false,
             str_ls: HashMap::new(),
             sw_regs: HashMap::new(),
             sw_reg: String::new(),
@@ -2162,6 +2168,7 @@ impl<'a> Gen<'a> {
                 if !no_ct {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
+                    tmps.extend(crate::opt::cse_ifpmem(&mut b2));
                     tmps.extend(crate::opt::cse_gpair(&mut b2));
                     tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE")));
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
@@ -2641,6 +2648,26 @@ impl<'a> Gen<'a> {
         }
         self.loop_pre.clear();
         self.brk_next.clear();
+        self.loop_brk.clear();
+        crate::opt::LXSW.with(|m| m.borrow_mut().clear());
+        {
+            fn walk(s: &Stmt, set: &mut std::collections::HashSet<*const Stmt>) {
+                match s {
+                    Stmt::Block(v, ..) => {
+                        for (i, x) in v.iter().enumerate() {
+                            if matches!(x, Stmt::For(..) | Stmt::While(..)) && matches!(v[i + 1..].iter().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(_))) {
+                                set.insert(x as *const Stmt);
+                            }
+                            walk(x, set);
+                        }
+                    }
+                    Stmt::If(_, a, b, _) => { walk(a, set); if let Some(b) = b { walk(b, set); } }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, set),
+                    _ => {}
+                }
+            }
+            walk(&f.body, &mut self.loop_brk);
+        }
         self.ne_none.clear();
         if self.in_late {
             brk_next_walk(&f.body, 5, &mut self.brk_next);
@@ -5353,6 +5380,9 @@ impl<'a> Gen<'a> {
         let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && !inner_first && ginit.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
+        if me_stmt.is_some_and(|p| self.loop_brk.contains(&p)) {
+            crate::opt::LXSW.with(|m| m.borrow_mut().insert(lbody.clone()));
+        }
         if std::env::var("DBGLOOP").is_ok() {
             let last = match body { Stmt::Block(v, ..) => match v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) { Some(Stmt::If(_, _, None, _)) => "if", Some(Stmt::If(..)) => "ifelse", Some(Stmt::Expr(_)) => "expr", Some(Stmt::For(..)) => "for", Some(Stmt::Switch(..)) => "switch", Some(_) => "other", None => "empty" }, Stmt::If(..) => "if1", _ => "single" };
             let pass = init.map_or(false, |i| c.map_or(false, |c| first_test_passes(i, c)));
@@ -9133,7 +9163,9 @@ impl<'a> Gen<'a> {
             }
             matches!(&self.out[j], Line::Ins(o, a) if o == "MULUW" && a.starts_with("A, VW") || j < n - 2 && o == "MOVW" && a.starts_with("A, VW"))
         };
-        if std::env::var("NOFOLDLOOP").is_err() && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
+        // (a store's address: folded all the same (NOFOLDST))
+        let stf = self.st_fold && std::env::var("NOFOLDST").is_err();
+        if std::env::var("NOFOLDLOOP").is_err() && !stf && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
             return disp;
         }
         // (a long register's index after the symbol: the index first, the
@@ -9505,6 +9537,26 @@ impl<'a> Gen<'a> {
                 // optimized: an index kept in a register, the array's
                 // symbol as the displacement
                 if let Some((sym, o, d)) = self.sym_offset(e) {
+                    // (a kept row plus a member's offset (.cp, NOIFPMEM), or its set:
+                    // from a low register the symbol as the displacement; from a
+                    // high one the symbol, the register added)
+                    {
+                        let ov = match &strip_casts(o).kind { ExprKind::Assign(None, v, _) => Some(&**v), ExprKind::Var(_) => Some(strip_casts(o)), _ => None };
+                        if let Some(ov) = ov.filter(|ov| matches!(&ov.kind, ExprKind::Var(x) if crate::opt::IFPM_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(x))))) {
+                            if let Some(Mem::Rv(r)) = self.mem_operand(ov) {
+                                if matches!(strip_casts(o).kind, ExprKind::Assign(..)) {
+                                    self.ev(o);
+                                }
+                                let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
+                                if r < 4 {
+                                    return Mem::Ix(r | 0x80, sym);
+                                }
+                                self.emit("MOVW", &format!("A, #{}", sym));
+                                self.emit("ADDW", &format!("A, VW{}", r));
+                                return Mem::AtA;
+                            }
+                        }
+                    }
                     // (the index set into a register there: set, then read from it)
                     if std::env::var("NOIFROW").is_err() {
                         if let ExprKind::Assign(None, v, _) = &strip_casts(o).kind {
@@ -9517,11 +9569,26 @@ impl<'a> Gen<'a> {
                             }
                         }
                     }
+                    // (a local's product kept from an if's test (IFLPROD), at a
+                    // member's offset: set, then the element's address by MOVEA)
+                    if d != 0 && e.ty.size(&self.m) <= 2 {
+                        if let ExprKind::Assign(None, v, _) = &strip_casts(o).kind {
+                            if matches!(&v.kind, ExprKind::Var(x) if crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(x)))) {
+                                if let Some(Mem::Rv(r)) = self.mem_operand(v) {
+                                    self.ev(o);
+                                    let t = self.rt;
+                                    self.use_reg(t);
+                                    self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                                    return Mem::Reg(t as u8, d);
+                                }
+                            }
+                        }
+                    }
                     if let ExprKind::Var(_) = &strip_casts(o).kind {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
                             // MOVEA, the offset as the displacement)
-                            if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && (std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
+                            if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && (crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
                                 !self.out.iter().any(|l| matches!(l, Line::Ins(_, a) if a.ends_with(&plain) || a.contains(&format!("{},", plain))))
                             })) {
@@ -9755,6 +9822,18 @@ impl<'a> Gen<'a> {
                 let r = self.to_reg();
                 Mem::Reg(r as u8, disp)
             }
+            ExprKind::Member(b, _, off, _) if *off != 0 && e.ty.size(&self.m) <= 2 && self.ifl_elem(b).is_some() => {
+                // (a local's product kept from an if's test (IFLPROD): the
+                // element's address by MOVEA, the member's offset the displacement)
+                let (sym, o, r, d) = self.ifl_elem(b).unwrap();
+                if matches!(o.kind, ExprKind::Assign(..)) {
+                    self.ev(&o);
+                }
+                let t = self.rt;
+                self.use_reg(t);
+                self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                return Mem::Reg(t as u8, *off as i32 + d);
+            }
             ExprKind::Member(b, _, off, _) => {
                 // p->m: the pointer straight into a register
                 if let Some((pb, d)) = ptr_disp(b) {
@@ -9782,6 +9861,8 @@ impl<'a> Gen<'a> {
                         return Mem::AtA;
                     }
                 }
+                // (a store's own address only, not one read inside it)
+                let stf = std::mem::take(&mut self.st_fold);
                 let m = match self.mem_operand(b) {
                     Some(m) => m,
                     None => {
@@ -9821,7 +9902,9 @@ impl<'a> Gen<'a> {
                 match m {
                     Mem::AtA => {
                         // (optimized: added to the symbol just added)
+                        self.st_fold = stf;
                         let off = if std::env::var("NOMFOLD").is_err() { self.fold_disp(*off as i32) } else { *off as i32 };
+                        self.st_fold = false;
                         if off == 0 {
                             return Mem::AtA;
                         }
@@ -12219,6 +12302,20 @@ impl<'a> Gen<'a> {
         if let Some(m) = self.shared_ptr(e) {
             return Some(m);
         }
+        // (a local's product kept from an if's test (IFLPROD))
+        if let ExprKind::Member(b, _, off, None) = &e.kind {
+            if *off != 0 {
+                if let Some((sym, o, r, d)) = self.ifl_elem(b) {
+                    if matches!(o.kind, ExprKind::Assign(..)) {
+                        self.ev(&o);
+                    }
+                    let t = self.rt;
+                    self.use_reg(t);
+                    self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
+                    return Some(Mem::Reg(t as u8, *off as i32 + d));
+                }
+            }
+        }
         let (pb, d) = ptr_disp(e)?;
         if pb.ty.is_far_ptr(&self.m) {
             return None;
@@ -12235,6 +12332,27 @@ impl<'a> Gen<'a> {
     }
 
     /// An object at `&sym + offset + disp` with a computed offset.
+    /// `*(&sym + t)`, t (or its set) a local's product kept from an if's
+    /// test (IFLPROD): the symbol, t's expression, t's register, the displacement.
+    fn ifl_elem(&mut self, b: &Expr) -> Option<(String, Expr, u8, i32)> {
+        if crate::opt::IFL_T.with(|m| m.borrow().is_empty()) {
+            return None;
+        }
+        let (sym, o, d) = self.sym_offset(b)?;
+        let o = strip_casts(o).clone();
+        let v = match &o.kind {
+            ExprKind::Var(v) => v.clone(),
+            ExprKind::Assign(None, l, _) => match &l.kind { ExprKind::Var(v) => v.clone(), _ => return None },
+            _ => return None,
+        };
+        if !crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(&v))) {
+            return None;
+        }
+        let ve = Expr { kind: ExprKind::Var(v.clone()), ty: o.ty.clone(), line: o.line };
+        let Some(Mem::Rv(r)) = self.mem_operand(&ve) else { return None };
+        Some((sym, o, r, d))
+    }
+
     fn sym_offset<'e>(&mut self, e: &'e Expr) -> Option<(String, &'e Expr, i32)> {
         match &e.kind {
             ExprKind::Member(b, _, off, None) => {
@@ -14073,7 +14191,10 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 if dirg { NO_IXMEMB.with(|c| c.set(true)); }
+                // (a value loaded after the address, not an immediate)
+                self.st_fold = const_of(r).is_none();
                 let m = self.address_operand(l);
+                self.st_fold = false;
                 if dirg { NO_IXMEMB.with(|c| c.set(false)); }
                 let m = match m {
                     Mem::AtA => {
