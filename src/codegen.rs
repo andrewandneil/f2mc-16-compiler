@@ -3730,7 +3730,11 @@ impl<'a> Gen<'a> {
                         self.out.push(Line::Dbg(format!("\u{0}adb0{}", m)));
                     }
                 }
+                let cat = self.out.len();
                 self.cond_with(c, false, &lelse, &lthen);
+                if std::env::var("NOCONDROW").is_err() && self.level() >= 1 && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)) {
+                    self.cond_row(cat, c.line);
+                }
                 self.lead_fail = None;
                 if crate::opt::IFP_SPLIT.with(|m| m.borrow().contains(line)) {
                     self.new_label();
@@ -16240,11 +16244,83 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// A condition's operands reading members of one row of a symbol: the
+    /// row kept in the first one's register, each member at a displacement.
+    fn cond_row(&mut self, at: usize, line: u32) {
+        let ins = |l: &Line| if let Line::Ins(o, a) = l { Some((o.clone(), a.clone())) } else { None };
+        let mut i = at;
+        while i + 4 < self.out.len() {
+            let w: Vec<Option<(String, String)>> = (0..5).map(|k| ins(&self.out[i + k])).collect();
+            let hit = (|| {
+                let (o0, a0) = w[0].clone()?;
+                let (o1, a1) = w[1].clone()?;
+                let (o2, a2) = w[2].clone()?;
+                let (o3, a3) = w[3].clone()?;
+                let (_, a4) = w[4].clone()?;
+                if !(matches!(o0.as_str(), "MOV" | "MOVN" | "MOVW") && a0.starts_with("A, #") && o1 == "MULUW" && a1.starts_with("A, VW") && o2 == "ADDW" && a2.starts_with("A, #_") && o3 == "MOVW" && a3.starts_with("RW") && a3.ends_with(", A")) {
+                    return None;
+                }
+                let t = a3[..3].to_string();
+                let src = format!("@{}", t);
+                if !(a4.ends_with(&src) || a4.contains(&format!("{},", src))) || a4.contains(&format!("{}+", src)) {
+                    return None;
+                }
+                let (sym, d) = match a2[4..].split_once('+') { Some((s, d)) => (s.to_string(), d.parse::<i64>().ok()?), None => (a2[4..].to_string(), 0) };
+                Some((a0, a1, sym, d, t))
+            })();
+            let Some((a0, a1, sym, d, t)) = hit else { i += 1; continue };
+            // (a later operand computing the same row)
+            let v = a1[3..].to_string();
+            let mut j = i + 5;
+            let mut later = vec![];
+            while j + 4 < self.out.len() {
+                match &self.out[j] {
+                    Line::Label(_) => break,
+                    Line::Ins(_, a) if a.contains(&t) && !(a.starts_with("A, ") || a.starts_with("A,")) || a.starts_with(&format!("{},", v)) => break,
+                    _ => {}
+                }
+                let w: Vec<Option<(String, String)>> = (0..5).map(|k| ins(&self.out[j + k])).collect();
+                if matches!((&w[0], &w[1], &w[2], &w[3]), (Some((_, b0)), Some((_, b1)), Some((o2, b2)), Some((_, b3))) if *b0 == a0 && *b1 == a1 && o2 == "ADDW" && (b2[4..] == sym || b2[4..].starts_with(&format!("{}+", sym))) && *b3 == format!("{}, A", t))
+                    && matches!(&w[4], Some((_, b4)) if b4.ends_with(&format!("@{}", t)) && !b4.contains(&format!("@{}+", t))) {
+                    let Some((_, b2)) = &w[2] else { unreachable!() };
+                    let d2 = b2[4..].split_once('+').and_then(|x| x.1.parse::<i64>().ok()).unwrap_or(0);
+                    later.push((j, d2));
+                    j += 5;
+                    continue;
+                }
+                j += 1;
+            }
+            if later.is_empty() {
+                i += 5;
+                continue;
+            }
+            // (a common value's register, its last read before, low:
+            // the row kept there)
+            let dead: Option<u8> = self.reg_vars.iter().filter(|(k, r)| **r <= 3 && unsafe { &***k }.borrow().name.starts_with(".cse") && self.cse_last.get(*k).map_or(false, |u| *u < line) && self.reg_vars.iter().filter(|(_, r2)| *r2 == *r).count() == 1).map(|(_, r)| *r).min();
+            let t0 = t.clone();
+            let t = match dead { Some(r) if std::env::var("NOCONDROWV").is_err() => format!("VW{}", r), _ => t };
+            let disp = |d: i64| if d == 0 { sym.clone() } else { format!("{}+{}", sym, d) };
+            for (j, d2) in later.into_iter().rev() {
+                let Line::Ins(o, a) = self.out[j + 4].clone() else { unreachable!() };
+                let na = a.replace(&format!("@{}", t0), &format!("@{}+{}", t, disp(d2)));
+                self.out.splice(j..j + 5, [Line::Ins(o, na)]);
+            }
+            let Line::Ins(o, a) = self.out[i + 4].clone() else { unreachable!() };
+            let na = a.replace(&format!("@{}", t0), &format!("@{}+{}", t, disp(d)));
+            self.out.splice(i + 2..i + 5, [Line::Ins("MOVW".into(), format!("{}, A", t)), Line::Ins(o, na)]);
+            i += 4;
+        }
+    }
+
     fn struct_copy(&mut self, l: &Expr, r: &Expr) {
         // (interrupts disabled: RW0 kept across the copy on the stack)
         let di = std::env::var("NODIRW0").is_err() && self.level() >= 1 && {
             let k = 0;
-            matches!(self.out[k..].iter().rev().find(|x| matches!(x, Line::Ins(o, a) if (o == "AND" || o == "OR") && a.starts_with("CCR,"))), Some(Line::Ins(o, a)) if o == "AND" && a == "CCR, #191")
+            // (an enable on a way leaving by a jump before the next label:
+            // not on this path)
+            let dip = std::env::var("NODIPATH").is_err();
+            let leaves = |i: usize| -> bool { dip && self.out[i + 1..].iter().find(|x| matches!(x, Line::Label(_) | Line::Br(..))).map_or(false, |x| matches!(x, Line::Br(b, _, _) if b == "BRA" || b == "BRA16")) };
+            matches!(self.out[k..].iter().enumerate().rev().find(|(i, x)| matches!(x, Line::Ins(o, a) if (o == "AND" || o == "OR") && a.starts_with("CCR,")) && !(matches!(x, Line::Ins(o, _) if o == "OR") && leaves(*i))).map(|x| x.1), Some(Line::Ins(o, a)) if o == "AND" && a == "CCR, #191")
         } || std::env::var("NOGPUSH0").is_err() && self.level() >= 1 && self.out.iter().any(|x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW0, #_")))
           // (a register local in RW0 set before the copy and read after it)
           || std::env::var("NORW0LIVE").is_err() && self.level() >= 1 && { let ln = l.line; self.reg_vars.iter().any(|(k, r)| *r == 0 && match self.var_lines.get(k) {

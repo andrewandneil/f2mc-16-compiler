@@ -1874,6 +1874,14 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             i += 1;
                             continue;
                         }
+                        // (a compare-branch over a jump with two lines or
+                        // more between, a case's emptied statements: left
+                        // as it is)
+                        if std::env::var("NOINVCKEEP").is_err() && op.starts_with('C') && body[i + 1..k].iter().filter(|l| is_line(l)).count() >= 2 {
+                            out.push(body[i].clone());
+                            i += 1;
+                            continue;
+                        }
                         // (a byte's compare with a constant, now branching when
                         // unequal: the compare-branch)
                         let cb = std::env::var("NOINVCB").is_err() && inv == "BNE" && pre.is_empty() && matches!(out.last(), Some(Line::Ins(o, a)) if o == "CMP" && a.starts_with("A, #"));
