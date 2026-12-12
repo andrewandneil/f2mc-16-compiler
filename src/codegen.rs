@@ -2131,6 +2131,7 @@ impl<'a> Gen<'a> {
             crate::opt::GLATE_TOP.with(|m| m.borrow_mut().clear());
             crate::opt::SW_FRAME.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
+            crate::opt::CSB_SKIP.with(|m| m.borrow_mut().clear());
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
             let mut fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
@@ -2523,6 +2524,12 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 // (a scaled index with no register: formed at each use)
+                // (only block-kept scaled indexes with none: those alone
+                // formed at each use (NOCSBSKIP))
+                if !no_scse && std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBSKIP").is_err() && miss.iter().all(|t| &*t.borrow().name == ".csb") && miss.iter().any(|t| !crate::opt::CSB_SKIP.with(|m| m.borrow().contains(&t.borrow().line))) {
+                    crate::opt::CSB_SKIP.with(|m| m.borrow_mut().extend(miss.iter().map(|t| t.borrow().line)));
+                    continue;
+                }
                 if !no_scse && miss.iter().any(|t| t.borrow().ty.is_integer()) {
                     no_scse = true;
                     continue;

@@ -5959,8 +5959,10 @@ pub fn flow(body: &Stmt) -> Flow {
     }
     let n = g.nodes.len();
     // (a temporary set inside a node's expression before it is read
-    // there: not live into the node (NOCTUE; lcd_send_seg_a))
+    // there: not live into the node (NOCTUE; lcd_send_seg_a); also a
+    // block's kept scaled index and a kept far row offset (NOCSBUE))
     let mut ue: Vec<Vec<VKey>> = g.nodes.iter().map(|x| x.uses.clone()).collect();
+    let csbue = std::env::var("NOCSBUE").is_err();
     if std::env::var("NOCTUE").is_err() {
         for (k, nd) in g.nodes.iter().enumerate() {
             let Some(e) = nd.expr else { continue };
@@ -5968,7 +5970,7 @@ pub fn flow(body: &Stmt) -> Flow {
             let mut ev = vec![];
             expr_order(e, &mut ev);
             let mut cts: Vec<VKey> = vec![];
-            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") { cts.push(vkey(v)); } });
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") || csbue && matches!(&*v.borrow().name, ".csb" | ".lc") { cts.push(vkey(v)); } });
             ue[k].retain(|u| {
                 let tmp = cts.contains(u);
                 !(tmp && matches!(ev.iter().find(|x| x.1 == *u), Some((true, _))))
@@ -6672,12 +6674,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     if !csb.is_empty() && std::env::var("NOCSBINT").is_err() {
         inter.retain(|(x, y)| !csb.contains(x) && !csb.contains(y));
         if std::env::var("NOCSBALL").is_err() {
-            // (no register shared with a variable of the function)
+            // (no register shared with a variable of the function; a kept
+            // far row offset only where live (NOCSBALLLC))
+            let csblc = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBALLLC").is_err();
             let unread = |o: VKey| std::env::var("CSBUNREAD").is_ok() && !fl.nodes.iter().any(|n| n.uses.contains(&o));
             for k in &csb {
                 for v in live.iter() {
                     let o = vkey(v);
-                    if !csb.contains(&o) && !unread(o) && !(std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw") {
+                    if !csb.contains(&o) && !unread(o) && !(std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw") && !(csblc && &*v.borrow().name == ".lc") {
                         inter.insert((*k, o));
                         inter.insert((o, *k));
                     }
@@ -7598,7 +7602,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // RW4/RW5 first)
         let regs: &[u8] = if std::env::var("NOFLDREGS").is_err() && FLD_S.with(|m| m.borrow().contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
-        let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
+        // (a block's kept scaled index: barred from RW4..RW7 only by a long
+        // in RL0 or one live where it is (NOCSBL012))
+        let l012i = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBL012").is_err() && &*v.borrow().name == ".csb";
+        let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().any(|o| out.get(o) == Some(&0) || span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
             if l012 && *r > 2 && !csb_tc && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
                 continue;
@@ -10035,6 +10042,9 @@ pub fn cse_gcond(body: &mut Stmt) -> Vec<VarRef> {
 }
 
 thread_local! {
+    /// lines of kept scaled indexes (cse_block) left with no register:
+    /// not kept again (NOCSBSKIP; cleared per function)
+    pub static CSB_SKIP: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// block-local scaled indexes: each temporary's number of reads
     pub static CSEB_USES: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = Default::default();
     /// a row kept from an if's test for its then arm: the row's index
@@ -11726,6 +11736,9 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         }
                     }
                     if n < 2 || last == a && n < 2 {
+                        continue;
+                    }
+                    if CSB_SKIP.with(|m| m.borrow().contains(&x.line)) {
                         continue;
                     }
                     let t = Var {
