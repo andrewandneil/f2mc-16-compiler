@@ -5893,6 +5893,45 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
+    // (a local a switch tests: held through the switch's body)
+    if std::env::var("NOSWLIVE").is_err() {
+        fn sws(s: &Stmt, out: &mut Vec<(VKey, Vec<VKey>)>) {
+            match s {
+                Stmt::Switch(e, b, _) => {
+                    let mut nc = 0usize;
+                    fn cc(s: &Stmt, n: &mut usize) { match s { Stmt::Case(..) => *n += 1, Stmt::Block(v, ..) => v.iter().for_each(|x| cc(x, n)), _ => {} } }
+                    cc(b, &mut nc);
+                    let maxc: usize = std::env::var("SWLIVEN").ok().and_then(|t| t.parse().ok()).unwrap_or(3);
+                    if nc > maxc { sws(b, out); return; }
+                    if let ExprKind::Var(v) = &strip_casts(e).kind {
+                        let mut d = vec![];
+                        each_expr(b, &mut |x| crate::ast::walk_expr(x, &mut |y| {
+                            if let ExprKind::Assign(_, l, _) = &y.kind {
+                                if let ExprKind::Var(t) = &strip_casts(l).kind { d.push(vkey(t)); }
+                            }
+                        }));
+                        out.push((vkey(v), d));
+                    }
+                    sws(b, out);
+                }
+                Stmt::Block(v, ..) => v.iter().for_each(|x| sws(x, out)),
+                Stmt::If(_, a, b, _) => { sws(a, out); if let Some(b) = b { sws(b, out); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => sws(b, out),
+                _ => {}
+            }
+        }
+        let mut v = vec![];
+        sws(body, &mut v);
+        for (k, ds) in v {
+            if !live.iter().any(|x| vkey(x) == k && !x.borrow().name.starts_with('.')) { continue; }
+            for d in ds {
+                if d != k && live.iter().any(|x| vkey(x) == d && !x.borrow().name.starts_with('.')) {
+                    inter.insert((k, d));
+                    inter.insert((d, k));
+                }
+            }
+        }
+    }
     // (an index into a global array: addressed @RWn+symbol, RW0-RW3 only)
     let mut indexing: std::collections::HashSet<VKey> = Default::default();
     // (a pointer read through with no displacement: @RW0..@RW2 only)
@@ -7108,8 +7147,25 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                 !body.iter().enumerate().any(|(j, l)| j > vs.0 && j <= vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= sp.1 && ti < j)))
             };
+            // (a local's register past its last mention, it set first by a
+            // plain store, no jump back to before its first mention or within it)
+            let seg_dead = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
+                if std::env::var("NOSEGDEAD").is_ok() || w < 4 || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                    return false;
+                }
+                let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                if vs.1 >= sp.0 || !matches!(&body[vs.0], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX") && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
+                    return false;
+                }
+                // (nor one the code's own registers there share)
+                if body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
+                    return false;
+                }
+                let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti > vs.0 && ti <= vs.1)))
+            };
             for &sp in &segs {
-                match [0u8, 1, 4, 5, 6, 7, 2].iter().find(|w| free(&held, **w, sp) || **w >= 4 && seg_unborn(&held, **w, sp)) {
+                match [0u8, 1, 4, 5, 6, 7, 2].iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp))) {
                     Some(w) => {
                         held.push((*w, sp));
                         chosen.push((sp, Reg::W(*w)));
