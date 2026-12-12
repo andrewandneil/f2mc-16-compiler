@@ -157,6 +157,8 @@ impl Mem {
 struct Fn {
     /// a far bitfield element's spilled parts (word, long), past the frame
     fbf_slot: Option<(i32, i32)>,
+    /// a far sum's spilled product (FAR3SP), one slot per function
+    far3_slot: Option<i32>,
     /// ?: temporaries: used so far, and their sizes
     temp_next: usize,
     temp_sizes: Vec<u32>,
@@ -320,6 +322,8 @@ pub struct Gen<'a> {
     expr_at: usize,
     /// where a loop's initializing statement's code began
     init_at: Option<usize>,
+    /// where a for loop's hoisted sets begin, after its own init (LHLINE)
+    lh_at: Option<usize>,
     /// file-level scalar variables' symbols
     scalars: std::collections::HashSet<String>,
     /// registers keeping a file-level scalar's address ("@RWn")
@@ -546,6 +550,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             cond_defs: HashMap::new(),
             expr_at: 0,
             init_at: None,
+            lh_at: None,
             scalars: Default::default(),
             gscalar_regs: vec![],
             frame_tmps: vec![],
@@ -2613,6 +2618,7 @@ impl<'a> Gen<'a> {
         let exit = String::new();
         self.f = Some(Fn {
             fbf_slot: None,
+            far3_slot: None,
             case_labels,
             temp_next: 0,
             copy_temps,
@@ -4263,6 +4269,7 @@ impl<'a> Gen<'a> {
                 let at0 = self.out.len();
                 self.line(*line);
                 self.init_at = Some(self.out.len());
+                self.lh_at = None;
                 if let Some(i) = init.as_ref().filter(|i| !self.lh_after_guard(Some(i), c.as_ref(), step.as_ref())) {
                     if std::env::var("NOLHLATE").is_err() && self.loops_late() {
                         let mut lh = Vec::new();
@@ -5112,6 +5119,19 @@ impl<'a> Gen<'a> {
                                 g = Expr { kind: ExprKind::Bin(f, b.clone(), a.clone()), ty: g.ty.clone(), line: g.line };
                             }
                         }
+                        // (an unsigned byte widened, against the loop variable's
+                        // unsigned byte constant: compared unsigned)
+                        if std::env::var("NOGUNS").is_err() {
+                            if let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) = &mut g.kind {
+                                if matches!(r.kind, ExprKind::Const(k) if k >= 0) && matches!(r.ty.as_base(), Some(Base::UChar)) {
+                                    if let ExprKind::Cast(y, _) = &l.kind {
+                                        if matches!(y.ty.as_base(), Some(Base::UChar)) && l.ty.is_signed() && l.ty.size(&Model::default()) == 2 {
+                                            l.ty = Ty::base(Base::UInt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if hit { Some(g) } else { None }
                     }
                     _ => None,
@@ -5167,12 +5187,32 @@ impl<'a> Gen<'a> {
         if !skip_first {
             self.br("BRA", &ltop);
         }
+        // (-O 3, a guarded loop: its hoisted sets after the guard's test)
+        let lh_moved: Option<Vec<Line>> = match self.lh_at {
+            Some(p) if guard.is_some() && o3_skip && std::env::var("NOLHGUARD").is_err() && p <= self.out.len() && !self.out[p..].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) => {
+                self.lh_at = None;
+                Some(self.out.drain(p..).collect())
+            }
+            _ => None,
+        };
         if let Some(g) = &guard {
             self.cond_with(g, false, &lend, &lbody);
         }
         if o3_skip {
+            let k = self.out.len();
             self.line(cline);
+            if let Some(v) = lh_moved {
+                self.out.extend(v);
+            }
+            // (before the hoisted sets)
+            if let Some(p) = self.lh_at.take().filter(|&p| p <= k && guard.is_none()) {
+                let moved: Vec<Line> = self.out.drain(k..).collect();
+                for (j, l) in moved.into_iter().enumerate() {
+                    self.out.insert(p + j, l);
+                }
+            }
         }
+        self.lh_at = None;
         // (-O 3: hoisted values set past the guard)
         if self.lh_after_guard(init, c, step) {
             self.effect(init.unwrap());
@@ -10506,6 +10546,53 @@ impl<'a> Gen<'a> {
                         terms.push(cur);
                         terms.reverse();
                         if terms.len() == 4 && calls_helper(terms[1]) && calls_helper(terms[2]) && !calls_helper(terms[3]) {
+                            // (optimized, RW0/RW1 held by locals: the first
+                            // product in RL3; then the second in a frame slot
+                            // and the last term in RL2, the symbol added
+                            // last; -O 4 and -K: the second added to RL3 at once)
+                            let held01 = self.level() >= 1 && self.reg_vars.values().any(|r| *r <= 1);
+                            if held01 && std::env::var("NOFAR3SP").is_err() {
+                                if let Some(sym) = self.sym_address(terms[0]) {
+                                    let ksize = self.level() >= 4;
+                                    self.ev(terms[1]);
+                                    self.use_reg(6);
+                                    self.use_reg(7);
+                                    self.emit("MOVL", "RL3, A");
+                                    self.rt = 4;
+                                    self.ev(terms[2]);
+                                    if ksize {
+                                        self.emit("ADDL", "A, RL3");
+                                        self.use_reg(4);
+                                        self.use_reg(5);
+                                        self.emit("MOVL", "RL2, A");
+                                        self.rt = 6;
+                                        self.ev(terms[3]);
+                                        self.rt = 0;
+                                        self.emit("ADDL", "A, RL2");
+                                    } else {
+                                        let slot = {
+                                            let fr = self.f.as_mut().unwrap();
+                                            if fr.far3_slot.is_none() {
+                                                fr.frame += 4;
+                                                fr.far3_slot = Some(-fr.frame);
+                                            }
+                                            fr.far3_slot.unwrap()
+                                        };
+                                        self.emit("MOVL", &format!("@RW3+{}, A", slot));
+                                        self.rt = 6;
+                                        self.ev(terms[3]);
+                                        self.rt = 0;
+                                        self.use_reg(4);
+                                        self.use_reg(5);
+                                        self.emit("MOVL", "RL2, A");
+                                        self.emit("MOVL", "A, RL3");
+                                        self.emit("ADDL", &format!("A, @RW3+{}", slot));
+                                        self.emit("ADDL", "A, RL2");
+                                    }
+                                    self.emit("ADDL", &format!("A, #{}", sym));
+                                    return;
+                                }
+                            }
                             if let Some(sym) = self.sym_address(terms[0]) {
                                 self.ev(terms[1]);
                                 self.use_reg(0);
@@ -20411,4 +20498,28 @@ fn adb0_point(out: &[Line], p: usize, io: &[String]) -> Option<usize> {
         }
     }
     Some(ins)
+}
+
+/// `&sym + h1 + h2 + x` as a long (h1, h2 calling helpers: a far array of
+/// three dimensions), anywhere in the statement tree.
+pub fn has_far_sum3(body: &Stmt) -> bool {
+    let mut hit = false;
+    crate::ast::walk_stmt(body, &mut |e| {
+        if hit || e.ty.size(&Model::default()) != 4 {
+            return;
+        }
+        let mut terms: Vec<&Expr> = vec![];
+        let mut cur = e;
+        while let ExprKind::Bin(BinOp::Add, x, y) = &cur.kind {
+            if cur.ty.size(&Model::default()) != 4 {
+                break;
+            }
+            terms.push(y);
+            cur = x;
+        }
+        terms.push(cur);
+        terms.reverse();
+        hit = terms.len() == 4 && calls_helper(terms[1]) && calls_helper(terms[2]) && !calls_helper(terms[3]) && matches!(strip_casts(terms[0]).kind, ExprKind::Addr(_));
+    });
+    hit
 }

@@ -2459,6 +2459,43 @@ fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
 
 /// MOVW RWn, A then MOVW A, RWn: the value is still in A (when what
 /// follows does not read AH).
+/// A label reached only by one conditional branch on a compare of A, the
+/// code before it ending in a jump, A loaded from (or stored to) `r` before
+/// that compare (or itself at such a label): A holds `r` there.
+fn a_held_at(out: &[Line], lab: &str, r: &str, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(li) = out.iter().rposition(|x| matches!(x, Line::Label(y) if y == lab)) else { return false };
+    let before = out[..li].iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
+    if !matches!(before, Some(Line::Br(o, _, _)) if o == "BRA" || o == "BRA16") {
+        return false;
+    }
+    let refs: Vec<usize> = out.iter().enumerate().filter(|(_, x)| matches!(x, Line::Br(_, _, t) if t == lab)).map(|(k, _)| k).collect();
+    if refs.len() != 1 || refs[0] > li {
+        return false;
+    }
+    let bi = refs[0];
+    if !matches!(&out[bi], Line::Br(o, p, _) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW")) {
+        return false;
+    }
+    let mut seen_cmp = false;
+    let mut k = bi;
+    while k > 0 {
+        k -= 1;
+        match &out[k] {
+            Line::Dbg(_) => {}
+            Line::Ins(o, p) if matches!(o.as_str(), "CMPW" | "CMP") && p.starts_with("A, ") => seen_cmp = true,
+            // (an earlier compare's branch: A unchanged)
+            Line::Br(o, p, _) if seen_cmp && o != "BRA" && o != "BRA16" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW") => {}
+            Line::Ins(o, p) if seen_cmp && o == "MOVW" && (*p == format!("A, {}", r) || *p == format!("{}, A", r)) => return true,
+            Line::Label(l2) if seen_cmp => return a_held_at(out, l2, r, depth - 1),
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn drop_reload(body: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(body.len());
     // (labels where A holds a register's value, its reload dropped)
@@ -2623,7 +2660,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                                     break;
                                 }
                                 // (or a label where A held it already)
-                                Line::Label(l2) if seen_cmp && std::env::var("NOLABCHAIN").is_err() && a_at.get(l2).map_or(false, |x| x == r) => {
+                                Line::Label(l2) if seen_cmp && std::env::var("NOLABCHAIN").is_err() && (a_at.get(l2).map_or(false, |x| x == r) || std::env::var("NORLCHAIN2").is_err() && a_held_at(&out, l2, r, 4)) => {
                                     ok = true;
                                     break;
                                 }
@@ -6802,6 +6839,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         eprintln!("ORDER {:?}", order.iter().map(|(_, v)| v.borrow().name.to_string()).collect::<Vec<_>>());
     }
     ALLOC_ORDER.with(|m| *m.borrow_mut() = order.iter().map(|(_, v)| vkey(v)).collect());
+    // (a far array of three dimensions indexed through two helper products:
+    // RL3 kept for the first, so no local in RW6/RW7)
+    let far3 = std::env::var("NOFAR3SP").is_err() && crate::codegen::has_far_sum3(body);
     for (_, v) in order {
         let k = vkey(v);
         let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
@@ -6912,6 +6952,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
             if l012 && *r > 2 && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
+                continue;
+            }
+            if far3 && *r >= 6 {
                 continue;
             }
             // (a parameter's stand-in: never RW7)
@@ -7662,6 +7705,27 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 // (a temporary within straight code: a scratch register
                 // first; one held over a branch or label: as a local)
                 Reg::W(_) => {
+                    // (RW4 taken only by the code's RL2 set and read within
+                    // it, RL3 free there: that RL2 moved to RL3, RW4 taken)
+                    if std::env::var("NOW4L3").is_err() && !free(&held, 4, sp) && !vars.contains(&4) && !vars.contains(&5) {
+                        let blk: Vec<(u8, (usize, usize))> = held.iter().filter(|(h, s)| (*h == 4 || *h == 5) && s.0 <= sp.1 && sp.0 <= s.1).cloned().collect();
+                        let l2 = Reg::L(2);
+                        let owned = |s: (usize, usize)| (s.0..=s.1).filter(|&i| matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == l2))).count() > 0
+                            && !(s.0..=s.1).any(|i| matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 != l2 && !matches!(t.2, Reg::V(_)) && (words(t.2).contains(&4) || words(t.2).contains(&5)))));
+                        let segs: Vec<(usize, usize)> = blk.iter().map(|x| x.1).collect::<std::collections::HashSet<_>>().into_iter().collect();
+                        if !blk.is_empty() && temps.contains(&l2) && segs.iter().all(|s| sp.0 < s.0 && s.1 < sp.1 && owned(*s) && free(&held, 6, *s) && free(&held, 7, *s)) {
+                            held.retain(|(h, s)| !((*h == 4 || *h == 5) && segs.contains(s)));
+                            for s in &segs {
+                                held.push((6, *s));
+                                held.push((7, *s));
+                                for i in s.0..=s.1 {
+                                    if matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == l2)) {
+                                        posmap.entry(i).or_default().push((l2, Reg::L(3)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let flat = std::env::var("TMP45").is_ok() && !body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)));
                     let seq = if std::env::var("TMPRW2").is_ok() { [0u8, 1, 2, 4, 5, 6, 7] } else { [0u8, 1, 4, 5, 6, 7, 2] };
                     // (a local's register, the local first set after it in
@@ -12573,15 +12637,23 @@ fn red_test(body: Vec<Line>) -> Vec<Line> {
         }
         // (the test: MOVW A, RWn; MOVN A, #k (or MOV A, #k); CMPW A)
         let ins: Vec<usize> = (0..i).rev().filter(|&k| !matches!(body[k], Line::Dbg(_))).take(3).collect();
-        if ins.len() < 3 || ins.iter().any(|&k| !matches!(body[k], Line::Ins(..))) {
-            continue;
-        }
-        let (Line::Ins(o0, a0), Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&body[ins[2]], &body[ins[1]], &body[ins[0]]) else { continue };
-        let Some(r) = reg_of(a0).filter(|_| o0 == "MOVW") else { continue };
-        if !(matches!(o1.as_str(), "MOVN" | "MOV" | "MOVW") && a1.starts_with("A, #") && o2 == "CMPW" && a2 == "A") {
-            continue;
-        }
-        let seq = [(o0.clone(), a0.clone()), (o1.clone(), a1.clone()), (o2.clone(), a2.clone())];
+        // (or a register's zero test: MOVW A, RWn)
+        let zt = std::env::var("NORTZ").is_err() && matches!(op.as_str(), "BEQ" | "BNE") && matches!(ins.first().map(|&k| &body[k]), Some(Line::Ins(o, a)) if o == "MOVW" && reg_of(a).is_some());
+        let seq: Vec<(String, String)> = if zt {
+            let Line::Ins(o0, a0) = &body[ins[0]] else { continue };
+            vec![(o0.clone(), a0.clone())]
+        } else {
+            if ins.len() < 3 || ins.iter().any(|&k| !matches!(body[k], Line::Ins(..))) {
+                continue;
+            }
+            let (Line::Ins(o0, a0), Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&body[ins[2]], &body[ins[1]], &body[ins[0]]) else { continue };
+            if !(o0 == "MOVW" && reg_of(a0).is_some() && matches!(o1.as_str(), "MOVN" | "MOV" | "MOVW") && a1.starts_with("A, #") && o2 == "CMPW" && a2 == "A") {
+                continue;
+            }
+            vec![(o0.clone(), a0.clone()), (o1.clone(), a1.clone()), (o2.clone(), a2.clone())]
+        };
+        let r = reg_of(&seq[0].1).unwrap();
+        let n = seq.len();
         // (straight code after: no label, no call, the register not written)
         let mut j = i + 1;
         let mut got: Vec<usize> = vec![];
@@ -12591,7 +12663,7 @@ fn red_test(body: Vec<Line>) -> Vec<Line> {
                 Line::Label(_) | Line::Raw(_) => break,
                 Line::Dbg(_) => {}
                 Line::Br(o, p, t) => {
-                    if got.len() == 3 && o == op && p == pre && t == x {
+                    if got.len() == n && o == op && p == pre && t == x {
                         for &g in &got {
                             drop[g] = true;
                         }
@@ -12612,7 +12684,7 @@ fn red_test(body: Vec<Line>) -> Vec<Line> {
                     if writes && !(o == "MOVW" && a.starts_with("A, ")) {
                         break;
                     }
-                    if got.len() < 3 && seq[got.len()] == (o.clone(), a.clone()) {
+                    if got.len() < n && seq[got.len()] == (o.clone(), a.clone()) {
                         got.push(j);
                     } else if seq[0] == (o.clone(), a.clone()) {
                         got = vec![j];
