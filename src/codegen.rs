@@ -5059,7 +5059,9 @@ impl<'a> Gen<'a> {
             cline
         } else {
             if let Some(st) = step {
-                self.effect(st);
+                if !self.step_plus1(st) {
+                    self.effect(st);
+                }
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
                 if !o3_skip && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
@@ -16420,6 +16422,66 @@ impl<'a> Gen<'a> {
             self.out.splice(i + 2..i + 5, [Line::Ins("MOVW".into(), format!("{}, A", t)), Line::Ins(o, na)]);
             i += 4;
         }
+    }
+
+    /// A byte local's step `i++` after a last statement that made i+1 for
+    /// an element's address: that sum kept in a register of its own, the
+    /// step taking it.
+    fn step_plus1(&mut self, st: &Expr) -> bool {
+        if std::env::var("NOIPLUS1").is_ok() || self.level() == 0 {
+            return false;
+        }
+        let ExprKind::IncDec(true, _, x) = &st.kind else { return false };
+        let ExprKind::Var(v) = &strip_casts(x).kind else { return false };
+        if x.ty.size(&self.m) != 1 || x.ty.is_signed() {
+            return false;
+        }
+        let Some(&r) = self.reg_vars.get(&std::rc::Rc::as_ptr(v)) else { return false };
+        let n = self.out.len();
+        let is_line = |l: &Line| matches!(l, Line::Dbg(d) if d.contains("._LINE"));
+        // (the last statement: from its line to the step's)
+        let Some(e) = (0..n).rev().find(|&i| is_line(&self.out[i])) else { return false };
+        let Some(b) = (0..e).rev().find(|&i| is_line(&self.out[i])) else { return false };
+        if self.out[b..e].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) {
+            return false;
+        }
+        let vr = format!("VW{}", r);
+        if self.out[b..e].iter().any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("{},", vr)))) {
+            return false;
+        }
+        let Some(p) = (b..e.saturating_sub(3)).find(|&i| {
+            matches!(&self.out[i], Line::Ins(o, a) if o == "MOVW" && *a == format!("A, {}", vr))
+                && matches!(&self.out[i + 1], Line::Ins(o, a) if o == "MOVN" && a == "A, #1")
+                && matches!(&self.out[i + 2], Line::Ins(o, a) if o == "ADDW" && a == "A")
+                && matches!(&self.out[i + 3], Line::Ins(o, a) if o == "ADDW" && a.starts_with("A, ") && (a[3..].starts_with("VW") || a[3..].starts_with("RW")) && a.len() == 6 && !a.contains(&vr))
+        }) else { return false };
+        let tn = |k: u8| if std::env::var("NOIPLUSV").is_err() { format!("VW{}", k) } else { format!("RW{}", k) };
+        let Some(t) = (0..3u8).find(|k| !self.reg_vars.values().any(|r| r == k) && !self.out[b..n].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("RW{}", k))))).or_else(|| (0..3u8).find(|k| !self.out[b..n].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("RW{}", k)))))) else { return false };
+        // (the sum taking the first temporary's name, the code's own moved)
+        let t = if t != 0 {
+            for l in self.out[b..n].iter_mut() {
+                if let Line::Ins(_, a) = l {
+                    let toks: Vec<(usize, usize)> = a.match_indices("RW0").map(|(i, _)| (i, i + 3)).filter(|&(i, _)| i == 0 || !a.as_bytes()[i - 1].is_ascii_alphanumeric()).collect();
+                    for (i, j) in toks.into_iter().rev() {
+                        a.replace_range(i..j, &format!("RW{}", t));
+                    }
+                }
+            }
+            self.use_reg(t as usize);
+            0
+        } else { t };
+        let Line::Ins(_, a3) = self.out[p + 3].clone() else { return false };
+        let xop = a3[3..].to_string();
+        self.use_reg(t as usize);
+        self.out.splice(p + 3..p + 4, [
+            Line::Ins("MOVW".into(), format!("{}, A", tn(t))),
+            Line::Ins("MOVW".into(), format!("A, {}", xop)),
+            Line::Ins("ADDW".into(), format!("A, {}", tn(t))),
+        ]);
+        self.emit("MOVW", &format!("A, {}", tn(t)));
+        self.emit0("ZEXT");
+        self.emit("MOVW", &format!("{}, A", vr));
+        true
     }
 
     fn struct_copy(&mut self, l: &Expr, r: &Expr) {
