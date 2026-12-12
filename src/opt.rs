@@ -7875,6 +7875,47 @@ enum Reg {
 
 /// The virtual words (VWn, VLn) live into and out of each line: a
 /// plain move into one its setting, every other mention a read.
+/// Where a temporary register's value is held, by flow: each line it is
+/// live into or out of, or set at.
+fn tlive(body: &[Line], fixed: &[bool], r: Reg) -> Vec<bool> {
+    let n = body.len();
+    let name = match r { Reg::W(k) => format!("RW{}", k), Reg::L(k) => format!("RL{}", k), _ => return vec![false; n] };
+    let mut du = vec![(false, false); n];
+    for (i, l) in body.iter().enumerate() {
+        let (o, a) = match l { Line::Ins(o, a) | Line::Br(o, a, _) if !fixed[i] => (o.as_str(), a.as_str()), _ => continue };
+        let ts: Vec<usize> = reg_tokens(a).iter().filter(|t| t.2 == r).map(|t| t.0).collect();
+        if ts.is_empty() {
+            continue;
+        }
+        let pure = matches!(o, "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA" | "MOVZ" | "MOV") && a.starts_with(&format!("{}, ", name)) && ts.len() == 1;
+        du[i] = (pure, !pure);
+    }
+    let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(t) = l { Some((t.as_str(), i)) } else { None }).collect();
+    let all_labels: Vec<usize> = labels.values().copied().collect();
+    let succs: Vec<Vec<usize>> = (0..n).map(|i| match &body[i] {
+        Line::Br(o, _, t) => {
+            let mut v: Vec<usize> = labels.get(t.as_str()).copied().into_iter().collect();
+            if !matches!(o.as_str(), "BRA" | "JMP" | "JMPP") && i + 1 < n { v.push(i + 1); }
+            v
+        }
+        Line::Ins(o, _) if o.starts_with("RET") => vec![],
+        Line::Ins(o, _) if o.starts_with("JMP") => all_labels.clone(),
+        _ => if i + 1 < n { vec![i + 1] } else { vec![] },
+    }).collect();
+    let mut lin = vec![false; n];
+    let mut lout = vec![false; n];
+    loop {
+        let mut ch = false;
+        for i in (0..n).rev() {
+            let o = succs[i].iter().any(|&j| lin[j]);
+            let x = du[i].1 || (o && !du[i].0);
+            if o != lout[i] || x != lin[i] { ch = true; lout[i] = o; lin[i] = x; }
+        }
+        if !ch { break; }
+    }
+    (0..n).map(|i| lin[i] || lout[i] || du[i].0).collect()
+}
+
 fn vlive(body: &[Line]) -> Vec<(u8, u8)> {
     let n = body.len();
     let mut du: Vec<(u8, u8)> = vec![(0, 0); n];
@@ -9040,6 +9081,32 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 }
                 Reg::B(_) | Reg::V(_) => None,
             };
+            // (a word temporary nothing above could place: a register no
+            // local is live in by flow, wherever the temporary is, and
+            // nothing else there touches; left as it was it would share a
+            // live register (NOWLV))
+            let mut to = to;
+            if to.is_none() && matches!(r, Reg::W(_)) && !map.contains_key(r) && std::env::var("NOWLV").is_err() {
+                let lvv = vlive(body);
+                let occ = tlive(body, &fixed, *r);
+                let pts: Vec<usize> = (0..body.len()).filter(|&i| occ[i]).collect();
+                let okw = |w: u8| -> bool {
+                    w != 3 && pts.iter().all(|&i| {
+                        !held.iter().any(|(h, x)| *h == w && x.0 <= i && i <= x.1)
+                            && (lvv[i].0 | lvv[i].1) & (1 << w) == 0
+                            && !matches!(&body[i], Line::Ins(o, _) if (w == 4 || w == 5) && o.starts_with("CALL"))
+                            && !matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("VL{}", w & !1)) || reg_tokens(a).iter().any(|t| t.2 != *r && match t.2 { Reg::V(v) => v == w, x => words(x).contains(&w) }))
+                    })
+                };
+                if std::env::var("DBGWLV").is_ok() { for &i in &pts { eprintln!("WLV {:?} {} {:?} lv={:?} held={:?}", r, i, body[i], lvv[i], held.iter().filter(|(_, x)| x.0 <= i && i <= x.1).collect::<Vec<_>>()); } }
+                if let Some(&w) = [4u8, 5, 0, 1, 2, 6, 7].iter().find(|&&w| okw(w)) {
+                    for &i in &pts {
+                        held.push((w, (i, i)));
+                    }
+                    map.insert(*r, Reg::W(w));
+                    continue;
+                }
+            }
             if let Some(t) = to {
                 for w in words(t) {
                     held.push((w, sp));
