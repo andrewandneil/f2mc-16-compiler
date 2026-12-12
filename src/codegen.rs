@@ -2036,6 +2036,7 @@ impl<'a> Gen<'a> {
                 if !no_ct {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
+                    tmps.extend(crate::opt::cse_gpair(&mut b2));
                     tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE")));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
@@ -2301,7 +2302,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 // (a test's value with no register: read again)
-                if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct") {
+                if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct" || &*t.borrow().name == ".cv") {
                     no_ct = true;
                     continue;
                 }
@@ -2799,6 +2800,7 @@ impl<'a> Gen<'a> {
             if self.level() >= 1 {
                 crate::opt::split_copy(&mut body);
             }
+            crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
             let (used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
             if (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
                 let gk = crate::opt::G_REGKEYS.with(|m| m.borrow().iter().filter(|(r, _)| *r <= 1).max_by_key(|(r, _)| *r).map(|(_, k)| *k));
@@ -3452,6 +3454,7 @@ impl<'a> Gen<'a> {
                     self.inf_sync(*e);
                 }
             }
+            Stmt::Empty(l) if *l & 0x4000_0000 != 0 && *l != u32::MAX => self.line(*l & !0x4000_0000),
             Stmt::Empty(_) => {}
             Stmt::Decl(v, line) => {
                 self.local_symbol(v);
