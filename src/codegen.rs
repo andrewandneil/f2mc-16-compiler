@@ -16456,20 +16456,36 @@ impl<'a> Gen<'a> {
                 && matches!(&self.out[i + 3], Line::Ins(o, a) if o == "ADDW" && a.starts_with("A, ") && (a[3..].starts_with("VW") || a[3..].starts_with("RW")) && a.len() == 6 && !a.contains(&vr))
         }) else { return false };
         let tn = |k: u8| if std::env::var("NOIPLUSV").is_err() { format!("VW{}", k) } else { format!("RW{}", k) };
-        let Some(t) = (0..3u8).find(|k| !self.reg_vars.values().any(|r| r == k) && !self.out[b..n].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("RW{}", k))))).or_else(|| (0..3u8).find(|k| !self.out[b..n].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("RW{}", k)))))) else { return false };
-        // (the sum taking the first temporary's name, the code's own moved)
-        let t = if t != 0 {
-            for l in self.out[b..n].iter_mut() {
-                if let Line::Ins(_, a) = l {
-                    let toks: Vec<(usize, usize)> = a.match_indices("RW0").map(|(i, _)| (i, i + 3)).filter(|&(i, _)| i == 0 || !a.as_bytes()[i - 1].is_ascii_alphanumeric()).collect();
-                    for (i, j) in toks.into_iter().rev() {
-                        a.replace_range(i..j, &format!("RW{}", t));
+        let used = |o: &[Line], tok: &str| o.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(tok)));
+        // (a local in that register still to be read: its last line not
+        // before this statement's)
+        let cur: u32 = match &self.out[b] { Line::Dbg(d) => d.rsplit(", ").next().and_then(|x| x.trim().parse().ok()).unwrap_or(0), _ => 0 };
+        let isvar = |k: u8| self.reg_vars.iter().any(|(kv, rr)| *rr == k && match self.var_lines.get(kv).map(|x| x.1).or_else(|| self.cse_last.get(kv).copied()) { Some(u) => u >= cur, None => !(unsafe { &**kv }.borrow().name.as_ref() == ".csb" && !self.out[b..n].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("VW{}", k))))) });
+        // (a low register no local holds, free in the statement; or one
+        // the code's own temporary takes there, that renamed; or the
+        // local's own when its old value is not read again)
+        let free = (0..3u8).find(|&k| !isvar(k) && !used(&self.out[b..n], &format!("RW{}", k)) && !used(&self.out[b..n], &format!("VW{}", k)));
+        let t = match free {
+            Some(k) => k,
+            None => match (0..3u8).find(|&k| !isvar(k) && !used(&self.out[b..n], &format!("VW{}", k))) {
+                Some(k) => {
+                    let Some(m) = (0..8u8).find(|&m| m != k && !used(&self.out[b..n], &format!("RW{}", m))) else { return false };
+                    let from = format!("RW{}", k);
+                    for l in self.out[b..n].iter_mut() {
+                        if let Line::Ins(_, a) = l {
+                            let toks: Vec<usize> = a.match_indices(&from).map(|(i, _)| i).filter(|&i| i == 0 || !a.as_bytes()[i - 1].is_ascii_alphanumeric()).collect();
+                            for i in toks.into_iter().rev() {
+                                a.replace_range(i..i + 3, &format!("RW{}", m));
+                            }
+                        }
                     }
+                    self.use_reg(m as usize);
+                    k
                 }
-            }
-            self.use_reg(t as usize);
-            0
-        } else { t };
+                None if std::env::var("NOIPLUSOWN").is_err() && !used(&self.out[p + 3..e], &vr) => r,
+                None => return false,
+            },
+        };
         let Line::Ins(_, a3) = self.out[p + 3].clone() else { return false };
         let xop = a3[3..].to_string();
         self.use_reg(t as usize);
