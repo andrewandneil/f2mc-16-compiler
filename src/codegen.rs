@@ -2349,7 +2349,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".ilr" | ".lp")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".ilr" | ".lp")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2531,7 +2531,7 @@ impl<'a> Gen<'a> {
                         let (a, b): (Vec<VarRef>, Vec<VarRef>) = self.frame_tmps.drain(..).partition(|t| &*t.borrow().name == ".fe");
                         self.frame_tmps = a.into_iter().chain(b).collect();
                     }
-                    self.frame_locs = tmps.iter().filter(|t| (&*t.borrow().name == ".cx" || &*t.borrow().name == ".lp" && std::env::var("NOLPFR").is_err()) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_locs = tmps.iter().filter(|t| (&*t.borrow().name == ".cx" || crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) || &*t.borrow().name == ".lp" && std::env::var("NOLPFR").is_err()) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
                     // the pointer)
@@ -10172,6 +10172,12 @@ impl<'a> Gen<'a> {
                                 Mem::Reg(r, d) => Mem::Reg(r, d + disp),
                                 Mem::AtA if disp == 0 => Mem::AtA,
                                 Mem::AtA => {
+                                    // (optimized: the displacement folded into
+                                    // the symbol just added (NOMBFOLD))
+                                    let disp = if std::env::var("NOMBFOLD").is_err() { self.fold_disp(disp) } else { disp };
+                                    if disp == 0 {
+                                        return Mem::AtA;
+                                    }
                                     let r = self.to_reg();
                                     Mem::Reg(r as u8, disp)
                                 }
@@ -12565,7 +12571,7 @@ impl<'a> Gen<'a> {
                     // left back in A, the variable its operand)
                     if std::env::var("NOASGRV").is_err() && self.level() >= 1 {
                         if let ExprKind::Assign(None, v, _) = &strip_casts(b).kind {
-                            if let Some(m @ Mem::Rv(_)) = self.mem_operand(strip_casts(v)).filter(|_| matches!(&strip_casts(v).kind, ExprKind::Var(x) if &*x.borrow().name == ".cse2")) {
+                            if let Some(m) = self.mem_operand(strip_casts(v)).filter(|m| matches!(m, Mem::Rv(_)) && matches!(&strip_casts(v).kind, ExprKind::Var(x) if &*x.borrow().name == ".cse2") || matches!(&strip_casts(v).kind, ExprKind::Var(x) if crate::opt::LHSUB.with(|s| s.borrow().contains(&crate::opt::vkey(x))))) {
                                 self.emit("MOVW", &format!("A, RW{}", r));
                                 self.emit(&format!("{}W", ins), &format!("A, {}", m.fmt()));
                                 return;
