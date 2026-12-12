@@ -332,6 +332,8 @@ pub struct Gen<'a> {
     fn_leaf: bool,
     /// optimized: locals kept in registers
     reg_vars: HashMap<*const std::cell::RefCell<crate::ast::Var>, u8>,
+    /// optimized: kept rows copied into RW4 for stores
+    csb_copy: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     /// optimized: locals with no place (every use replaced)
     dead_locals: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     /// the F2MC-16F instruction set
@@ -547,6 +549,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             far_base: None,
             fn_leaf: false,
             reg_vars: Default::default(),
+            csb_copy: Default::default(),
         f16: crate::cpu_family(cfg).as_deref() == Some("FMC16F"),
         r0_k: None,
         load_only: false,
@@ -2012,6 +2015,7 @@ impl<'a> Gen<'a> {
         self.tail_loops.clear();
         self.ret_known.clear();
         self.gscalar_regs.clear();
+        self.csb_copy.clear();
         self.frame_tmps.clear();
         self.sw_regs.clear();
         let mut calls = false;
@@ -2184,6 +2188,21 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                // (a kept global at the threshold while another variable is
+                // pushed to RW6 or up: not kept, of several the one the
+                // whole file references most)
+                if std::env::var("NOGHI6").is_err() && self.level() >= 1 {
+                    let mx: u64 = 1;
+                    let hi = all.iter().any(|v| &*v.borrow().name != ".g" && rv.get(&std::rc::Rc::as_ptr(v)).map_or(false, |r| *r >= 6));
+                    if hi {
+                        let drop: Vec<_> = gs.iter().filter(|(t, k, w)| *w <= mx && rv.contains_key(&std::rc::Rc::as_ptr(t)) && !gskip.contains(k)).map(|(_, k, w)| (*k, *w)).collect();
+                        let rc = |k: &*const std::cell::RefCell<crate::ast::Var>| crate::parse::REF_COUNT.with(|m| m.borrow().get(&(*k as usize)).copied().unwrap_or(0));
+                        if let Some((k, _)) = drop.iter().min_by_key(|x| (x.1, std::cmp::Reverse(rc(&x.0)))) {
+                            gskip.insert(*k);
+                            continue;
+                        }
+                    }
+                }
                 let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
@@ -2305,7 +2324,13 @@ impl<'a> Gen<'a> {
                                 j += 1;
                             }
                             // (one whose register a local takes within its extent: set last)
-                            v[i..j].sort_by_key(|x| (reg_of(x).map_or(false, |r| shared.contains(&r)), reg_of(x)));
+                            // (heavier first, then by register)
+                            let wt_of = |x: &Stmt| -> u64 {
+                                if let Stmt::Expr(e) = x { if let ExprKind::Assign(None, l, _) = &e.kind { if let ExprKind::Var(t) = &l.kind { return gs.iter().find(|q| std::rc::Rc::ptr_eq(&q.0, t)).map_or(0, |q| q.2); } } }
+                                0
+                            };
+                            let gw = std::env::var("NOGSETW").is_err();
+                            v[i..j].sort_by_key(|x| (reg_of(x).map_or(false, |r| shared.contains(&r)), std::cmp::Reverse(if gw { wt_of(x) } else { 0 }), reg_of(x)));
                         }
                     }
                     self.gscalar_regs = gs.iter().filter_map(|(t, k, _)| {
@@ -2882,7 +2907,9 @@ impl<'a> Gen<'a> {
             }
             crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
             let (used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
-            if (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
+            // (not where something other than a kept global holds RW0 or RW1)
+            let evl = std::env::var("NOGEVLOC").is_err() && self.reg_vars.iter().any(|(k, r)| *r <= 1 && &*unsafe { &**k }.borrow().name != ".g");
+            if !evl && (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
                 let gk = crate::opt::G_REGKEYS.with(|m| m.borrow().iter().filter(|(r, _)| *r <= 1).max_by_key(|(r, _)| *r).map(|(_, k)| *k));
                 if let Some(k) = gk {
                     crate::opt::EVICT_NEED.with(|c| c.set(Some(k)));
@@ -7874,6 +7901,20 @@ impl<'a> Gen<'a> {
             self.bump(1);
             self.ev(b);
             self.unbump(1);
+            // (the right side set into a register: the left read back and
+            // compared with it)
+            if self.level() >= 1 && std::env::var("NOCMPSET").is_err() {
+                let mut y = strip_casts(b);
+                if let ExprKind::Assign(None, l, _) = &y.kind { y = strip_casts(l); }
+                if !std::ptr::eq(y, strip_casts(b)) {
+                    if let Some(m @ Mem::Rv(_)) = self.mem_operand(y) {
+                        self.emit("MOVW", &format!("A, RW{}", r));
+                        self.emit("CMPW", &format!("A, {}", m.fmt()));
+                        self.br(branch_op(op, uns), target);
+                        return;
+                    }
+                }
+            }
             self.emit("CMPW", &format!("A, RW{}", r));
             self.br(branch_op(swap(op), uns), target);
             return;
@@ -10688,6 +10729,28 @@ impl<'a> Gen<'a> {
                         return;
                     }
                     if let Some(sym) = self.sym_address(a) {
+                        // (a block's kept row plus a constant: the symbol,
+                        // the row added, then the constant)
+                        if op == BinOp::Add && self.level() >= 1 && std::env::var("NOCSBSYMK").is_err() {
+                            if let ExprKind::Bin(BinOp::Add, x, kx) = &strip_casts(b).kind {
+                                if let (ExprKind::Var(v), Some(k)) = (&strip_casts(x).kind, const_of(kx)) {
+                                    if crate::opt::CSEB_USES.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) {
+                                        if let Some(m @ Mem::Rv(_)) = self.mem_operand(strip_casts(x)) {
+                                            self.emit("MOVW", &format!("A, #{}", sym));
+                                            self.emit("ADDW", &format!("A, {}", m.fmt()));
+                                            let k = k as i64 as u16 as i16 as i64;
+                                            if (0..16).contains(&k) {
+                                                self.emit("MOVN", &format!("A, #{}", k));
+                                                self.emit("ADDW", "A");
+                                            } else {
+                                                self.emit("ADDW", &format!("A, #{}", k));
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         self.ev(b);
                         self.emit(&format!("{}W", ins), &format!("A, #{}", sym));
                         return;
@@ -11219,7 +11282,10 @@ impl<'a> Gen<'a> {
     /// again; a computed one is kept in a register.
     fn store_value(&mut self, m: &Mem, ty: &Ty, r: &Expr) {
         // an address constant: kept in a register while stored
-        if r.ty.is_ptr() && matches!(strip_casts(r).kind, ExprKind::Addr(_) | ExprKind::Bin(BinOp::Add, ..)) && self.const_address(strip_casts(r)).is_some() {
+        // (-O 1 and up: a symbol's address stored first, made again for
+        // the next store instead)
+        let reload = std::env::var("NOADDRRELOAD").is_err() && self.level() >= 1;
+        if !reload && r.ty.is_ptr() && matches!(strip_casts(r).kind, ExprKind::Addr(_) | ExprKind::Bin(BinOp::Add, ..)) && self.const_address(strip_casts(r)).is_some() {
             self.ev(r);
             let reg = self.to_reg();
             self.store_mem(m, ty);
@@ -11298,6 +11364,11 @@ impl<'a> Gen<'a> {
         // (optimized: to a variable in a register, the value kept in A)
         if self.level() >= 1 && matches!(m, Mem::Rv(_)) && std::env::var("NOSVRV").is_err() {
             self.store_mem(m, ty);
+            return;
+        }
+        if reload && self.sym_address(strip_casts(r)).is_some() {
+            self.store_mem(m, ty);
+            self.ev(r);
             return;
         }
         let reg = self.to_reg();
@@ -11406,6 +11477,13 @@ impl<'a> Gen<'a> {
         self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE")
     }
 
+    /// A value made in A alone: a symbol's address plus a kept row and a
+    /// constant.
+    fn is_simple_ptr_value(&mut self, r: &Expr) -> bool {
+        let ExprKind::Bin(BinOp::Add, a, b) = &strip_casts(r).kind else { return false };
+        self.sym_address(a).is_some() && matches!(&strip_casts(b).kind, ExprKind::Bin(BinOp::Add, x, k) if matches!(strip_casts(x).kind, ExprKind::Var(_)) && const_of(k).is_some())
+    }
+
     fn cseb_store(&mut self, l: &Expr, r: &Expr) -> Option<Mem> {
         if self.level() == 0 || crate::opt::CSEB_USES.with(|m| m.borrow().is_empty()) {
             return None;
@@ -11433,6 +11511,24 @@ impl<'a> Gen<'a> {
         let last = last && !(std::env::var("NOCSB67").is_err() && t >= 6);
         // (the value read through the same kept row, at an offset)
         let same_row = std::env::var("NOCSBOFF").is_err() && crate::opt::mentions(r, std::rc::Rc::as_ptr(v));
+        // (a row in a low register the stored value reads too: copied into
+        // RW4 at the first such store, the copy addressed as a high row)
+        if t < 4 && same_row && self.level() >= 1 && std::env::var("NOCSBCOPY").is_err() && self.is_simple_ptr_value(r) {
+            let p = std::rc::Rc::as_ptr(v);
+            if self.csb_copy.insert(p) {
+                self.use_reg(4);
+                self.emit("MOVW", &format!("RW4, VW{}", t));
+            }
+            self.emit("MOVW", &format!("A, #{}", sym));
+            if last {
+                self.emit("ADDW", "RW4, A");
+                return Some(Mem::Reg(4, d));
+            }
+            self.emit("ADDW", "A, RW4");
+            self.use_reg(5);
+            self.emit("MOVW", "RW5, A");
+            return Some(Mem::Reg(5, d));
+        }
         let last = last && !same_row;
         if t >= 4 {
             // (no displacement from RW4..: the symbol added through A)

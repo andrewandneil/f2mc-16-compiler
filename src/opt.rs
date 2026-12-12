@@ -6080,6 +6080,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
+    let across_live = across_call.clone();
     // (also: a call between a variable's first and last reference)
     let mut span: std::collections::HashMap<VKey, (usize, usize)> = Default::default();
     for (k, n) in fl.nodes.iter().enumerate() {
@@ -6303,11 +6304,34 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
+    // (a named local live across a call whose extent meets a kept global
+    // address's: kept off its register)
+    if std::env::var("NOGLOCIVL").is_err() {
+        let ext = |k: &VKey| -> Option<(usize, usize)> {
+            let a = fl.nodes.iter().position(|n| n.defs.contains(k) || n.uses.contains(k))?;
+            let b = fl.nodes.iter().rposition(|n| n.defs.contains(k) || n.uses.contains(k))?;
+            Some((a, b))
+        };
+        for g in live.iter().filter(|v| &*v.borrow().name == ".g") {
+            let gk = vkey(g);
+            let Some((ga, gb)) = ext(&gk) else { continue };
+            for o in live.iter().filter(|v| !v.borrow().name.starts_with('.')) {
+                let ok = vkey(o);
+                if !across_live.contains(&ok) { continue; }
+                if let Some((oa, ob)) = ext(&ok) {
+                    if oa < gb && ga < ob {
+                        inter.insert((gk, ok));
+                        inter.insert((ok, gk));
+                    }
+                }
+            }
+        }
+    }
     if std::env::var("DBGINT").is_ok() {
         for a in live.iter() {
             for b in live.iter() {
                 if inter.contains(&(vkey(a), vkey(b))) {
-                    eprintln!("INT {} {}", a.borrow().name, b.borrow().name);
+                    eprintln!("INT {}@{} {}@{}", a.borrow().name, a.borrow().line, b.borrow().name, b.borrow().line);
                 }
             }
         }
@@ -6333,7 +6357,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     let fth: u64 = 5;
     // (a local set by the statement reading such an address last: kept off
     // its register)
-    // (a named local whose extent meets such an address's: kept off its
+    // (a named local whose extent holds such an address's: kept off its
     // register)
     if std::env::var("NOFADDRIVL").is_err() {
         let ext = |k: &VKey| -> Option<(usize, usize)> {
@@ -6341,12 +6365,15 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let b = fl.nodes.iter().rposition(|n| n.defs.contains(k) || n.uses.contains(k))?;
             Some((a, b))
         };
+        let fm = std::env::var("NOFADDRIN").is_err();
         for k in faddr.iter() {
             let Some((ka, kb)) = ext(k) else { continue };
             for o in live.iter().filter(|o| !o.borrow().name.starts_with('.')) {
                 let ok = vkey(o);
                 if let Some((oa, ob)) = ext(&ok) {
-                    if oa <= kb && ka <= ob {
+                    // (the address's extent within the local's)
+                    let hit = if fm { oa <= ka && kb <= ob } else { oa <= kb && ka <= ob };
+                    if hit {
                         inter.insert((*k, ok));
                         inter.insert((ok, *k));
                     }
@@ -6440,6 +6467,25 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             let g = |v: &VarRef| &*v.borrow().name == ".g";
             if sc(a.1) && g(b.1) { return std::cmp::Ordering::Less; }
             if sc(b.1) && g(a.1) { return std::cmp::Ordering::Greater; }
+        }
+        if std::env::var("NOFADDRLP").is_err() {
+            // (a kept local array address live through a loop not using it:
+            // ahead of named locals)
+            let thr = |v: &VarRef| {
+                let k = vkey(v);
+                let a = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k));
+                let b = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k));
+                faddr.contains(&k) && matches!((a, b), (Some(a), Some(b)) if fl.nodes[a..=b].iter().any(|n| n.depth >= 1)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
+            };
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
+            if thr(a.1) && nl(b.1) { return std::cmp::Ordering::Less; }
+            if thr(b.1) && nl(a.1) { return std::cmp::Ordering::Greater; }
+        }
+        // (a switch's value ahead of a local array's kept address)
+        if std::env::var("NOSWFADDR").is_err() {
+            let sw = |v: &VarRef| v.borrow().name.starts_with(".sw");
+            if sw(a.1) && faddr.contains(&vkey(b.1)) { return std::cmp::Ordering::Less; }
+            if sw(b.1) && faddr.contains(&vkey(a.1)) { return std::cmp::Ordering::Greater; }
         }
         let fl5 = |v: &VarRef, o: &VarRef| faddr.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && w.get(&vkey(o)).copied().unwrap_or(0) <= fth;
         if fl5(a.1, b.1) { return std::cmp::Ordering::Greater; }
@@ -6975,13 +7021,16 @@ pub fn split_copy(body: &mut Vec<Line>) {
 }
 
 pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
-    // (a scratch word kept over a library helper's call: RW7)
+    // (a scratch word kept over a library helper's call: RW7; so too
+    // over any other call)
     // (above -O 1, only one that would otherwise go past RW2)
     let lvl1 = OPT_LEVEL.with(|l| l.get()) == 1 || ks("hx7");
     if std::env::var("NOHELPX7").is_err() && !vars.contains(&7) && !vars.contains(&6) && (lvl1 || [0u8, 1, 2].iter().all(|w| vars.contains(w))) {
         let mut i = 0;
         while i < body.len() {
-            let def = match &body[i] { Line::Ins(o, a) if o == "MOVW" && a.len() == 6 && a.starts_with("RW") && a.ends_with(", A") && a.as_bytes()[2] != b'3' => Some(a[..3].to_string()), _ => None };
+            let def = match &body[i] { Line::Ins(o, a) if o == "MOVW" && a.len() == 6 && a.starts_with("RW") && a.ends_with(", A") && a.as_bytes()[2] != b'3' => Some(a[..3].to_string()),
+                Line::Ins(o, a) if std::env::var("NOHX7CALL").is_err() && o == "MOVW" && a.len() > 6 && a.starts_with("RW") && a[3..].starts_with(", @") && a.as_bytes()[2] != b'3' && !a[4..].contains(&a[..3]) => Some(a[..3].to_string()),
+                _ => None };
             if let Some(r) = def {
                 // its next mention after a helper call, nothing else between
                 let mut j = i + 1;
@@ -6992,6 +7041,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         Line::Label(_) | Line::Br(..) => break,
                         Line::Ins(o, a) => {
                             if o == "CALLP" && a.chars().next().map_or(false, |c| c.is_ascii_uppercase()) { helper = true; }
+                            else if o.starts_with("CALL") && std::env::var("NOHX7CALL").is_err() { helper = true; }
                             else if o.starts_with("CALL") { break; }
                             if a.contains(&r) { end = Some(j); break; }
                             if a.contains("RW7") || a.contains("RW6") || a.contains("RL3") { break; }
@@ -7001,7 +7051,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                     j += 1;
                 }
                 if let (true, Some(e)) = (helper, end) {
-                    let reads_only = matches!(&body[e], Line::Ins(_, a) if !a.starts_with(&format!("{}, ", r)) && !a.starts_with(&format!("@{}", r)));
+                    let reads_only = matches!(&body[e], Line::Ins(_, a) if !a.starts_with(&format!("{}, ", r)) && (!a.starts_with(&format!("@{}", r)) || std::env::var("NOHX7CALL").is_err() && matches!(&body[i], Line::Ins(_, d) if d[3..].starts_with(", @"))));
                     if reads_only {
                         for k in [i, e] {
                             if let Line::Ins(_, a) = &mut body[k] { *a = a.replace(&r, "RW7"); }
@@ -10067,7 +10117,9 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let e = unsafe { &*e };
         let f = std::env::var("GWB").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(1).pow(n.depth.min(6));
         let mut inside: std::collections::HashSet<*const Expr> = Default::default();
+        let dbgv = std::env::var("DBGGV").ok();
         let mut rec = |w: &mut Vec<(VarRef, u64, bool)>, v: &VarRef, k: u64, bad: bool| {
+            if dbgv.as_deref() == Some(&*v.borrow().name) { eprintln!("GV {} +{} in {}", v.borrow().name, k, sx(e)); }
             match w.iter_mut().find(|q| Rc::ptr_eq(&q.0, v)) {
                 Some(q) => {
                     q.1 += k;
@@ -10112,6 +10164,21 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                             crate::ast::walk_expr(r, &mut |y| { inside.insert(y as *const Expr); });
                         }
                     }
+                }
+            }
+            // (a global's element at a constant index passed to a call:
+            // counted twice)
+            if let (true, ExprKind::Call(_, args)) = (std::env::var("NOGCARGE").is_err(), &x.kind) {
+                for a in args {
+                    let g = match &strip_casts(a).kind {
+                        ExprKind::Deref(p) => match &strip_casts(p).kind {
+                            ExprKind::Bin(BinOp::Add, b, k) if const_val(strip_casts(k)).is_some() => match &strip_casts(b).kind { ExprKind::Addr(y) => if let ExprKind::Var(v) = &y.kind { Some(v) } else { None }, _ => None },
+                            ExprKind::Addr(y) => if let ExprKind::Var(v) = &y.kind { Some(v) } else { None },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(v) = g { if is_g(v) { rec(&mut w, v, f, false); } }
                 }
             }
             if is_bitfield(x) {
@@ -12316,6 +12383,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     lead_cse(s, out);
                 }
                 let Stmt::If(c, a, b, _) = s else { unreachable!() };
+                if let (Some(b), true) = (b.as_mut(), std::env::var("NOBFELSEIF").is_err()) {
+                    bf_elseif(c, b, out);
+                }
                 if let Some(b) = b {
                     try_else_step(c, b, out);
                 } else if std::env::var("NOCSEIFT").is_err() {
@@ -12348,6 +12418,106 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
+    }
+    // (`if (..b..) ... else if (t) { l = ..b..; }`, b a global's bit field,
+    // t reading nothing written: b's value kept from the first test)
+    fn bf_elseif(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>) {
+        fn bfield(x: &Expr) -> Option<String> {
+            let ExprKind::Member(b, _, _, Some(_)) = &x.kind else { return None };
+            let mut y = strip_casts(b);
+            while let ExprKind::Member(z, ..) = &y.kind {
+                y = strip_casts(z);
+            }
+            match &y.kind {
+                ExprKind::Var(g) => {
+                    let g = g.borrow();
+                    ((g.global || matches!(g.storage, Storage::Extern | Storage::Static)) && g.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0).then(|| g.name.to_string())
+                }
+                _ => None,
+            }
+        }
+        fn impure(e: &Expr) -> bool {
+            let mut bad = false;
+            crate::ast::walk_expr(e, &mut |y| if matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) { bad = true; });
+            bad
+        }
+        if impure(c) || !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) {
+            return;
+        }
+        let ExprKind::Bin(_, cl, cr) = &strip_casts(c).kind else { return };
+        // (the field compared against another value: the right side)
+        let x = match (bfield(strip_casts(cl)), bfield(strip_casts(cr))) {
+            (_, Some(g)) => (strip_casts(cr).clone(), g),
+            _ => return,
+        };
+        let (x, g) = x;
+        let key = sx(&x);
+        let b = match b {
+            Stmt::Block(v, ..) if v.len() == 1 => &mut v[0],
+            s => s,
+        };
+        let Stmt::If(c2, a2, _, _) = b else { return };
+        if impure(c2) {
+            return;
+        }
+        let first = match &mut **a2 {
+            Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
+            s => Some(s),
+        };
+        let Some(Stmt::Expr(e2)) = first else { return };
+        let ExprKind::Assign(None, d2, r2) = &mut e2.kind else { return };
+        if impure(r2) || impure(d2) {
+            return;
+        }
+        let mut in2 = false;
+        crate::ast::walk_expr(r2, &mut |y| if sx(y) == key { in2 = true; });
+        let mut base = strip_casts(d2);
+        while let ExprKind::Member(z, ..) = &base.kind { base = strip_casts(z); }
+        if !in2 || matches!(&base.kind, ExprKind::Var(v) if *v.borrow().name == *g) {
+            return;
+        }
+        let ty = Ty { kind: TyKind::Base(crate::ast::Base::Int), q: 0, tdef: None };
+        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            name: ".cse2".into(),
+            ty: ty.clone(),
+            storage: Storage::Auto,
+            global: false,
+            defined: true,
+            has_init: false,
+            offset: 0,
+            param: false,
+            id: 0,
+            used: true,
+            label: None,
+            line: 0,
+            file: 0,
+            init: None,
+            addr_taken: false,
+            ord: 0,
+            referenced: true,
+            implicit: false,
+            implicit_read: 0,
+        }));
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: x.line };
+        let mut set = false;
+        walk_mut(c, &mut |y| {
+            if !set && sx(y) == key {
+                let line = y.line;
+                let xc = Expr { kind: ExprKind::Cast(Box::new(y.clone()), true), ty: ty.clone(), line };
+                *y = Expr { kind: ExprKind::Cast(Box::new(Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(xc)), ty: ty.clone(), line }), true), ty: y.ty.clone(), line };
+                set = true;
+                return true;
+            }
+            false
+        });
+        walk_mut(r2, &mut |y| {
+            if sx(y) == key {
+                *y = Expr { kind: ExprKind::Cast(Box::new(tvar.clone()), true), ty: y.ty.clone(), line: y.line };
+                return true;
+            }
+            false
+        });
+        out.push(tv);
     }
     // (`l = ..b..; m = ..b..;`, b a global's bit field read in both values
     // and l not b's variable: b's value kept from the first)
