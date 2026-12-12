@@ -3078,7 +3078,12 @@ impl<'a> Gen<'a> {
                 crate::opt::split_copy(&mut body);
             }
             crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
+            crate::opt::LSPILL_BASE.with(|c| c.set(self.f.as_ref().map_or(0, |f| f.frame)));
             let (mut used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
+            let sx = crate::opt::LSPILL_EXTRA.with(|c| c.replace(0));
+            if sx > 0 {
+                if let Some(f) = self.f.as_mut() { f.frame += sx; }
+            }
             // (not where something other than a kept global holds RW0 or RW1)
             let evl = std::env::var("NOGEVLOC").is_err() && self.reg_vars.iter().any(|(k, r)| *r <= 1 && &*unsafe { &**k }.borrow().name != ".g");
             if !evl && (std::env::var("NOGEVICTN").is_err() || crate::opt::EVICT.with(|m| m.borrow().is_empty())) && vmap.iter().any(|(a, b)| *a >= 4 && *a <= 5 && *b >= 2) {
