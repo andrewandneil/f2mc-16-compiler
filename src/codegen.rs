@@ -17452,9 +17452,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.emit("MOVW", "RW4, A");
                 let tm = self.taken_mask;
                 self.taken_mask |= 0x10;
-                self.ev(idx);
+                // (the index a long in the frame: the symbol, it added
+                // from there (NOFBFFRS))
+                let fm = if std::env::var("NOFBFFRS").is_err() && matches!(strip_casts(idx).kind, ExprKind::Var(_)) && strip_casts(idx).ty.size(&self.m) == 4 { self.mem_operand(strip_casts(idx)).filter(|m| matches!(m, Mem::Frame(_))) } else { None };
+                if let Some(fm) = fm {
+                    self.emit("MOVL", &format!("A, #{}", sym));
+                    self.emit("ADDL", &format!("A, {}", fm.fmt()));
+                } else {
+                    self.ev(idx);
+                    self.emit("ADDL", &format!("A, #{}", sym));
+                }
                 self.taken_mask = tm;
-                self.emit("ADDL", &format!("A, #{}", sym));
                 let rty = strip_casts(r).ty.clone();
                 self.far_read(d, &rty);
                 self.field_insert(&f, is_ubyte_load(strip_casts(r)));

@@ -7886,6 +7886,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
             continue;
         }
+        // (a row's column sum (lrow_xgrp): RL0; its copies: the frame)
+        if is_long && LROW_XF.with(|m| m.borrow().contains(&k)) {
+            continue;
+        }
+        if is_long && LROW_X.with(|m| m.borrow().contains(&k)) && !out.iter().any(|(o, r)| (*r <= 1 || longs.contains(o) && *r == 0) && inter.contains(&(k, *o))) {
+            out.insert(k, 0);
+            longs.insert(k);
+            continue;
+        }
         // (live out of no call: an argument's use alone is not across)
         let strict = std::env::var("NOLROW1S").is_err() && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k));
         if is_long && LROW_T.with(|m| m.borrow().contains(&k)) && !LROW_A.with(|m| m.borrow().contains(&k)) && (!LROW_H.with(|c| c.get()) || LROW_S.with(|m| m.borrow().contains(&k))) && (!across_call.contains(&k) || strict) && std::env::var("NOLROWRL2").is_err() {
@@ -7911,7 +7920,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 continue;
             }
             // (nothing else live beside it, no call: RL0 (NOLROWRL0))
-            let r0 = !l3 && std::env::var("NOLROWRL0").is_err() && !fl.nodes.iter().any(|n| n.call) && !live.iter().any(|x| vkey(x) != k && inter.contains(&(k, vkey(x))) && (&*x.borrow().name != ".lc" || LROW_S.with(|m| m.borrow().contains(&k)))) && !out.iter().any(|(o, r)| *r <= 1 && inter.contains(&(k, *o)));
+            let r0 = !l3 && std::env::var("NOLROWRL0").is_err() && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && (std::env::var("NOLROWRL0C").is_ok() || fl.live_out[i].contains(&k))) && !live.iter().any(|x| vkey(x) != k && inter.contains(&(k, vkey(x))) && (&*x.borrow().name != ".lc" || LROW_S.with(|m| m.borrow().contains(&k)))) && !out.iter().any(|(o, r)| *r <= 1 && inter.contains(&(k, *o)));
             if std::env::var("DBGLRA").is_ok() { eprintln!("LRA0 {} r0={}", v.borrow().name, r0); }
             out.insert(k, if l3 { 6 } else if r0 { 0 } else { 4 });
             longs.insert(k);
@@ -8169,6 +8178,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 let f3 = if cn > dn { at(cn) } else { vec![] };
                 let fk: std::collections::HashSet<VKey> = fes.iter().map(|v| vkey(v)).collect();
                 let free = |k: VKey, p: u8| !out.iter().any(|(o, rr)| *o != lk && !fk.contains(o) && (*rr == p || *rr == p + 1 || longs.contains(o) && *rr + 1 == p) && inter.contains(&(k, *o)));
+                if std::env::var("DBGFES").is_ok() { eprintln!("FESPILL f1={} f3={} dn={} cn={} free6={} free4={}", f1.len(), f3.len(), dn, cn, f1.first().is_some_and(|k| free(*k, 6)), f3.iter().all(|k| free(*k, 4))); }
                 if f1.len() == 1 && f3.len() <= 1 && free(f1[0], 6) && f3.iter().all(|k| free(*k, 4)) && cn > dn {
                     out.remove(&lk);
                     longs.remove(&lk);
@@ -11148,6 +11158,10 @@ thread_local! {
     pub static LROW_A: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a row's copy for its uses with a constant column (set after the product)
     pub static LROW_S: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// a row's column sum made at the setting (lrow_xgrp): RL0
+    pub static LROW_X: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// the copies it is made from: the frame
+    pub static LROW_XF: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 
 pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
@@ -11155,6 +11169,8 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
     LROW_H.with(|c| c.set(false));
     LROW_A.with(|m| m.borrow_mut().clear());
     LROW_S.with(|m| m.borrow_mut().clear());
+    LROW_X.with(|m| m.borrow_mut().clear());
+    LROW_XF.with(|m| m.borrow_mut().clear());
     let mut out = vec![];
     if std::env::var("NOLROW").is_ok() {
         return out;
@@ -11413,7 +11429,11 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                     // (uses with a constant column and uses without: each
                     // kind its own copy, the first's set from the other's)
                     if std::env::var("NOLROWSPLIT").is_err() {
-                        if let Some(t2) = lrow_split(&mut v[i..=last], &t) { out.push(t2); }
+                        let (a, rest) = v.split_at_mut(last + 1);
+                        if let Some(t2) = lrow_split(&mut a[i..], rest, &t) {
+                            out.push(t2.clone());
+                            if let Some(x) = lrow_xgrp(&mut a[i..], &t, &t2) { out.push(x); }
+                        }
                     }
                     i = last + 1;
                 }
@@ -11426,7 +11446,7 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
             _ => {}
         }
     }
-    fn lrow_split(ss: &mut [Stmt], t: &Expr) -> Option<VarRef> {
+    fn lrow_split(ss: &mut [Stmt], rest: &[Stmt], t: &Expr) -> Option<VarRef> {
         let ExprKind::Var(tv) = &t.kind else { return None };
         let tk = vkey(tv);
         let is_t = |n: &Expr| match &n.kind {
@@ -11469,12 +11489,46 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
             });
         };
         let mut cp: Vec<Stmt> = ss.to_vec();
-        for s in cp.iter_mut() { stmt_exprs_mut(s, &mut |e| scan(e, None, &mut nb, &mut total)); }
+        // (the first statement with a column use: its index, its count)
+        let mut firstc: Option<(usize, usize)> = None;
+        for (j, s) in cp.iter_mut().enumerate() {
+            let nb0 = nb;
+            stmt_exprs_mut(s, &mut |e| scan(e, None, &mut nb, &mut total));
+            if firstc.is_none() && nb > nb0 { firstc = Some((j, nb - nb0)); }
+        }
         // (the set not among the uses with a column: nothing would set the
-        // copy; wrong code)
+        // copy; wrong code. Unless the first column use is a plain
+        // statement's only one: there the copy is set from the row (NOLRSPLITCP))
         let set_in = total >> 32 != 0;
         total &= (1 << 32) - 1;
-        if !set_in && std::env::var("NOLRSPLITSET").is_err() {
+        // (the row one index's term, not a sum of two: a two-dimensional
+        // row keeps the one copy)
+        let mut one = false;
+        for s in cp.iter_mut() { stmt_exprs_mut(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind { if matches!(&l.kind, ExprKind::Var(y) if vkey(y) == tk) && !matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::Add, ..)) { one = true; } })); }
+        // (a column use setting a local passed as a call's argument after:
+        // its element's address kept (cse_fe), the row spilled; no copy)
+        let fe_like = |s: &Stmt| {
+            let Stmt::Expr(e) = s else { return false };
+            let ExprKind::Assign(None, l, _) = &e.kind else { return false };
+            let ExprKind::Var(x) = &l.kind else { return false };
+            if x.borrow().name.starts_with('.') { return false; }
+            let xk = vkey(x);
+            let mut hit = false;
+            for r in ss.iter().chain(rest.iter()) {
+                each_expr(r, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Call(_, args) = &y.kind {
+                    hit |= args.iter().any(|a| matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == xk));
+                }));
+            }
+            hit
+        };
+        let fe_in = std::env::var("NOLRSPLITFE").is_err() && cp.iter().any(|s| {
+            let mut c = 0;
+            let mut s2 = s.clone();
+            stmt_exprs_mut(&mut s2, &mut |e| scan(e, None, &mut c, &mut 0));
+            c > 0 && fe_like(s)
+        });
+        let setcp = !set_in && one && !fe_in && std::env::var("NOLRSPLITCP").is_err() && firstc.is_some_and(|(j, c)| c == 1 && matches!(ss[j], Stmt::Expr(_)));
+        if !set_in && !setcp && std::env::var("NOLRSPLITSET").is_err() {
             return None;
         }
         if nb == 0 || nb == total {
@@ -11488,11 +11542,89 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
         if let ExprKind::Var(x) = &t2.kind { x.borrow_mut().name = ".lc".into(); }
         let (mut a, mut b) = (0, 0);
         for s in ss.iter_mut() { stmt_exprs_mut(s, &mut |e| scan(e, Some(&t2), &mut a, &mut b)); }
+        if setcp {
+            // (the first column use: the copy set there from the row)
+            let (j, _) = firstc.unwrap();
+            let t2k = match &t2.kind { ExprKind::Var(y) => vkey(y), _ => return None };
+            let mut done = false;
+            stmt_exprs_mut(&mut ss[j], &mut |e| walk_mut(e, &mut |x| {
+                if done { return true; }
+                if matches!(&x.kind, ExprKind::Var(y) if vkey(y) == t2k) {
+                    let mut z = t.clone();
+                    z.line = x.line;
+                    *x = Expr { kind: ExprKind::Assign(None, Box::new(x.clone()), Box::new(z)), ty: x.ty.clone(), line: x.line };
+                    done = true;
+                    return true;
+                }
+                false
+            }));
+        }
         let ExprKind::Var(x) = &t2.kind else { return None };
         LROW_T.with(|m| m.borrow_mut().insert(vkey(x)));
         LROW_S.with(|m| m.borrow_mut().insert(vkey(x)));
         if std::env::var("DBGLRS").is_ok() { eprintln!("LRSPLIT nb={} total={}", nb, total); }
         Some(x.clone())
+    }
+    // (the setting's column read again: X = (t2 = (t = R)) + col made at
+    // the setting, X's uses at member offset 0; X in RL0, the copies in the
+    // frame; t2 left out with no other column use (NOLROWX))
+    fn lrow_xgrp(ss: &mut [Stmt], t: &Expr, t2: &VarRef) -> Option<VarRef> {
+        if std::env::var("NOLROWX").is_ok() { return None; }
+        let ExprKind::Var(tv) = &t.kind else { return None };
+        let (tk, t2k) = (vkey(tv), vkey(t2));
+        let is_v = |e: &Expr, k: VKey| matches!(&e.kind, ExprKind::Var(y) if vkey(y) == k);
+        // (the setting: *(B + (t2 = (t = R))).m, m's offset the column)
+        let is_set = |e: &Expr| matches!(&e.kind, ExprKind::Assign(None, l, r) if is_v(l, t2k) && matches!(&r.kind, ExprKind::Assign(None, l2, _) if is_v(l2, tk)));
+        let col_of = |x: &Expr, set: bool| -> Option<i64> {
+            let ExprKind::Member(b, _, off, None) = &x.kind else { return None };
+            let ExprKind::Deref(a) = &b.kind else { return None };
+            let ExprKind::Bin(BinOp::Add, _, r) = &a.kind else { return None };
+            if *off == 0 { return None; }
+            if set { is_set(r).then_some(*off as i64) } else { is_v(r, t2k).then_some(*off as i64) }
+        };
+        let mut col = None;
+        let mut nset = 0;
+        for s in ss.iter_mut() { stmt_exprs_mut(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if let Some(c) = col_of(x, true) { col = Some(c); nset += 1; })); }
+        let col = col?;
+        if nset != 1 { return None; }
+        let (mut same, mut other) = (0, 0);
+        for s in ss.iter_mut() { stmt_exprs_mut(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if let Some(c) = col_of(x, false) { if c == col { same += 1; } else { other += 1; } })); }
+        if same == 0 { return None; }
+        // (every mention of t2 a column use)
+        let mut n2 = 0;
+        for s in ss.iter_mut() { stmt_exprs_mut(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if is_v(x, t2k) { n2 += 1; })); }
+        if n2 != same + other + 1 { return None; }
+        let xe = atemp(&t.ty);
+        let ExprKind::Var(xv) = &xe.kind else { return None };
+        xv.borrow_mut().name = ".lc".into();
+        let xk = vkey(xv);
+        for s in ss.iter_mut() {
+            stmt_exprs_mut(s, &mut |e| walk_mut(e, &mut |x| {
+                let set = col_of(x, true).is_some();
+                let use_ = !set && col_of(x, false) == Some(col);
+                if !set && !use_ { return false; }
+                let ExprKind::Member(b, _, off, None) = &mut x.kind else { return false };
+                *off = 0;
+                let ExprKind::Deref(a) = &mut b.kind else { return false };
+                let ExprKind::Bin(BinOp::Add, _, r) = &mut a.kind else { return false };
+                let line = r.line;
+                let mut z = xe.clone();
+                z.line = line;
+                if set {
+                    let inner = if other == 0 { let ExprKind::Assign(_, _, i) = &r.kind else { return false }; (**i).clone() } else { (**r).clone() };
+                    let k = Expr { kind: ExprKind::Const(col), ty: t.ty.clone(), line };
+                    let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(inner), Box::new(k)), ty: t.ty.clone(), line };
+                    **r = Expr { kind: ExprKind::Assign(None, Box::new(z), Box::new(sum)), ty: t.ty.clone(), line };
+                } else {
+                    **r = z;
+                }
+                true
+            }));
+        }
+        LROW_T.with(|m| m.borrow_mut().insert(xk));
+        LROW_X.with(|m| m.borrow_mut().insert(xk));
+        LROW_XF.with(|m| { m.borrow_mut().insert(tk); if other > 0 { m.borrow_mut().insert(t2k); } });
+        Some(xv.clone())
     }
     fn lrow_and(s: &mut Stmt) -> Option<VarRef> {
         let Stmt::If(c, ..) = s else { return None };
