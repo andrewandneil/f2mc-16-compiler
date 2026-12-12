@@ -7569,6 +7569,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let pst = |v: &VarRef| psacr(v) || std::env::var("NOLVTIE").is_err() && &*v.borrow().name == ".lv";
             let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
             if pst(a.1) && nl(b.1) { std::cmp::Ordering::Greater } else if pst(b.1) && nl(a.1) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }
+        }).then_with(|| {
+            // (at equal weight: a named local before a sunk value's
+            // temporary (NOCTTIE))
+            let ct = |v: &VarRef| std::env::var("NOCTTIE").is_err() && &*v.borrow().name == ".ct";
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
+            if ct(a.1) && nl(b.1) { std::cmp::Ordering::Greater } else if ct(b.1) && nl(a.1) { std::cmp::Ordering::Less } else if ct(a.1) && ct(b.1) {
+                let first = |k: VKey| fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)).unwrap_or(0);
+                first(vkey(a.1)).cmp(&first(vkey(b.1)))
+            } else { std::cmp::Ordering::Equal }
         // (named locals of one declaration tied: in its order, but at -O 1
         // with a local array's address kept, the later first)
         }).then_with(|| if b.1.borrow().name.starts_with(".sw") && gs(a.1) { std::cmp::Ordering::Less } else if a.1.borrow().name.starts_with(".sw") && gs(b.1) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).then_with(|| if std::env::var("NOTIEDECL").is_err() && (!tiedj || joinv(vkey(a.1)) != joinv(vkey(b.1))) && !a.1.borrow().name.starts_with('.') && !b.1.borrow().name.starts_with('.') && a.1.borrow().line == b.1.borrow().line && a.1.borrow().line != 0 { if std::env::var("NOTIEREVF").is_err() && !faddr.is_empty() && (OPT_LEVEL.with(|l| l.get()) <= 1 || std::env::var("NOREVFALL").is_err()) { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) } } else { std::cmp::Ordering::Equal }).then_with(|| {
