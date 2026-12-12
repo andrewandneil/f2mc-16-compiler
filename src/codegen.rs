@@ -14286,6 +14286,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     if let Some(m) = self.cseb_store(l, r) {
                         if const_of(r).is_some() && std::env::var("NOCSBIMM").is_err() {
                             self.store_to(&m, &ty, r);
+                        } else if std::env::var("NOCSBNARROW").is_err() && sz == 1 && r.line & crate::opt::SUBST_MARK == 0 && matches!(&r.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) == 2 && matches!(&x.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, ..))) {
+                            // (a word sum stored to a byte: the low byte
+                            // stored as it is, no ZEXT)
+                            let ExprKind::Cast(x, _) = &r.kind else { unreachable!() };
+                            self.ev(x);
+                            self.store_mem(&m, &ty);
                         } else {
                             self.ev_narrow(r, &ty);
                             self.store_mem(&m, &ty);

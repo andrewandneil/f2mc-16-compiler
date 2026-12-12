@@ -1391,6 +1391,68 @@ fn loop_hoist(s: &mut Stmt) {
         }
         Stmt::Block(v, ..) => {
             v.iter_mut().for_each(loop_hoist);
+            // (a loop's kept product of a local: read so after the loop too,
+            // until the local is set (NOLHAFT); a later loop's own kept product
+            // becomes a copy of it)
+            if std::env::var("NOLHAFT").is_err() {
+                for i in 0..v.len() {
+                    let Stmt::For(Some(init), ..) = &v[i] else { continue };
+                    let mut hits: Vec<((VKey, i64), Expr)> = vec![];
+                    crate::ast::walk_expr(init, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
+                        if matches!(&l.kind, ExprKind::Var(w) if &*w.borrow().name == ".lh") {
+                            if let Some(k) = cand(r) {
+                                let local = matches!(&strip_casts(match &r.kind { ExprKind::Bin(_, a, _) => a, _ => r }).kind, ExprKind::Var(w) if { let b = w.borrow(); !b.global && !b.param && matches!(b.storage, Storage::Auto | Storage::Register) });
+                                if k.1 > 0 && k.1 < (1 << 40) && local {
+                                    hits.push((k, l.as_ref().clone()));
+                                }
+                            }
+                        }
+                    });
+                    if std::env::var("DBGLH").is_ok() { eprintln!("LHAFT? i={} hits={} {}", i, hits.len(), sx(init)); }
+                    for (key, t) in hits {
+                        if stmt_clobbers_any(&v[i], key.0) {
+                            if std::env::var("DBGLH").is_ok() { eprintln!("LHAFT clobbered"); }
+                            continue;
+                        }
+                        let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                        for j in i + 1..v.len() {
+                            fn lab_goto(s: &Stmt, l: &mut Vec<Rc<str>>, g: &mut Vec<Rc<str>>, sw: &mut bool) {
+                                match s {
+                                    Stmt::Label(n, _) => l.push(n.clone()),
+                                    Stmt::Goto(n, _) => g.push(n.clone()),
+                                    Stmt::Case(..) | Stmt::Default(..) => *sw = true,
+                                    Stmt::Block(v, ..) => v.iter().for_each(|x| lab_goto(x, l, g, sw)),
+                                    Stmt::If(_, a, b, _) => { lab_goto(a, l, g, sw); if let Some(b) = b { lab_goto(b, l, g, sw); } }
+                                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => lab_goto(b, l, g, sw),
+                                    Stmt::Switch(_, b, _) => { let mut d = false; lab_goto(b, l, g, &mut d); }
+                                    _ => {}
+                                }
+                            }
+                            let (mut ls, mut gs, mut sw) = (vec![], vec![], false);
+                            lab_goto(&v[j], &mut ls, &mut gs, &mut sw);
+                            let mut before = vec![];
+                            for x in &v[..i] { lab_goto(x, &mut vec![], &mut before, &mut sw); }
+                            if sw || ls.iter().any(|l| before.contains(l)) || st.clob || st.term {
+                                if std::env::var("DBGLH").is_ok() { eprintln!("LHAFT stop j={}", j); }
+                                break;
+                            }
+                            go(&mut v[j], key, false, Some(&t), &mut st);
+                            // (a later loop's kept product now a copy: nested so)
+                            if let ExprKind::Var(tv) = &t.kind {
+                                let tk = vkey(tv);
+                                each_expr(&v[j], &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
+                                    if let (ExprKind::Var(a), ExprKind::Var(b)) = (&l.kind, &r.kind) {
+                                        if &*a.borrow().name == ".lh" && vkey(b) == tk {
+                                            LH_NEST.with(|m| { let mut m = m.borrow_mut(); if !m.contains(&(vkey(a), tk)) { m.push((vkey(a), tk)); } });
+                                        }
+                                    }
+                                }));
+                            }
+                            if std::env::var("DBGLH").is_ok() { eprintln!("LHAFT {} j={} n={} clob={} term={}", sx(&t), j, st.n, st.clob, st.term); }
+                        }
+                    }
+                }
+            }
             // (a loop's kept widened local: read so after the loop, until set)
             let lw = LH_LW.with(|l| l.borrow().clone());
             for i in 0..v.len() {
