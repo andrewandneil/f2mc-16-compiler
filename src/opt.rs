@@ -101,7 +101,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         }
         walk(&body, 0);
     }
-    if std::env::var("NOLHOIST").is_err() && OPT_LEVEL.with(|l| l.get()) <= 2 {
+    if std::env::var("NOLHOIST").is_err() && (OPT_LEVEL.with(|l| l.get()) <= 2 || std::env::var("NOLHO3").is_err() && OPT_LEVEL.with(|l| l.get()) == 3) {
         loop_hoist(&mut body);
     }
     if std::env::var("NOFDEC").is_err() {
@@ -897,7 +897,9 @@ fn loop_hoist(s: &mut Stmt) {
         if std::env::var("NOLH2").is_err() {
             let sz = e.ty.size(&Default::default());
             let scalar = |v: &VarRef| { let b = v.borrow(); b.global && !b.ty.is_array() && !b.ty.is_struct() && b.ty.q & Q_VOLATILE == 0 && !b.name.starts_with('.') };
+            let o3 = OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOLHO3K").is_err();
             match &e.kind {
+                ExprKind::Var(_) | ExprKind::Member(..) if o3 => return None,
                 ExprKind::Var(v) if (sz == 1 || sz == 2) && scalar(v) && e.ty.is_integer() => return Some((vkey(v), -1)),
                 ExprKind::Member(b, _, off, None) if (sz == 1 || sz == 2) && e.ty.is_integer() => {
                     if let ExprKind::Var(v) = &b.kind {
@@ -920,7 +922,8 @@ fn loop_hoist(s: &mut Stmt) {
         }
         if let ExprKind::Bin(BinOp::Mul, a, k) = &e.kind {
             let k = const_val(k)?;
-            if k > 2 && k & (k - 1) != 0 && e.ty.size(&Default::default()) == 2 {
+            let pw = std::env::var("NOLHPOW2").is_err() && k >= 4 && matches!(&strip_casts(a).kind, ExprKind::Var(v) if v.borrow().global || std::env::var("NOLHPOWL").is_err());
+            if k > 2 && (k & (k - 1) != 0 || pw) && e.ty.size(&Default::default()) == 2 {
                 if let ExprKind::Var(v) = &strip_casts(a).kind {
                     let b = v.borrow();
                     if !b.addr_taken && !b.ty.is_array() && !b.ty.is_struct() && !b.name.starts_with('.') {
@@ -3011,8 +3014,14 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                     || std::env::var("NOTBLLL").is_err() && matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, _)) if o == ".DATA.H");
                 if n.starts_with("L_") && !used.contains(n) && after_jump {
                     i += 1;
+                    let b0 = i;
                     while i < body.len() && !matches!(body[i], Line::Label(_)) {
                         i += 1;
+                    }
+                    // (a loop's entry jump alone: its lines kept)
+                    let blk = &body[b0..i];
+                    if std::env::var("NODEADENTRY").is_err() && blk.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\0entry")) && blk.iter().all(|l| matches!(l, Line::Dbg(_) | Line::Br(..))) && blk.iter().filter(|l| matches!(l, Line::Br(..))).count() == 1 {
+                        out.extend(blk.iter().filter(|l| matches!(l, Line::Dbg(d) if d.starts_with("._LINE"))).cloned());
                     }
                     changed = true;
                     continue;
@@ -6221,8 +6230,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         // (only the heaviest kept global put first for a loop)
         let gmax = live.iter().filter(|v| &*v.borrow().name == ".g").map(|v| given.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
         let heavy = |v: &VarRef| std::env::var("NOGLOOPMAX").is_ok() || given.get(&vkey(v)).copied().unwrap_or(0) >= gmax;
-        let ga = gf && gloop(a.1) && heavy(a.1);
-        let gb = gf && gloop(b.1) && heavy(b.1);
+        // (or read for a loop's hoisted value, set before the loop)
+        let glh = |v: &VarRef| std::env::var("NOGLHLOOP").is_err() && &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.uses.contains(&vkey(v)) && n.expr.map_or(false, |e| { let mut hit = false; crate::ast::walk_expr(unsafe { &*e }, &mut |x| hit |= matches!(&x.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(t) if &*t.borrow().name == ".lh") && mentions(r, vkey(v)) && matches!(&r.kind, ExprKind::Bin(BinOp::Mul, _, k) if const_val(k).map_or(false, |k| k > 0 && k & (k - 1) == 0)))); hit }));
+        let ga = gf && (gloop(a.1) || glh(a.1)) && heavy(a.1);
+        let gb = gf && (gloop(b.1) || glh(b.1)) && heavy(b.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
