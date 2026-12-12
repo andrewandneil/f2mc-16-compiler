@@ -2181,6 +2181,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_exitload(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
+                    if self.level() >= 1 { tmps.extend(crate::opt::cse_bfrow(&mut b2)); }
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
                     tmps.extend(crate::opt::cse_fe(&mut b2));
@@ -2647,9 +2648,12 @@ impl<'a> Gen<'a> {
 
         let mut frame: i32 = temps.iter().sum::<u32>() as i32;
         // (kept rows over the ?: temporaries' space)
+        // (a bit-field's kept row (cse_bfrow): past all the locals (NOBFROWLAST))
+        let bflast: Vec<VarRef> = if std::env::var("NOBFROWLAST").is_err() { self.frame_tmps.iter().filter(|t| crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).cloned().collect() } else { vec![] };
+        locs.retain(|l| !bflast.iter().any(|t| std::rc::Rc::ptr_eq(t, l)));
         if std::env::var("NOLCOVER").is_err() && !self.frame_tmps.is_empty() {
             let mut f0 = 0i32;
-            for t in &self.frame_tmps {
+            for t in self.frame_tmps.iter().filter(|t| !bflast.iter().any(|b| std::rc::Rc::ptr_eq(b, t))) {
                 f0 += t.borrow().ty.size(&self.m) as i32;
                 t.borrow_mut().offset = -f0;
             }
@@ -2684,6 +2688,13 @@ impl<'a> Gen<'a> {
                 Slot::V(v) => v.borrow_mut().offset = -frame,
                 Slot::T(i, _) => stemp_all[*i] = -frame,
             }
+        }
+        for t in &bflast {
+            frame += t.borrow().ty.size(&self.m) as i32;
+            if frame % 2 != 0 {
+                frame += 1;
+            }
+            t.borrow_mut().offset = -frame;
         }
         if frame % 2 != 0 {
             frame += 1;
@@ -3136,10 +3147,14 @@ impl<'a> Gen<'a> {
                     if std::env::var("NOFBF3DEAD").is_err() && i > 0 && matches!(&body[i - 1], Line::Ins(o, a) if o == "ADDL" && a == "A, RL0") && {
                         let k01 = ["RW0", "RW1", "RL0", "R0", "R1"];
                         let mut dead = true;
-                        for l in &body[i + 2..] {
+                        for (j, l) in body.iter().enumerate().skip(i + 2) {
                             match l {
                                 Line::Ins(o, a) => {
                                     if !mentions(a, &k01[..3]) { continue; }
+                                    // (RW0 saved about a block copy: not a read (NOFBF3MOVS))
+                                    if std::env::var("NOFBF3MOVS").is_err() && o == "MOVW" && a.ends_with(", RW0") && body[j + 1..].iter().take(8).any(|x| matches!(x, Line::Ins(o2, _) if o2.starts_with("MOVS"))) {
+                                        continue;
+                                    }
                                     let mut p = a.splitn(2, ',');
                                     let dst = p.next().unwrap_or("").trim();
                                     let src = p.next().unwrap_or("");
@@ -9681,6 +9696,16 @@ impl<'a> Gen<'a> {
                             if member_off.is_some() {
                                 self.far_member_used = true;
                             }
+                            // (a bit-field's kept row (cse_bfrow), no column:
+                            // the symbol, the row added from the frame)
+                            if k == 0 && std::env::var("NOBFROWSYM").is_err() && matches!(&strip_casts(rest[0]).kind, ExprKind::Var(v) if crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(v)))) {
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit("ADDL", &format!("A, {}", m0.fmt()));
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                return Mem::RegL(2, 0);
+                            }
                             self.emit("MOVL", &format!("A, {}", m0.fmt()));
                             let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
                             self.emit("ADDL", &format!("A, #{}", s));
@@ -10641,7 +10666,9 @@ impl<'a> Gen<'a> {
         // negative added)
         if ts == 4 && fs == 2 && from.is_signed() && (1..4).contains(&self.level()) && std::env::var("NOSUBNEG").is_err() {
             if let ExprKind::Bin(BinOp::Sub, a, k) = &x.kind {
-                if let Some(k) = const_of(k) {
+                // (not an unsigned byte's in memory: SUBW, as written (NOSUBNEGU))
+                let ub = std::env::var("NOSUBNEGU").is_err() && { let sa = strip_casts(a); sa.ty.size(&self.m) == 1 && !sa.ty.is_signed() && !matches!(self.mem_operand(sa), Some(Mem::Rv(_))) };
+                if let Some(k) = const_of(k).filter(|_| !ub) {
                     if k > 0 {
                         self.ev(a);
                         self.emit("ADDW", &format!("A, #{}", -k));
@@ -16782,6 +16809,30 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             _ => None,
         };
         if let Some((sym, x, sh, d, simple)) = far_pow2.clone() {
+            // (optimized: the row scaled first, kept in RL0, the column
+            // added to the symbol (NOFPOW2S))
+            if !simple && self.level() >= 1 && !self.f16 && std::env::var("NOFPOW2S").is_err() {
+                let Some((_, idx, _)) = far_indexed(strip_casts(r), &self.m) else { unreachable!() };
+                self.ev(idx);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.load_unit(&f);
+                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.use_reg(4);
+                self.emit("MOVW", "RW4, A");
+                self.emit("MOVL", "A, RL0");
+                let at = if d > 0 { format!("{}+{}", sym, d) } else if d < 0 { format!("{}{}", sym, d) } else { sym.to_string() };
+                self.emit("ADDL", &format!("A, #{}", at));
+                let rty = strip_casts(r).ty.clone();
+                let lt = if l.ty.size(&self.m) == 1 && rty.size(&self.m) == 2 { l.ty.clone() } else { rty };
+                let narrowed = lt.size(&self.m) == 1 && !lt.is_signed();
+                self.far_read(0, &lt);
+                self.field_insert(&f, is_ubyte_load(strip_casts(r)) || narrowed);
+                self.emit("ORW", "A, RW4");
+                self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+                return;
+            }
             if !simple {
                 self.ev(x);
                 self.use_reg(0);
@@ -16911,6 +16962,35 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 },
                 _ => None,
             };
+            // (a row kept past the statement in the frame (cse_bfrow): made
+            // in RL2, stored, the unit in RW7, the column added to the
+            // symbol (NOBFROWFR))
+            if kept.is_none() && std::env::var("NOBFROWFR").is_err() {
+                if let ExprKind::Assign(None, v, mx) = &strip_casts(idx).kind {
+                    let fr = match &strip_casts(v).kind { ExprKind::Var(x) if crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(x))) => self.mem_operand(strip_casts(v)).filter(|m| matches!(m, Mem::Frame(_))), _ => None };
+                    if let Some(fm) = fr {
+                        self.ev(mx);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.emit("MOVL", &format!("{}, A", fm.fmt()));
+                        self.load_unit(&f);
+                        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                        self.use_reg(7);
+                        self.emit("MOVW", "RW7, A");
+                        self.emit("MOVL", "A, RL2");
+                        let at = if d > 0 { format!("{}+{}", sym, d) } else if d < 0 { format!("{}{}", sym, d) } else { sym.to_string() };
+                        self.emit("ADDL", &format!("A, #{}", at));
+                        self.emit("MOVL", "RL2, A");
+                        let rty = strip_casts(r).ty.clone();
+                        self.load_mem(&Mem::RegL(2, 0), &rty);
+                        self.field_insert(&f, is_ubyte_load(strip_casts(r)));
+                        self.emit("ORW", "A, RW7");
+                        self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+                        return;
+                    }
+                }
+            }
             // (RW0 or RW1 holding a variable: the unit first, then the index)
             if kept.is_none() && self.level() >= 1 && std::env::var("NOFBF3").is_err() && self.reg_vars.values().any(|r| *r <= 1) && self.is_simple(strip_casts(idx)) && !calls_helper(idx) {
                 self.load_unit(&f);
@@ -16935,10 +17015,32 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(1);
                 self.emit("MOVL", "RL0, A");
             }
+            // (a row kept past the statement (cse_bfrow): read from it, the
+            // column added to the symbol; kept in RL2: the unit in RW1, else RW7)
+            let bfrow = matches!(&strip_casts(idx).kind, ExprKind::Assign(None, v, _) if matches!(&strip_casts(v).kind, ExprKind::Var(x) if crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(x)))));
+            let uw = if bfrow && kept.as_deref() == Some("RL2") { if self.reg_vars.values().any(|r| *r == 1) { 7 } else { 1 } } else { 4 };
             self.load_unit(&f);
             self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
-            self.use_reg(4);
-            self.emit("MOVW", "RW4, A");
+            self.use_reg(uw);
+            self.emit("MOVW", &format!("RW{}, A", uw));
+            if bfrow && kept.is_some() {
+                self.emit("MOVL", &format!("A, {}", kept.as_deref().unwrap()));
+                let at = if d > 0 { format!("{}+{}", sym, d) } else if d < 0 { format!("{}{}", sym, d) } else { sym.to_string() };
+                self.emit("ADDL", &format!("A, #{}", at));
+                let rty = strip_casts(r).ty.clone();
+                if uw != 4 {
+                    self.use_reg(6);
+                    self.use_reg(7);
+                    self.emit("MOVL", "RL3, A");
+                    self.load_mem(&Mem::RegL(3, 0), &rty);
+                } else {
+                    self.far_read(0, &rty);
+                }
+                self.field_insert(&f, is_ubyte_load(strip_casts(r)));
+                self.emit("ORW", &format!("A, RW{}", uw));
+                self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+                return;
+            }
             self.emit("MOVL", &format!("A, #{}", sym));
             self.emit("ADDL", &format!("A, {}", kept.as_deref().unwrap_or("RL0")));
             let rty = strip_casts(r).ty.clone();
@@ -19406,7 +19508,7 @@ fn p_far(e: &Expr, m: &Model) -> bool {
     matches!(&e.kind, ExprKind::Deref(p) if p.ty.is_far_ptr(m))
 }
 
-fn far_indexed<'e>(e: &'e Expr, m: &Model) -> Option<(String, &'e Expr, i32)> {
+pub(crate) fn far_indexed<'e>(e: &'e Expr, m: &Model) -> Option<(String, &'e Expr, i32)> {
     if let ExprKind::Member(b, _, off, None) = &e.kind {
         return far_indexed(b, m).map(|(s, i, d)| (s, i, d + *off as i32));
     }

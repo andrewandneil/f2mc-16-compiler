@@ -7600,6 +7600,22 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if is_long && &*v.borrow().name == ".ilr" {
             continue;
         }
+        // (a bit-field's kept row (cse_bfrow): the frame with a named long
+        // among the locals, else RL0, else RL2 (NOBFROWL0))
+        if is_long && std::env::var("NOBFROWL0").is_err() && BFROW_T.with(|m| m.borrow().contains(&k)) {
+            let named_long = live.iter().any(|x| !x.borrow().name.starts_with('.') && x.borrow().ty.size(&Default::default()) == 4 && !x.borrow().ty.is_ptr() && !x.borrow().ty.is_float() && x.borrow().ty.as_base().is_some());
+            if !named_long {
+                for p in [0u8, 4] {
+                    let clash = out.iter().any(|(o, rr)| (*rr == p || *rr == p + 1 || longs.contains(o) && *rr + 1 == p) && inter.contains(&(k, *o)));
+                    if !clash && !(p == 0 && (sw0.contains(&k) || RESV01.with(|c| c.get()))) {
+                        out.insert(k, p);
+                        longs.insert(k);
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         if is_long {
             // (a long: the pair RW0, RW1)
             let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
@@ -7896,6 +7912,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if !changed {
                 FE_RELOAD.with(|m| *m.borrow_mut() = reload);
                 break;
+            }
+        }
+    }
+    // (a bit-field's kept row (cse_bfrow) in RL0 with a named local in
+    // RW0 or RW1: RL2, else the frame (NOBFROWL0))
+    if std::env::var("NOBFROWL0").is_err() && live.iter().any(|x| !x.borrow().name.starts_with('.') && out.get(&vkey(x)).map_or(false, |r| *r <= 1)) {
+        let ks: Vec<VKey> = out.iter().filter(|(k, r)| **r == 0 && BFROW_T.with(|m| m.borrow().contains(*k))).map(|(k, _)| *k).collect();
+        for k in ks {
+            out.remove(&k);
+            let clash = out.iter().any(|(o, rr)| (*rr == 4 || *rr == 5 || longs.contains(o) && *rr + 1 == 4) && inter.contains(&(k, *o)));
+            if !clash {
+                out.insert(k, 4);
             }
         }
     }
@@ -17868,6 +17896,120 @@ pub fn cse_xload(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     go(body, &mut out);
+    out
+}
+
+/// Optimized: a bit-field set from a far table's element at a computed
+/// index scaled by a power of two (the row made first, kept while the
+/// field's unit is cleared), the same row read again in the plain
+/// statements after it, nothing called or written there: the row kept
+/// (`.lc`) for them (NOBFROW; gold probe lrowmem f1, key_event).
+thread_local! {
+    pub static BFROW_T: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+pub fn cse_bfrow(body: &mut Stmt) -> Vec<VarRef> {
+    BFROW_T.with(|m| m.borrow_mut().clear());
+    let mut out = vec![];
+    if std::env::var("NOBFROW").is_ok() {
+        return out;
+    }
+    fn row(r: &Expr) -> Option<&Expr> {
+        let m = crate::ast::Model::default();
+        let (_, idx, _) = crate::codegen::far_indexed(strip_casts(r), &m)?;
+        let ExprKind::Bin(BinOp::Mul, x, c) = &strip_casts(idx).kind else { return None };
+        if idx.ty.size(&m) != 4 || !const_val(strip_casts(c)).is_some_and(|k| k > 0 && k & (k - 1) == 0) || matches!(strip_casts(x).kind, ExprKind::Var(_)) {
+            return None;
+        }
+        Some(idx)
+    }
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => {
+                for i in 0..v.len() {
+                    walk(&mut v[i], out);
+                }
+                let mut i = 0;
+                while i < v.len() {
+                    let Stmt::Expr(e) = &v[i] else { i += 1; continue };
+                    let ExprKind::Assign(None, l, r) = &e.kind else { i += 1; continue };
+                    // (a field of two bits or more: its unit cleared, not a
+                    // single bit moved)
+                    if !matches!(&strip_casts(l).kind, ExprKind::Member(_, _, _, Some((_, w))) if *w >= 2) {
+                        i += 1;
+                        continue;
+                    }
+                    let Some(idx) = row(r) else { i += 1; continue };
+                    let key = sx(idx);
+                    let ity = idx.ty.clone();
+                    // (the variables the row reads)
+                    let mut ks: Vec<VKey> = vec![];
+                    crate::ast::walk_expr(idx, &mut |x| if let ExprKind::Var(v) = &x.kind { ks.push(vkey(v)); });
+                    let mut glob = false;
+                    crate::ast::walk_expr(idx, &mut |x| if let ExprKind::Var(v) = &x.kind { let b = v.borrow(); glob |= b.global || b.storage == Storage::Static || b.addr_taken; });
+                    let mut last = i;
+                    for b in i + 1..v.len() {
+                        let Stmt::Expr(e2) = &v[b] else { break };
+                        let mut bad = false;
+                        let mut n = 0;
+                        crate::ast::walk_expr(e2, &mut |x| {
+                            match &x.kind {
+                                ExprKind::Call(..) => bad = true,
+                                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+                                    let mut y: &Expr = strip_casts(l);
+                                    while let ExprKind::Member(a, ..) = &y.kind { y = strip_casts(a); }
+                                    match &y.kind {
+                                        ExprKind::Var(w) => bad |= ks.contains(&vkey(w)),
+                                        _ => bad |= glob,
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if sx(x) == key { n += 1; }
+                        });
+                        if n > 0 {
+                            last = b;
+                        }
+                        if bad {
+                            if n > 0 { last = b - 1; }
+                            break;
+                        }
+                    }
+                    if last == i {
+                        i += 1;
+                        continue;
+                    }
+                    let mut t = atemp(&ity);
+                    if let ExprKind::Var(x) = &t.kind { x.borrow_mut().name = ".lc".into(); out.push(x.clone()); BFROW_T.with(|m| m.borrow_mut().insert(vkey(x))); }
+                    for b in i..=last {
+                        let Stmt::Expr(e) = &mut v[b] else { continue };
+                        let mut first = b == i;
+                        walk_mut(e, &mut |x| {
+                            if x.ty.size(&Default::default()) != 4 || sx(x) != key {
+                                return false;
+                            }
+                            let line = x.line;
+                            t.line = line;
+                            if first {
+                                first = false;
+                                *x = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(x.clone())), ty: ity.clone(), line };
+                            } else {
+                                *x = t.clone();
+                            }
+                            true
+                        });
+                    }
+                    i = last + 1;
+                }
+            }
+            Stmt::If(_, a, b, _) => {
+                walk(a, out);
+                if let Some(b) = b { walk(b, out); }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out),
+            _ => {}
+        }
+    }
+    walk(body, &mut out);
     out
 }
 
