@@ -7812,6 +7812,61 @@ enum Reg {
     V(u8),
 }
 
+/// The virtual words (VWn, VLn) live into and out of each line: a
+/// plain move into one its setting, every other mention a read.
+fn vlive(body: &[Line]) -> Vec<(u8, u8)> {
+    let n = body.len();
+    let mut du: Vec<(u8, u8)> = vec![(0, 0); n];
+    for (i, l) in body.iter().enumerate() {
+        let (o, a) = match l { Line::Ins(o, a) | Line::Br(o, a, _) => (o.as_str(), a.as_str()), _ => continue };
+        let mov = matches!(o, "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA" | "MOVZ");
+        let (mut d, mut u) = (0u8, 0u8);
+        let b = a.as_bytes();
+        let mut k = 0;
+        while k + 2 < b.len() + 0 || k + 2 == b.len() {
+            if k + 2 >= b.len() { break; }
+            let ok = (k == 0 || !(b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_')) && b[k] == b'V' && (b[k + 1] == b'W' || b[k + 1] == b'L') && b[k + 2].is_ascii_digit() && (k + 3 >= b.len() || !(b[k + 3].is_ascii_alphanumeric() || b[k + 3] == b'_'));
+            if ok {
+                let w = b[k + 2] - b'0';
+                let m: u8 = if b[k + 1] == b'L' { 3u8 << (w & !1) } else { 1u8 << w };
+                let first = k == 0 && a[3..].starts_with(", ");
+                if mov && first && !(a[5..].contains(&a[..3])) { d |= m; } else { u |= m; }
+                k += 3;
+                continue;
+            }
+            k += 1;
+        }
+        du[i] = (d, u);
+    }
+    let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(t) = l { Some((t.as_str(), i)) } else { None }).collect();
+    let all_labels: Vec<usize> = labels.values().copied().collect();
+    let succ = |i: usize| -> Vec<usize> {
+        match &body[i] {
+            Line::Br(o, _, t) => {
+                let mut v: Vec<usize> = labels.get(t.as_str()).copied().into_iter().collect();
+                if !matches!(o.as_str(), "BRA" | "JMP" | "JMPP") && i + 1 < n { v.push(i + 1); }
+                v
+            }
+            Line::Ins(o, _) if o.starts_with("RET") => vec![],
+            Line::Ins(o, _) if o.starts_with("JMP") => all_labels.clone(),
+            _ => if i + 1 < n { vec![i + 1] } else { vec![] },
+        }
+    };
+    let succs: Vec<Vec<usize>> = (0..n).map(succ).collect();
+    let mut lin = vec![0u8; n];
+    let mut lout = vec![0u8; n];
+    loop {
+        let mut ch = false;
+        for i in (0..n).rev() {
+            let o = succs[i].iter().fold(0u8, |m, &j| m | lin[j]);
+            let x = du[i].1 | (o & !du[i].0);
+            if o != lout[i] || x != lin[i] { ch = true; lout[i] = o; lin[i] = x; }
+        }
+        if !ch { break; }
+    }
+    lin.into_iter().zip(lout).collect()
+}
+
 /// The register names in an operand string, with their spans.
 fn reg_tokens(s: &str) -> Vec<(usize, usize, Reg)> {
     let b = s.as_bytes();
@@ -8691,11 +8746,22 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                         !body.iter().enumerate().any(|(j, l)| j > last && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= last)))
                     };
+                    // (a long local's pair first set past the setting,
+                    // nothing jumping back over it: free there (NOLSEGUB))
+                    let lsub = std::env::var("NOLSEGUB").is_err();
+                    let vl = if lsub { vlive(body) } else { vec![] };
+                    let lub = |hl: &Vec<(u8, (usize, usize))>, w: u8, s: (usize, usize)| -> bool {
+                        w >= 4 && vars.contains(&w) && !hl.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1)
+                            && (s.0..=s.1).all(|i| (vl[i].0 | vl[i].1) & (1 << w) == 0)
+                            // (nor one set later in the same statement)
+                            && !body[s.1..].iter().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE"))).any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("VL{}, ", w & !1)) || a.starts_with(&format!("VW{}, ", w))))
+                    };
+                    if std::env::var("DBGLSEG").is_ok() { eprintln!("LSEG {:?} flat={} segs={:?} vars={:?}", r, flat, segs, vars); }
                     if segs.len() > 1 && flat && std::env::var("NOLSEG").is_err() {
                         let mut chosen = vec![];
                         let mut hl = held.clone();
                         for s in &segs {
-                            match [0u8, 2, 3].iter().find(|l| (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s))) {
+                            match [0u8, 2, 3].iter().find(|l| (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
                                 Some(l) => {
                                     hl.push((2 * *l, *s));
                                     hl.push((2 * *l + 1, *s));
