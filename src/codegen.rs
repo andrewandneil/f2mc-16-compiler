@@ -2128,6 +2128,11 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
+                    tmps.extend(crate::opt::cse_ifexitval(&mut b2));
+                    // (arms every path of which leaves by a break or a return (NOTAILBRK))
+                    if std::env::var("NOTAILBRK").is_err() {
+                        tmps.extend(crate::opt::cse_scaled_tail2(&mut b2, true));
+                    }
                     crate::opt::lh_cse_merge(&mut b2);
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
@@ -10487,8 +10492,12 @@ impl<'a> Gen<'a> {
                 {
                     // the operand's address first, then the constant, then the load
                     let so = strip_casts(other);
+                    let n0 = self.out.iter().filter(|l| matches!(l, Line::Ins(..))).count();
                     let m = self.address_operand(so);
-                    if let Mem::Reg(..) = m {
+                    // (an operand needing no instruction of its own, a kept
+                    // index's register at a symbol: the constant first too (NOIXMUL))
+                    let free = std::env::var("NOIXMUL").is_err() && self.level() >= 1 && self.out.iter().filter(|l| matches!(l, Line::Ins(..))).count() == n0 && !matches!(m, Mem::InA | Mem::InAx);
+                    if matches!(m, Mem::Reg(..)) || free {
                         self.ev(k);
                         self.load_mem(&m, &so.ty);
                         self.emit("MULUW", "A");
@@ -19010,6 +19019,8 @@ fn ends_open_if(s: &Stmt) -> bool {
         Stmt::If(_, a, None, _) => !jumps(a),
         // (or an else not left by a jump)
         Stmt::If(_, _, Some(b), _) if std::env::var("NOIFELSEOPEN").is_err() => !jumps(b),
+        // (a body ending in a for loop: entered at the test without markers; NOENTMFOR)
+        Stmt::For(..) if std::env::var("NOENTMFOR").is_err() => true,
         _ => false,
     }
 }
