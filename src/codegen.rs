@@ -96,6 +96,14 @@ impl Mem {
                     format!("@RW{}+{}", r, d)
                 }
             }
+            // (a kept long register variable's: virtual)
+            Mem::RegL(r, d) if *r != 0xff && *r & 0x80 != 0 => {
+                if *d == 0 {
+                    format!("@VL{}", r & 0x7f)
+                } else {
+                    format!("@VL{}+{}", r & 0x7f, d)
+                }
+            }
             Mem::RegL(r, d) => {
                 if *d == 0 {
                     format!("@RL{}", r)
@@ -339,6 +347,9 @@ pub struct Gen<'a> {
     gscalar_regs: Vec<String>,
     /// long temporaries kept in the frame
     frame_tmps: Vec<VarRef>,
+    /// the kept row put in the frame at its next read: 0 not set, 1 in RL2, 2 in the frame
+    lc_phase: u8,
+    lc_read: bool,
     // (common values kept in the frame among the locals: .cx)
     frame_locs: Vec<VarRef>,
     /// O1: the far table whose address RL0 holds
@@ -572,6 +583,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             scalars: Default::default(),
             gscalar_regs: vec![],
             frame_tmps: vec![],
+            lc_phase: 0,
+            lc_read: false,
             frame_locs: vec![],
             far_base: None,
             fn_leaf: false,
@@ -2050,6 +2063,8 @@ impl<'a> Gen<'a> {
         self.gscalar_regs.clear();
         self.csb_copy.clear();
         self.frame_tmps.clear();
+        self.lc_phase = 0;
+        self.lc_read = false;
         self.frame_locs.clear();
         self.sw_regs.clear();
         if std::env::var("NOFNCLR").is_err() {
@@ -2149,6 +2164,10 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
+                    tmps.extend(crate::opt::cse_fe(&mut b2));
+                    for k in crate::opt::FE_GONE.with(|m| m.borrow().clone()) {
+                        self.dead_locals.insert(k);
+                    }
                     if std::env::var("DBGB2").as_deref() == Ok("tree") {
                         crate::opt::st_dump(&b2, 0);
                     } else if std::env::var("DBGB2").is_ok() {
@@ -2185,6 +2204,21 @@ impl<'a> Gen<'a> {
                 // (in a tie: the global referenced least in the whole
                 // file, then the one declared first, takes the lower
                 // register)
+                // (a local left in A for a kept row: read once after the
+                // keeping, or given its place again)
+                for k in crate::opt::ROW_KEEP.with(|m| m.borrow().clone()) {
+                    let mut reads = 0usize;
+                    crate::opt::each_expr(&b2, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                        if matches!(&x.kind, ExprKind::Var(v) if crate::opt::vkey(v) == k) {
+                            reads += 1;
+                        }
+                    }));
+                    // (the set counted too)
+                    if reads != 2 {
+                        self.in_a.remove(&k);
+                        self.dead_locals.remove(&k);
+                    }
+                }
                 let mut all = flocals.clone();
                 all.extend(tmps.iter().cloned());
                 all.extend(gs.iter().map(|(t, _, _)| t.clone()));
@@ -2266,7 +2300,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2439,7 +2473,12 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     let ctf = std::env::var("NOCTF").is_err();
-                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".csf" | ".lf") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    // (a kept row put in the frame past its elements' addresses)
+                    if crate::opt::LC_SPILL.with(|c| c.borrow().is_some()) {
+                        let (a, b): (Vec<VarRef>, Vec<VarRef>) = self.frame_tmps.drain(..).partition(|t| &*t.borrow().name == ".fe");
+                        self.frame_tmps = a.into_iter().chain(b).collect();
+                    }
                     self.frame_locs = tmps.iter().filter(|t| &*t.borrow().name == ".cx" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
@@ -3394,7 +3433,21 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ statements
 
     fn stmt(&mut self, s: &Stmt) {
-        self.stmt_t(s, false)
+        self.stmt_t(s, false);
+        if self.lc_phase == 1 && self.lc_read {
+            self.lc_phase = 2;
+        }
+        if self.lc_phase == 0 && matches!(s, Stmt::Expr(_)) && crate::opt::LC_SPILL.with(|c| c.borrow().is_some()) {
+            let lk = crate::opt::LC_SPILL.with(|c| c.borrow().unwrap());
+            let mut set = false;
+            if let Stmt::Expr(e) = s {
+                crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) = &x.kind { set |= matches!(&l.kind, ExprKind::Var(v) if crate::opt::vkey(v) == lk); });
+            }
+            if set {
+                self.lc_phase = 1;
+                self.lc_read = false;
+            }
+        }
     }
 
     /// `tail`: the statement is the last thing before the function's exit.
@@ -8626,6 +8679,10 @@ impl<'a> Gen<'a> {
                         self.far_keys.insert(name.clone(), key);
                     }
                     Some(Mem::Sym(name, 0, sp))
+                } else if self.lc_phase < 2 && crate::opt::LC_SPILL.with(|c| *c.borrow() == Some(std::rc::Rc::as_ptr(v))) {
+                    self.use_reg(4);
+                    self.use_reg(5);
+                    Some(Mem::RvL(4))
                 } else if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(v)) {
                     if vb.ty.size(&self.m) == 4 {
                         Some(Mem::RvL(*r))
@@ -8650,6 +8707,14 @@ impl<'a> Gen<'a> {
                 {
                     let (gb, gd) = split_disp(p);
                     if let ExprKind::Var(v) = &strip_casts(gb).kind {
+                        // (a far element's kept address: through its long register)
+                        if &*v.borrow().name == ".fe" {
+                            if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(v)).copied() {
+                                self.use_reg(r as usize);
+                                self.use_reg(r as usize + 1);
+                                return Some(Mem::RegL(0x80 | r, gd));
+                            }
+                        }
                         if matches!(&*v.borrow().name, ".g" | ".p") || std::env::var("NORVPTR").is_err() && !gb.ty.is_far_ptr(&self.m) {
                             if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(v)).copied() {
                                 self.use_reg(r as usize);
@@ -8843,6 +8908,39 @@ impl<'a> Gen<'a> {
 
     /// Evaluate into A.
     fn ev(&mut self, e: &Expr) {
+        // (the kept row's first read after its set: put in the frame first)
+        if self.lc_phase == 1 && !self.lc_read {
+            if let ExprKind::Var(v) = &e.kind {
+                if crate::opt::LC_SPILL.with(|c| *c.borrow() == Some(std::rc::Rc::as_ptr(v))) {
+                    let off = v.borrow().offset;
+                    self.use_reg(4);
+                    self.use_reg(5);
+                    self.emit("MOVL", "A, VL4");
+                    self.emit("MOVL", "VL4, A");
+                    self.emit("MOVL", &format!("{}, A", Mem::Frame(off).fmt()));
+                    self.emit("MOVL", "A, VL4");
+                    self.lc_read = true;
+                    return;
+                }
+            }
+        }
+        // (a far element whose kept address is in the frame: the address
+        // read back into a long register, the element through it)
+        if matches!(e.kind, ExprKind::Member(..) | ExprKind::Deref(_)) {
+            if let Some(v) = crate::opt::fe_arg(e) {
+                if !self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)) {
+                    if let Some(r) = crate::opt::FE_RELOAD.with(|m| m.borrow().get(&crate::opt::vkey(v)).copied()) {
+                        let off = v.borrow().offset;
+                        self.use_reg(r as usize);
+                        self.use_reg(r as usize + 1);
+                        self.emit("MOVW", &format!("VW{}, {}", r, Mem::Frame(off).fmt()));
+                        self.emit("MOVW", &format!("VW{}, {}", r + 1, Mem::Frame(off + 2).fmt()));
+                        self.load_mem(&Mem::RegL(0x80 | r, 0), &e.ty);
+                        return;
+                    }
+                }
+            }
+        }
         // optimized: a value put in a variable's place is computed at its
         // own statement, before the line of the one reading it
         if e.line & crate::opt::SUBST_MARK != 0 && e.line != crate::opt::SUNK && self.level() >= 1 {
@@ -9394,6 +9492,23 @@ impl<'a> Gen<'a> {
                         }
                     }
                     let helper = |x: &Expr| { let mut h = false; crate::ast::walk_expr(x, &mut |y| h |= matches!(&y.kind, ExprKind::Bin(BinOp::Mul | BinOp::Div | BinOp::Mod, _, q) if !matches!(const_of(q), Some(c) if c > 0 && c & (c - 1) == 0)) || matches!(y.kind, ExprKind::Call(..))); h };
+                    // (a kept row in the frame: it, then the symbol with the
+                    // displacement)
+                    if ok && rest.len() == 1 && sym.is_some() && std::env::var("NOFARLCMEM").is_err() && matches!(&strip_casts(rest[0]).kind, ExprKind::Var(v) if &*v.borrow().name == ".lc" && v.borrow().ty.size(&self.m) == 4) {
+                        if let Some(m0) = self.mem_operand(strip_casts(rest[0])).filter(|m| matches!(m, Mem::Frame(_))) {
+                            let sym = sym.clone().unwrap();
+                            if member_off.is_some() {
+                                self.far_member_used = true;
+                            }
+                            self.emit("MOVL", &format!("A, {}", m0.fmt()));
+                            let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
+                            self.emit("ADDL", &format!("A, #{}", s));
+                            self.use_reg(4);
+                            self.use_reg(5);
+                            self.emit("MOVL", "RL2, A");
+                            return Mem::RegL(2, 0);
+                        }
+                    }
                     if ok && rest.len() == 2 && !helper(rest[1]) {
                         if let Some(sym) = sym {
                             if member_off.is_some() {
@@ -15917,6 +16032,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
 
     fn store_to(&mut self, m: &Mem, ty: &Ty, r: &Expr) {
         let sz = ty.size(&self.m);
+        // (a local left in A for a kept row: the value, a byte extended)
+        if matches!(m, Mem::InA) && std::env::var("NOFLMUL2").is_err() {
+            self.ev(r);
+            if sz == 1 {
+                self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
+            }
+            return;
+        }
         // (a long constant at a kept common index and a symbol: the address
         // made first)
         if sz == 4 && const_of(r).is_some() && std::env::var("NOIXLFIRST").is_err() && self.ix_cse(m) {

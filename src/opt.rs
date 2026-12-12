@@ -4782,6 +4782,9 @@ thread_local! {
     pub static COPY_DEAD: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a local left in A read again only through a far table row kept in RL2
     pub static ROW_ONCE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// a local left in A, read again only through a far table row kept by
+    /// cse_lrow (a shifted product): not put in its place
+    pub static ROW_KEEP: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// globals read again in a local's place through a conversion
     pub static CONV_G: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     /// (-O 1) a local's constant carried past an if: the line setting it
@@ -4793,6 +4796,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     CROSS_K.with(|m| m.borrow_mut().clear());
     CONV_G.with(|m| m.borrow_mut().clear());
     ROW_ONCE.with(|m| m.borrow_mut().clear());
+    ROW_KEEP.with(|m| m.borrow_mut().clear());
     COPY_DEAD.with(|m| m.borrow_mut().clear());
     COPY_LINES.with(|m| m.borrow_mut().clear());
     FOLDED.with(|m| m.borrow_mut().clear());
@@ -4922,7 +4926,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             if let ExprKind::Var(x) = &l.kind {
                 // (a ?: value's own temporary: kept)
                 let cond_t = matches!(strip_casts(r).kind, ExprKind::Cond(..)) && &*x.borrow().name == ".lv" && std::env::var("NOCONDKEEP").is_err();
-                if in_a.contains(&vkey(x)) && !cond_t && !matches!(strip_casts(r).kind, ExprKind::Call(..)) && std::env::var("KEEPA").is_err() {
+                if in_a.contains(&vkey(x)) && !cond_t && !matches!(strip_casts(r).kind, ExprKind::Call(..)) && !ROW_KEEP.with(|m| m.borrow().contains(&vkey(x))) && std::env::var("KEEPA").is_err() {
                     let k = vkey(x);
                     let mut v = (**r).clone();
                     if v.ty.size(&Default::default()) != l.ty.size(&Default::default()) || v.ty.is_signed() != l.ty.is_signed() {
@@ -5033,14 +5037,16 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     if std::env::var("DBGDEAD").is_ok() {
         for l in locals { eprintln!("LOCAL {} cand={} n={:?} dead={}", l.borrow().name, cands.contains(&vkey(l)), n.get(&vkey(l)), dead.contains(&vkey(l))); }
     }
-    drop_dead(body, &dead);
+    let mut d2 = dead.clone();
+    ROW_KEEP.with(|m| for k in m.borrow().iter() { d2.remove(k); });
+    drop_dead(body, &d2);
     // (a dead local set inside an expression: its value used as it is)
     if std::env::var("NODEADIN").is_err() {
         stmt_exprs_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
                 if let ExprKind::Assign(None, l, r) = &x.kind {
                     if let ExprKind::Var(v) = &strip_casts(l).kind {
-                        if dead.contains(&vkey(v)) {
+                        if d2.contains(&vkey(v)) {
                             let (ty, line) = (l.ty.clone(), x.line);
                             let r = (**r).clone();
                             *x = Expr { kind: ExprKind::Cast(Box::new(r), true), ty, line };
@@ -5121,12 +5127,14 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
             }
             match &q.kind {
                 ExprKind::Bin(BinOp::Add, a, b) if matches!(strip_casts(a).kind, ExprKind::Addr(_)) => match &strip_casts(b).kind {
-                    ExprKind::Bin(BinOp::Mul, x, k) if matches!(const_val(k), Some(c) if c > 0 && c & (c - 1) != 0) && strip_casts(b).ty.size(&Default::default()) == 4 => first_leaf(x),
+                    ExprKind::Bin(BinOp::Mul, x, k) if matches!(const_val(k), Some(c) if c > 0 && (c & (c - 1) != 0 || std::env::var("NOFLMUL2").is_err() && c > 1)) && strip_casts(b).ty.size(&Default::default()) == 4 => first_leaf(x),
                     _ => None,
                 },
                 _ => None,
             }
         }
+        // (a member of a far table's row)
+        ExprKind::Member(x, _, _, None) if std::env::var("NOFLMUL2").is_err() && matches!(x.kind, ExprKind::Deref(_)) => first_leaf(x),
         _ => None,
     }
 }
@@ -5373,7 +5381,7 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                         let mut all = 0usize;
                                         walk_expr(e2, &mut |y| {
                                             if let ExprKind::Bin(BinOp::Mul, a2, k2) = &y.kind {
-                                                if matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key) && matches!(const_val(k2), Some(c) if c > 0 && c & (c - 1) != 0) && y.ty.size(&Default::default()) == 4 {
+                                                if matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key) && matches!(const_val(k2), Some(c) if c > 0 && (c & (c - 1) != 0 || std::env::var("NOFLMUL2").is_err() && c > 1)) && y.ty.size(&Default::default()) == 4 {
                                                     here += 1;
                                                     prods.push(sx(y));
                                                 }
@@ -5389,6 +5397,21 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                         i += 1;
                                     }
                                     seen == cnt && cnt > 1 && prods.iter().all(|p| *p == prods[0])
+                                };
+                                // (the product a shift: the row kept by cse_lrow, the
+                                // index left in A and read there)
+                                let row_keep = row_once && std::env::var("NOFLMUL2").is_err() && {
+                                    let mut p2 = false;
+                                    if let Stmt::Expr(e2) = &v[j] {
+                                        walk_expr(e2, &mut |y| {
+                                            if let ExprKind::Bin(BinOp::Mul, a2, k2) = &y.kind {
+                                                if matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key) && matches!(const_val(k2), Some(c) if c > 1 && c & (c - 1) == 0) {
+                                                    p2 = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    p2
                                 };
                                 // (a copy into a local never read, then the read: past it)
                                 let mut copied_dead = false;
@@ -5413,7 +5436,9 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                             if copied_dead {
                                                 COPY_DEAD.with(|m| m.borrow_mut().insert(key));
                                             }
-                                            if row_once && n.get(&key).copied() != Some(1) {
+                                            if row_keep && n.get(&key).copied() != Some(1) {
+                                                ROW_KEEP.with(|m| m.borrow_mut().insert(key));
+                                            } else if row_once && n.get(&key).copied() != Some(1) {
                                                 ROW_ONCE.with(|m| m.borrow_mut().insert(key));
                                             }
                                             in_a.insert(key);
@@ -7311,8 +7336,13 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     // (a far array of three dimensions indexed through two helper products:
     // RL3 kept for the first, so no local in RW6/RW7)
     let far3 = std::env::var("NOFAR3SP").is_err() && crate::codegen::has_far_sum3(body);
+    let fes: Vec<VarRef> = order.iter().filter(|(_, v)| &*v.borrow().name == ".fe").map(|(_, v)| (*v).clone()).collect();
     for (_, v) in order {
         let k = vkey(v);
+        // (a far element's kept address: after the others)
+        if &*v.borrow().name == ".fe" {
+            continue;
+        }
         let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
             continue;
@@ -7476,6 +7506,118 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
                 v.borrow().name, PSTAND.with(|m| m.borrow().contains(&k)), first, last, v.borrow().line, w.get(&k).copied().unwrap_or(0), across_call.contains(&k), indexing.contains(&k), livecnt, join, ndefs, nuses, depth, fcalls, calls_in_span, b.saturating_sub(a), v.borrow().ty.size(&Default::default()), out.get(&k));
         }
     }
+    // (a far element's kept address: RL2, else RL3, else the frame)
+    for v in &fes {
+        let k = vkey(v);
+        for p in [4u8, 6] {
+            if p == 4 && fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k)) {
+                continue;
+            }
+            if !out.iter().any(|(o, rr)| (*rr == p || *rr == p + 1 || longs.contains(o) && *rr + 1 == p) && inter.contains(&(k, *o))) {
+                out.insert(k, p);
+                longs.insert(k);
+                break;
+            }
+        }
+        if std::env::var("DBGA").is_ok() {
+            eprintln!("FE w={} reg={:?} across={} clash={:?}", w.get(&k).copied().unwrap_or(0), out.get(&k), across_call.contains(&k), out.iter().filter(|(o, _)| inter.contains(&(k, **o))).map(|(o, r)| (unsafe { &**o }.borrow().name.to_string(), *r)).collect::<Vec<_>>());
+        }
+    }
+    // (one left in the frame, the row they are made from in RL2: the row
+    // in the frame, the first element's address in RL3, the one made at
+    // the row's last read in RL2, the others in the frame)
+    LC_SPILL.with(|c| *c.borrow_mut() = None);
+    if std::env::var("NOFESPILL").is_err() && fes.iter().any(|v| !out.contains_key(&vkey(v))) {
+        let lc = live.iter().find(|v| &*v.borrow().name == ".lc" && out.get(&vkey(v)) == Some(&4) && LROW_T.with(|m| m.borrow().contains(&vkey(v))));
+        if let Some(lc) = lc {
+            let lk = vkey(lc);
+            let dn = fl.nodes.iter().position(|n| n.defs.contains(&lk));
+            let cn = fl.nodes.iter().rposition(|n| n.uses.contains(&lk));
+            if let (Some(dn), Some(cn)) = (dn, cn) {
+                let at = |i: usize| -> Vec<VKey> { fes.iter().map(|v| vkey(v)).filter(|k| fl.nodes[i].defs.contains(k)).collect() };
+                let f1 = at(dn);
+                let f3 = if cn > dn { at(cn) } else { vec![] };
+                let fk: std::collections::HashSet<VKey> = fes.iter().map(|v| vkey(v)).collect();
+                let free = |k: VKey, p: u8| !out.iter().any(|(o, rr)| *o != lk && !fk.contains(o) && (*rr == p || *rr == p + 1 || longs.contains(o) && *rr + 1 == p) && inter.contains(&(k, *o)));
+                if f1.len() == 1 && f3.len() <= 1 && free(f1[0], 6) && f3.iter().all(|k| free(*k, 4)) && cn > dn {
+                    out.remove(&lk);
+                    longs.remove(&lk);
+                    for k in &fk {
+                        out.remove(k);
+                        longs.remove(k);
+                    }
+                    out.insert(f1[0], 6);
+                    longs.insert(f1[0]);
+                    for k in &f3 {
+                        out.insert(*k, 4);
+                        longs.insert(*k);
+                    }
+                    LC_SPILL.with(|c| *c.borrow_mut() = Some(lk));
+                }
+            }
+        }
+    }
+    // (one in the frame: read back at its argument into RL2, else RL3;
+    // an argument pushed after it reading RL2's kept address: that one in
+    // the frame too)
+    FE_RELOAD.with(|m| m.borrow_mut().clear());
+    if !fes.is_empty() {
+        loop {
+            let mut changed = false;
+            let mut reload: std::collections::HashMap<VKey, u8> = Default::default();
+            for n in &fl.nodes {
+                let Some(e) = n.expr else { continue };
+                let e: &Expr = unsafe { &*e };
+                let mut calls: Vec<*const Expr> = vec![];
+                crate::ast::walk_expr(e, &mut |x| if matches!(x.kind, ExprKind::Call(..)) { calls.push(x as *const Expr); });
+                for c in calls {
+                    let c: &Expr = unsafe { &*c };
+                    let ExprKind::Call(_, args) = &c.kind else { continue };
+                    for i in 0..args.len() {
+                        let Some(fv) = fe_arg(&args[i]) else { continue };
+                        let fk = vkey(fv);
+                        if out.contains_key(&fk) {
+                            continue;
+                        }
+                        // (the registers read by the arguments pushed after)
+                        let mut busy: std::collections::HashSet<u8> = Default::default();
+                        let mut fe4: Vec<VKey> = vec![];
+                        for a in &args[..i] {
+                            crate::ast::walk_expr(a, &mut |y| if let ExprKind::Var(w) = &y.kind {
+                                if let Some(r) = out.get(&vkey(w)) {
+                                    busy.insert(*r);
+                                    if longs.contains(&vkey(w)) {
+                                        busy.insert(*r + 1);
+                                        if *r == 4 && &*w.borrow().name == ".fe" {
+                                            fe4.push(vkey(w));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        let wbusy = |r: u8, busy: &std::collections::HashSet<u8>| busy.contains(&r) || busy.contains(&(r + 1));
+                        if !wbusy(4, &busy) {
+                            reload.insert(fk, 4);
+                        } else if !fe4.is_empty() && { let mut b2 = busy.clone(); b2.remove(&4); b2.remove(&5); !wbusy(4, &b2) } {
+                            for k2 in fe4 {
+                                out.remove(&k2);
+                                longs.remove(&k2);
+                            }
+                            changed = true;
+                        } else if !wbusy(6, &busy) {
+                            reload.insert(fk, 6);
+                        } else {
+                            panic!("cse_fe: no register to read a far element's address back into");
+                        }
+                    }
+                }
+            }
+            if !changed {
+                FE_RELOAD.with(|m| *m.borrow_mut() = reload);
+                break;
+            }
+        }
+    }
     out
 }
 
@@ -7520,6 +7662,7 @@ fn reg_tokens(s: &str) -> Vec<(usize, usize, Reg)> {
         }
         i += 1;
     }
+
     out
 }
 
@@ -10137,6 +10280,211 @@ pub fn cse_lbf(body: &mut Stmt) -> Vec<VarRef> {
 thread_local! {
     pub static IFROW_X: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
+/// A local set from a far table's element and read once, as a call's
+/// argument a few statements on: the element's address worked out at the
+/// set, kept in a long temporary (`.fe`), the element read at the push.
+thread_local! {
+    /// the locals cse_fe left without a set or a read
+    pub static FE_GONE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// a kept far row, its elements' kept addresses too many for the long
+    /// registers: in RL2 at its set, put in the frame at its next read
+    pub static LC_SPILL: std::cell::RefCell<Option<VKey>> = Default::default();
+    /// a far element's kept address in the frame: the long register it is
+    /// read back into at its argument
+    pub static FE_RELOAD: std::cell::RefCell<std::collections::HashMap<VKey, u8>> = Default::default();
+}
+
+/// The .fe variable an argument reads its element through.
+pub fn fe_arg(a: &Expr) -> Option<&VarRef> {
+    let m = strip_casts(a);
+    let p = match &m.kind {
+        ExprKind::Member(d, _, _, None) => match &d.kind { ExprKind::Deref(p) => p, _ => return None },
+        ExprKind::Deref(p) => p,
+        _ => return None,
+    };
+    match &p.kind {
+        ExprKind::Var(v) if &*v.borrow().name == ".fe" => Some(v),
+        _ => None,
+    }
+}
+
+pub fn cse_fe(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    FE_GONE.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOFWDFE").is_ok() {
+        return out;
+    }
+    // (every mention of each variable, sets included)
+    let mut cnt: std::collections::HashMap<VKey, usize> = Default::default();
+    each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+        if let ExprKind::Var(v) = &x.kind {
+            *cnt.entry(vkey(v)).or_default() += 1;
+        }
+    }));
+    fn plain_local(v: &VarRef) -> bool {
+        let b = v.borrow();
+        !(b.global || matches!(b.storage, Storage::Extern | Storage::Static) || b.addr_taken || b.param || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || b.name.starts_with('.') || !b.ty.is_integer() || b.ty.size(&Default::default()) > 2)
+    }
+    // (the element: `*(P).m` or `*P`, P a far table's element address)
+    fn elem(r: &Expr) -> Option<&Expr> {
+        let m = strip_casts(r);
+        if m.ty.q & (Q_VOLATILE | Q_IO) != 0 || !m.ty.is_integer() || m.ty.size(&Default::default()) > 2 {
+            return None;
+        }
+        let p = match &m.kind {
+            ExprKind::Member(d, _, _, None) => match &d.kind { ExprKind::Deref(p) => p, _ => return None },
+            ExprKind::Deref(p) => p,
+            _ => return None,
+        };
+        if p.ty.size(&Default::default()) != 4 {
+            return None;
+        }
+        let mut b = &**p;
+        while let ExprKind::Bin(BinOp::Add, a, _) = &b.kind {
+            b = a;
+        }
+        let far = matches!(&strip_casts(b).kind, ExprKind::Addr(g) if matches!(&g.kind, ExprKind::Var(g) if { let g = g.borrow(); (g.global || matches!(g.storage, Storage::Extern | Storage::Static)) && g.ty.is_array() && g.ty.q & Q_FAR != 0 }));
+        far.then_some(m)
+    }
+    // (anything stored to memory, or called)
+    fn impure(e: &Expr) -> bool {
+        let mut b = false;
+        crate::ast::walk_expr(e, &mut |x| {
+            b |= match &x.kind {
+                ExprKind::Call(..) | ExprKind::Builtin(..) => true,
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => !matches!(&strip_casts(l).kind, ExprKind::Var(v) if { let v = v.borrow(); !v.global && !matches!(v.storage, Storage::Extern | Storage::Static) && !v.addr_taken }),
+                _ => false,
+            } || x.ty.q & (Q_VOLATILE | Q_IO) != 0
+        });
+        b
+    }
+    fn sets(e: &Expr, out: &mut std::collections::HashSet<VKey>) {
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                if let ExprKind::Var(v) = &strip_casts(l).kind {
+                    out.insert(vkey(v));
+                }
+            }
+        });
+    }
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>, cnt: &std::collections::HashMap<VKey, usize>) {
+        match s {
+            Stmt::Block(v, ..) => {
+                for x in v.iter_mut() {
+                    walk(x, out, cnt);
+                }
+                for i in 0..v.len() {
+                    let Stmt::Expr(e) = &v[i] else { continue };
+                    let ExprKind::Assign(None, l, r) = &e.kind else { continue };
+                    let ExprKind::Var(x) = &l.kind else { continue };
+                    if !plain_local(x) || cnt.get(&vkey(x)).copied() != Some(2) {
+                        continue;
+                    }
+                    let Some(m) = elem(r) else { continue };
+                    let xk = vkey(x);
+                    // (the variables the address reads, not to be set after)
+                    let mut pv: std::collections::HashSet<VKey> = Default::default();
+                    crate::ast::walk_expr(m, &mut |y| if let ExprKind::Var(w) = &y.kind { pv.insert(vkey(w)); });
+                    let mut call_at = None;
+                    for j in i + 1..v.len() {
+                        let Stmt::Expr(e2) = &v[j] else { break };
+                        let mut here = false;
+                        crate::ast::walk_expr(e2, &mut |y| here |= matches!(&y.kind, ExprKind::Var(w) if vkey(w) == xk));
+                        if here {
+                            let c = match &e2.kind {
+                                ExprKind::Call(..) => e2,
+                                ExprKind::Assign(None, l2, r2) if matches!(strip_casts(l2).kind, ExprKind::Var(_)) => strip_casts(r2),
+                                _ => break,
+                            };
+                            let ExprKind::Call(f, args) = &c.kind else { break };
+                            let direct = args.iter().any(|a| matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == xk));
+                            if direct && !impure(f) && !args.iter().any(|a| impure(a)) {
+                                call_at = Some(j);
+                            }
+                            break;
+                        }
+                        if impure(e2) {
+                            break;
+                        }
+                        let mut st = Default::default();
+                        sets(e2, &mut st);
+                        if st.iter().any(|k| pv.contains(k)) {
+                            break;
+                        }
+                    }
+                    let Some(j) = call_at else { continue };
+                    // (the address, its member's place added)
+                    let (p, off) = match &m.kind {
+                        ExprKind::Member(d, _, off, None) => match &d.kind { ExprKind::Deref(p) => ((**p).clone(), *off), _ => unreachable!() },
+                        ExprKind::Deref(p) => ((**p).clone(), 0),
+                        _ => unreachable!(),
+                    };
+                    let line = e.line;
+                    let shape = std::env::var("FESHAPE").unwrap_or_else(|_| "inner".into());
+                    let addr = if off != 0 && shape == "inner" && matches!(&p.kind, ExprKind::Bin(BinOp::Add, a, _) if matches!(strip_casts(a).kind, ExprKind::Addr(_))) {
+                        let ExprKind::Bin(_, a, b) = &p.kind else { unreachable!() };
+                        let k = Expr { kind: ExprKind::Const(off as i64), ty: Ty::base(Base::Int), line };
+                        let a2 = Expr { kind: ExprKind::Bin(BinOp::Add, a.clone(), Box::new(k)), ty: a.ty.clone(), line };
+                        if std::env::var("FEORD").is_ok() {
+                            Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(a2), b.clone()), ty: p.ty.clone(), line }
+                        } else {
+                            Expr { kind: ExprKind::Bin(BinOp::Add, b.clone(), Box::new(a2)), ty: p.ty.clone(), line }
+                        }
+                    } else if off != 0 {
+                        Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(p.clone()), Box::new(Expr { kind: ExprKind::Const(off as i64), ty: Ty::base(Base::Int), line })), ty: p.ty.clone(), line }
+                    } else {
+                        p.clone()
+                    };
+                    let mut t = atemp(&p.ty);
+                    t.line = line;
+                    let ExprKind::Var(tv) = &t.kind else { unreachable!() };
+                    tv.borrow_mut().name = ".fe".into();
+                    out.push(tv.clone());
+                    // (the read: the element through the temporary)
+                    let mut rd = m.clone();
+                    match &mut rd.kind {
+                        ExprKind::Member(d, _, off, None) => {
+                            *off = 0;
+                            if let ExprKind::Deref(q) = &mut d.kind {
+                                **q = t.clone();
+                            }
+                        }
+                        ExprKind::Deref(q) => **q = t.clone(),
+                        _ => unreachable!(),
+                    }
+                    let lty = l.ty.clone();
+                    if rd.ty.size(&Default::default()) != lty.size(&Default::default()) || rd.ty.is_signed() != lty.is_signed() {
+                        rd = Expr { kind: ExprKind::Cast(Box::new(rd), true), ty: lty, line };
+                    }
+                    let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(addr)), ty: p.ty.clone(), line };
+                    v[i] = Stmt::Expr(set);
+                    FE_GONE.with(|m| m.borrow_mut().insert(xk));
+                    let Stmt::Expr(e2) = &mut v[j] else { unreachable!() };
+                    walk_mut(e2, &mut |y| {
+                        if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == xk) {
+                            let ln = y.line;
+                            *y = rd.clone();
+                            y.line = ln;
+                            return true;
+                        }
+                        false
+                    });
+                }
+            }
+            Stmt::If(_, a, b, _) => {
+                walk(a, out, cnt);
+                if let Some(b) = b {
+                    walk(b, out, cnt);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out, cnt),
+            _ => {}
+        }
+    }
+    walk(body, &mut out, &cnt);
+    out
+}
+
 pub fn cse_ifrow(body: &mut Stmt) -> Vec<VarRef> {
     IFROW_X.with(|m| m.borrow_mut().clear());
     let mut out = vec![];
