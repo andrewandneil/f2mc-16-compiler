@@ -2060,6 +2060,7 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &Func) {
+        if std::env::var("DBGLIVE").is_ok() { eprintln!("FUNC {}", f.var.borrow().name); }
         // (a local put off RW4/RW5 by the code with only kept globals'
         // registers below RW2: the last of those globals dropped, the
         // function made again)
@@ -2228,6 +2229,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
                     tmps.extend(crate::opt::cse_stepidx(&mut b2));
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
+                    tmps.extend(crate::opt::cse_ifrowk(&mut b2));
                     tmps.extend(crate::opt::cse_exitload(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
@@ -9784,6 +9786,19 @@ impl<'a> Gen<'a> {
         if self.on_cycle && n >= 2 && std::env::var("NOFOLDCYC").is_err() && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "LSLL" && a == "A, R0") && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "ADDL" && a.starts_with("A, #_") && !a[4..].contains(['+', '-'])) {
             return disp;
         }
+        // (a symbol plus a frame word: the word first, the symbol with the
+        // displacement added (NOFRFOLD; rds_station_add_af's kept row))
+        if n >= 2 && std::env::var("NOFRFOLD").is_err() {
+            if let (Line::Ins(o1, a1), Line::Ins(o2, a2)) = (&self.out[n - 2], &self.out[n - 1]) {
+                if o1 == "MOVW" && a1.starts_with("A, #_") && !a1[4..].contains(['+', '-']) && o2 == "ADDW" && a2.starts_with("A, @RW3+-") {
+                    let sym = a1[3..].to_string();
+                    let m = a2[3..].to_string();
+                    self.out[n - 2] = Line::Ins("MOVW".into(), format!("A, {}", m));
+                    self.out[n - 1] = Line::Ins("ADDW".into(), format!("A, {}+{}", sym, disp));
+                    return 0;
+                }
+            }
+        }
         if let Some(Line::Ins(op, a)) = self.out.last_mut() {
             if (op == "ADDW" || op == "ADDL") && a.starts_with("A, #_") && !a[4..].contains(['+', '-']) {
                 *a = format!("{}+{}", a, disp);
@@ -11131,6 +11146,19 @@ impl<'a> Gen<'a> {
                     self.use_reg(r as usize);
                     self.emit("ADDW", &format!("A, {}", Mem::Rv(r).fmt()));
                     return;
+                }
+            }
+        }
+        // (a symbol's address plus a frame temporary set there: the
+        // temporary set, the symbol added (NOCSFSYM))
+        if self.level() >= 1 && sz == 2 && op == BinOp::Add && std::env::var("NOCSFSYM").is_err() {
+            if let ExprKind::Assign(None, t, _) = &strip_casts(b).kind {
+                if matches!(&strip_casts(t).kind, ExprKind::Var(v) if &*v.borrow().name == ".csf") && t.ty.size(&self.m) == 2 && matches!(self.mem_operand(strip_casts(t)), Some(m) if !matches!(m, Mem::Rv(_))) {
+                    if let Some(sym) = self.sym_address(a) {
+                        self.ev(b);
+                        self.emit("ADDW", &format!("A, #{}", sym));
+                        return;
+                    }
                 }
             }
         }

@@ -6667,10 +6667,35 @@ thread_local! {
     static CSR_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// a test's kept value put in RW4/RW5 beside a local sharing it, in a
+    /// leaf function: both kept low (the retry; NOCTLOW)
+    static CT_LOW: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+
 /// (a named local left in the frame: a loop's row-and-index sums ahead of
 /// the named locals, and allocated again (NOCSRSPILL))
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     let r = allocate_w0(body, locals, dead, given, gregs);
+    // (a leaf function's test value sharing RW4/RW5 with another local:
+    // the two kept low, ahead of kept globals as ordered (NOCTLOW;
+    // iic_on_adc2 at -K SIZE)
+    if std::env::var("NOCTLOW").is_err() && !flow(body).nodes.iter().any(|n| n.call) {
+        let mut grp: std::collections::HashSet<VKey> = Default::default();
+        for (k, rr) in &r {
+            if (*rr == 4 || *rr == 5) && unsafe { &**k }.borrow().name.starts_with(".ct") {
+                for (o, ro) in &r {
+                    if o != k && ro == rr { grp.insert(*o); grp.insert(*k); }
+                }
+            }
+        }
+        if !grp.is_empty() {
+            CT_LOW.with(|m| *m.borrow_mut() = grp);
+            let r2 = allocate_w0(body, locals, dead, given, gregs);
+            CT_LOW.with(|m| m.borrow_mut().clear());
+            return r2;
+        }
+    }
     if std::env::var("NOCSRSPILL").is_ok() {
         return r;
     }
@@ -7731,6 +7756,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             first(vkey(b.1)).cmp(&first(vkey(a.1)))
         }).then(b.0.cmp(&a.0))
     });
+    if std::env::var("DBGORD").is_ok() {
+        for (_, v) in &order { eprintln!("ORD {}@{} w={} given={:?}", v.borrow().name, v.borrow().line, w.get(&vkey(v)).copied().unwrap_or(0), given.get(&vkey(v))); }
+    }
     // (a conditional's read-modify-write temporaries: after the rest; its
     // value, then the pointer, then the old value)
     if std::env::var("NOCRMW").is_err() {
@@ -8203,6 +8231,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             && !(std::env::var("NOPSTLOWN").is_err() && indexing.contains(&k) && !live.iter().any(|x| vkey(x) != k && !x.borrow().name.starts_with('.') && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOLVBREGS").is_err() && LVB.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".lf" { &[] } else { regs };
+        let regs: &[u8] = if CT_LOW.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if heldcall && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOCRMW").is_err() && matches!(&*v.borrow().name, ".ra" | ".rb" | ".rc") { if v.borrow().ty.size(&Default::default()) == 4 { &[0] } else { &[0, 1, 2] } } else { regs };
         // (a long in RL0: the others only in RW0..RW2; not a row index
@@ -13709,6 +13738,48 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                 }
             }
             Stmt::If(c, a, b, _) => {
+                // (in a loop, a row read twice by an if's test that stores
+                // through one of them, its arms not reading it: kept from the
+                // test (NOCSBTEST2; af_demote_freq at -K SIZE))
+                if std::env::var("NOCSBTEST2").is_err() && CSB_LOOPS.with(|l| !l.borrow().is_empty()) {
+                    let mut keys: Vec<((VKey, VKey, i64), Expr)> = vec![];
+                    crate::ast::walk_expr(c, &mut |x| if let Some(k) = key3(x) { if !keys.iter().any(|y| y.0 == k) { keys.push((k, x.clone())); } });
+                    let mut st = false;
+                    crate::ast::walk_expr(c, &mut |x| st |= matches!(&x.kind, ExprKind::Assign(None, l, _) if matches!(strip_casts(l).kind, ExprKind::Deref(_))));
+                    if keys.len() == 1 && st {
+                        let (k, x) = keys[0].clone();
+                        let mut n = 0;
+                        crate::ast::walk_expr(c, &mut |y| n += (key3_off(y).map(|z| z.0) == Some(k)) as usize);
+                        let mut arm = 0;
+                        each_expr(a, &mut |e| crate::ast::walk_expr(e, &mut |y| arm += (key3_off(y).map(|z| z.0) == Some(k)) as usize));
+                        if let Some(b) = b.as_deref() { each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |y| arm += (key3_off(y).map(|z| z.0) == Some(k)) as usize)); }
+                        if n == 2 && arm == 0 && !writes3(c, k) && !CSB_SKIP.with(|m| m.borrow().contains(&x.line)) {
+                            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5700 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
+                            walk_mut(c, &mut |y| {
+                                if let Some((kk, off)) = key3_off(y) {
+                                    if kk == k {
+                                        let line = y.line;
+                                        let ty = y.ty.clone();
+                                        *y = tvar.clone();
+                                        y.line = line;
+                                        if off != 0 {
+                                            *y = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(y.clone()), Box::new(konst(off, &ty))), ty, line };
+                                        }
+                                        return true;
+                                    }
+                                }
+                                false
+                            });
+                            let line = c.line;
+                            let ty = c.ty.clone();
+                            let old = std::mem::replace(c, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                            let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
+                            *c = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(old)), ty, line };
+                            out.push(tv);
+                        }
+                    }
+                }
                 if std::env::var("NOCSBIF").is_err() {
                     let done = match b.as_deref_mut() {
                         Some(b) => if_row(c, b, out, false),
@@ -16345,6 +16416,10 @@ pub fn cse_stepidx(body: &mut Stmt) -> Vec<VarRef> {
                     false
                 });
                 let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(d)), ty: tvar.ty.clone(), line };
+                // (its line marked once, before the difference (NOSTILINE))
+                if std::env::var("NOSTILINE").is_err() {
+                    e.line = 0;
+                }
                 // (a statement of its own: the local still live past it)
                 v.insert(w[0], Stmt::Expr(set));
                 let ity = i.borrow().ty.clone();
@@ -16670,6 +16745,99 @@ pub fn cse_iftests(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     walk(body, &mut out);
+    out
+}
+
+/// A local's scaled index read in an if's test and again, at constant
+/// offsets, in its arms outside their loops (the loops reading it too), the
+/// local not set in the if: kept in a frame temporary (`.csf`) set in the
+/// test; the loops make it afresh (NOIFROWK; rds_station_add_af at -K SIZE).
+pub fn cse_ifrowk(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOIFROWK").is_ok() || OPT_LEVEL.with(|l| l.get()) < 2 {
+        return out;
+    }
+    fn key_of(x: &Expr) -> Option<(VKey, i64)> {
+        let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
+        let ExprKind::Const(k) = c.kind else { return None };
+        if k < 2 || x.ty.size(&Default::default()) != 2 {
+            return None;
+        }
+        let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+        let vb = v.borrow();
+        if vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || vb.global || vb.storage == Storage::Static || !vb.ty.is_integer() || vb.name.starts_with('.') {
+            return None;
+        }
+        Some((vkey(v), k))
+    }
+    // (each expression outside loops; `lp` those inside)
+    fn exprs<'a>(s: &'a mut Stmt, inl: bool, f: &mut dyn FnMut(&'a mut Expr, bool)) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| exprs(x, inl, f)),
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => f(e, inl),
+            Stmt::If(c, a, b, _) => {
+                f(c, inl);
+                exprs(a, inl, f);
+                if let Some(b) = b { exprs(b, inl, f); }
+            }
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { f(c, true); exprs(b, true, f); }
+            Stmt::For(i, c, st, b, ..) => {
+                if let Some(i) = i { f(i, inl); }
+                if let Some(c) = c { f(c, true); }
+                if let Some(st) = st { f(st, true); }
+                exprs(b, true, f);
+            }
+            Stmt::Switch(c, b, _) => { f(c, inl); exprs(b, inl, f); }
+            _ => {}
+        }
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::If(c, a, b, _) => {
+                let mut k0: Option<((VKey, i64), Expr)> = None;
+                crate::ast::walk_expr(c, &mut |x| if k0.is_none() { if let Some(k) = key_of(x) { k0 = Some((k, x.clone())); } });
+                let done = k0.as_ref().map_or(false, |(k, x)| {
+                    let k = *k;
+                    if sure_first(c, &|y| key_of(y) == Some(k), None) != Some(true) { return false; }
+                    let (mut nout, mut nin, mut w, mut nc) = (0usize, 0usize, false, 0usize);
+                    crate::ast::walk_expr(c, &mut |y| nc += (key_of(y) == Some(k)) as usize);
+                    let mut chk = |s: &mut Stmt| exprs(s, false, &mut |e, inl| crate::ast::walk_expr(e, &mut |y| {
+                        if key_of(y) == Some(k) { if inl { nin += 1 } else { nout += 1 } }
+                        if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind { w |= matches!(&strip_casts(l).kind, ExprKind::Var(q) if vkey(q) == k.0); }
+                        if matches!(y.kind, ExprKind::Call(..)) { w = true; }
+                    }));
+                    chk(a);
+                    if let Some(b) = b { chk(b); }
+                    if w || nc != 1 || nout < 2 || nin == 0 { return false; }
+                    let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csf".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                    let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
+                    let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
+                    walk_mut(c, &mut |y| {
+                        if key_of(y) == Some(k) { let line = y.line; *y = set.clone(); y.line = line; return true; }
+                        false
+                    });
+                    let mut rep = |s: &mut Stmt| exprs(s, false, &mut |e, inl| if !inl {
+                        walk_mut(e, &mut |y| {
+                            if key_of(y) == Some(k) { let line = y.line; *y = tvar.clone(); y.line = line; return true; }
+                            false
+                        });
+                    });
+                    rep(a);
+                    if let Some(b) = b { rep(b); }
+                    out.push(tv);
+                    true
+                });
+                if !done {
+                    go(a, out);
+                    if let Some(b) = b { go(b, out); }
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
     out
 }
 
