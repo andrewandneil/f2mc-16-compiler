@@ -9366,6 +9366,9 @@ impl<'a> Gen<'a> {
                     let loadable = y.ty.size(&self.m) == 2
                         && (self.mem_operand(y).is_some()
                             || matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && !y.ty.is_far_ptr(&self.m) && ptr_disp(y).map_or(true, |(pb, _)| !pb.ty.is_far_ptr(&self.m)));
+                    // (a word in a register: no byte of it read apart, the
+                    // word narrowed (NOREGNARROW))
+                    let loadable = loadable && !(std::env::var("NOREGNARROW").is_err() && matches!(self.mem_operand(y), Some(Mem::Rv(_))));
                     if xs == 2 && loadable {
                         // a byte read of the word
                         let m = match self.mem_operand(y) {
@@ -10702,6 +10705,12 @@ impl<'a> Gen<'a> {
             if self.narrow_loads && narrow_source(x) {
                 // a byte read of the word
                 if let Some(m) = self.mem_operand(x) {
+                    // (a word in a register: the word narrowed (NOREGNARROW))
+                    if matches!(m, Mem::Rv(_)) && std::env::var("NOREGNARROW").is_err() {
+                        self.ev(x);
+                        self.emit0(if to.is_signed() { "EXT" } else { "ZEXT" });
+                        return;
+                    }
                     self.load_mem(&m, to);
                     return;
                 }
@@ -13064,7 +13073,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let narrow = op.is_none() && l.ty.size(&self.m) == 1 && {
             let c = strip_casts(r);
             c.ty.size(&self.m) > 1 && (!matches!(c.kind, ExprKind::Const(_) | ExprKind::Call(..) | ExprKind::Var(_) | ExprKind::Member(_, _, _, Some(_)))
-                || std::env::var("NOLVNARROW").is_err() && matches!(&c.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv"))
+                || std::env::var("NOLVNARROW").is_err() && matches!(&c.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv")
+                // (a word local in a register: its high byte cleared (NOREGNARROW))
+                || std::env::var("NOREGNARROW").is_err() && matches!(c.kind, ExprKind::Var(_)) && matches!(self.mem_operand(c), Some(Mem::Rv(_))))
             // (a byte variable of the local's signedness, widened by a
             // cast and narrowed back: as loaded (NOBYTERT))
             && !(std::env::var("NOBYTERT").is_err() && self.level() >= 1 && {
@@ -17431,7 +17442,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         }
         let rs = r.ty.size(&self.m);
         let field_value = matches!(&r.kind, ExprKind::Assign(_, l, _) if matches!(l.kind, ExprKind::Member(_, _, _, Some(_))));
-        let ext = to.size(&self.m) == 1 && (rs >= 2 || field_value) && !is_load(r) && !(self.narrow_loads && (narrow_source(r) && !r.ty.is_far_ptr(&self.m) || byte_step(r).is_some() && !to.is_signed()));
+        // (a word in a register: the word narrowed (NOREGNARROW))
+        let reg_word = std::env::var("NOREGNARROW").is_err() && rs >= 2 && std::ptr::eq(r, r0) && matches!(self.mem_operand(r), Some(Mem::Rv(_)));
+        let ext = to.size(&self.m) == 1 && (rs >= 2 || field_value) && !is_load(r) && !(self.narrow_loads && (narrow_source(r) && !r.ty.is_far_ptr(&self.m) && !reg_word || byte_step(r).is_some() && !to.is_signed()));
         let ext_op = if to.is_signed() { "EXT" } else { "ZEXT" };
         // (a value put in a variable's place: narrowed at its own statement)
         if ext && r0.line & crate::opt::SUBST_MARK != 0 && r0.line != crate::opt::SUNK && self.level() >= 1 && std::env::var("NONXBL").is_err() {

@@ -4175,6 +4175,11 @@ fn simple(e: &Expr, cands: &std::collections::HashSet<VKey>) -> Option<(Vec<VKey
             if e.ty.is_float() || x.ty.is_float() {
                 return None;
             }
+            // (a local narrowed: not put in the copy's place, a register
+            // holding it would be read whole (NONARPROP))
+            if std::env::var("NONARPROP").is_err() && e.ty.size(&Default::default()) < x.ty.size(&Default::default()) && matches!(&strip_casts(x).kind, ExprKind::Var(v) if cands.contains(&vkey(v))) {
+                return None;
+            }
             simple(x, cands)
         }
         ExprKind::Var(v) => {
@@ -15030,7 +15035,9 @@ fn sink_to_else(s: &mut Stmt) {
                         crate::ast::walk_expr(l, &mut |y| bad |= matches!(y.kind, ExprKind::Deref(_)));
                         !bad && !mentions(l, k) && !mentions(r, k)
                     }
-                    _ => false,
+                    // (a local's constant past a call that leaves
+                    // it alone (NOSINKCALL))
+                    _ => std::env::var("NOSINKCALL").is_err() && !global && !stmt_mentions(&v[j], k) && matches!(&v[i], Stmt::Expr(e0) if matches!(&e0.kind, ExprKind::Assign(None, _, r0) if const_val(r0).is_some())),
                 },
                 // (any statement leaving a local alone)
                 x if std::env::var("NOSINKOVER").is_err() && !global && !stmt_mentions(x, k) && !has_label_stmt(x) => true,
