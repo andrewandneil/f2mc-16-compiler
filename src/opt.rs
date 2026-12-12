@@ -8050,7 +8050,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let regs: &[u8] = if std::env::var("NOTHRU1").is_err() && fl.nodes.iter().any(|n| n.call) && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k)) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k)) && (0..fl.nodes.len()).any(|i| fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&k) && !fl.nodes[i].defs.contains(&k)) && fl.nodes.iter().filter(|n| n.uses.contains(&k)).count() == 1 { &[0, 1, 2] } else { regs };
         // (a leaf function's parameter stand-in in a loop, the low ones
         // taken: not kept)
-        let regs: &[u8] = if std::env::var("NOPSTLOW").is_err() && !psmoved.contains(&k) && regs == &[0, 1, 2, 6, 7] && (!fl.nodes.iter().any(|n| n.call) || std::env::var("NOPSTLOWC").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k))) && PSTAND.with(|m| m.borrow().contains(&k)) { &[0, 1, 2] } else { regs };
+        let regs: &[u8] = if std::env::var("NOPSTLOW").is_err() && !psmoved.contains(&k) && regs == &[0, 1, 2, 6, 7] && (!fl.nodes.iter().any(|n| n.call) || std::env::var("NOPSTLOWC").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k))) && PSTAND.with(|m| m.borrow().contains(&k))
+            // (but for an index, no named local it meets still to place
+            // (NOPSTLOWN))
+            && !(std::env::var("NOPSTLOWN").is_err() && indexing.contains(&k) && !live.iter().any(|x| vkey(x) != k && !x.borrow().name.starts_with('.') && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOLVBREGS").is_err() && LVB.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".lf" { &[] } else { regs };
         let regs: &[u8] = if heldcall && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') { &[0, 1, 2] } else { regs };
@@ -15901,6 +15904,96 @@ fn untested_values(body: &Stmt) -> Vec<i64> {
     }).collect()
 }
 
+/// (-O 4: a loop stepping a named local down by one, its body's one
+/// statement indexing a cast pointer at the local less one: that
+/// difference kept (`.sti`), set before the statement, the step the local
+/// set from it)
+pub fn cse_stepidx(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOSTEPIX").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 {
+        return out;
+    }
+    // (`(cast)&sym + (i - 1)`: i's key)
+    fn hit(x: &Expr, k: VKey) -> bool {
+        let ExprKind::Bin(BinOp::Add, a, d) = &x.kind else { return false };
+        if !x.ty.is_ptr() || !matches!(&a.kind, ExprKind::Cast(y, _) if matches!(&y.kind, ExprKind::Addr(_))) {
+            return false;
+        }
+        matches!(&d.kind, ExprKind::Bin(BinOp::Sub, v, c) if const_val(c) == Some(1) && matches!(&strip_casts(v).kind, ExprKind::Var(w) if vkey(w) == k))
+    }
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| walk(x, out)),
+            Stmt::If(_, a, b, _) => {
+                walk(a, out);
+                if let Some(b) = b {
+                    walk(b, out);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => walk(b, out),
+            Stmt::For(_, _, step, b, ..) => {
+                walk(b, out);
+                let Some(st) = step else { return };
+                let ExprKind::IncDec(false, _, iv) = &st.kind else { return };
+                let ExprKind::Var(i) = &iv.kind else { return };
+                let i = i.clone();
+                let k = vkey(&i);
+                {
+                    let ib = i.borrow();
+                    if ib.global || ib.addr_taken || ib.name.starts_with('.') || matches!(ib.storage, Storage::Extern | Storage::Static) || !ib.ty.is_integer() || ib.ty.size(&Default::default()) != 1 || ib.ty.is_signed() {
+                        return;
+                    }
+                }
+                let Stmt::Block(v, ..) = &mut **b else { return };
+                let w: Vec<usize> = (0..v.len()).filter(|&j| !matches!(v[j], Stmt::Empty(_))).collect();
+                if w.len() != 1 {
+                    return;
+                }
+                let Stmt::Expr(e) = &mut v[w[0]] else { return };
+                // (the local not written in it)
+                let mut wr = false;
+                let mut n = 0usize;
+                let mut d: Option<Expr> = None;
+                crate::ast::walk_expr(e, &mut |x| {
+                    if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                        if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k) { wr = true; }
+                    }
+                    if hit(x, k) {
+                        n += 1;
+                        if let ExprKind::Bin(_, _, dd) = &x.kind { d = Some((**dd).clone()); }
+                    }
+                });
+                let Some(d) = d else { return };
+                if wr || n == 0 {
+                    return;
+                }
+                let line = e.line;
+                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".sti".into(), ty: d.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7500 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: d.ty.clone(), line };
+                walk_mut(e, &mut |x| {
+                    if hit(x, k) {
+                        if let ExprKind::Bin(_, _, dd) = &mut x.kind {
+                            **dd = tvar.clone();
+                        }
+                        return true;
+                    }
+                    false
+                });
+                let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(d)), ty: tvar.ty.clone(), line };
+                // (a statement of its own: the local still live past it)
+                v.insert(w[0], Stmt::Expr(set));
+                let ity = i.borrow().ty.clone();
+                let sline = st.line;
+                *st = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(i.clone()), ty: ity.clone(), line: sline }), Box::new(Expr { kind: ExprKind::Cast(Box::new(tvar.clone()), true), ty: ity.clone(), line: sline })), ty: ity, line: sline };
+                out.push(tv);
+            }
+            _ => {}
+        }
+    }
+    walk(body, &mut out);
+    out
+}
+
 /// (debugging) an expression in short.
 /// A hoisted row plus an index (`.lh + j`) read in the tests of a chain of
 /// ifs (each but the last left by a jump): the sum kept in a temporary
@@ -15923,7 +16016,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
     }
     // (`((&sym + .lh) + idx) + k`, a byte's address: the row's .lh, the
     // index, the constant)
-    fn row_flat(x: &Expr) -> Option<(&VarRef, &Expr, &Expr, &Expr)> {
+    fn row_flat(x: &Expr) -> Option<(&Expr, &Expr, &Expr, &Expr)> {
         if std::env::var("NOCSROWC").is_ok() || !x.ty.is_ptr() || x.ty.pointee().map_or(true, |t| t.size(&Default::default()) != 1) {
             return None;
         }
@@ -15934,7 +16027,13 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         if !matches!(&strip_casts(s).kind, ExprKind::Addr(_)) {
             return None;
         }
-        let l = match &strip_casts(l).kind { ExprKind::Var(l) if &*l.borrow().name == ".lh" || l.borrow().name.starts_with(".cse") => l, _ => return None };
+        let l = strip_casts(l);
+        match &l.kind {
+            ExprKind::Var(v) if &*v.borrow().name == ".lh" || v.borrow().name.starts_with(".cse") => {}
+            // (-O 4, rows not hoisted: a named local times a constant)
+            ExprKind::Bin(BinOp::Mul, ..) if std::env::var("NOCSROWL").is_err() && grow(l).is_some() => {}
+            _ => return None,
+        }
         Some((l, &**idx, &**k, &**s))
     }
     // (`&(*(&sym + .lh)).m`: the row's .lh)
@@ -15956,14 +16055,18 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         let ExprKind::Bin(BinOp::Mul, g, k) = &strip_casts(e).kind else { return None };
         let ExprKind::Var(v) = &strip_casts(g).kind else { return None };
         let vb = v.borrow();
-        if !vb.global || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
+        // (or a named local or parameter's, not written in the tests)
+        let loc = std::env::var("NOCSROWL").is_err() && !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && !vb.addr_taken && !vb.name.starts_with('.');
+        if !vb.global && !loc || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
             return None;
         }
         Some((vkey(v), const_val(k)?))
     }
     fn key(x: &Expr) -> Option<(VKey, VKey, i64)> {
         if let Some((l, idx, _, _)) = row_flat(x) {
-            return Some((vkey(l), idx_ok(idx)?, 0));
+            if let ExprKind::Var(l) = &l.kind { return Some((vkey(l), idx_ok(idx)?, 0)); }
+            let (g, m) = grow(l)?;
+            return Some((g, idx_ok(idx)?, m));
         }
         let ExprKind::Bin(BinOp::Add, a, b) = &x.kind else { return None };
         if let Some(l) = lh_of(a) {
@@ -15988,10 +16091,13 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
     fn parts(x: &Expr, t: &Expr) -> (Expr, Expr) {
         if let Some((l, idx, k, s)) = row_flat(x) {
             // (the index plus the constant, then the row: `@RWt+_sym`)
-            let lt = l.borrow().ty.clone();
-            let lv = Expr { kind: ExprKind::Var(l.clone()), ty: lt.clone(), line: x.line };
+            let (lt, lv) = match &l.kind {
+                ExprKind::Var(l) => { let lt = l.borrow().ty.clone(); (lt.clone(), Expr { kind: ExprKind::Var(l.clone()), ty: lt, line: x.line }) }
+                _ => (l.ty.clone(), l.clone()),
+            };
             let ik = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(idx.clone()), Box::new(k.clone())), ty: lt.clone(), line: x.line };
-            let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(ik), Box::new(lv)), ty: lt, line: x.line };
+            // (a product: made first)
+            let sum = if matches!(&lv.kind, ExprKind::Var(_)) { Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(ik), Box::new(lv)), ty: lt, line: x.line } } else { Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(lv), Box::new(ik)), ty: lt, line: x.line } };
             let r = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(s.clone()), Box::new(t.clone())), ty: x.ty.clone(), line: x.line };
             return (sum, r);
         }
@@ -16075,7 +16181,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
                 i += 1;
                 continue;
             }
-            let lt = if let Some((l, ..)) = row_flat(&x) { l.borrow().ty.clone() } else { match &x.kind { ExprKind::Bin(_, a, _) => match lh_of(a).or_else(|| row_lh(a)) { Some(l) => l.borrow().ty.clone(), None => x.ty.clone() }, _ => x.ty.clone() } };
+            let lt = if let Some((l, ..)) = row_flat(&x) { match &l.kind { ExprKind::Var(l) => l.borrow().ty.clone(), _ => l.ty.clone() } } else { match &x.kind { ExprKind::Bin(_, a, _) => match lh_of(a).or_else(|| row_lh(a)) { Some(l) => l.borrow().ty.clone(), None => x.ty.clone() }, _ => x.ty.clone() } };
             let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csr".into(), ty: lt.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7000 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: lt.clone(), line: x.line };
             let (sum, _) = parts(&x, &tvar);

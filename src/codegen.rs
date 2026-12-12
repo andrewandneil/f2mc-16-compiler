@@ -2209,6 +2209,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
                     tmps.extend(crate::opt::cse_iflrow(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
+                    tmps.extend(crate::opt::cse_stepidx(&mut b2));
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
                     tmps.extend(crate::opt::cse_exitload(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
