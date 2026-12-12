@@ -4989,6 +4989,32 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             }
         }
     });
+    // (a value carried in A reading another carried in A: its own store
+    // kept; else the first's store is lost: wrong code (NOSUBCHAIN))
+    if std::env::var("NOSUBCHAIN").is_err() {
+        let mut drop: Vec<VKey> = vec![];
+        // (the ones put in place: not a call's value)
+        let mut put: std::collections::HashSet<VKey> = Default::default();
+        each_expr(body, &mut |e| {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let ExprKind::Var(x) = &l.kind {
+                    if in_a.contains(&vkey(x)) && !matches!(strip_casts(r).kind, ExprKind::Call(..) | ExprKind::Cond(..)) && !ROW_KEEP.with(|m| m.borrow().contains(&vkey(x))) { put.insert(vkey(x)); }
+                }
+            }
+        });
+        each_expr(body, &mut |e| {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let ExprKind::Var(x) = &l.kind {
+                    if in_a.contains(&vkey(x)) && !matches!(strip_casts(r).kind, ExprKind::Call(..)) && !ROW_KEEP.with(|m| m.borrow().contains(&vkey(x))) {
+                        let mut hit = false;
+                        crate::ast::walk_expr(r, &mut |y| if let ExprKind::Var(z) = &y.kind { hit |= vkey(z) != vkey(x) && put.contains(&vkey(z)); });
+                        if hit { drop.push(vkey(x)); }
+                    }
+                }
+            }
+        });
+        for k in drop { in_a.remove(&k); }
+    }
     // (any other value: put in its place)
     let mut subst: std::collections::HashMap<VKey, Expr> = Default::default();
     stmt_exprs_mut(body, &mut |e| {
@@ -10892,6 +10918,7 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                             let mut c = 0;
                             let mut w = false;
                             each_expr(&v[b], &mut |e| { c += count(e, &key); w |= writes(e, &ks); });
+                            if std::env::var("DBGLROW").is_ok() { each_expr(&v[b], &mut |e| crate::ast::walk_expr(e, &mut |x| if let Some((k, _)) = chain(x) { if k == key { eprintln!("  HIT {}", sx(x)); } })); }
                             if w {
                                 // (an if's test reading it, the arms writing: the last)
                                 if std::env::var("NOLROWIT").is_err() {
@@ -10916,6 +10943,7 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                             break;
                         }
                     }
+                    if std::env::var("DBGLROW").is_ok() { eprintln!("LROW key={} i={} last={} n={}", key, i, last, v.len()); }
                     if last == i {
                         i += 1;
                         continue;
@@ -10959,7 +10987,7 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                         }); };
                         match &mut v[b] {
                             Stmt::Expr(e) => f(e),
-                            Stmt::If(c, ..) if b == i => f(c),
+                            Stmt::If(c, ..) if b == i && std::env::var("NOLROWIA").is_ok() => f(c),
                             s => stmt_exprs_mut(s, &mut f),
                         }
                     }
