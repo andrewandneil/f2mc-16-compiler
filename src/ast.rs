@@ -480,6 +480,28 @@ pub fn walk_stmt(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
+/// Calls `f` on each direct child of `e`.
+pub fn walk_children(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    match &e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            f(a);
+            f(b);
+        }
+        ExprKind::Cond(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => f(x),
+        ExprKind::Call(g, args) => {
+            f(g);
+            args.iter().for_each(|a| f(a));
+        }
+        ExprKind::Builtin(_, args) => args.iter().for_each(|a| f(a)),
+        _ => {}
+    }
+}
+
 pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {

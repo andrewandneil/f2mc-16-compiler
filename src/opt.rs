@@ -10653,6 +10653,50 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                             }
                         }));
                     }
+                    // (more than one access through it on the last use's
+                    // line: which is emitted last not known, none changed in
+                    // place)
+                    if let (Some(p), true) = (lastp, std::env::var("NOCSBLAST1").is_err()) {
+                        fn mentions_at(e: &Expr, tk: VKey, line: u32) -> bool {
+                            let mut h = false;
+                            fn go(e: &Expr, tk: VKey, line: u32, h: &mut bool) {
+                                match &e.kind {
+                                    ExprKind::Deref(_) => {}
+                                    ExprKind::Var(w) => *h |= vkey(w) == tk && e.line as u32 == line,
+                                    _ => crate::ast::walk_children(e, &mut |c| go(c, tk, line, h)),
+                                }
+                            }
+                            go(e, tk, line, &mut h);
+                            h
+                        }
+                        fn mentions_any(e: &Expr, tk: VKey, line: u32) -> bool {
+                            let mut h = false;
+                            crate::ast::walk_expr(e, &mut |y| h |= matches!(&y.kind, ExprKind::Var(w) if vkey(w) == tk) && y.line as u32 == line);
+                            h
+                        }
+                        // (in more than one statement, or one inside
+                        // another's address)
+                        let mut n = 0;
+                        let mut cnt = |e: &Expr| {
+                            let mut h = false;
+                            crate::ast::walk_expr(e, &mut |y| {
+                                if let ExprKind::Deref(q) = &y.kind {
+                                    if mentions_at(q, tk, p.1) { h = true; }
+                                    let mut inner = false;
+                                    crate::ast::walk_expr(q, &mut |z| if let ExprKind::Deref(q2) = &z.kind { inner |= mentions_at(q2, tk, p.1); });
+                                    if inner && mentions_any(q, tk, p.1) { n += 2; }
+                                }
+                            });
+                            n += h as u32;
+                        };
+                        for b in a..=last {
+                            if let Some(e) = sx_ref(&v[b]) { cnt(e); }
+                        }
+                        if ext {
+                            each_expr(&v[j], &mut |e| cnt(e));
+                        }
+                        if n > 1 { lastp = None; }
+                    }
                     if let Some(p) = lastp {
                         if std::env::var("DBGCSB").is_ok() {
                             eprintln!("csb last {:?}", p);
