@@ -8792,8 +8792,9 @@ impl<'a> Gen<'a> {
         if crate::opt::FLD_T.with(|m| m.borrow().contains(&crate::opt::vkey(qv))) {
             return false;
         }
+        // (from a low register as well (NOFLDPRE4))
         let Some(Mem::Rv(r)) = self.mem_operand(q) else { return false };
-        if r < 4 {
+        if r < 4 && std::env::var("NOFLDPRE4").is_ok() {
             return false;
         }
         let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(q.clone()), Box::new(Expr { kind: ExprKind::Const(*off as i64), ty: q.ty.clone(), line: q.line })), ty: q.ty.clone(), line: q.line };
