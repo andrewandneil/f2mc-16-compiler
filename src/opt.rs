@@ -1063,6 +1063,18 @@ fn loop_hoist(s: &mut Stmt) {
                 if st.bad || st.clob && !st.term || st.n == 0 {
                     continue;
                 }
+                // (a global read only in the test of an if leaving the loop
+                // by a break, the loop's only statement: not kept)
+                if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHBRK1").is_err() && {
+                    let mut x: &Stmt = b;
+                    while let Stmt::Block(v, ..) = x { let w: Vec<&Stmt> = v.iter().filter(|y| !matches!(y, Stmt::Empty(_))).collect(); if w.len() == 1 { x = w[0]; } else { break; } }
+                    match x {
+                        Stmt::If(_, a, None, _) => { let mut y: &Stmt = a; while let Stmt::Block(v, ..) = y { if v.len() == 1 { y = &v[0]; } else { break; } } matches!(y, Stmt::Break(_)) }
+                        _ => false,
+                    }
+                } {
+                    continue;
+                }
                 // (a global's read: not past any call or store to memory,
                 // even one leaving the loop)
                 if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHLDEXIT").is_err() && stmt_clobbers(b, v, true) {
@@ -1879,7 +1891,9 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         let at = body.iter().position(|l| matches!(l, Line::Label(n) if n == l2));
                         let next = at.and_then(|p| body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_))));
                         // (a jump back, a loop's continue: its line kept)
-                        let back = std::env::var("NOINVBACK").is_err() && at.map_or(false, |p| p < i);
+                        let back = std::env::var("NOINVBACK").is_err() && at.map_or(false, |p| p < i
+                            // (or to a jump back, as a continue's label is)
+                            || std::env::var("NOINVBACKT").is_err() && matches!(body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_) | Line::Dbg(_))), Some(Line::Br(b, _, t)) if b == "BRA" && body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == t))));
                         let cur = out.iter().rev().find(|l| is_line(l)).cloned();
                         // (within a loop's body: the lines kept too)
                         // (but not for a jump on within it)
@@ -3840,6 +3854,8 @@ fn has_branch(e: &Expr) -> bool {
 }
 
 thread_local! {
+    /// locals whose constants were carried past a one-exit switch
+    pub static SWONE_VARS: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// what is known on entering each switch being walked
     static SW_ENTRY: std::cell::RefCell<Vec<(Vec<(VKey, Expr, Vec<VKey>, bool)>, Vec<(VKey, u32)>)>> = Default::default();
 }
@@ -4017,11 +4033,72 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
             av.map = keep.clone();
             av.crossed = crossed.clone();
             SW_ENTRY.with(|v| v.borrow_mut().push((keep.clone(), crossed.clone())));
-            propagate(b, av, cands);
+            // (one case leaving the switch by its break, every other one
+            // returning: what is known at that break known after it)
+            let one = std::env::var("NOSWONE").is_err() && match &**b {
+                Stmt::Block(v, ..) => {
+                    let mut segs: Vec<Vec<&Stmt>> = vec![];
+                    let lab = |x: &Stmt| matches!(x, Stmt::Case(..) | Stmt::Default(_));
+                    let mut ok = true;
+                    let mut dflt = false;
+                    for x in v.iter() {
+                        match x {
+                            Stmt::Block(w, ..) if w.first().map_or(false, |y| lab(y)) => {
+                                dflt |= matches!(w[0], Stmt::Default(_));
+                                segs.push(vec![]);
+                                for y in &w[1..] {
+                                    if lab(y) { ok = false; }
+                                    segs.last_mut().unwrap().push(y);
+                                }
+                            }
+                            _ if lab(x) => { dflt |= matches!(x, Stmt::Default(_)); segs.push(vec![]); }
+                            _ => match segs.last_mut() { Some(l) => l.push(x), None => ok = false },
+                        }
+                    }
+                    let mut brk = None;
+                    let mut ok = ok && !segs.is_empty() && dflt;
+                    for (i, sg) in segs.iter().enumerate() {
+                        let nested = sg.iter().any(|x| !matches!(x, Stmt::Expr(_) | Stmt::Break(_) | Stmt::Return(..)));
+                        match sg.last() {
+                            Some(Stmt::Return(..)) if !nested && !sg[..sg.len() - 1].iter().any(|x| matches!(x, Stmt::Break(_))) => {}
+                            Some(Stmt::Break(_)) if !nested && brk.is_none() && sg[..sg.len() - 1].iter().all(|x| matches!(x, Stmt::Expr(_))) => brk = Some(i),
+                            _ => ok = false,
+                        }
+                    }
+                    ok && brk.is_some()
+                }
+                _ => false,
+            };
+            let mut at_break: Option<(Vec<(VKey, Expr, Vec<VKey>, bool)>, Vec<(VKey, u32)>)> = None;
+            if one {
+                if let Stmt::Block(v, ..) = &mut **b {
+                    for x in v.iter_mut() {
+                        if matches!(x, Stmt::Break(_)) {
+                            at_break = Some((av.map.clone(), av.crossed.clone()));
+                        }
+                        propagate(x, av, cands);
+                        if let Stmt::Block(w, ..) = x {
+                            if matches!(w.last(), Some(Stmt::Break(_))) {
+                                // (the break inside the case's block: what
+                                // its statements left known)
+                                at_break = None;
+                            }
+                        }
+                    }
+                }
+            } else {
+                propagate(b, av, cands);
+            }
             SW_ENTRY.with(|v| v.borrow_mut().pop());
             av.clear();
-            av.map = keep;
-            av.crossed = crossed;
+            if let Some((m, c)) = at_break {
+                SWONE_VARS.with(|x| x.borrow_mut().extend(m.iter().filter(|y| !keep.iter().any(|z| z.0 == y.0)).map(|y| y.0)));
+                av.map = m;
+                av.crossed = c;
+            } else {
+                av.map = keep;
+                av.crossed = crossed;
+            }
         }
         // (a case label: what was known on entering its switch)
         Stmt::Case(..) | Stmt::Default(_) if SW_ENTRY.with(|v| !v.borrow().is_empty()) => {
@@ -6361,6 +6438,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         };
         // (a switch's temporary unread in the flow, RW0 a named local's
         // already: RW4/RW5 first)
+        // (a leaf function's switch temporary with logical values about:
+        // RW5, they RW4)
+        let regs: &[u8] = if std::env::var("NOTSWLV5").is_err() && leafsw && &*v.borrow().name == ".tsw" && live.iter().any(|x| &*x.borrow().name == ".lv") { &[5, 4, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw" && regs.first() == Some(&0) && out.iter().any(|(o, r)| *r == 0 && live.iter().any(|x| vkey(x) == *o && !x.borrow().name.starts_with('.'))) && !fl.nodes.iter().any(|n| n.defs.contains(&k) || n.uses.contains(&k)) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {

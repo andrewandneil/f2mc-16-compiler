@@ -1948,9 +1948,18 @@ impl<'a> Gen<'a> {
             }
             let mut flocals = f.locals.clone();
             flocals.extend(crate::opt::synth_locals(&body));
+            crate::opt::SWONE_VARS.with(|x| x.borrow_mut().clear());
+            let pre_lines = crate::opt::def_use_lines(&body, &flocals, &Default::default());
             let (dead, in_a, wide) = crate::opt::locals(&mut body, &flocals);
             self.in_a_wide = wide;
             self.var_lines = crate::opt::def_use_lines(&body, &flocals, &dead);
+            // (a local whose constant was carried past a one-exit switch:
+            // still read where the source reads it)
+            for k in crate::opt::SWONE_VARS.with(|x| x.borrow().clone()) {
+                if let (Some(p), Some(e)) = (pre_lines.get(&k), self.var_lines.get_mut(&k)) {
+                    e.1 = e.1.max(p.1);
+                }
+            }
             self.dead_locals = dead;
             self.in_a = in_a;
             // a frame array's address kept in a register when used again
@@ -8217,6 +8226,36 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        if let ExprKind::Deref(p) = &e.kind {
+                // (through a pointer in a register plus a computed index, at
+                // a displacement: the displacement added to the index, then
+                // the pointer)
+                if self.level() >= 1 && std::env::var("NOPMIDX").is_err() {
+                    let (p0, disp) = split_disp(p);
+                    if let ExprKind::Bin(BinOp::Add, x0, idx) = &p0.kind {
+                        let pbs = strip_casts(x0);
+                        if disp > 0 && matches!(pbs.kind, ExprKind::Var(_)) && pbs.ty.is_ptr() && !pbs.ty.is_far_ptr(&self.m) && const_of(idx).is_none() && !idx.ty.is_ptr() && !self.is_simple(idx) && idx.ty.size(&self.m) == 2 && e.ty.size(&self.m) <= 2 {
+                            if let Some(Mem::Rv(r)) = self.mem_operand(pbs) {
+                                let (y, disp) = match &strip_casts(idx).kind {
+                                    ExprKind::Bin(BinOp::Add, y, k) if const_of(k).map_or(false, |k| k > 0) && !self.is_simple(y) => (&**y, disp + const_of(k).unwrap() as i32),
+                                    _ => (&**idx, disp),
+                                };
+                                self.ev(y);
+                                if (0..=15).contains(&disp) {
+                                    self.emit("MOVN", &format!("A, #{}", disp));
+                                    self.emit("ADDW", "A");
+                                } else {
+                                    self.emit("ADDW", &format!("A, #{}", disp));
+                                }
+                                self.use_reg(r as usize);
+                                self.emit("ADDW", &format!("A, {}", Mem::Rv(r).fmt()));
+                                let rr = self.to_reg();
+                                return Mem::Reg(rr as u8, 0);
+                            }
+                        }
+                    }
+                }
+        }
         match &e.kind {
             ExprKind::Deref(p) if matches!(p.kind, ExprKind::IncDec(_, false, _)) => {
                 // *p++: the old pointer kept in a register
@@ -10998,7 +11037,8 @@ impl<'a> Gen<'a> {
         match &e.kind {
             ExprKind::Addr(x) => self.const_object_parts(x),
             ExprKind::Bin(BinOp::Add, a, k) if a.ty.is_ptr() => {
-                let k = const_of(k)?;
+                // (a scaled index of constants: folded)
+                let k = const_of(k).or_else(|| if std::env::var("NOSWONE").is_err() { const_of(&crate::parse::fold_expr((**k).clone())) } else { None })?;
                 let (n, o) = self.const_address_parts(a)?;
                 Some((n, o + k))
             }
@@ -16035,16 +16075,38 @@ impl<'a> Gen<'a> {
             let in_a = std::env::var("NORW0INA").is_err() && matches!(self.out.iter().rev().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVW" && (a == "RW0, A" || a == "VW0, A"));
             // (outside loops, a kept row's member: its address made in a
             // register of its own before the push)
-            if !in_a && std::env::var("NOCSBF4").is_err() && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) {
+            let outside = self.f.as_ref().map_or(false, |f| f.conts.is_empty());
+            if !in_a && std::env::var("NOCSBF4").is_err() && (outside || std::env::var("NOPREDST2").is_err()) {
                 let n = self.out.len();
                 let saved_rt = self.rt;
                 self.address_of(l);
-                let m = if self.out.len() == n + 1 { match &self.out[n] {
+                let m = if outside && self.out.len() == n + 1 { match &self.out[n] {
                     Line::Ins(o, a) if o == "MOVEA" => a.strip_prefix("A, @VW").and_then(|x| { let (t, rest) = x.split_once('+')?; let t: u8 = t.parse().ok()?; (t >= 4 && rest.starts_with('_') && rest.contains('+')).then(|| (t, rest.to_string())) }),
                     _ => None,
                 } } else { None };
+                // (an address computed through A ending with a member's
+                // offset added: the offset folded into the symbol, the
+                // address kept in RW4)
+                let tail: Option<Vec<Line>> = if m.is_none() && std::env::var("NOPREDST2").is_err() && self.out.len() >= n + 4 {
+                    let k = self.out.len();
+                    match (&self.out[k - 3], &self.out[k - 2], &self.out[k - 1]) {
+                        (Line::Ins(o1, a1), Line::Ins(o2, a2), Line::Ins(o3, a3)) if o1 == "ADDW" && a1.starts_with("A, #_") && !a1.contains('+') && o2 == "MOVN" && a2.starts_with("A, #") && o3 == "ADDW" && a3 == "A"
+                            && self.out[n..k - 3].iter().all(|x| matches!(x, Line::Ins(_, a) if !a.contains("RW4") && !a.contains("VW4"))) => {
+                            let mut v: Vec<Line> = self.out[n..k - 3].to_vec();
+                            v.push(Line::Ins("ADDW".into(), format!("{}+{}", a1, &a2[4..])));
+                            Some(v)
+                        }
+                        _ => None,
+                    }
+                } else { None };
                 self.out.truncate(n);
                 self.rt = saved_rt;
+                if let Some(v) = tail {
+                    self.out.extend(v);
+                    self.use_reg(4);
+                    self.emit("MOVW", "RW4, A");
+                    self.pre_dst = Some(4);
+                }
                 if let Some((t, rest)) = m {
                     self.emit("MOVW", &format!("A, VW{}", t));
                     self.emit("ADDW", &format!("A, #{}", rest));
