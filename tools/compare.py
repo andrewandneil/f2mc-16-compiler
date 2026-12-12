@@ -37,6 +37,10 @@ def compile_ours(c):
             "-sys-include-display", SYSDISP]
     if m:
         args += ["-temp-i", m.group(1)]
+    # (a crash must not leave an earlier run's output behind for other tools)
+    out = os.path.join(OUT, b + ".asm")
+    if os.path.exists(out):
+        os.remove(out)
     r = subprocess.run(args, cwd=GOLD, env=env, capture_output=True, text=True)
     path = os.path.join(OUT, b + ".asm")
     if r.returncode != 0 or not os.path.exists(path):

@@ -2086,11 +2086,15 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
+                    tmps.extend(crate::opt::cse_rowidx(&mut b2));
+                    tmps.extend(crate::opt::cse_iftests(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
-                    if std::env::var("DBGB2").is_ok() {
+                    if std::env::var("DBGB2").as_deref() == Ok("tree") {
+                        crate::opt::st_dump(&b2, 0);
+                    } else if std::env::var("DBGB2").is_ok() {
                         if let Stmt::Block(v, ..) = &b2 {
                             for x in v.iter().take(if std::env::var("DBGB2").as_deref() == Ok("all") { 999 } else { 4 }) {
                                 if let Stmt::Expr(e) = x {
@@ -2203,7 +2207,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".ra" | ".rb" | ".rc" | ".csf")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2364,7 +2368,7 @@ impl<'a> Gen<'a> {
                         }
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
-                    self.frame_tmps = tmps.iter().filter(|t| &*t.borrow().name == ".lc" && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| matches!(&*t.borrow().name, ".lc" | ".csf") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (a conditional's read-modify-write temporaries with no
                     // register: per statement, the value, the old value, then
                     // the pointer)
@@ -9699,6 +9703,29 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        // (a frame temporary set as the right operand: the left value
+        // held, the temporary set, then read as the operand)
+        if self.level() >= 1 && sz == 2 && op == BinOp::Add && std::env::var("NOCSFADD").is_err() {
+            if let ExprKind::Assign(None, t, rr) = &strip_casts(b).kind {
+                if matches!(&strip_casts(t).kind, ExprKind::Var(v) if &*v.borrow().name == ".csf") && t.ty.size(&self.m) == 2 {
+                    if let Some(mt) = self.mem_operand(strip_casts(t)) {
+                        if !matches!(mt, Mem::Rv(_)) {
+                            self.ev(a);
+                            let r = self.rt;
+                            self.use_reg(r);
+                            self.emit("MOVW", &format!("RW{}, A", r));
+                            self.bump(1);
+                            self.ev(rr);
+                            self.store_mem(&mt, &t.ty);
+                            self.unbump(1);
+                            self.emit("MOVW", &format!("A, RW{}", r));
+                            self.emit("ADDW", &format!("A, {}", mt.fmt()));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         // (two byte locals in registers subtracted: the right one the
         // operand)
         if std::env::var("NOSUBRV").is_err() && self.level() >= 1 && sz == 2 && op == BinOp::Sub {
@@ -13383,6 +13410,29 @@ impl<'a> Gen<'a> {
                 // (a byte global stored: the element's member read at the
                 // index register plus symbol, no MOVEA)
                 let dirg = std::env::var("NOSTDIRG").is_err() && sz == 1 && matches!(&strip_casts(r).kind, ExprKind::Var(v) if v.borrow().global);
+                // (-K SIZE: a call's value stored through a global pointer:
+                // the call first, then the pointer)
+                if std::env::var("NOKCALLST").is_err() && crate::opt::KSIZE_ON.with(|c| c.get()) && self.rt == 0 && sz <= 2 && matches!(strip_casts(r).kind, ExprKind::Call(..))
+                    && matches!(&l.kind, ExprKind::Member(d, _, _, None) if matches!(&d.kind, ExprKind::Deref(p) if { let p = strip_casts(p); p.ty.is_ptr() && (matches!(&p.kind, ExprKind::Var(v) if v.borrow().global) || matches!(&p.kind, ExprKind::Deref(g) if matches!(&strip_casts(g).kind, ExprKind::Var(v) if &*v.borrow().name == ".g"))) }))
+                {
+                    self.ev_narrow(r, &ty);
+                    self.use_reg(1);
+                    self.emit("MOVW", "RW1, A");
+                    let tm = self.taken_mask;
+                    self.taken_mask |= 0x02;
+                    let m = self.address_operand(l);
+                    self.taken_mask = tm;
+                    if let Mem::Reg(..) = m {
+                        self.emit("MOVW", "A, RW1");
+                        self.store_mem(&m, &ty);
+                        if want {
+                            self.emit("MOVW", "A, RW1");
+                        }
+                        return;
+                    }
+                    self.emit("???", "KCALLST address");
+                    return;
+                }
                 if dirg { NO_IXMEMB.with(|c| c.set(true)); }
                 let m = self.address_operand(l);
                 if dirg { NO_IXMEMB.with(|c| c.set(false)); }
