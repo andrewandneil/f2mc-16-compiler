@@ -7165,14 +7165,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let lb = hi && &*b.1.borrow().name == ".csb" && !csbif(b.1) || &*b.1.borrow().name == ".pa";
         let (efa, efb) = (csbif(a.1), csbif(b.1));
         let gf = std::env::var("NOGFIRST").is_err();
-        // (a kept global's address used in a loop: first)
-        let gloop = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)) && (std::env::var("NOGLOOPV").is_ok() || n.expr.map_or(true, |e| {
+        // (a kept global's address used in a loop: first; so too a kept
+        // pointer global's value)
+        let gloop = |v: &VarRef| (&*v.borrow().name == ".g" || std::env::var("NOPLOOP").is_err() && &*v.borrow().name == ".p") && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)) && (std::env::var("NOGLOOPV").is_ok() || n.expr.map_or(true, |e| {
             // (read through, not only an array's base)
             let mut rd = false;
             let (mut nd, mut ns) = (0, 0);
             crate::ast::walk_expr(unsafe { &*e }, &mut |x| {
                 if let ExprKind::Deref(p) = &x.kind {
                     if matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v)) {
+                        nd += 1;
+                    }
+                    // (or at a constant offset)
+                    if std::env::var("NOGLOFF").is_err() && matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, a, k) if const_val(k).is_some() && matches!(&strip_casts(a).kind, ExprKind::Var(y) if vkey(y) == vkey(v))) {
                         nd += 1;
                     }
                 }
@@ -7199,7 +7204,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             rd || nd > if std::env::var("NOGLOOPRD").is_err() { ns } else { 0 }
         })));
         // (only the heaviest kept global put first for a loop)
-        let gmax = live.iter().filter(|v| &*v.borrow().name == ".g").map(|v| given.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
+        let gmax = live.iter().filter(|v| &*v.borrow().name == ".g" || std::env::var("NOPLOOP").is_err() && &*v.borrow().name == ".p").map(|v| given.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
         let heavy = |v: &VarRef| std::env::var("NOGLOOPMAX").is_ok() || given.get(&vkey(v)).copied().unwrap_or(0) >= gmax;
         // (or read for a loop's hoisted value, set before the loop)
         let glh = |v: &VarRef| std::env::var("NOGLHLOOP").is_err() && &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.uses.contains(&vkey(v)) && n.expr.map_or(false, |e| { let mut hit = false; crate::ast::walk_expr(unsafe { &*e }, &mut |x| hit |= matches!(&x.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(t) if &*t.borrow().name == ".lh") && mentions(r, vkey(v)) && matches!(&r.kind, ExprKind::Bin(BinOp::Mul, _, k) if const_val(k).map_or(false, |k| k > 0 && k & (k - 1) == 0)))); hit }));
@@ -7220,8 +7225,26 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let co = |x: &VKey| fl.nodes[gu0..=gu1.max(gu0)].iter().any(|n| n.uses.contains(x) || n.defs.contains(x));
             q.iter().any(|x| q.iter().any(|y| inter.contains(&(*x, *y)) && !co(y)))
         };
-        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1) && !g2x(a.1);
-        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1) && !g2x(b.1);
+        // (in loops only an indexed array's base stored to, another kept
+        // global read there in more statements: not first)
+        let gst = |v: &VarRef| &*v.borrow().name == ".g" && fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))).all(|n| n.expr.map_or(false, |e| {
+            let e = unsafe { &*e };
+            let mut tot = 0;
+            crate::ast::walk_expr(e, &mut |x| tot += matches!(&x.kind, ExprKind::Var(y) if vkey(y) == vkey(v)) as usize);
+            let mut st = 0;
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, _) = &x.kind {
+                if let ExprKind::Deref(p) = &strip_casts(l).kind {
+                    if matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, ..)) && const_val(p).is_none() {
+                        crate::ast::walk_expr(p, &mut |z| st += matches!(&z.kind, ExprKind::Var(y) if vkey(y) == vkey(v)) as usize);
+                    }
+                }
+            });
+            tot > 0 && st == tot
+        }));
+        let lpn = |v: &VarRef| fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))).count();
+        let gstx = |v: &VarRef| std::env::var("NOGSTORE2").is_err() && gst(v) && live.iter().any(|x| vkey(x) != vkey(v) && gloop(x) && !gst(x) && lpn(x) > lpn(v));
+        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1) && !g2x(a.1) && !gstx(a.1);
+        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1) && !g2x(b.1) && !gstx(b.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
@@ -7979,6 +8002,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
     // over any other call)
     // (above -O 1, only one that would otherwise go past RW2)
     let lvl1 = OPT_LEVEL.with(|l| l.get()) == 1 || ks("hx7");
+    if std::env::var("DBGFIN").is_ok() { for l in body.iter() { match l { Line::Ins(o, a) => eprintln!("FIN\t{}\t{}", o, a), Line::Label(n) => eprintln!("FIN {}:", n), Line::Br(o, a, t) => eprintln!("FIN\t{}\t{} {}", o, a, t), _ => {} } } }
     if std::env::var("NOHELPX7").is_err() && !vars.contains(&7) && !vars.contains(&6) && (lvl1 || [0u8, 1, 2].iter().all(|w| vars.contains(w))) {
         let mut i = 0;
         while i < body.len() {
@@ -8549,7 +8573,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                 !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti > vs.0 && ti <= vs.1)))
             };
-            for &sp in &segs {
+            for (si, &sp) in segs.iter().enumerate() {
                 // (held over a call: RW7, then RW6, which the callee keeps)
                 let over_call = std::env::var("NOCALLSEG").is_err() && sp.1 > sp.0 && body[sp.0 + 1..sp.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
                 let seqw: &[u8] = if over_call { &[0, 1, 7, 6, 2] } else { &[0, 1, 4, 5, 6, 7, 2] };
@@ -8557,6 +8581,21 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 // (an address read through: RW7 before RW6, which names ADB)
                 if std::env::var("NOD7").is_err() && pickw == Some(&6) && free(&held, 7, sp) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))) {
                     pickw = Some(&7);
+                }
+                // (a value summed into the address set next, read through
+                // just after: the address's RW7 already)
+                if std::env::var("NOD7PRE").is_err() && pickw == Some(&6) && free(&held, 7, sp) {
+                    if let Some(&nx) = segs.get(si + 1) {
+                        let between = &body[sp.1 + 1..nx.0];
+                        if matches!(&body[sp.1], Line::Ins(o, a) if o == "ADDW" && *a == format!("A, RW{}", n))
+                            && !between.iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)) || matches!(l, Line::Ins(_, a) if !reg_tokens(a).is_empty()))
+                            && matches!(&body[nx.0], Line::Ins(o, a) if o == "MOVW" && *a == format!("RW{}, A", n))
+                            && matches!(body.get(nx.0 + 1), Some(Line::Ins(_, a)) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))
+                            && free(&held, 7, nx)
+                        {
+                            pickw = Some(&7);
+                        }
+                    }
                 }
                 match pickw {
                     Some(w) => {
@@ -8703,6 +8742,11 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                             pick = Some(Reg::W(7));
                         }
                     }
+                    // (a shift by R0 within it: RW7 before RW6)
+                    if std::env::var("NOR0W7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(o, a) if (o.starts_with("LS") || o.starts_with("AS")) && a.ends_with(", R0"))) {
+                        pick = Some(Reg::W(7));
+                    }
+                    if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?}", r, sp, pick, held); }
                     if !r4 && matches!(pick, Some(Reg::W(x)) if x >= 5) && dlow(1) { Some(Reg::W(1)) } else { pick }
                 }
                 Reg::L(_) => {
@@ -9755,6 +9799,10 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
             false
         })
     });
+    // (-O 4: the last scaled index found made first)
+    if std::env::var("NOSCREV").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 {
+        n.reverse();
+    }
     for (k, c, a) in n {
         if c < 2 {
             continue;
@@ -14587,22 +14635,41 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         }
         lh_of(l)
     }
-    fn key(x: &Expr) -> Option<(VKey, VKey)> {
+    // (-O 4, rows not hoisted: a global times a constant as the row)
+    fn grow(e: &Expr) -> Option<(VKey, i64)> {
+        if std::env::var("NOCSROWG").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 {
+            return None;
+        }
+        let ExprKind::Bin(BinOp::Mul, g, k) = &strip_casts(e).kind else { return None };
+        let ExprKind::Var(v) = &strip_casts(g).kind else { return None };
+        let vb = v.borrow();
+        if !vb.global || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
+            return None;
+        }
+        Some((vkey(v), const_val(k)?))
+    }
+    fn key(x: &Expr) -> Option<(VKey, VKey, i64)> {
         if let Some((l, idx, _, _)) = row_flat(x) {
-            return Some((vkey(l), idx_ok(idx)?));
+            return Some((vkey(l), idx_ok(idx)?, 0));
         }
         let ExprKind::Bin(BinOp::Add, a, b) = &x.kind else { return None };
         if let Some(l) = lh_of(a) {
             if x.ty.size(&Default::default()) != 2 || !x.ty.is_integer() {
                 return None;
             }
-            return Some((vkey(l), idx_ok(b)?));
+            return Some((vkey(l), idx_ok(b)?, 0));
+        }
+        if let Some((g, m)) = grow(a) {
+            if x.ty.size(&Default::default()) != 2 || !x.ty.is_integer() {
+                return None;
+            }
+            return Some((g, idx_ok(b)?, m));
         }
         if std::env::var("NOCSROWM").is_ok() || !x.ty.is_ptr() || x.ty.pointee().map_or(true, |t| t.size(&Default::default()) != 1) {
             return None;
         }
         let l = row_lh(a)?;
-        Some((vkey(l), idx_ok(b)?))
+        Some((vkey(l), idx_ok(b)?, 0))
     }
     // (the sum kept, and what a use becomes)
     fn parts(x: &Expr, t: &Expr) -> (Expr, Expr) {
@@ -14616,7 +14683,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
             return (sum, r);
         }
         let ExprKind::Bin(BinOp::Add, a, b) = &x.kind else { unreachable!() };
-        if lh_of(a).is_some() {
+        if lh_of(a).is_some() || grow(a).is_some() {
             return (x.clone(), t.clone());
         }
         let l = row_lh(a).unwrap();
@@ -14636,7 +14703,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         });
         (sum, r)
     }
-    fn writes(e: &Expr, k: (VKey, VKey)) -> bool {
+    fn writes(e: &Expr, k: (VKey, VKey, i64)) -> bool {
         let mut w = false;
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
@@ -14648,7 +14715,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
         });
         w
     }
-    fn count(e: &Expr, k: (VKey, VKey)) -> usize {
+    fn count(e: &Expr, k: (VKey, VKey, i64)) -> usize {
         let mut n = 0;
         crate::ast::walk_expr(e, &mut |y| n += (key(y) == Some(k)) as usize);
         n

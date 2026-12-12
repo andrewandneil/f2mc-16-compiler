@@ -9977,9 +9977,10 @@ impl<'a> Gen<'a> {
                                     return Mem::AtA;
                                 }
                             }
-                            // (-O 4: a row not hoisted, a byte: the row
-                            // into a register first, then the same)
-                            if std::env::var("NOROW4").is_err() && self.level() >= 4 && self.fold_sz == 1 && disp > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Bin(BinOp::Mul, a, k) if const_of(strip_casts(k)).is_some() && matches!(&strip_casts(a).kind, ExprKind::Var(_))) && matches!(&strip_casts(y).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                            // (-O 4: a row not hoisted: the row into a
+                            // register first, then the same; the index
+                            // also a kept scaled one)
+                            if std::env::var("NOROW4").is_err() && self.level() >= 4 && (self.fold_sz == 1 || std::env::var("NOROW4L").is_err()) && disp > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Bin(BinOp::Mul, a, k) if const_of(strip_casts(k)).is_some() && matches!(&strip_casts(a).kind, ExprKind::Var(_))) && matches!(&strip_casts(y).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOROW4C").is_err() && &*v.borrow().name == ".csb") {
                                 if let (Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(y)), self.sym_address(s)) {
                                     self.ev(o);
                                     let r = self.to_reg();
