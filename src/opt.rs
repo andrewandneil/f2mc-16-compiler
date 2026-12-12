@@ -2751,6 +2751,8 @@ fn reuse_stored_byte(body: Vec<Line>) -> Vec<Line> {
                         if let Ok(m) = a2[4..].parse::<i64>() {
                             // (for a test: the field's own mask)
                             let test = std::env::var("NORSBTST").is_err() && matches!(body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(b, ..)) if b == "BEQ" || b == "BNE" || std::env::var("NORSBCW").is_err() && (b.starts_with("CWB") || b.starts_with("CBB")));
+                            // (or extended next: the byte's own mask)
+                            let test = test || std::env::var("NORSBZX").is_err() && matches!(body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, _)) if o == "ZEXT");
                             out.push(Line::Ins("ZEXT".into(), String::new()));
                             out.push(Line::Ins("ANDW".into(), format!("A, #{}", if test { m } else { (m | 0xFF00) as u16 as i16 as i64 })));
                             i += 2;
@@ -5991,6 +5993,10 @@ pub fn far_base_pick(body: &Stmt) -> Option<VarRef> {
             if let ExprKind::Var(v) = &x.kind {
                 let b = v.borrow();
                 if (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.is_array() && b.ty.q & Q_FAR != 0 {
+                    // (not a table of structures)
+                    let mut el = &b.ty;
+                    while let TyKind::Array(x, _) = &el.kind { el = x; }
+                    if std::env::var("NOFBNOST").is_err() && el.is_struct() { return; }
                     drop(b);
                     match cnt.iter_mut().find(|q| Rc::ptr_eq(&q.0, v)) {
                         Some(q) => q.1 += 1,
@@ -6304,8 +6310,9 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             }
         }
     }
-    // (a local a switch tests: held through the switch's body)
-    if std::env::var("NOSWLIVE").is_err() {
+    // (a local a switch tests: held through the switch's body; not in a
+    // leaf function (NOSWLLEAF))
+    if std::env::var("NOSWLIVE").is_err() && !(std::env::var("NOSWLLEAF").is_err() && !fl.nodes.iter().any(|n| n.call)) {
         fn sws(s: &Stmt, out: &mut Vec<(VKey, Vec<VKey>)>) {
             match s {
                 Stmt::Switch(e, b, _) => {
@@ -6743,8 +6750,11 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let glh = |v: &VarRef| std::env::var("NOGLHLOOP").is_err() && &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.uses.contains(&vkey(v)) && n.expr.map_or(false, |e| { let mut hit = false; crate::ast::walk_expr(unsafe { &*e }, &mut |x| hit |= matches!(&x.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(t) if &*t.borrow().name == ".lh") && mentions(r, vkey(v)) && matches!(&r.kind, ExprKind::Bin(BinOp::Mul, _, k) if const_val(k).map_or(false, |k| k > 0 && k & (k - 1) == 0)))); hit }));
         // (not ahead of a named pointer read in the loop several times as much)
         let gptr = |v: &VarRef, x: &VarRef| std::env::var("NOGLPTR").is_err() && !x.borrow().name.starts_with('.') && x.borrow().ty.is_ptr() && w.get(&vkey(x)).copied().unwrap_or(0) >= 4 * w.get(&vkey(v)).copied().unwrap_or(0) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(x)));
-        let ga = gf && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1);
-        let gb = gf && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1);
+        // (a leaf function whose loops all sit in a switch's arms: no kept
+        // global put first for a loop)
+        let glx = std::env::var("NOGLFSW").is_err() && !fl.nodes.iter().any(|n| n.call) && loops_in_switch_only(body);
+        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1);
+        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
@@ -10959,7 +10969,8 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                 // (a scalar index inside the field's address: counted)
                 let bfidx = std::env::var("NOBFIDX").is_err();
                 crate::ast::walk_expr(x, &mut |y| {
-                    if !(bfidx && matches!(&y.kind, ExprKind::Var(v) if { let b = v.borrow(); b.ty.is_scalar() && !b.ty.is_ptr() })) {
+                    // (a pointer global loaded inside the field's address: counted too)
+                    if !(bfidx && matches!(&y.kind, ExprKind::Var(v) if { let b = v.borrow(); b.ty.is_scalar() && (!b.ty.is_ptr() || std::env::var("NOGBFPTR").is_err()) })) {
                         inside.insert(y as *const Expr);
                     }
                 });
@@ -11146,7 +11157,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: pty.clone(), line: 0 };
         let deref = Expr { kind: ExprKind::Deref(Box::new(tvar.clone())), ty: gty.clone(), line: 0 };
         // (a scalar index inside a field's address: replaced too)
-        let bfidx = std::env::var("NOBFIDX").is_err() && { let b = g.borrow(); b.ty.is_scalar() && !b.ty.is_ptr() };
+        let bfidx = std::env::var("NOBFIDX").is_err() && { let b = g.borrow(); b.ty.is_scalar() && (!b.ty.is_ptr() || std::env::var("NOGBFPTR").is_err()) };
         stmt_exprs_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
                 if is_bitfield(x) && !bfidx {
@@ -11628,6 +11639,22 @@ fn switched_on(s: &Stmt, k: VKey) -> bool {
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => switched_on(b, k),
         _ => false,
     }
+}
+
+/// Every loop sits inside a switch's arm (and there is one).
+fn loops_in_switch_only(s: &Stmt) -> bool {
+    fn walk(s: &Stmt, insw: bool, inn: &mut bool, out: &mut bool) {
+        match s {
+            Stmt::Switch(_, b, _) => walk(b, true, inn, out),
+            Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, insw, inn, out)),
+            Stmt::If(_, a, b, _) => { walk(a, insw, inn, out); if let Some(b) = b { walk(b, insw, inn, out); } }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => { if insw { *inn = true } else { *out = true } walk(b, insw, inn, out) }
+            _ => {}
+        }
+    }
+    let (mut i, mut o) = (false, false);
+    walk(s, false, &mut i, &mut o);
+    i && !o
 }
 
 /// A switch on a computed value (held in a temporary of the code's own).

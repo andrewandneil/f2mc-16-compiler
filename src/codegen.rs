@@ -9450,6 +9450,23 @@ impl<'a> Gen<'a> {
                             return Mem::Reg(t as u8, k as i32);
                         }
                     }
+                    // (a byte at (x + k) + y, x a register local, y not:
+                    // y + x + the symbol, k as the displacement)
+                    if std::env::var("NOIXK3").is_err() && self.level() >= 1 && e.ty.size(&self.m) == 1 {
+                        if let ExprKind::Bin(BinOp::Add, l, rr) = &strip_casts(o).kind {
+                            for (s2, y) in [(l, rr), (rr, l)] {
+                                if let ExprKind::Bin(BinOp::Add, x, kx) = &strip_casts(s2).kind {
+                                    if let (Some(k), Some(Mem::Rv(_)), true) = (const_of(kx), self.mem_operand(strip_casts(x)), const_of(y).is_none() && !y.ty.is_ptr() && matches!(&strip_casts(y).kind, ExprKind::Var(v) if v.borrow().global)) {
+                                        let sum = Expr { kind: ExprKind::Bin(BinOp::Add, y.clone(), x.clone()), ty: s2.ty.clone(), line: s2.line };
+                                        self.ev(&sum);
+                                        self.emit("ADDW", &format!("A, #{}", sym));
+                                        let t = self.to_reg();
+                                        return Mem::Reg(t as u8, k as i32 + d);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(m) = self.mem_operand(base) {
                     // (a kept global's address: through its register)
