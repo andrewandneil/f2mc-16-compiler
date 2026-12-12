@@ -5965,6 +5965,8 @@ pub fn flow(body: &Stmt) -> Flow {
     // block's kept scaled index and a kept far row offset (NOCSBUE))
     let mut ue: Vec<Vec<VKey>> = g.nodes.iter().map(|x| x.uses.clone()).collect();
     let csbue = std::env::var("NOCSBUE").is_err();
+    // (a named local set there before any read: not live into the node either (NOUENAMED))
+    let uen = std::env::var("NOUENAMED").is_err();
     if std::env::var("NOCTUE").is_err() {
         for (k, nd) in g.nodes.iter().enumerate() {
             let Some(e) = nd.expr else { continue };
@@ -5972,7 +5974,7 @@ pub fn flow(body: &Stmt) -> Flow {
             let mut ev = vec![];
             expr_order(e, &mut ev);
             let mut cts: Vec<VKey> = vec![];
-            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") || csbue && matches!(&*v.borrow().name, ".csb" | ".lc") { cts.push(vkey(v)); } });
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") || csbue && matches!(&*v.borrow().name, ".csb" | ".lc") || uen && !v.borrow().name.starts_with('.') { cts.push(vkey(v)); } });
             ue[k].retain(|u| {
                 let tmp = cts.contains(u);
                 !(tmp && matches!(ev.iter().find(|x| x.1 == *u), Some((true, _))))
@@ -8610,6 +8612,11 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 if std::env::var("NOD7").is_err() && pickw == Some(&6) && free(&held, 7, sp) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))) {
                     pickw = Some(&7);
                 }
+                // (or added to a symbol and read through A just after (NOD7SYM))
+                let ra = format!("A, RW{}", n);
+                if std::env::var("NOD7").is_err() && std::env::var("NOD7SYM").is_err() && pickw == Some(&6) && free(&held, 7, sp) && (sp.0 + 2..=sp.1).any(|i| matches!(&body[i], Line::Ins(o, a) if o == "ADDW" && *a == ra) && matches!(&body[i - 1], Line::Ins(o, a) if o == "MOVW" && a.starts_with("A, #_")) && matches!(body.get(i + 1), Some(Line::Ins(_, a)) if a.ends_with("@A"))) {
+                    pickw = Some(&7);
+                }
                 // (a value summed into the address set next, read through
                 // just after: the address's RW7 already)
                 if std::env::var("NOD7PRE").is_err() && pickw == Some(&6) && free(&held, 7, sp) {
@@ -8767,6 +8774,11 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     if std::env::var("NOD7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) {
                         let Reg::W(n) = r else { unreachable!() };
                         if body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))) {
+                            pick = Some(Reg::W(7));
+                        }
+                        // (or added to a symbol and read through A just after (NOD7SYM))
+                        let ra = format!("A, RW{}", n);
+                        if std::env::var("NOD7SYM").is_err() && (sp.0 + 2..=sp.1).any(|i| matches!(&body[i], Line::Ins(o, a) if o == "ADDW" && *a == ra) && matches!(&body[i - 1], Line::Ins(o, a) if o == "MOVW" && a.starts_with("A, #_")) && matches!(body.get(i + 1), Some(Line::Ins(_, a)) if a.ends_with("@A"))) {
                             pick = Some(Reg::W(7));
                         }
                     }

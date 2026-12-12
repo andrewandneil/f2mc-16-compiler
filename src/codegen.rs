@@ -408,6 +408,10 @@ pub struct Gen<'a> {
     late_ph: u32,
     /// the last statement a `++g` (a switch on g may follow on its line)
     pre_step: Option<((*const std::cell::RefCell<Var>, bool), u32)>,
+    /// (-K SIZE: a source member's row-plus-offset made first into a
+    /// scratch word: (the member read, the scratch, the array's symbol))
+    fld_pre: Option<(*const Expr, usize, String)>,
+    fld_pre_at: Option<usize>,
     /// a loop led by `if (c) break;`: its break label made by that if
     brk_mid: bool,
     brk_aft: bool,
@@ -511,6 +515,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             noelse_tail: Default::default(),
             late_ph: 0,
             pre_step: None,
+            fld_pre: None,
+            fld_pre_at: None,
             brk_mid: false,
             brk_aft: false,
             sw_cur: None,
@@ -3749,6 +3755,7 @@ impl<'a> Gen<'a> {
                 if same_cp {
                 } else if is_struct_discard(e) {
                     self.struct_discard(e);
+                } else if self.fld_src_first(e) {
                 } else {
                     let at = self.out.len();
                     self.effect(e);
@@ -8751,7 +8758,70 @@ impl<'a> Gen<'a> {
     }
 
     /// Memory operand for an lvalue that needs no address computation.
+    /// -K SIZE: a row's member temporary set (CSEFLD) and a store into
+    /// the member from another row's member at a nonzero offset, that row's
+    /// scaled index in RW4..: the source's index plus offset made first into
+    /// a scratch word, then the set, then the source read by adding the
+    /// symbol to it (NOFLDPRE; ser_load).
+    fn fld_src_first(&mut self, e: &Expr) -> bool {
+        if std::env::var("NOFLDPRE").is_ok() || !self.cfg.kopts.iter().any(|k| k == "SIZE") || self.level() < 1 || self.fld_pre.is_some() {
+            return false;
+        }
+        let ExprKind::Comma(set, asg) = &e.kind else { return false };
+        let ExprKind::Assign(None, sl, _) = &set.kind else { return false };
+        let ExprKind::Var(fv) = &strip_casts(sl).kind else { return false };
+        if !crate::opt::FLD_T.with(|m| m.borrow().contains(&crate::opt::vkey(fv))) {
+            return false;
+        }
+        let ExprKind::Assign(None, _, src) = &asg.kind else { return false };
+        let src = strip_casts(src);
+        let ExprKind::Member(b, _, off, None) = &src.kind else { return false };
+        if *off == 0 || src.ty.size(&self.m) > 2 {
+            return false;
+        }
+        let ExprKind::Deref(p) = &b.kind else { return false };
+        let ExprKind::Bin(BinOp::Add, pp, q) = &p.kind else { return false };
+        let ExprKind::Addr(g) = &strip_casts(pp).kind else { return false };
+        let ExprKind::Var(gv) = &g.kind else { return false };
+        if !gv.borrow().global || self.obj_far(g) {
+            return false;
+        }
+        let sym = format!("_{}", gv.borrow().name);
+        let q = strip_casts(q);
+        let ExprKind::Var(qv) = &q.kind else { return false };
+        if crate::opt::FLD_T.with(|m| m.borrow().contains(&crate::opt::vkey(qv))) {
+            return false;
+        }
+        let Some(Mem::Rv(r)) = self.mem_operand(q) else { return false };
+        if r < 4 {
+            return false;
+        }
+        let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(q.clone()), Box::new(Expr { kind: ExprKind::Const(*off as i64), ty: q.ty.clone(), line: q.line })), ty: q.ty.clone(), line: q.line };
+        self.ev(&sum);
+        let t = self.rt;
+        self.use_reg(t);
+        self.emit("MOVW", &format!("RW{}, A", t));
+        let saved = self.rt;
+        self.rt = self.rt.max(next_reg(t));
+        self.fld_pre = Some((src as *const Expr, t, sym));
+        self.fld_pre_at = None;
+        self.effect(e);
+        self.fld_pre = None;
+        self.rt = saved;
+        true
+    }
     fn mem_operand(&mut self, e: &Expr) -> Option<Mem> {
+        if let Some((p, t, sym)) = self.fld_pre.clone() {
+            if std::ptr::eq(p, e) || std::ptr::eq(p, strip_casts(e)) {
+                // (asked again with nothing made since: A holds it still)
+                if self.fld_pre_at != Some(self.out.len()) {
+                    self.emit("MOVW", &format!("A, #{}", sym));
+                    self.emit("ADDW", &format!("A, RW{}", t));
+                    self.fld_pre_at = Some(self.out.len());
+                }
+                return Some(Mem::AtA);
+            }
+        }
         match &e.kind {
             // (T *)p, a near pointer as another
             ExprKind::Cast(x, false) if e.ty.is_ptr() && x.ty.is_ptr() && !e.ty.is_far_ptr(&self.m) && !x.ty.is_far_ptr(&self.m) => self.mem_operand(x),
@@ -9844,7 +9914,9 @@ impl<'a> Gen<'a> {
                     // (the index set into a register there: set, then read from it)
                     if std::env::var("NOIFROW").is_err() {
                         if let ExprKind::Assign(None, v, _) = &strip_casts(o).kind {
-                            if matches!(&v.kind, ExprKind::Var(x) if &*x.borrow().name == ".cr") {
+                            // (also a kept row set in a low register (NOCSBIXDEF))
+                            let csbl = std::env::var("NOCSBIXDEF").is_err() && !self.obj_far(e) && matches!(&v.kind, ExprKind::Var(x) if &*x.borrow().name == ".csb") && matches!(self.mem_operand(v), Some(Mem::Rv(r)) if r < 4);
+                            if csbl || matches!(&v.kind, ExprKind::Var(x) if &*x.borrow().name == ".cr") {
                                 if let Some(Mem::Rv(r)) = self.mem_operand(v) {
                                     self.ev(o);
                                     let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
