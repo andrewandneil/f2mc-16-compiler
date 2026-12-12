@@ -737,7 +737,8 @@ impl<'a> Gen<'a> {
             // a jump that cannot be reached: the original numbers a label for it
             let prev = self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
             if let Some(Line::Br(p, _, t0)) = prev {
-                if p == "BRA" && !(std::env::var("EXITLEND").is_ok() && self.in_late && t0 == l && self.f.as_ref().map_or(false, |f| f.exit == l)) && !(std::env::var("NODEFBRK").is_err() && self.in_late && t0 == l && l == "L_69998") {
+                if p == "BRA" && !(std::env::var("NOEXITLEND").is_err() && self.in_late && t0 == l && self.f.as_ref().map_or(false, |f| f.exit == l)) && !(std::env::var("NODEFBRK").is_err() && self.in_late && t0 == l && l == "L_69998") && !(l == "L_66998") {
+                    if std::env::var("DBGL").is_ok() { eprintln!("label {} BRA-after-BRA {}", self.label_n, l); }
                     self.label_n += 1;
                 }
             }
@@ -1929,6 +1930,7 @@ impl<'a> Gen<'a> {
     }
 
     fn func_once(&mut self, f: &Func) {
+        if std::env::var("DBGL").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
         self.loops_left = { let mut v = vec![]; collect_loops(&f.body, &mut v); v.len() as u32 };
         // (statements are keyed by address: none kept from another body)
         self.if_mid.clear();
@@ -3731,6 +3733,14 @@ impl<'a> Gen<'a> {
                 } else {
                     (self.new_label(), None)
                 };
+                // (-O 3, late: both arms leaving, outside loops, loops in
+                // it: its end numbered first)
+                let lend_pre = if lend_pre.is_none() && std::env::var("NOLENDEARLY").is_err() && self.in_late && b.as_ref().map_or(false, |b| !stmt_falls(a) && !stmt_falls(b))
+                    && self.f.as_ref().unwrap().conts.is_empty() && self.loops_left > 0 {
+                    Some(self.new_label())
+                } else {
+                    lend_pre
+                };
                 if baft {
                     let l = self.new_label();
                     *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
@@ -3817,7 +3827,7 @@ impl<'a> Gen<'a> {
                     // (-O 3, numbered again late, past every loop: both arms
                     // leaving the function: their end the function's exit)
                     let ex_ph = format!("L_{}", EXIT_PH);
-                    let as_exit = std::env::var("EXITLEND").is_ok() && self.in_late && lend_pre.is_none() && !stmt_falls(a) && !stmt_falls(b)
+                    let as_exit = std::env::var("NOEXITLEND").is_err() && self.in_late && lend_pre.is_none() && !stmt_falls(a) && !stmt_falls(b)
                         && self.loops_left == 0 && self.f.as_ref().unwrap().conts.is_empty() && self.f.as_ref().unwrap().exit == ex_ph;
                     let lend = match lend_pre.clone() {
                         Some(l) => l,
@@ -3831,6 +3841,11 @@ impl<'a> Gen<'a> {
                             }
                             self.f.as_mut().unwrap().exit = n.clone();
                             n
+                        }
+                        // (-O 3, late: both arms leaving: no end of its own)
+                        None if std::env::var("NONFLEND").is_err() && self.in_late && !stmt_falls(a) && !stmt_falls(b) && !lead && !(std::env::var("NONFLLOOP").is_err() && self.f.as_ref().unwrap().conts.is_empty())
+                            => {
+                            if std::env::var("NONFLCB").is_err() && stmt_has_cont(a) { "L_66997".to_string() } else { "L_66998".to_string() }
                         }
                         None => self.new_label(),
                     };
@@ -4948,7 +4963,7 @@ impl<'a> Gen<'a> {
         // the labels of its other copies)
         if std::env::var("NOUNRF").is_err() && self.in_late {
             if let Some(f) = unroll_factor(init, c, step).filter(|_| count_loops(body) == 0) {
-                self.label_n += (f - 1) * (self.label_n - nb0);
+                self.label_n += (f - 1) * (self.label_n - nb0 + if std::env::var("NOUNRP1").is_err() { 1 } else { 0 });
             }
         }
         self.cont_tail = saved_ct;
@@ -19118,8 +19133,22 @@ fn plain_body(s: &Stmt, v: &VarRef) -> bool {
 
 /// -O 3: `for (v = a; v < b; v++)`, a word counter and constant bounds: the
 /// times the original unrolls it (the largest divisor of its count up to five).
+fn stmt_has_cont(s: &Stmt) -> bool {
+    match s {
+        Stmt::Continue(_) => true,
+        Stmt::Block(v, ..) => v.iter().any(stmt_has_cont),
+        Stmt::If(_, a, b, _) => stmt_has_cont(a) || b.as_ref().map_or(false, |b| stmt_has_cont(b)),
+        _ => false,
+    }
+}
 fn unroll_factor(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> Option<u32> {
-    let ExprKind::Assign(None, v, a) = &strip_casts(init?).kind else { return None };
+    let mut init = strip_casts(init?);
+    if std::env::var("NOUNRCI").is_err() {
+        while let ExprKind::Comma(x, _) = &init.kind {
+            init = strip_casts(x);
+        }
+    }
+    let ExprKind::Assign(None, v, a) = &init.kind else { return None };
     let ExprKind::Var(v) = &strip_casts(v).kind else { return None };
     {
         let b = v.borrow();
