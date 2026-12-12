@@ -5101,7 +5101,7 @@ impl<'a> Gen<'a> {
                         }
                         // (a constant put on the right)
                         if let ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) = &g.kind {
-                            if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("NOGSWAP").is_err() {
+                            if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("GSWAP").is_ok() {
                                 let f = match op {
                                     BinOp::Lt => BinOp::Gt,
                                     BinOp::Le => BinOp::Ge,

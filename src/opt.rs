@@ -947,7 +947,7 @@ fn loop_hoist(s: &mut Stmt) {
         if std::env::var("NOLH2").is_err() {
             let sz = e.ty.size(&Default::default());
             let scalar = |v: &VarRef| { let b = v.borrow(); b.global && !b.ty.is_array() && !b.ty.is_struct() && b.ty.q & Q_VOLATILE == 0 && !b.name.starts_with('.') };
-            let o3 = OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOLHO3K").is_err();
+            let o3 = OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("LHO3K").is_ok();
             match &e.kind {
                 ExprKind::Var(_) | ExprKind::Member(..) if o3 => return None,
                 ExprKind::Var(v) if (sz == 1 || sz == 2) && scalar(v) && e.ty.is_integer() => return Some((vkey(v), -1)),
@@ -6904,7 +6904,10 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             live.iter().any(|x| &*x.borrow().name == ".g" && matches!((span(vkey(x)).1, vf), (Some(l), Some(f)) if l < f))
                 && live.iter().any(|x| &*x.borrow().name == ".g" && matches!((span(vkey(x)), vf), ((Some(a), Some(l)), Some(f)) if a < f && l > f))
         } { &[1, 0, 2, 6, 7] } else { regs };
-        let regs: &[u8] = if std::env::var("NOCSHORT").is_err() && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') && indexing.contains(&k) && !fl.nodes.iter().any(|n| n.call) && { let k = vkey(v); let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOCSHORT").is_err() && (regs == &[0, 1, 2, 6, 7] || std::env::var("NOCSHORT45").is_err() && regs == &[0, 1, 2, 6, 7, 4, 5]) && !v.borrow().name.starts_with('.') && indexing.contains(&k) && !fl.nodes.iter().any(|n| n.call) && { let k = vkey(v); let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        // (a named local set in one node and read only by the next, a call's
+        // argument, set other than by a call: RW4/RW5 first)
+        let regs: &[u8] = if std::env::var("NOSHORT1C").is_err() && !v.borrow().name.starts_with('.') && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 && fl.nodes[p[0]].defs.contains(&k) && !fl.nodes[p[0]].uses.contains(&k) && !fl.nodes[p[1]].defs.contains(&k) && fl.nodes[p[1]].call && !fl.nodes[p[0]].call } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?}", v.borrow().name, regs); }
         let l012 = std::env::var("NOLONG012").is_err() && (!longs.is_empty() || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
@@ -7668,7 +7671,7 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                             return false;
                         }
                         let Some(&vs) = span.get(&Reg::V(w)) else { return false };
-                        if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if o == "MOVW" && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
+                        if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if (o == "MOVW" || o == "MOVEA" && std::env::var("NOUBMOVEA").is_err()) && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
                             return false;
                         }
                         // (not a register a byte temporary there shares, nor
@@ -9293,9 +9296,10 @@ pub fn cse_ifplus(body: &mut Stmt) -> Vec<VarRef> {
         if !p.ty.is_ptr() || a.ty.size(&Default::default()) != 2 { return None; }
         let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
         if !v.borrow().name.starts_with(".cs") {
-            // (or a plain local)
+            // (or a plain local: opt-in IFPLOC, stale: off costs nothing and
+            // lowers distance)
             let vb = v.borrow();
-            if std::env::var("NOIFPLOC").is_ok() || vb.name.starts_with('.') || vb.global || vb.storage == Storage::Static || vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
+            if std::env::var("IFPLOC").is_err() || vb.name.starts_with('.') || vb.global || vb.storage == Storage::Static || vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
                 return None;
             }
         }
