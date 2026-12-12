@@ -10048,9 +10048,43 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                 None => w.push((v.clone(), k, bad)),
             }
         };
+        // (element addresses stored to: still counted)
+        let mut stored_at: std::collections::HashSet<*const Expr> = Default::default();
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(None, l, _) = &x.kind {
+                if let ExprKind::Deref(p) = &strip_casts(l).kind { stored_at.insert(strip_casts(p) as *const Expr); }
+            }
+        });
         crate::ast::walk_expr(e, &mut |x| {
             if inside.contains(&(x as *const Expr)) {
                 return;
+            }
+            // (two globals' elements at constants compared: the right one
+            // read directly, not counted)
+            if std::env::var("NOGCMPR").is_err() {
+                if let ExprKind::Bin(BinOp::Eq | BinOp::Ne, l, r) = &x.kind {
+                    let gel = |e: &Expr| -> Option<String> {
+                        let e = strip_casts(e);
+                        if let ExprKind::Deref(p) = &e.kind {
+                            if let ExprKind::Bin(BinOp::Add, a, k) = &strip_casts(p).kind {
+                                if const_val(strip_casts(k)).is_some() {
+                                    if let ExprKind::Addr(av) = &strip_casts(a).kind {
+                                        if let ExprKind::Var(v) = &av.kind { if is_g(v) && v.borrow().ty.is_array() { return Some(v.borrow().name.to_string()); } }
+                                    }
+                                    if let ExprKind::Var(v) = &strip_casts(a).kind { if is_g(v) && v.borrow().ty.is_array() { return Some(v.borrow().name.to_string()); } }
+                                }
+                            }
+                            if let ExprKind::Var(v) = &strip_casts(p).kind { if is_g(v) && v.borrow().ty.is_array() { return Some(v.borrow().name.to_string()); } }
+                            if let ExprKind::Addr(av) = &strip_casts(p).kind { if let ExprKind::Var(v) = &av.kind { if is_g(v) && v.borrow().ty.is_array() { return Some(v.borrow().name.to_string()); } } }
+                        }
+                        None
+                    };
+                    if let (Some(a), Some(b)) = (gel(l), gel(r)) {
+                        if a != b {
+                            crate::ast::walk_expr(r, &mut |y| { inside.insert(y as *const Expr); });
+                        }
+                    }
+                }
             }
             if is_bitfield(x) {
                 // (a scalar index inside the field's address: counted)
@@ -10064,6 +10098,23 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             }
             // an element at a computed index: addressed by the index
             if let ExprKind::Bin(BinOp::Add, a, b) = &x.kind {
+                if std::env::var("NOGIXNOREG").is_err() && !stored_at.contains(&(x as *const Expr)) {
+                    for (p, i) in [(a, b), (b, a)] {
+                        let mut ii = strip_casts(i);
+                        if let ExprKind::Bin(BinOp::Add | BinOp::Sub, a2, k2) = &ii.kind {
+                            if const_val(strip_casts(k2)).is_some() { ii = strip_casts(a2); }
+                        }
+                        let sp = strip_casts(p);
+                        let base = match &sp.kind { ExprKind::Addr(y) => Some(&**y), ExprKind::Var(_) => Some(sp), _ => None };
+                        if let Some(bv) = base {
+                            if matches!(&bv.kind, ExprKind::Var(v) if is_g(v) && v.borrow().ty.is_array()) && matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
+                                inside.insert(bv as *const Expr);
+                                inside.insert(sp as *const Expr);
+                                inside.insert(&**p as *const Expr);
+                            }
+                        }
+                    }
+                }
                 for (p, i) in [(a, b), (b, a)] {
                     if let ExprKind::Addr(y) = &strip_casts(p).kind {
                         if let ExprKind::Var(v) = &y.kind {
@@ -10078,6 +10129,9 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                                 }
                                 if matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
                                     *ixcnt.entry(vkey(v)).or_insert(0) += f;
+                                    if std::env::var("NOGIXNOREG").is_err() {
+                                        inside.insert(&**y as *const Expr);
+                                    }
                                 }
                             }
                         }
