@@ -4634,6 +4634,8 @@ fn drop_dead(s: &mut Stmt, dead: &std::collections::HashSet<VKey>) {
 thread_local! {
     /// the lines of the reads of those
     pub static COPY_LINES: std::cell::RefCell<std::collections::HashMap<u32, u32>> = Default::default();
+    /// plain copies of one local into another, as written: (copy, source, weight)
+    pub static COPY_W: std::cell::RefCell<Vec<(VKey, VKey, u64)>> = Default::default();
     /// a local left in A past a copy into a local never read
     pub static COPY_DEAD: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a local left in A read again only through a far table row kept in RL2
@@ -4654,6 +4656,32 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     FOLDED.with(|m| m.borrow_mut().clear());
     if std::env::var("NOCMPDFOLD").is_err() {
         fold_compound(body, &cands);
+    }
+    // (plain copies of one local into another, as written: counted for
+    // the source if the copy goes)
+    COPY_W.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOCOPYW").is_err() {
+        fn walk(s: &Stmt, d: u32, cands: &std::collections::HashSet<VKey>, out: &mut Vec<(VKey, VKey, u64)>) {
+            match s {
+                Stmt::Expr(e) => {
+                    if let ExprKind::Assign(None, l, r) = &e.kind {
+                        if let (ExprKind::Var(x), ExprKind::Var(v)) = (&strip_casts(l).kind, &strip_casts(r).kind) {
+                            if cands.contains(&vkey(x)) && cands.contains(&vkey(v)) && vkey(x) != vkey(v) {
+                                out.push((vkey(x), vkey(v), 10u64.pow(d.min(6))));
+                            }
+                        }
+                    }
+                }
+                Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, d, cands, out)),
+                Stmt::If(_, a, b, _) => { walk(a, d, cands, out); if let Some(b) = b { walk(b, d, cands, out); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => walk(b, d + 1, cands, out),
+                Stmt::Switch(_, b, _) => walk(b, d, cands, out),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        walk(body, 0, &cands, &mut out);
+        COPY_W.with(|m| *m.borrow_mut() = out);
     }
     let mut av = Avail::new();
     propagate(body, &mut av, &cands);
@@ -5964,6 +5992,15 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
         let f = 10u64.pow(n.depth.min(6));
         for v in n.uses.iter().chain(n.defs.iter()) {
             *w.entry(*v).or_insert(0) += f;
+        }
+    }
+    // (a copy dropped: counted for its source, three times over)
+    if std::env::var("NOCOPYW").is_err() {
+        for (x, v, f) in COPY_W.with(|m| m.borrow().clone()) {
+            if !live.iter().any(|l| vkey(l) == x) && w.contains_key(&v) {
+                let k: u64 = std::env::var("COPYW").ok().and_then(|t| t.parse().ok()).unwrap_or(3);
+                *w.get_mut(&v).unwrap() += k * f;
+            }
         }
     }
     // (a hoisted value's copy for a loop inside: that read not counted)
@@ -7674,7 +7711,12 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                 // (held over a call: RW7, then RW6, which the callee keeps)
                 let over_call = std::env::var("NOCALLSEG").is_err() && sp.1 > sp.0 && body[sp.0 + 1..sp.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
                 let seqw: &[u8] = if over_call { &[0, 1, 7, 6, 2] } else { &[0, 1, 4, 5, 6, 7, 2] };
-                match seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp))) {
+                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp)));
+                // (an address read through: RW7 before RW6, which names ADB)
+                if std::env::var("NOD7").is_err() && pickw == Some(&6) && free(&held, 7, sp) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))) {
+                    pickw = Some(&7);
+                }
+                match pickw {
                     Some(w) => {
                         held.push((*w, sp));
                         chosen.push((sp, Reg::W(*w)));
@@ -7811,7 +7853,14 @@ pub fn finalize_regs(body: &mut [Line], vars: &std::collections::HashSet<u8>) ->
                         vs.1 < sp.0
                     };
                     let r4 = free(&held, 4, sp) || unborn(4) || dead(4);
-                    let pick = seq2.iter().find(|w| free(&held, **w, sp) || unborn(**w) || dead(**w)).map(|w| Reg::W(*w));
+                    let mut pick = seq2.iter().find(|w| free(&held, **w, sp) || unborn(**w) || dead(**w)).map(|w| Reg::W(*w));
+                    // (an address read through: RW7 before RW6, which names ADB)
+                    if std::env::var("NOD7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) {
+                        let Reg::W(n) = r else { unreachable!() };
+                        if body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains(&format!("@RW{}", n)) && !a.contains(&format!("@RW{}+", n)))) {
+                            pick = Some(Reg::W(7));
+                        }
+                    }
                     if !r4 && matches!(pick, Some(Reg::W(x)) if x >= 5) && dlow(1) { Some(Reg::W(1)) } else { pick }
                 }
                 Reg::L(_) => {

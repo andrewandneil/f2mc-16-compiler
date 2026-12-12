@@ -8915,7 +8915,33 @@ impl<'a> Gen<'a> {
     }
 
     fn address_operand(&mut self, e: &Expr) -> Mem {
+        if std::env::var("DBGAO").is_ok() { eprintln!("AO {}", crate::opt::sx(e)); }
         self.fold_sz = e.ty.size(&self.m);
+        // (a kept global's address, a block's kept scaled index and a
+        // constant: the index, the constant, then the address added; no
+        // displacement)
+        if std::env::var("NOGCSBK").is_err() && self.level() >= 1 {
+            if let ExprKind::Deref(p) = &e.kind {
+                if let ExprKind::Bin(BinOp::Add, gx, k) = &strip_casts(p).kind {
+                    if let (ExprKind::Bin(BinOp::Add, g, x), Some(k)) = (&strip_casts(gx).kind, const_of(k)) {
+                        let g = match &g.kind { ExprKind::Cast(y, false) if y.ty.size(&self.m) == 2 => &**y, _ => &**g };
+                        if k > 0 && matches!(&strip_casts(g).kind, ExprKind::Var(v) if &*v.borrow().name == ".g") && matches!(&strip_casts(x).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb") {
+                            if let (Some(mg @ Mem::Rv(_)), Some(mx @ Mem::Rv(_))) = (self.mem_operand(strip_casts(g)), self.mem_operand(strip_casts(x))) {
+                                self.emit("MOVW", &format!("A, {}", mx.fmt()));
+                                if k <= 15 {
+                                    self.emit("MOVN", &format!("A, #{}", k));
+                                    self.emit("ADDW", "A");
+                                } else {
+                                    self.emit("ADDW", &format!("A, #{}", k));
+                                }
+                                self.emit("ADDW", &format!("A, {}", mg.fmt()));
+                                return Mem::AtA;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let ExprKind::Member(b, _, off, None) = &e.kind {
             if let Some(t) = self.ctemp(b) {
                 if !self.ctemp_made.contains(&(strip_casts(b) as *const Expr)) {
@@ -9223,6 +9249,13 @@ impl<'a> Gen<'a> {
                                 self.emit("MOVEA", &format!("RW{}, @VW{}+{}", t, r, sym));
                                 return Mem::Reg(t as u8, d);
                             }
+                            // (a kept scaled index in RW4..: no displacement
+                            // from it, the symbol added in place at its last use)
+                            if r >= 4 && r < 6 && std::env::var("NOCSBLD4").is_err() && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb" && crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), strip_casts(o).line as u32)))) {
+                                self.emit("MOVW", &format!("A, #{}", sym));
+                                self.emit("ADDW", &format!("VW{}, A", r));
+                                return Mem::Vp(r, d);
+                            }
                             let sym = if d == 0 { sym } else { format!("{}+{}", sym, d) };
                             return Mem::Ix(r | 0x80, sym);
                         }
@@ -9348,7 +9381,7 @@ impl<'a> Gen<'a> {
                                 ExprKind::Bin(BinOp::Add, yy, k) if std::env::var("NOLHIDXK").is_err() && disp > 0 && const_of(k).map_or(false, |k| k > 0) && matches!(&strip_casts(yy).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") => (&**yy, disp + const_of(k).unwrap() as i32),
                                 _ => (&**y, disp),
                             };
-                            if std::env::var("NOLHIDX").is_err() && disp1 > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") && matches!(&strip_casts(y1).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                            if std::env::var("NOLHIDX").is_err() && disp1 > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") && matches!(&strip_casts(y1).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOLHCSB").is_err() && &*v.borrow().name == ".csb") {
                                 if let (Some(ml @ Mem::Rv(_)), Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(o)), self.mem_operand(strip_casts(y1)), self.sym_address(s)) {
                                     self.emit("MOVW", &format!("A, {}", mj.fmt()));
                                     self.load_const(disp1 as i64, 2, false);
