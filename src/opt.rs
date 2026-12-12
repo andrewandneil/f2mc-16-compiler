@@ -12847,6 +12847,12 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                             hit |= sx(z) == key;
                             ment |= matches!(&z.kind, ExprKind::Var(q) if vkey(q) == rk);
                             call |= matches!(z.kind, ExprKind::Call(..));
+                            // (a store to another global scalar: as a call)
+                            if std::env::var("NOCSEIFLST").is_err() {
+                                if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &z.kind {
+                                    call |= matches!(&strip_casts(l).kind, ExprKind::Var(q) if { let b = q.borrow(); b.global || matches!(b.storage, Storage::Extern | Storage::Static) });
+                                }
+                            }
                         }));
                         if hit && matches!(x, Stmt::Expr(_)) && i > 0 {
                             at = Some(i);
