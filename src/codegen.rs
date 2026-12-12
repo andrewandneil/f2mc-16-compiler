@@ -274,6 +274,13 @@ pub struct Gen<'a> {
     /// optimized: the statement before (an expression), for a loop's
     /// first test
     prev_stmt: Option<Expr>,
+    /// optimized: the statement before that (both expressions) with the
+    /// variables set before it, for a while's first test (WPREV2)
+    /// (GANDKN) labels owed for the known-true tests dropped from a guard
+    gandk_owe: u32,
+    prev_stmt2: Option<(Expr, Vec<*const std::cell::RefCell<crate::ast::Var>>)>,
+    /// where the expression statement before the last began
+    expr_at_prev: usize,
     /// optimized: the line of the switch being dispatched
     switch_line: Option<u32>,
     /// A switch's cases that go where no case does (tests trimmed).
@@ -526,6 +533,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             rt: 0,
             dead_locals: Default::default(),
             prev_stmt: None,
+            prev_stmt2: None,
+            gandk_owe: 0,
+            expr_at_prev: 0,
             switch_line: None,
             sw_brk: Default::default(),
             ix_gmem: None,
@@ -3520,6 +3530,7 @@ impl<'a> Gen<'a> {
         }
         let is_last = std::mem::take(&mut self.last_stmt);
         let prev_stmt = self.prev_stmt.take();
+        let prev_stmt2 = self.prev_stmt2.take();
         let block_defs = std::mem::take(&mut self.block_defs);
         match s {
             Stmt::Block(v, e, st) if tail => {
@@ -3536,6 +3547,7 @@ impl<'a> Gen<'a> {
                 }
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
+                    self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
                     self.stmt_t(s, k + 1 == v.len());
@@ -3580,6 +3592,7 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::Expr(e) => {
+                self.expr_at_prev = self.expr_at;
                 self.expr_at = self.out.len();
                 self.pre_step = match &e.kind {
                     ExprKind::IncDec(_, true, x) => step_key(x).map(|k| (k, e.line)),
@@ -3662,6 +3675,7 @@ impl<'a> Gen<'a> {
                 }
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
+                    self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
                     self.last_real = v[k + 1..].iter().all(|x| matches!(x, Stmt::Empty(_)));
@@ -4345,10 +4359,32 @@ impl<'a> Gen<'a> {
             }
             Stmt::While(c, body, line, cline, bend) if self.level() >= 1 => {
                 self.line(*line);
+                // (optimized, not late: the variable tested set by the statement
+                // before the last, the last not touching it: its value
+                // known; only the variables set before it counted; NOWPREV2;
+                // WPREV2=2: late too)
+                let early = std::env::var("NOWPREV2").is_err() && (!self.loops_late() || std::env::var("WPREV2").as_deref() == Ok("2")) && match (&prev_stmt, &prev_stmt2) {
+                    (Some(p1), Some((p2, _))) if !first_test_passes(p1, c) && first_test_passes(p2, c) => {
+                        let ExprKind::Assign(None, l, _) = &strip_casts(p2).kind else { unreachable!() };
+                        let ExprKind::Var(v) = &strip_casts(l).kind else { unreachable!() };
+                        let mut hit = false;
+                        crate::ast::walk_expr(p1, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || matches!(x.kind, ExprKind::Call(..)));
+                        !hit
+                    }
+                    _ => false,
+                };
+                if early {
+                    let (p2, d2) = prev_stmt2.clone().unwrap();
+                    self.loop_defs = d2;
+                    self.init_at = Some(self.expr_at_prev);
+                    self.this_loop = Some(s as *const Stmt);
+                    self.rotated_loop(Some(&p2), Some(c), None, body, *cline, *bend);
+                } else {
                 self.loop_defs = block_defs.clone();
                 self.init_at = prev_stmt.as_ref().map(|_| self.expr_at);
                 self.this_loop = Some(s as *const Stmt);
                 self.rotated_loop(prev_stmt.as_ref(), Some(c), None, body, *cline, *bend);
+                }
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
                 let at0 = self.out.len();
@@ -5226,6 +5262,9 @@ impl<'a> Gen<'a> {
                                 };
                                 if !pass { break; }
                                 g = (**b).clone();
+                                if std::env::var("GANDKN").is_ok() {
+                                    self.gandk_owe += 1;
+                                }
                             }
                             // (a zero added: dropped)
                             crate::opt::walk_mut(&mut g, &mut |x| {
@@ -5317,6 +5356,9 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         if let Some(g) = &guard {
+            for _ in 0..std::mem::take(&mut self.gandk_owe) {
+                let _ = self.new_label();
+            }
             self.cond_with(g, false, &lend, &lbody);
         }
         if o3_skip {
@@ -5373,7 +5415,7 @@ impl<'a> Gen<'a> {
         };
         if std::env::var("DBGPRE").is_ok() {
             let fst = match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
-            eprintln!("LOOPFIRST {} {:?}", self.label_n, fst.map(|x| { let d = format!("{:?}", x); d.chars().take(300).collect::<String>() }));
+            eprintln!("LOOPFIRST {} {:?}", self.label_n, fst.map(|x| { let d = format!("{:?}", x); if std::env::var("DBGPRE").as_deref() == Ok("2") { d } else { d.chars().take(300).collect::<String>() } }));
         }
         let pre = if step.is_some() && !o3_few && !ret_if && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFC").is_err() && stmt_has_cont(a0)) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
         // (otherwise taken just before the body's first if without an
@@ -5399,6 +5441,22 @@ impl<'a> Gen<'a> {
             }
         } else {
             None
+        };
+        // (-O 1, KSIZE: the body's first if (no else, its arm one plain
+        // statement) followed by more: the step's label taken after it;
+        // NOPREPOST)
+        let (pre, lazy_at) = match (&pre, body) {
+            (Some(_), Stmt::Block(v, ..)) if std::env::var("NOPREPOST").is_err() && (self.level() == 1 || self.cfg.kopts.iter().any(|k| k == "SIZE")) => {
+                let mut it = v.iter().filter(|x| !matches!(x, Stmt::Empty(_)));
+                match (it.next(), it.next()) {
+                    (Some(Stmt::If(_, a, None, _)), Some(nx)) if matches!(&**a, Stmt::Expr(_)) || matches!(&**a, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Expr(_)))) => {
+                        self.label_n -= 1;
+                        (None, Some(nx as *const Stmt))
+                    }
+                    _ => (pre, lazy_at),
+                }
+            }
+            _ => (pre, lazy_at),
         };
         let aw_cont = aw_late && step.is_none() && std::env::var("NOAWCONT").is_err();
         let pre = if aw_cont { Some(lbody.clone()) } else { pre };
@@ -5648,6 +5706,11 @@ impl<'a> Gen<'a> {
             None => (ltop, lend),
         };
         self.label(&ltop);
+        // (a while entered at its body: its closing line twice
+        // at the test, though the test's label goes; NOWSKIPDUP)
+        if skip_first && !always && step.is_none() && !o3_skip && std::env::var("NOWSKIPDUP").is_err() {
+            self.out.push(Line::Dbg("\u{0}nodup".into()));
+        }
         if !o3_skip {
             self.line(x);
         }

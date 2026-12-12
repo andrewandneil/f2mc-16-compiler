@@ -3856,7 +3856,9 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                 }
                 if let (Some(src), Some(r)) = (a1.strip_prefix("A, @RW3+"), a2.strip_suffix(", A")) {
                     let reg = (r.starts_with("VW") || r.starts_with("RW")) && r[2..].parse::<u32>().is_ok();
-                    let next = body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_)));
+                    // (a label passed too, as above; NOPDLAB2)
+                    let lab2 = std::env::var("NOPDLAB2").is_err();
+                    let next = body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_)) && !(lab2 && matches!(x, Line::Label(_))));
                     let a_dead = match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
@@ -12552,6 +12554,89 @@ fn sink_to_else(s: &mut Stmt) {
                         }
                     }
                     break;
+                }
+            }
+        }
+        // (-K SIZE: a local's constant read in the test and in the then
+        // arm before the arm sets it: the constant put there; NOSINKSUB;
+        // SINKSUB=1: at -O 3 and up too, where it moves af's label chain)
+        let sinksub = std::env::var("NOSINKSUB").is_err() && (KSIZE_ON.with(|c| c.get()) || std::env::var("SINKSUB").is_ok());
+        if sinksub && !global {
+            let c0 = match &v[i] {
+                Stmt::Expr(e) => match &e.kind {
+                    ExprKind::Assign(None, _, r) => const_val(r),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(c0), Some(Stmt::If(c, a, None, _))) = (c0, cand.as_ref()) {
+                let mut c2 = c.clone();
+                let mut a2 = (**a).clone();
+                let mut ok = !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..));
+                let sub = |e: &mut Expr| {
+                    walk_mut(e, &mut |x| {
+                        if matches!(&x.kind, ExprKind::Var(y) if vkey(y) == k) {
+                            let (ty, line) = (x.ty.clone(), x.line);
+                            *x = Expr { kind: ExprKind::Const(c0), ty, line };
+                            return true;
+                        }
+                        false
+                    });
+                    // (a zero added: dropped)
+                    if c0 == 0 {
+                        fn fold0(x: &mut Expr) {
+                            walk_mut(x, &mut |y| {
+                                if let ExprKind::Bin(BinOp::Add, a, b) = &mut y.kind {
+                                    if const_val(strip_casts(b)) == Some(0) && a.ty.size(&Model::default()) == y.ty.size(&Model::default()) {
+                                        let ty = y.ty.clone();
+                                        let mut na = (**a).clone();
+                                        fold0(&mut na);
+                                        na.ty = ty;
+                                        *y = na;
+                                        return true;
+                                    }
+                                }
+                                false
+                            });
+                        }
+                        fold0(e);
+                    }
+                };
+                let mut set = false;
+                if ok {
+                    sub(&mut c2);
+                    let list: Vec<&mut Stmt> = match &mut a2 {
+                        Stmt::Block(xs, ..) => xs.iter_mut().collect(),
+                        x => vec![x],
+                    };
+                    for st in list {
+                        match st {
+                            Stmt::Empty(_) => {}
+                            Stmt::Expr(e) => {
+                                if let ExprKind::Assign(None, l, r) = &e.kind {
+                                    if matches!(&strip_casts(l).kind, ExprKind::Var(y) if vkey(y) == k) && !mentions(r, k) {
+                                        set = true;
+                                        break;
+                                    }
+                                }
+                                // (x changed in it: not)
+                                let mut chg = false;
+                                crate::ast::walk_expr(e, &mut |y| chg |= matches!(&y.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if mentions(l, k)) || matches!(y.kind, ExprKind::Call(..)));
+                                if chg {
+                                    ok = false;
+                                    break;
+                                }
+                                sub(e);
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok && set && (mentions(c, k) || stmt_mentions(a, k)) {
+                    cand = Some(Stmt::If(c2, Box::new(a2), None, match cand.as_ref() { Some(Stmt::If(_, _, _, l)) => *l, _ => 0 }));
                 }
             }
         }
