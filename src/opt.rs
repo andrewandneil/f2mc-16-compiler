@@ -7609,8 +7609,13 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     // (a far element's kept address: RL2, else RL3, else the frame)
     for v in &fes {
         let k = vkey(v);
-        for p in [4u8, 6] {
+        let ps: &[u8] = if std::env::var("FERL0").is_ok() { &[4, 0, 6] } else { &[4, 6] };
+        for &p in ps {
             if p == 4 && fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k)) {
+                continue;
+            }
+            // (RL0 only with RW0 and RW1 held by nothing)
+            if p == 0 && out.iter().any(|(o, r)| *r <= 1 || longs.contains(o) && *r == 0) {
                 continue;
             }
             if !out.iter().any(|(o, rr)| (*rr == p || *rr == p + 1 || longs.contains(o) && *rr + 1 == p) && inter.contains(&(k, *o))) {
