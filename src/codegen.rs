@@ -2128,6 +2128,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
+                    crate::opt::lh_cse_merge(&mut b2);
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
@@ -2559,6 +2560,7 @@ impl<'a> Gen<'a> {
         CONDEFF_LINES.with(|m| m.borrow_mut().clear());
         CONDEFF_TOP.with(|c| c.set(true));
         let temps = cond_temps(&f.body);
+        if std::env::var("DBGCT").is_ok() && !temps.is_empty() { eprintln!("CT {} {:?}", f.var.borrow().name, temps); }
         // a ?: temporary takes a label number
         for _ in &temps {
             self.alloc_ls();
@@ -5049,10 +5051,10 @@ impl<'a> Gen<'a> {
         // (a hoisted value's set joined to the init: the loop's own init
         // looked at for its first test)
         let ginit: Option<&Expr> = match init {
-            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if matches!(&*t.borrow().name, ".lh" | ".lw"))) => {
+            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw"))) => {
                 let mut a: &Expr = a;
                 while let ExprKind::Comma(x, y) = &a.kind {
-                    if !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if matches!(&*t.borrow().name, ".lh" | ".lw"))) { break; }
+                    if !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw"))) { break; }
                     a = x;
                 }
                 Some(a)
@@ -5757,7 +5759,12 @@ impl<'a> Gen<'a> {
         }
         // the value the test loaded still in A for the body's first use
         // (the test entered first for it)
-        if !always {
+        // (not when the body's first test sets a row-and-index sum)
+        let csr_first = std::env::var("NOCSROWC").is_err() && {
+            let fst = match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+            matches!(fst, Some(Stmt::If(Expr { kind: ExprKind::Comma(a, _), .. }, ..)) if matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".csr")))
+        };
+        if !always && !csr_first {
             let first_ins = |out: &[Line], from: usize| out[from..].iter().position(|l| matches!(l, Line::Ins(..) | Line::Br(..) | Line::Label(_)) && !matches!(l, Line::Label(_))).map(|k| k + from);
             let top = self.out.iter().rposition(|l| matches!(l, Line::Label(n) if *n == ltop));
             if let (Some(top), Some(b)) = (top, first_ins(&self.out, at_body + 1)) {
@@ -7715,7 +7722,9 @@ impl<'a> Gen<'a> {
                 }
                 // (-O 1: a plain value against a far table's element: the
                 // value kept in a register first)
-                if std::env::var("NOFARCMPL").is_err() && self.level() >= 1 && self.is_simple(a) && rv(self, a).is_none() && const_of(a).is_none() && far_el(self, b) {
+                // (or a byte at the sum of two registers (NOCMPRS))
+                let rs_el = std::env::var("NOCMPRS").is_err() && strip_casts(b).ty.size(&self.m) == 1 && matches!(&strip_casts(b).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, x, y) if [x, y].iter().all(|z| matches!(self.mem_operand(strip_casts(z)), Some(Mem::Rv(_))))));
+                if std::env::var("NOFARCMPL").is_err() && self.level() >= 1 && self.is_simple(a) && rv(self, a).is_none() && const_of(a).is_none() && (far_el(self, b) || rs_el) {
                     self.ev(a);
                     let r = self.to_reg();
                     self.bump(1);
@@ -9151,6 +9160,25 @@ impl<'a> Gen<'a> {
     fn address_operand(&mut self, e: &Expr) -> Mem {
         if std::env::var("DBGAO").is_ok() { eprintln!("AO {}", crate::opt::sx(e)); }
         self.fold_sz = e.ty.size(&self.m);
+        // (optimized: a pointer register plus an index register less a
+        // constant, nothing held: their sum into RW4, the constant's
+        // negation the displacement)
+        if self.level() >= 1 && self.rt == 0 && std::env::var("NOPRIXK").is_err() {
+            if let ExprKind::Deref(p) = &e.kind {
+                if let ExprKind::Bin(BinOp::Add, pa, ix) = &strip_casts(p).kind {
+                    if let ExprKind::Bin(BinOp::Sub, x, k) = &strip_casts(ix).kind {
+                        if let (Some(Mem::Rv(pr)), Some(Mem::Rv(xr)), Some(k)) = (self.mem_operand(strip_casts(pa)).filter(|_| pa.ty.is_ptr() && matches!(&strip_casts(pa).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")), self.mem_operand(strip_casts(x)).filter(|_| matches!(strip_casts(x).kind, ExprKind::Var(_))), const_of(k).filter(|k| (1..=127).contains(k))) {
+                            self.emit("MOVW", &format!("A, VW{}", pr));
+                            self.emit("ADDW", &format!("A, VW{}", xr));
+                            let t = self.rt;
+                            self.use_reg(t);
+                            self.emit("MOVW", &format!("RW{}, A", t));
+                            return Mem::Reg(t as u8, -(k as i32));
+                        }
+                    }
+                }
+            }
+        }
         // (a kept global's address, a block's kept scaled index and a
         // constant: the index, the constant, then the address added; no
         // displacement)
@@ -9634,6 +9662,24 @@ impl<'a> Gen<'a> {
                 }
                 // (a row's element, (&g + X) + Y: the indexes summed, the
                 // array's address added last)
+                // (a hoisted row, a register index less a constant within a
+                // member's offset: as the index and the offset less it)
+                if std::env::var("NOLHIDXSUB").is_err() && self.level() >= 1 && disp > 0 {
+                    if let Some(ExprKind::Bin(BinOp::Add, x, y1)) = nb.as_ref().map(|n| &n.kind) {
+                        if let ExprKind::Bin(BinOp::Add, s, o) = &x.kind {
+                            if matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if crate::opt::is_lh(v)) && matches!(&strip_casts(y1).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                                if let (Some(ml @ Mem::Rv(_)), Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(o)), self.mem_operand(strip_casts(y1)), self.sym_address(s)) {
+                                    self.emit("MOVW", &format!("A, {}", mj.fmt()));
+                                    self.load_const(disp as i64, 2, false);
+                                    self.emit("ADDW", "A");
+                                    self.emit("ADDW", &format!("A, {}", ml.fmt()));
+                                    self.emit("ADDW", &format!("A, #{}", sym));
+                                    return Mem::AtA;
+                                }
+                            }
+                        }
+                    }
+                }
                 if nb.is_none() && std::env::var("NONESTIX").is_err() && self.level() >= 1 {
                     if let ExprKind::Bin(BinOp::Add, x, y) = &base.kind {
                         if let ExprKind::Bin(BinOp::Add, s, o) = &x.kind {
@@ -9643,10 +9689,10 @@ impl<'a> Gen<'a> {
                             // (the index a local plus a constant: the two
                             // constants summed)
                             let (y1, disp1): (&Expr, i32) = match &strip_casts(y).kind {
-                                ExprKind::Bin(BinOp::Add, yy, k) if std::env::var("NOLHIDXK").is_err() && disp > 0 && const_of(k).map_or(false, |k| k > 0) && matches!(&strip_casts(yy).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") => (&**yy, disp + const_of(k).unwrap() as i32),
+                                ExprKind::Bin(BinOp::Add, yy, k) if std::env::var("NOLHIDXK").is_err() && disp > 0 && const_of(k).map_or(false, |k| k > 0) && matches!(&strip_casts(yy).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if crate::opt::is_lh(v)) => (&**yy, disp + const_of(k).unwrap() as i32),
                                 _ => (&**y, disp),
                             };
-                            if std::env::var("NOLHIDX").is_err() && disp1 > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") && matches!(&strip_casts(y1).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOLHCSB").is_err() && &*v.borrow().name == ".csb") {
+                            if std::env::var("NOLHIDX").is_err() && disp1 > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if crate::opt::is_lh(v)) && matches!(&strip_casts(y1).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOLHCSB").is_err() && &*v.borrow().name == ".csb") {
                                 if let (Some(ml @ Mem::Rv(_)), Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(o)), self.mem_operand(strip_casts(y1)), self.sym_address(s)) {
                                     self.emit("MOVW", &format!("A, {}", mj.fmt()));
                                     self.load_const(disp1 as i64, 2, false);
@@ -11244,6 +11290,19 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                // (optimized: a pointer in a register plus a register less a
+                // constant: the register, the constant's negation added, then
+                // the pointer)
+                if a.ty.is_ptr() && op == BinOp::Add && self.level() >= 1 && std::env::var("NOIXSUBK").is_err() {
+                    if let (Some(Mem::Rv(pr)), ExprKind::Bin(BinOp::Sub, x, k)) = (self.mem_operand(strip_casts(a)), &strip_casts(b).kind) {
+                        if let (Some(Mem::Rv(xr)), Some(k)) = (self.mem_operand(strip_casts(x)).filter(|_| matches!(strip_casts(x).kind, ExprKind::Var(_))), const_of(k).filter(|k| (1..=15).contains(k))) {
+                            self.emit("MOVW", &format!("A, VW{}", xr));
+                            self.emit(&format!("{}W", ins), &format!("A, #-{}", k));
+                            self.emit(&format!("{}W", ins), &format!("A, VW{}", pr));
+                            return;
+                        }
+                    }
+                }
                 if a.ty.is_ptr() && op == BinOp::Add && const_of(b).is_none() {
                     // a word index in memory: the pointer first
                     // (or a byte index in a register, a pointer in a register too)
@@ -11654,7 +11713,7 @@ impl<'a> Gen<'a> {
                 // (a loop's hoisted row offset on the left: read first, the
                 // other side added (worked out before it when not a plain
                 // operand))
-                if op == BinOp::Add && sz <= 2 && std::env::var("NOLHADD").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") {
+                if op == BinOp::Add && sz <= 2 && std::env::var("NOLHADD").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if crate::opt::is_lh(v)) {
                     let sb = strip_casts(b);
                     if let Some(mb) = self.mem_operand(sb).filter(|m| sb.ty.size(&self.m) == 2 || matches!(m, Mem::Rv(_)) && !sb.ty.is_signed()) {
                         self.ev(a);
@@ -13843,6 +13902,15 @@ impl<'a> Gen<'a> {
                     None => (None, 0),
                 };
                 if let Some(pb) = pv {
+                    // (optimized: a pointer in a register: the value, stored
+                    // through it)
+                    if disp == 0 && sz <= 2 && self.level() >= 1 && std::env::var("NOSTRV").is_err() && !pb.ty.is_far_ptr(&self.m) {
+                        if let Some(Mem::Rv(pr)) = self.mem_operand(pb) {
+                            self.ev(r);
+                            self.store_mem(&Mem::Vp(pr, 0), &ty);
+                            return;
+                        }
+                    }
                     if disp == 0 && sz <= 2 && self.mem_operand(pb).is_some() && !pb.ty.is_far_ptr(&self.m) {
                         // value, then address: MOVW @AL, AH (no long form)
                         self.ev(r);
@@ -19418,7 +19486,7 @@ fn branch_op(op: BinOp, uns: bool) -> &'static str {
 fn first_test_passes(init: &Expr, c: &Expr) -> bool {
     // (a loop's hoisted row offset set after: as without it)
     if let ExprKind::Comma(a, b) = &init.kind {
-        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if matches!(&*v.borrow().name, ".lh" | ".lw"))) {
+        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if (crate::opt::is_lh(v) || &*v.borrow().name == ".lw"))) {
             return first_test_passes(a, c);
         }
     }
@@ -20366,7 +20434,7 @@ fn envd(name: &str, default: &str) -> String {
 fn only_lh(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Comma(a, b) => only_lh(a) && only_lh(b),
-        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if matches!(&*t.borrow().name, ".lh" | ".lw")),
+        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw")),
         _ => false,
     }
 }
