@@ -404,6 +404,11 @@ pub struct Gen<'a> {
     if_mid: std::collections::HashMap<*const Stmt, u32>,
     /// arms of a chain that ends the then-block of an if without else
     noelse_tail: std::collections::HashSet<*const Stmt>,
+    /// statements in a loop that never reach its back edge (an arm ending
+    /// in a break or a return)
+    off_cycle: std::collections::HashMap<*const Stmt, bool>,
+    /// (the statement being put out: in a loop, on its cycle)
+    on_cycle: bool,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
     /// the last statement a `++g` (a switch on g may follow on its line)
@@ -461,6 +466,11 @@ pub struct Gen<'a> {
     strings: Vec<String>,
     /// (code put back past every line marker in a row)
     before_all: Option<u32>,
+    /// (a value put in place inside another: its code placed ahead of its
+    /// own reader's line marker, the outer one's past it)
+    bl_depth: u32,
+    bl_own: Option<u32>,
+    bl_cuts: Vec<(usize, u32)>,
     /// (storing into a bit-field)
     in_bf_store: bool,
     static_labels: HashMap<u32, String>,
@@ -519,6 +529,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             def_brk: Default::default(),
             if_mid: Default::default(),
             noelse_tail: Default::default(),
+            off_cycle: Default::default(),
+            on_cycle: false,
             late_ph: 0,
             pre_step: None,
             fld_pre: None,
@@ -622,6 +634,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
         helpers: vec![],
         strings: vec![],
             before_all: None,
+            bl_depth: 0,
+            bl_own: None,
+            bl_cuts: vec![],
             in_bf_store: false,
         static_labels: HashMap::new(),
         dbg: Dbg::new(),
@@ -2868,6 +2883,37 @@ impl<'a> Gen<'a> {
             }
             walk(&f.body, &mut self.noelse_tail);
         }
+        {
+            // (each statement: in a loop and able to reach its back edge)
+            fn ends_out(v: &[Stmt], brk: bool) -> bool {
+                match v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) {
+                    Some(Stmt::Return(..) | Stmt::Goto(..)) => true,
+                    Some(Stmt::Break(..)) => brk,
+                    _ => false,
+                }
+            }
+            fn cyc(s: &Stmt, on: bool, brk: bool, m: &mut std::collections::HashMap<*const Stmt, bool>) {
+                m.insert(s as *const Stmt, on || matches!(s, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..)));
+                match s {
+                    Stmt::Block(v, ..) => {
+                        let on2 = on && !ends_out(v, brk);
+                        v.iter().for_each(|x| cyc(x, on2, brk, m));
+                    }
+                    Stmt::If(_, a, b, _) => {
+                        cyc(a, on, brk, m);
+                        if let Some(b) = b {
+                            cyc(b, on, brk, m);
+                        }
+                    }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => cyc(b, true, true, m),
+                    Stmt::Switch(_, b, _) => cyc(b, on, false, m),
+                    _ => {}
+                }
+            }
+            self.off_cycle.clear();
+            cyc(&f.body, false, false, &mut self.off_cycle);
+            self.on_cycle = false;
+        }
         if self.level() >= 1 && std::env::var("NORETK").is_err() {
             self.ret_known = ret_known_consts(&f.body);
         }
@@ -3532,6 +3578,16 @@ impl<'a> Gen<'a> {
 
     fn stmt(&mut self, s: &Stmt) {
         self.stmt_t(s, false);
+        // (in a loop, on its cycle, past an if whose arm never falls
+        // through: a register read again (NOKEEPCYC))
+        if let Stmt::If(_, a, None, _) = s {
+            if self.level() >= 1 && !stmt_falls(a) && self.off_cycle.get(&(s as *const Stmt)) == Some(&true) && std::env::var("NOKEEPCYC").is_err() && {
+                let bare = |x: &Stmt| matches!(x, Stmt::Return(None, _) | Stmt::Break(_));
+                bare(a) || matches!(&**a, Stmt::Block(v, ..) if { let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(); w.len() == 1 && bare(w[0]) })
+            } {
+                self.out.push(Line::Dbg("\u{0}keepc".into()));
+            }
+        }
         if self.lc_phase == 1 && self.lc_read {
             self.lc_phase = 2;
         }
@@ -3550,6 +3606,9 @@ impl<'a> Gen<'a> {
 
     /// `tail`: the statement is the last thing before the function's exit.
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
+        if let Some(c) = self.off_cycle.get(&(s as *const Stmt)) {
+            self.on_cycle = *c;
+        }
         // (a chain of tests decided whole by known conditions: one label
         // more taken after, as for its tests)
         if let Stmt::If(c, _, _, line) = s {
@@ -9225,7 +9284,9 @@ impl<'a> Gen<'a> {
         if e.line & crate::opt::SUBST_MARK != 0 && e.line != crate::opt::SUNK && self.level() >= 1 {
             let all = if std::env::var("NOBLALL").is_err() { crate::opt::COPY_LINES.with(|m| m.borrow().get(&(e.line & !crate::opt::SUBST_MARK)).copied()) } else { None };
             let save = std::mem::replace(&mut self.before_all, all);
+            let so = std::mem::replace(&mut self.bl_own, Some(e.line & !crate::opt::SUBST_MARK));
             self.before_line(|g| g.ev_in(e));
+            self.bl_own = so;
             self.before_all = save;
             return;
         }
@@ -9234,10 +9295,30 @@ impl<'a> Gen<'a> {
 
     /// Code emitted ahead of the line marker just put out.
     fn before_line(&mut self, f: impl FnOnce(&mut Self)) {
+        if self.bl_depth > 0 {
+            // (nested: the outer one places it)
+            let own = self.bl_own.take();
+            f(self);
+            if let Some(l) = own {
+                self.bl_cuts.push((self.out.len(), l));
+            }
+            return;
+        }
         {
             let start = self.out.len();
             let lm = start.checked_sub(1).filter(|&i| matches!(&self.out[i], Line::Dbg(d) if d.contains("._LINE")));
+            let nest = std::env::var("NOSUBCHAIN2").is_err();
+            if nest {
+                self.bl_own = None;
+                self.bl_depth += 1;
+            }
             f(self);
+            let cuts = if nest {
+                self.bl_depth -= 1;
+                std::mem::take(&mut self.bl_cuts)
+            } else {
+                vec![]
+            };
             if let Some(i) = lm {
                 if self.out.len() > start {
                     let mut k = i;
@@ -9251,8 +9332,32 @@ impl<'a> Gen<'a> {
                             k -= 1;
                         }
                     }
-                    let moved: Vec<Line> = self.out.drain(k..start).collect();
-                    self.out.extend(moved);
+                    // (an inner value's code ahead of its own reader's marker)
+                    let mut cut: Option<(usize, usize)> = None;
+                    if let Some((pos, l)) = cuts.first() {
+                        let own = format!("._LINE\t0, {}", l);
+                        let mut j = k;
+                        while j > 0 && matches!(&self.out[j - 1], Line::Dbg(d) if d.contains("._LINE")) {
+                            j -= 1;
+                            if matches!(&self.out[j], Line::Dbg(d) if d.ends_with(&own)) {
+                                cut = Some((*pos, j));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((pos, j)) = cut {
+                        let c2: Vec<Line> = self.out.drain(pos..).collect();
+                        let c1: Vec<Line> = self.out.drain(start..).collect();
+                        let mk: Vec<Line> = self.out.drain(k..start).collect();
+                        let mid: Vec<Line> = self.out.drain(j..k).collect();
+                        self.out.extend(c1);
+                        self.out.extend(mid);
+                        self.out.extend(c2);
+                        self.out.extend(mk);
+                    } else {
+                        let moved: Vec<Line> = self.out.drain(k..start).collect();
+                        self.out.extend(moved);
+                    }
                 }
             }
         }
@@ -9588,6 +9693,11 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (in a loop, on its cycle, a long row scaled in place: the
+        // displacement kept (NOFOLDCYC))
+        if self.on_cycle && n >= 2 && std::env::var("NOFOLDCYC").is_err() && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "LSLL" && a == "A, R0") && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "ADDL" && a.starts_with("A, #_") && !a[4..].contains(['+', '-'])) {
+            return disp;
+        }
         if let Some(Line::Ins(op, a)) = self.out.last_mut() {
             if (op == "ADDW" || op == "ADDL") && a.starts_with("A, #_") && !a[4..].contains(['+', '-']) {
                 *a = format!("{}+{}", a, disp);
@@ -9792,6 +9902,16 @@ impl<'a> Gen<'a> {
                                 self.emit("MOVL", "RL2, A");
                                 return Mem::RegL(2, 0);
                             }
+                            // (in a loop, on its cycle: the symbol, the row
+                            // added, the offset the displacement (NOFOLDCYC))
+                            if self.on_cycle && (0..=127).contains(&k) && std::env::var("NOFOLDCYC").is_err() {
+                                self.emit("MOVL", &format!("A, #{}", sym));
+                                self.emit("ADDL", &format!("A, {}", m0.fmt()));
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                return Mem::RegL(2, k as i32);
+                            }
                             self.emit("MOVL", &format!("A, {}", m0.fmt()));
                             let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
                             self.emit("ADDL", &format!("A, #{}", s));
@@ -9832,6 +9952,18 @@ impl<'a> Gen<'a> {
                             self.far_member_used = true;
                         }
                         self.ev(strip_casts(rest[0]));
+                        if self.on_cycle && (0..=127).contains(&k) && std::env::var("NOFOLDCYC").is_err() {
+                            if let ExprKind::Assign(None, l, _) = &strip_casts(rest[0]).kind {
+                                if let Some(m0) = self.mem_operand(strip_casts(l)) {
+                                    self.emit("MOVL", &format!("A, #{}", sym));
+                                    self.emit("ADDL", &format!("A, {}", m0.fmt()));
+                                    self.use_reg(4);
+                                    self.use_reg(5);
+                                    self.emit("MOVL", "RL2, A");
+                                    return Mem::RegL(2, k as i32);
+                                }
+                            }
+                        }
                         let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
                         self.emit("ADDL", &format!("A, #{}", s));
                         self.use_reg(4);
@@ -10761,6 +10893,13 @@ impl<'a> Gen<'a> {
             if self.narrow_loads && std::env::var("NOCZXCSE").is_err() && self.level() >= 1 && !to.is_signed() && matches!(&x.kind, ExprKind::Var(v) if &*v.borrow().name == ".ct") {
                 self.ev(x);
                 self.emit0("ZEXT");
+                return;
+            }
+            // (a word local with no place of its own to read a byte of:
+            // the word narrowed (NOREGNARROW))
+            if matches!(x.kind, ExprKind::Var(_)) && self.mem_operand(x).is_none() && std::env::var("NOREGNARROW").is_err() {
+                self.ev(x);
+                self.emit0(if to.is_signed() { "EXT" } else { "ZEXT" });
                 return;
             }
             if self.narrow_loads && narrow_source(x) {
@@ -13172,7 +13311,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             c.ty.size(&self.m) > 1 && (!matches!(c.kind, ExprKind::Const(_) | ExprKind::Call(..) | ExprKind::Var(_) | ExprKind::Member(_, _, _, Some(_)))
                 || std::env::var("NOLVNARROW").is_err() && matches!(&c.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv")
                 // (a word local in a register: its high byte cleared (NOREGNARROW))
-                || std::env::var("NOREGNARROW").is_err() && matches!(c.kind, ExprKind::Var(_)) && matches!(self.mem_operand(c), Some(Mem::Rv(_))))
+                || std::env::var("NOREGNARROW").is_err() && matches!(c.kind, ExprKind::Var(_)) && matches!(self.mem_operand(c), Some(Mem::Rv(_)) | None))
             // (a byte variable of the local's signedness, widened by a
             // cast and narrowed back: as loaded (NOBYTERT))
             && !(std::env::var("NOBYTERT").is_err() && self.level() >= 1 && {
@@ -16678,6 +16817,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // a field stored to a byte: a signed bit not widened
         let bit_byte = sz == 1 && matches!(strip_casts(r).kind, ExprKind::Member(_, _, _, Some(_)));
         let nb = std::mem::replace(&mut self.bit_narrow, bit_byte);
+        // (a byte register local set from a word local in a register: the
+        // word narrowed (NOREGNARROW))
+        if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NOREGNARROW").is_err() && matches!(strip_casts(r).kind, ExprKind::Var(_)) && strip_casts(r).ty.size(&self.m) >= 2 && matches!(self.mem_operand(strip_casts(r)), None | Some(Mem::Rv(_))) {
+            self.rv_narrow = true;
+        }
         self.ev(r);
         self.bit_narrow = nb;
         self.store_mem(m, ty);
@@ -16733,6 +16877,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
 
     fn shift_n(&mut self, ins: &str, n: u32) {
         if n == 0 {
+            return;
+        }
+        // (a signed word extended, doubled: the low word shifted (NOEXTLSLW))
+        if ins == "LSLL" && n == 1 && std::env::var("NOEXTLSLW").is_err() && matches!(self.out.last(), Some(Line::Ins(o, _)) if o == "EXTW") {
+            self.emit("LSLW", "A");
             return;
         }
         if n <= 3 && !ins.ends_with('L') {
@@ -17540,7 +17689,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let rs = r.ty.size(&self.m);
         let field_value = matches!(&r.kind, ExprKind::Assign(_, l, _) if matches!(l.kind, ExprKind::Member(_, _, _, Some(_))));
         // (a word in a register: the word narrowed (NOREGNARROW))
-        let reg_word = std::env::var("NOREGNARROW").is_err() && rs >= 2 && std::ptr::eq(r, r0) && matches!(self.mem_operand(r), Some(Mem::Rv(_)));
+        let reg_word = std::env::var("NOREGNARROW").is_err() && rs >= 2 && std::ptr::eq(r, r0) && matches!(r.kind, ExprKind::Var(_)) && matches!(self.mem_operand(r), Some(Mem::Rv(_)) | None);
         let ext = to.size(&self.m) == 1 && (rs >= 2 || field_value) && !is_load(r) && !(self.narrow_loads && (narrow_source(r) && !r.ty.is_far_ptr(&self.m) && !reg_word || byte_step(r).is_some() && !to.is_signed()));
         let ext_op = if to.is_signed() { "EXT" } else { "ZEXT" };
         // (a value put in a variable's place: narrowed at its own statement)

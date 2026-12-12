@@ -2924,7 +2924,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 };
                 // (or stored there, only compares and their branches since)
                 let in_prologue = in_prologue || std::env::var("NOSWPRO").is_err() && cmp_between && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, q) if o == "MOVW" && *q == format!("{}, A", r)) && !out[..p].iter().any(|x| is_line(x)));
-                let crosses_line = matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") && std::env::var("RLX").is_err() && !in_prologue && !joined;
+                let crosses_line = (matches!(out.last(), Some(Line::Dbg(d)) if d == "\u{0}keep") || out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}keepc"))) && std::env::var("RLX").is_err() && !in_prologue && !joined;
                 let prev = if crosses_line { None } else { prev };
                 // (a parameter's prologue copy, zero tested at once: read again)
                 let ptest = std::env::var("NOPZTEST").is_err() && !swk
@@ -3770,6 +3770,25 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
         }
     }
     let body = if std::env::var("NOIXDIST").is_err() { index_distribute(body) } else { body };
+    // (a long stored, read back and stored again in the same register: once
+    // (NOLSTTWICE))
+    let body = if std::env::var("NOLSTTWICE").is_err() {
+        let mut out: Vec<Line> = Vec::with_capacity(body.len());
+        for l in body {
+            if let Line::Ins(o, a) = &l {
+                let n = out.len();
+                if o == "MOVL" && a.ends_with(", A") && n >= 2 {
+                    let r = &a[..a.len() - 3];
+                    if matches!(&out[n - 1], Line::Ins(o1, a1) if o1 == "MOVL" && *a1 == format!("A, {}", r)) && matches!(&out[n - 2], Line::Ins(o2, a2) if o2 == "MOVL" && a2 == a) {
+                        out.pop();
+                        continue;
+                    }
+                }
+            }
+            out.push(l);
+        }
+        out
+    } else { body };
     ptrace(1, &body);
     let mut body = drop_reload(body);
     // (a long stored to the frame and saved in a register: saved first)
@@ -5124,7 +5143,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     });
     // (a value carried in A reading another carried in A: its own store
     // kept; else the first's store is lost: wrong code (NOSUBCHAIN))
-    if std::env::var("NOSUBCHAIN").is_err() {
+    if std::env::var("NOSUBCHAIN").is_err() && std::env::var("NOSUBCHAIN2").is_ok() {
         let mut drop: Vec<VKey> = vec![];
         // (the ones put in place: not a call's value)
         let mut put: std::collections::HashSet<VKey> = Default::default();
@@ -5170,6 +5189,10 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     });
     if !subst.is_empty() {
         let mut done_row: std::collections::HashSet<VKey> = Default::default();
+        // (a value carried in A reading another: that one put in too, in
+        // the reader's own value (NOSUBCHAIN2))
+        let rounds = if std::env::var("NOSUBCHAIN2").is_err() { 4 } else { 1 };
+        for _ in 0..rounds {
         stmt_exprs_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
                 if let ExprKind::Var(v) = &x.kind {
@@ -5208,6 +5231,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                 false
             })
         });
+        }
     }
     let mut dead: std::collections::HashSet<VKey> = cands.iter().filter(|k| n.get(k).copied().unwrap_or(0) == 0).copied().collect();
     // (a call passing a struct by value: its result is stored all the same)
@@ -7742,6 +7766,20 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // was made (NOLCF4))
             if l3 && lcf4 && LCH4.with(|m| m.borrow().contains(&k)) {
                 LCF4.with(|m| m.borrow_mut().insert(k));
+                continue;
+            }
+            if std::env::var("DBGLRA").is_ok() { eprintln!("LRA {} l3={}", v.borrow().name, l3); }
+            // (set on a loop's cycle: the frame (NOLROWCYC))
+            if !l3 && std::env::var("NOLROWCYC").is_err() && fl.nodes.iter().enumerate().any(|(i, n)| n.defs.contains(&k) && {
+                let mut seen = vec![false; fl.nodes.len()];
+                let mut st: Vec<usize> = n.succ.clone();
+                let mut hit = false;
+                while let Some(j) = st.pop() {
+                    if j == i { hit = true; break; }
+                    if j < seen.len() && !seen[j] { seen[j] = true; st.extend(fl.nodes[j].succ.iter().copied()); }
+                }
+                hit
+            }) {
                 continue;
             }
             out.insert(k, if l3 { 6 } else { 4 });
@@ -15163,7 +15201,7 @@ fn sink_to_else(s: &mut Stmt) {
     while i < v.len() {
         let key = match &v[i] {
             Stmt::Expr(e) => match &e.kind {
-                ExprKind::Assign(None, l, r) if const_val(r).is_some() || std::env::var("NOSINKPURE").is_err() && pure_read(r) && matches!(v.get(i + 1), Some(Stmt::If(..))) => match &strip_casts(l).kind {
+                ExprKind::Assign(None, l, r) if const_val(r).is_some() || std::env::var("NOSINKPURE").is_err() && pure_read(r) && (matches!(v.get(i + 1), Some(Stmt::If(..))) || std::env::var("NOSINKRUN").is_err() && sink_run(v, i)) => match &strip_casts(l).kind {
                     ExprKind::Var(x) if x.borrow().ty.q & Q_VOLATILE == 0 && !x.borrow().addr_taken && x.borrow().ty.is_integer() => Some((vkey(x), x.borrow().global || x.borrow().storage == Storage::Static)),
                     _ => None,
                 },
@@ -15340,7 +15378,7 @@ fn sink_to_else(s: &mut Stmt) {
             }
         }
         let fits = match cand.as_ref() {
-            Some(Stmt::If(c, a, None, _)) if !mentions(c, k) && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
+            Some(Stmt::If(c, a, b0, _)) if (b0.is_none() || std::env::var("NOSINKRUN").is_err() && matches!(b0.as_deref(), Some(Stmt::Block(_, _, st)) if *st == LATE_ELSE)) && !mentions(c, k) && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
                 // (the then arm: x set at its top level before any read, or
                 // a call when x is not a local)
                 let list: Vec<&Stmt> = match a.as_ref() {
@@ -15389,10 +15427,11 @@ fn sink_to_else(s: &mut Stmt) {
             SINK_ORDER.with(|m| m.borrow_mut().push(c.line));
         }
         if let Stmt::If(_, _, b, _) = &mut v[j] {
-            *b = Some(Box::new(Stmt::Block(vec![st], line, LATE_ELSE)));
+            else_add(b, st, line);
         }
         i = if std::env::var("NOSINKCMPD").is_err() { i + 1 } else { j + 1 };
     }
+    sink_cast(v);
 }
 
 /// Optimized: the cases of a switch body not compared (when no jump table
@@ -15839,6 +15878,144 @@ fn has_label_stmt(s: &Stmt) -> bool {
 }
 
 /// No calls, stores or volatile reads.
+/// (a pure read set to a local, then only such settings of other locals
+/// up to an if: all sunk to its else in order (NOSINKRUN))
+/// (a statement sunk to an if's late else: after those there, joined
+/// with them in one statement marked at its own line)
+fn else_add(b: &mut Option<Box<Stmt>>, st: Stmt, line: u32) {
+    match b.as_deref_mut() {
+        Some(Stmt::Block(w, bl, _)) => {
+            *bl = line;
+            match (w.pop(), st) {
+                (Some(Stmt::Expr(mut p)), Stmt::Expr(mut e)) => {
+                    set_lines(&mut p, line);
+                    set_lines(&mut e, line);
+                    let ty = e.ty.clone();
+                    w.push(Stmt::Expr(Expr { kind: ExprKind::Comma(Box::new(p), Box::new(e)), ty, line }));
+                }
+                (p, st) => {
+                    w.extend(p);
+                    w.push(st);
+                }
+            }
+        }
+        _ => *b = Some(Box::new(Stmt::Block(vec![st], line, LATE_ELSE))),
+    }
+}
+
+/// (`x = (char)e; ..; if (c) { x = f; }`, x a byte local, e a word read
+/// that statements between may change: e kept in a word temporary, x
+/// set from it in the if's late else (NOSINKCAST))
+fn sink_cast(v: &mut Vec<Stmt>) {
+    if std::env::var("NOSINKCAST").is_ok() {
+        return;
+    }
+    let mut i = 0;
+    while i < v.len() {
+        let hit = (|| {
+            let Stmt::Expr(e) = &v[i] else { return None };
+            let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+            let ExprKind::Var(x) = &strip_casts(l).kind else { return None };
+            {
+                let b = x.borrow();
+                if b.global || b.storage == Storage::Static || b.addr_taken || b.ty.q & Q_VOLATILE != 0 || !b.ty.is_integer() || b.ty.size(&Model::default()) != 1 {
+                    return None;
+                }
+            }
+            let ExprKind::Cast(inner, _) = &r.kind else { return None };
+            if inner.ty.size(&Model::default()) != 2 || !inner.ty.is_integer() || !pure_read(inner) || const_val(inner).is_some() {
+                return None;
+            }
+            let k = vkey(x);
+            let mut j = i + 1;
+            while j < v.len() && !matches!(v[j], Stmt::If(..)) {
+                if !matches!(v[j], Stmt::Expr(_) | Stmt::Empty(_)) || stmt_mentions(&v[j], k) {
+                    return None;
+                }
+                j += 1;
+            }
+            if j == i + 1 {
+                return None;
+            }
+            let Some(Stmt::If(c, a, b0, _)) = v.get(j) else { return None };
+            if mentions(c, k) || matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || !(b0.is_none() || matches!(b0.as_deref(), Some(Stmt::Block(_, _, st)) if *st == LATE_ELSE)) {
+                return None;
+            }
+            let list: Vec<&Stmt> = match a.as_ref() {
+                Stmt::Block(xs, ..) => xs.iter().collect(),
+                y => vec![y],
+            };
+            for st in list {
+                match st {
+                    Stmt::Empty(_) => {}
+                    Stmt::Expr(e) => {
+                        if matches!(&e.kind, ExprKind::Assign(None, l2, r2) if matches!(&strip_casts(l2).kind, ExprKind::Var(y) if vkey(y) == k) && !mentions(r2, k)) {
+                            return Some(j);
+                        }
+                        if mentions(e, k) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        })();
+        let Some(j) = hit else {
+            i += 1;
+            continue;
+        };
+        let Stmt::Expr(e) = &mut v[i] else { unreachable!() };
+        let line = e.line;
+        let ExprKind::Assign(None, l, r) = &mut e.kind else { unreachable!() };
+        let ExprKind::Cast(inner, _) = &mut r.kind else { unreachable!() };
+        let mut t = atemp(&inner.ty);
+        if let ExprKind::Var(tv) = &t.kind {
+            tv.borrow_mut().name = ".ct".into();
+        }
+        t.line = line;
+        let lv = (**l).clone();
+        let lty = lv.ty.clone();
+        let rty = r.ty.clone();
+        let inner_e = std::mem::replace(&mut **inner, t.clone());
+        // (the statement now sets the temporary)
+        let ety = inner_e.ty.clone();
+        *e = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(inner_e)), ty: ety, line };
+        let st = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(lv), Box::new(Expr { kind: ExprKind::Cast(Box::new(t), false), ty: rty, line })), ty: lty, line });
+        if let Stmt::If(_, _, b, _) = &mut v[j] {
+            else_add(b, st, line);
+        }
+        i += 1;
+    }
+}
+
+fn set_lines(e: &mut Expr, line: u32) {
+    e.line = line;
+    walk_mut(e, &mut |x| {
+        x.line = line;
+        false
+    });
+}
+
+fn sink_run(v: &[Stmt], i: usize) -> bool {
+    let mut j = i + 1;
+    while j < v.len() {
+        match &v[j] {
+            Stmt::If(..) => return j > i + 1,
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Assign(None, l, r) if const_val(r).is_some() || pure_read(r) => match &strip_casts(l).kind {
+                    ExprKind::Var(x) if { let b = x.borrow(); !b.global && b.storage != Storage::Static && !b.addr_taken && b.ty.q & Q_VOLATILE == 0 } => {}
+                    _ => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        }
+        j += 1;
+    }
+    false
+}
+
 fn pure_read(e: &Expr) -> bool {
     let mut ok = true;
     crate::ast::walk_expr(e, &mut |x| {
