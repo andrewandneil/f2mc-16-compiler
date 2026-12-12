@@ -364,6 +364,8 @@ pub struct Gen<'a> {
     orx_ctx: Option<bool>,
     orx_cond: *const Expr,
     sj_and: std::collections::HashSet<usize>,
+    /// -O 3: a loop init's hoisted values' sets, made past its guard
+    pending_lh: Vec<Expr>,
     bab_skip: bool,
     ne_none: std::collections::HashSet<*const Stmt>,
     if_cond_end: std::collections::HashMap<*const Stmt, u32>,
@@ -465,6 +467,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             orx_ctx: None,
             orx_cond: std::ptr::null(),
             sj_and: Default::default(),
+            pending_lh: Vec::new(),
             bab_skip: false,
             ne_none: Default::default(),
             if_cond_end: Default::default(),
@@ -755,7 +758,7 @@ impl<'a> Gen<'a> {
     /// -O 3, late: a label whose only code is a jump to placeholder `ph`:
     /// the placeholder takes that label's number (label and jump dropped).
     fn thread_ph(&mut self, ph: &str, from: usize) -> Option<String> {
-        if !self.in_late || std::env::var("LTHR").is_err() {
+        if !self.in_late || envd("LTHR", "2") == "0" {
             return None;
         }
         let mut found = None;
@@ -2724,7 +2727,7 @@ impl<'a> Gen<'a> {
             }
         }
         if exit == format!("L_{}", EXIT_PH) {
-            let l = match if std::env::var("LTHRX").is_ok() { self.thread_ph(&exit.clone(), body_start) } else { None } { Some(l) => l, None => self.new_label() };
+            let l = match if std::env::var("NOLTHRX").is_err() { self.thread_ph(&exit.clone(), body_start) } else { None } { Some(l) => l, None => self.new_label() };
             for x in self.out[body_start..].iter_mut() {
                 match x {
                     Line::Label(n) | Line::Br(_, _, n) if *n == exit => *n = l.clone(),
@@ -3316,7 +3319,7 @@ impl<'a> Gen<'a> {
                 let mid = self.if_mid.remove(&p).filter(|_| std::env::var("NOIFMID").is_err());
                 let ce = self.if_cond_end.remove(&p);
                 // (an or's test, no else: the then label after the test's)
-                let lor = std::env::var("NOLORTHEN").is_err() && b.is_none() && matches!(s, Stmt::If(c, ..) if matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) || self.in_late && match std::env::var("LANDOR").as_deref() { Ok("1") => matches!(&strip_casts(c).kind, ExprKind::Un(UnOp::LNot, x) if matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::LOr, ..))), Ok("2") => matches!(&strip_casts(c).kind, ExprKind::Un(UnOp::LNot, x) if matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::LOr, l, r) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)))), _ => false }) && ce.map_or(false, |ce| ce > n0 + 2 && ce <= n1);
+                let lor = std::env::var("NOLORTHEN").is_err() && b.is_none() && matches!(s, Stmt::If(c, ..) if matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) || self.in_late && match envd("LANDOR", "1").as_str() { "1" => matches!(&strip_casts(c).kind, ExprKind::Un(UnOp::LNot, x) if matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::LOr, ..))), "2" => matches!(&strip_casts(c).kind, ExprKind::Un(UnOp::LNot, x) if matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::LOr, l, r) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)))), _ => false }) && ce.map_or(false, |ce| ce > n0 + 2 && ce <= n1);
                 // (no else label of its own: in place)
                 let ne_none = std::env::var("NONENOMAP").is_err() && self.ne_none.remove(&p);
                 let elast = std::env::var("NOELAST").is_err() && mid.is_some() && self.brk_next.get(&p) != Some(&5) && self.in_late && stmt_falls(a) && b.as_ref().map_or(false, |b| !stmt_falls(b));
@@ -3392,7 +3395,7 @@ impl<'a> Gen<'a> {
                     };
                     // (-O 3, late: an or's test with an else: the then arm
                     // reached at the or's own label, numbered after the then label)
-                    let lore = std::env::var("LORE").is_ok() && b.is_some() && (std::env::var("LORE2").is_err() || stmt_falls(a)) && matches!(s, Stmt::If(c, ..) if matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..))) && ce.map_or(false, |ce| ce > n0 + 2 && ce <= n1);
+                    let lore = std::env::var("NOLORE").is_err() && b.is_some() && (std::env::var("LORE2").is_err() || stmt_falls(a)) && matches!(s, Stmt::If(c, ..) if matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..))) && ce.map_or(false, |ce| ce > n0 + 2 && ce <= n1);
                     let map = |k: u32| -> u32 {
                         if lore {
                             let o = ce.unwrap() - 1;
@@ -3906,7 +3909,7 @@ impl<'a> Gen<'a> {
                 // in the late pass, the if's own the end's)
                 let late_else = !self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE);
                 // (-O 3, late: such an else: a label more first)
-                if std::env::var("LELX").as_deref() == Ok("1") && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE) {
+                if envd("LELX", "2") == "1" && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE) {
                     self.label_n += 1;
                 }
                 let baft = std::mem::take(&mut self.brk_aft) && self.brk_mid && b.is_none();
@@ -3964,7 +3967,7 @@ impl<'a> Gen<'a> {
                 }
                 let cat = self.out.len();
                 self.orx_cond = strip_casts(c) as *const Expr;
-                self.orx_ctx = Some((std::env::var("ORXL").is_ok() && !stmt_has_loop(a) && !(std::env::var("ORXL3").is_ok() && matches!(b.as_deref(), Some(Stmt::If(..)))) && (std::env::var("ORXL2").is_err() || !matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, l, r) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd, ..)) || matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd, ..))))) || (std::env::var("ORXRET").is_ok() && !stmt_falls(a)) || (std::env::var("ORXELSE").is_ok() && b.is_some()) || matches!(&**a, Stmt::Block(v, ..) if matches!(v.iter().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(..)))) || matches!(&**a, Stmt::If(..)));
+                self.orx_ctx = Some((std::env::var("NOORXL").is_err() && !stmt_has_loop(a) && !(std::env::var("ORXL3").is_ok() && matches!(b.as_deref(), Some(Stmt::If(..)))) && !(envd("ORXL4", "2") != "0" && (envd("ORXL4", "2") == "2" || matches!(b.as_deref(), Some(Stmt::If(..)))) && chain_has_else(b.as_deref())) && (std::env::var("ORXL2").is_err() || !matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, l, r) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd, ..)) || matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd, ..))))) || (std::env::var("ORXRET").is_ok() && !stmt_falls(a)) || (std::env::var("ORXELSE").is_ok() && b.is_some()) || matches!(&**a, Stmt::Block(v, ..) if matches!(v.iter().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(..)))) || matches!(&**a, Stmt::If(..)));
                 self.cond_with(c, false, &lelse, &lthen);
                 self.orx_ctx = None;
                 self.orx_cond = std::ptr::null();
@@ -4012,7 +4015,7 @@ impl<'a> Gen<'a> {
                         self.inf_sync(st);
                     }
                 }
-                if std::env::var("LELX").as_deref() == Ok("2") && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(v, _, st)) if *st == crate::opt::LATE_ELSE && (std::env::var("LELX3").is_ok() || !matches!(v.first(), Some(Stmt::Expr(Expr { kind: ExprKind::Assign(None, _, r), .. })) if matches!(&strip_casts(r).kind, ExprKind::Var(t) if t.borrow().name.starts_with('.'))))) {
+                if envd("LELX", "2") == "2" && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(v, _, st)) if *st == crate::opt::LATE_ELSE && (std::env::var("LELX3").is_ok() || !matches!(v.first(), Some(Stmt::Expr(Expr { kind: ExprKind::Assign(None, _, r), .. })) if matches!(&strip_casts(r).kind, ExprKind::Var(t) if t.borrow().name.starts_with('.'))))) {
                     self.label_n += 1;
                 }
                 self.stmt_t(a, tail && matches!(**a, Stmt::Return(..)));
@@ -4260,8 +4263,25 @@ impl<'a> Gen<'a> {
                 let at0 = self.out.len();
                 self.line(*line);
                 self.init_at = Some(self.out.len());
-                if let Some(i) = init {
-                    self.effect(i);
+                if let Some(i) = init.as_ref().filter(|i| !self.lh_after_guard(Some(i), c.as_ref(), step.as_ref())) {
+                    if std::env::var("NOLHLATE").is_err() && self.loops_late() {
+                        let mut lh = Vec::new();
+                        let mut x: &Expr = i;
+                        while let ExprKind::Comma(a, b) = &x.kind {
+                            if !only_lh(b) { break; }
+                            lh.push((**b).clone());
+                            x = a;
+                        }
+                        if only_lh(x) {
+                            lh.push(x.clone());
+                        } else {
+                            self.effect(x);
+                        }
+                        lh.reverse();
+                        self.pending_lh = lh;
+                    } else {
+                        self.effect(i);
+                    }
                 }
                 self.loop_defs = block_defs.clone();
                 self.this_loop = Some(s as *const Stmt);
@@ -4590,7 +4610,7 @@ impl<'a> Gen<'a> {
                     flat(body, &mut v);
                     v.iter().enumerate().any(|(i, x)| matches!(x, Stmt::Default(_)) && matches!(v.get(i + 1), Some(Stmt::Break(_)) | None))
                 } && !self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef) || matches!(x, Line::Ins(o, a) if o == ".DATA.H" && *a == lnodef));
-                let lnodef = if nd_unused || lthr && std::env::var("LTHR").as_deref() == Ok("2") && !self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef)) {
+                let lnodef = if nd_unused || lthr && envd("LTHR", "2") == "2" && !self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef)) {
                     String::new()
                 } else if late_nd && !nd_first {
                     let n = self.new_label();
@@ -4661,7 +4681,7 @@ impl<'a> Gen<'a> {
                 };
                 let l = self.f.as_ref().unwrap().case_labels.get(&(s as *const Stmt)).cloned();
                 // (-O 3, late: a default that only breaks: the break's label)
-                let dbrk = self.def_brk.remove(&(s as *const Stmt)) && !(std::env::var("LTHRD").is_ok() && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(x)) if self.f.as_ref().map_or(false, |f| f.case_labels.values().any(|v| v == x)))) && matches!(self.f.as_ref().unwrap().breaks.last(), Some(Some(b)) if b == "L_69998");
+                let dbrk = self.def_brk.remove(&(s as *const Stmt)) && !(std::env::var("NOLTHRD").is_err() && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(x)) if self.f.as_ref().map_or(false, |f| f.case_labels.values().any(|v| v == x)))) && matches!(self.f.as_ref().unwrap().breaks.last(), Some(Some(b)) if b == "L_69998");
                 let l = match l {
                     Some(ph) if dbrk && ph[2..].parse::<u32>().map_or(false, |k| k > CASE_BASE && k < GUARD_BASE) => {
                         for x in self.out.iter_mut() {
@@ -4827,6 +4847,54 @@ impl<'a> Gen<'a> {
     /// A loop; `cont`: the continue target if fixed (else made on first use).
     /// Optimized: a loop with its test at the bottom (entered through a
     /// branch to the test unless the first test is known to pass).
+    /// -O 3: a loop with no init of its own (only hoisted values' sets)
+    /// and a step: guarded by its own test, the hoisted values set past it.
+    fn gnoinit(&self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> bool {
+        std::env::var("GNOINIT").is_ok() && self.loops_late() && std::env::var("NOO3LOOP").is_err() && step.is_some()
+            && c.map_or(false, |c| const_of(strip_casts(c)).is_none())
+            && init.map_or(true, |i| std::env::var("GNOINIT").as_deref() == Ok("2") && only_lh(i))
+    }
+    fn lh_after_guard(&self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> bool {
+        init.is_some() && self.gnoinit(init, c, step)
+    }
+
+    /// -O 3, a loop known entered: one of its last labels numbered before
+    /// its body: the body's first statement holding a ?: (KN1PRE=1: always;
+    /// =2: led by a ?: store; NOKN1PRE: never).
+    fn kn1pre(&self, body: &Stmt) -> bool {
+        match envd("KN1PRE", "3").as_str() {
+            "1" => true,
+            "2" => {
+                let first = match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+                matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(_, _, r) if matches!(strip_casts(r).kind, ExprKind::Cond(..))))
+            }
+            "3" => {
+                fn first(s: &Stmt) -> Option<&Stmt> {
+                    match s {
+                        Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))).and_then(first),
+                        s => Some(s),
+                    }
+                }
+                let mut hit = false;
+                if let Some(Stmt::Expr(e)) = first(body) {
+                    crate::ast::walk_expr(e, &mut |x| hit |= matches!(x.kind, ExprKind::Cond(..)));
+                }
+                hit
+            }
+            _ => false,
+        }
+    }
+
+    /// -O 3, late: a ?:'s unused label numbered before its two (TSKIP1=1:
+    /// always; =2: in a loop).
+    fn tskip1(&self) -> bool {
+        self.in_late && match std::env::var("TSKIP1").as_deref() {
+            Ok("1") => true,
+            Ok("2") => self.f.as_ref().map_or(false, |f| !f.conts.is_empty()),
+            _ => false,
+        }
+    }
+
     fn rotated_loop(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
         self.loops_left = self.loops_left.saturating_sub(1);
         // (a hoisted value's set joined to the init: the loop's own init
@@ -4851,7 +4919,8 @@ impl<'a> Gen<'a> {
         // the others after its body's)
         let known_pass = self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOKNLAB").is_err() && !always && ginit.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (an empty while: guarded too)
-        let empty_w = std::env::var("NOEMPTYWG").is_err() && self.loops_late() && !always && step.is_none() && stmt_empty(body);
+        let empty_w = std::env::var("NOEMPTYWG").is_err() && self.loops_late() && !always && step.is_none() && stmt_empty(body)
+            || self.gnoinit(init, c, step);
         // (a test stepping a variable: guarded too)
         let se_test = std::env::var("NOSEGUARD").is_err() && self.loops_late() && !always && step.is_none() && { let mut x = false; crate::ast::walk_expr(c.unwrap(), &mut |e| x |= matches!(e.kind, ExprKind::IncDec(_, false, _))); x };
         let guarded = known_pass || empty_w || se_test || self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
@@ -4867,6 +4936,9 @@ impl<'a> Gen<'a> {
                 self.guard_ph += 2;
                 let a = self.new_label();
                 let b = self.new_label();
+                if self.kn1pre(body) {
+                    self.label_n += 1;
+                }
                 [a, format!("L_{}", GUARD_BASE + self.guard_ph - 1), format!("L_{}", GUARD_BASE + self.guard_ph), b]
             }
             // (-O 3, a loop without a test: its top the second label, the
@@ -5083,6 +5155,11 @@ impl<'a> Gen<'a> {
         }
         // (made as entered past the test, the jump to it put back)
         let copied = copied && skip_first && !always;
+        if !o3_skip {
+            for e in std::mem::take(&mut self.pending_lh) {
+                self.effect(&e);
+            }
+        }
         if !skip_first && std::env::var("NOENTRYKEEP").is_err() {
             self.out.push(Line::Dbg("\u{0}entry".into()));
         }
@@ -5096,10 +5173,17 @@ impl<'a> Gen<'a> {
         if o3_skip {
             self.line(cline);
         }
+        // (-O 3: hoisted values set past the guard)
+        if self.lh_after_guard(init, c, step) {
+            self.effect(init.unwrap());
+        }
+        for e in std::mem::take(&mut self.pending_lh) {
+            self.effect(&e);
+        }
         let at_body = self.out.len();
         // (-O 3, late: the body's last if, else-less and falling, joined to
         // the step: a two-test and of its own takes no label more)
-        if std::env::var("ANDXL").is_ok() && self.in_late && step.is_some() {
+        if std::env::var("NOANDXL").is_err() && self.in_late && step.is_some() {
             if let Stmt::Block(v, ..) = body {
                 if let Some(Stmt::If(c, a, None, _)) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) {
                     if stmt_falls(a) {
@@ -5353,9 +5437,9 @@ impl<'a> Gen<'a> {
         let (ltop, lend) = match &guard_names {
             Some((pt, pe)) => {
                 let n = if known_pass {
-                    std::env::var("KNOWNN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + (brk.is_some() && std::env::var("NOKNBRK").is_err()) as u32
+                    std::env::var("KNOWNN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + if std::env::var("KNBRK").is_ok() { sole_breaks(body).max((brk.is_some() && std::env::var("NOKNBRK").is_err()) as u32) } else { (brk.is_some() && std::env::var("NOKNBRK").is_err()) as u32 } - self.kn1pre(body) as u32
                 } else {
-                    std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2)
+                    std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + (brk.is_some() && match std::env::var("GBRK").as_deref() { Ok("1") => self.gnoinit(init, c, step), Ok("2") => true, Ok("3") => self.gnoinit(init, c, step) || last_if_break(body), _ => false }) as u32 - self.kn1pre(body) as u32
                 };
                 let mut names = vec![];
                 for _ in 0..n {
@@ -8652,9 +8736,15 @@ impl<'a> Gen<'a> {
         let t = Mem::Frame(-(off.max(2) as i32));
         f.temp_next += 1;
         if let ExprKind::Cond(c, a, b) = &e.kind {
+            let skip1 = self.tskip1();
+            if skip1 {
+                self.label_n += 1;
+            }
             let lelse = self.new_label();
             let lend = self.new_label();
-            self.label_n += 1;
+            if !skip1 {
+                self.label_n += 1;
+            }
             let arm_line = if std::env::var("NOARML2").is_err() { self.arm_line() } else { None };
             self.cond(c, false, &lelse);
             if let Some(n) = arm_line {
@@ -11932,9 +12022,15 @@ impl<'a> Gen<'a> {
         if let (None, ExprKind::Var(v), ExprKind::Cond(c, a, b)) = (op, &l.kind, &strip_casts(r).kind) {
             if &*v.borrow().name == ".ct" || std::env::var("NOCRMW").is_err() && &*v.borrow().name == ".rc" {
                 if let Some(m) = self.mem_operand(l) {
+                    let skip1 = self.tskip1();
+                    if skip1 {
+                        self.label_n += 1;
+                    }
                     let lelse = self.new_label();
                     let lend = self.new_label();
-                    self.label_n += 1;
+                    if !skip1 {
+                        self.label_n += 1;
+                    }
                     let arm_line = self.arm_line();
                     self.cond(c, false, &lelse);
                     if let Some(n) = arm_line {
@@ -12898,9 +12994,15 @@ impl<'a> Gen<'a> {
                                 Expr { kind: ExprKind::Cast(Box::new(x.clone()), true), ty: r.ty.clone(), line: x.line }
                             }
                         };
+                        let skip1 = self.tskip1();
+                        if skip1 {
+                            self.label_n += 1;
+                        }
                         let lelse = self.new_label();
                         let lend = self.new_label();
-                        self.label_n += 1;
+                        if !skip1 {
+                            self.label_n += 1;
+                        }
                         // optimized: the statement's line at each arm
                         let arm_line = self.arm_line();
                         self.cond(c, false, &lelse);
@@ -19740,6 +19842,55 @@ fn unroll_factor(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> 
         return None;
     }
     (2..=5u32).rev().find(|&f| n % f as i64 == 0)
+}
+
+/// The ifs in a loop body (not in inner loops or switches) whose arm is a
+/// lone break.
+fn sole_breaks(s: &Stmt) -> u32 {
+    match s {
+        Stmt::Block(v, ..) => v.iter().map(sole_breaks).sum(),
+        Stmt::If(_, a, b, _) => {
+            let lone = |x: &Stmt| matches!(x, Stmt::Break(_)) || matches!(x, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(_))));
+            let k = lone(a) as u32 + b.as_ref().map_or(0, |b| lone(b) as u32);
+            if k > 0 { k } else { sole_breaks(a) + b.as_ref().map_or(0, |b| sole_breaks(b)) }
+        }
+        _ => 0,
+    }
+}
+
+/// A loop body ending in `if (..) break;`.
+fn last_if_break(body: &Stmt) -> bool {
+    let Stmt::Block(v, ..) = body else { return false };
+    matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(_)) || matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Break(_))))
+}
+
+/// A rule's setting: the variable's value, "0" when NO<name> is set, else
+/// the default.
+fn envd(name: &str, default: &str) -> String {
+    match std::env::var(name) {
+        Ok(v) => v,
+        Err(_) if std::env::var(format!("NO{}", name)).is_ok() => "0".to_string(),
+        Err(_) => default.to_string(),
+    }
+}
+
+/// Only hoisted values' sets (`.lh = ..`, joined by commas).
+fn only_lh(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Comma(a, b) => only_lh(a) && only_lh(b),
+        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".lh"),
+        _ => false,
+    }
+}
+
+/// An else chain (`else if .. else if ..`) ending in a plain else.
+fn chain_has_else(b: Option<&Stmt>) -> bool {
+    match b {
+        Some(Stmt::If(_, _, b, _)) => chain_has_else(b.as_deref()),
+        Some(Stmt::Block(v, ..)) if v.len() == 1 && matches!(v[0], Stmt::If(..)) => chain_has_else(Some(&v[0])),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 fn has_unrollable(s: &Stmt) -> bool {
