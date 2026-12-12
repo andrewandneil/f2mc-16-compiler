@@ -2160,7 +2160,8 @@ impl<'a> Gen<'a> {
             crate::opt::RESV01.with(|c| c.set(self.far_base.is_some()));
             loop {
                 let mut b2 = body.clone();
-                let mut tmps = crate::opt::cse_addrs(&mut b2, &skip);
+                let mut tmps = if no_ct { vec![] } else { crate::opt::cse_xload(&mut b2) };
+                tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
@@ -12697,7 +12698,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return Some(Mem::Vp(t, d));
             }
             self.emit("ADDW", &format!("A, VW{}", t));
-            let sc = if t == 4 { 5 } else { 4 };
+            // (a row's copy: a scratch of the code's own, placed later)
+            let cp = std::env::var("NOCSBOFFROW").is_err() && crate::opt::CSB_COPY.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)));
+            let sc = if cp { 0 } else if t == 4 { 5 } else { 4 };
             self.emit("MOVW", &format!("RW{}, A", sc));
             return Some(Mem::Reg(sc, d));
         }
