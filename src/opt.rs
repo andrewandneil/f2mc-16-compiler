@@ -7904,6 +7904,22 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
             continue;
         }
+        // (a kept widened local (lrow_base): the frame)
+        // (with a named long among the locals; else as other kept rows (NOLROWBFN))
+        if is_long && LROW_BF.with(|m| m.borrow().contains(&k)) && (std::env::var("NOLROWBFN").is_ok() || live.iter().any(|x| !x.borrow().name.starts_with('.') && x.borrow().ty.size(&Default::default()) == 4 && !x.borrow().ty.is_ptr() && !x.borrow().ty.is_float() && x.borrow().ty.as_base().is_some())) {
+            continue;
+        }
+        // (else: RL0, or RL3 live out of a call (NOLROWBFR))
+        if is_long && LROW_BF.with(|m| m.borrow().contains(&k)) && std::env::var("NOLROWBFR").is_err() {
+            let call = fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k));
+            let r = if call { 6u8 } else { 0 };
+            let busy = out.iter().any(|(o, q)| (*q == r || *q == r + 1 || longs.contains(o) && *q + 1 == r) && inter.contains(&(k, *o)));
+            if !busy {
+                out.insert(k, r);
+                longs.insert(k);
+            }
+            continue;
+        }
         // (a row's column sum (lrow_xgrp): RL0; its copies: the frame)
         if is_long && LROW_XF.with(|m| m.borrow().contains(&k)) {
             continue;
@@ -9032,11 +9048,18 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         if std::env::var("NOSEG").is_ok() {
             return None;
         }
-        let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
+        // (a byte's word written whole: a setting of the byte too (NOSEGBW))
+        let bw: Option<Reg> = match r { Reg::B(n) if std::env::var("NOSEGBW").is_err() => Some(Reg::W(4 + n / 2)), _ => None };
+        let wwrite = |i: usize| -> bool {
+            let Some(w) = bw else { return false };
+            let wn = reg_name(w);
+            matches!(&body[i], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOVEA") && a.starts_with(&format!("{}, ", wn)) && !reg_tokens(&a[wn.len()..]).iter().any(|t| t.2 == w || t.2 == *r))
+        };
+        let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && (wwrite(i) || matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r)))).collect();
         let name = reg_name(*r);
         let mut segs: Vec<(usize, usize)> = vec![];
         for &i in &pos {
-            let pure_write = matches!(&body[i], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX" | "MOVEA" | "MOVL") && a.starts_with(&format!("{}, ", name)) && !reg_tokens(&a[name.len()..]).iter().any(|t| t.2 == *r));
+            let pure_write = wwrite(i) || matches!(&body[i], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX" | "MOVEA" | "MOVL") && a.starts_with(&format!("{}, ", name)) && !reg_tokens(&a[name.len()..]).iter().any(|t| t.2 == *r));
             match segs.last_mut() {
                 Some(s) if !pure_write => s.1 = i,
                 _ => segs.push((i, i)),
@@ -9471,6 +9494,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         let vl = format!("VL{}", w & !1);
                         let Some(last) = body.iter().rposition(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vl))) else { return false };
                         if last >= s.0 || held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) {
+                            return false;
+                        }
+                        // (nor its word set as a word local later in the same statement (NOLDLSTMT))
+                        if std::env::var("NOLDLSTMT").is_err() && body[s.1..].iter().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE"))).any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("VW{}, ", w)))) {
                             return false;
                         }
                         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
@@ -11262,6 +11289,11 @@ thread_local! {
     pub static LROW_X: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// the copies it is made from: the frame
     pub static LROW_XF: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// kept widened locals (lrow_base)
+    pub static LROW_BF: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// and each one's nesting depth (the frame: the deepest nearest the top)
+    pub static LROW_BFD: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
+    pub static LROW_DEPTH: std::cell::Cell<u32> = Default::default();
 }
 
 pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
@@ -11271,6 +11303,9 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
     LROW_S.with(|m| m.borrow_mut().clear());
     LROW_X.with(|m| m.borrow_mut().clear());
     LROW_XF.with(|m| m.borrow_mut().clear());
+    LROW_BF.with(|m| m.borrow_mut().clear());
+    LROW_BFD.with(|m| m.borrow_mut().clear());
+    LROW_DEPTH.with(|c| c.set(0));
     let mut out = vec![];
     if std::env::var("NOLROW").is_ok() {
         return out;
@@ -11469,10 +11504,16 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                     }
                     if std::env::var("DBGLROW").is_ok() { eprintln!("LROW key={} i={} last={} n={}", key, i, last, v.len()); }
                     if last == i {
+                        // (a one-term row of a widened local not used again, the
+                        // widened local the term of another table's row after:
+                        // the widened value kept (NOLROWBASE))
+                        if std::env::var("NOLROWBASE").is_err() {
+                            if let Some(t) = lrow_base(v, i, is_if, lx) { out.push(t); }
+                        }
                         i += 1;
                         continue;
                     }
-                    let lty = { let mut t = None; crate::ast::walk_expr(e1, &mut |x| if t.is_none() { if let Some((k, _)) = chain(x) { if k == key { if let ExprKind::Bin(_, _, b) = &x.kind { t = Some(b.ty.clone()); } } } }); t.unwrap() };
+                    let lty ={ let mut t = None; crate::ast::walk_expr(e1, &mut |x| if t.is_none() { if let Some((k, _)) = chain(x) { if k == key { if let ExprKind::Bin(_, _, b) = &x.kind { t = Some(b.ty.clone()); } } } }); t.unwrap() };
                     let mut t = atemp(&lty);
                     if let ExprKind::Var(x) = &t.kind { x.borrow_mut().name = ".lc".into(); }
                     let mut first = true;
@@ -11539,12 +11580,117 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
                 }
             }
             Stmt::If(_, a, b, _) => {
+                LROW_DEPTH.with(|c| c.set(c.get() + 1));
                 walk(a, out, bad);
                 if let Some(b) = b { walk(b, out, bad); }
+                LROW_DEPTH.with(|c| c.set(c.get() - 1));
             }
-            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out, bad),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => {
+                LROW_DEPTH.with(|c| c.set(c.get() + 1));
+                walk(b, out, bad);
+                LROW_DEPTH.with(|c| c.set(c.get() - 1));
+            }
             _ => {}
         }
+    }
+    // (a one-term row's widened local: the widening, mutable)
+    fn base_of(x: &mut Expr) -> Option<&mut Expr> {
+        if !x.ty.is_ptr() {
+            return None;
+        }
+        let ExprKind::Bin(BinOp::Add, p, t) = &mut x.kind else { return None };
+        if term(t).is_none() || term(p).is_some() || !matches!(strip_casts(p).kind, ExprKind::Addr(_) | ExprKind::Var(_)) {
+            return None;
+        }
+        let w: &mut Expr = if matches!(t.kind, ExprKind::Cast(..)) { &mut **t } else {
+            match &mut t.kind {
+                ExprKind::Bin(BinOp::Mul, a, _) => &mut **a,
+                _ => return None,
+            }
+        };
+        let ExprKind::Cast(a, _) = &w.kind else { return None };
+        if w.ty.size(&Default::default()) != 4 || a.ty.size(&Default::default()) > 2 || !matches!(strip_casts(a).kind, ExprKind::Var(_)) {
+            return None;
+        }
+        Some(w)
+    }
+    fn base_count(s: &Stmt, key: &str) -> usize {
+        let mut n = 0;
+        let mut s2 = s.clone();
+        stmt_exprs_mut(&mut s2, &mut |e| { walk_mut(e, &mut |x| { if let Some(w) = base_of(x) { n += (sx(w) == key) as usize; } false }); });
+        n
+    }
+    fn lrow_base(v: &mut [Stmt], i: usize, is_if: bool, lx: bool) -> Option<VarRef> {
+        let e1: Expr = match &v[i] {
+            Stmt::Expr(e) => e.clone(),
+            Stmt::If(c, ..) => c.clone(),
+            _ => return None,
+        };
+        let mut e1m = e1.clone();
+        let mut key: Option<(String, VKey, Ty)> = None;
+        walk_mut(&mut e1m, &mut |x| {
+            if key.is_some() { return true; }
+            if let Some(w) = base_of(x) {
+                if let ExprKind::Cast(a, _) = &w.kind { if let ExprKind::Var(vv) = &strip_casts(a).kind { key = Some((sx(w), vkey(vv), w.ty.clone())); } }
+                return true;
+            }
+            false
+        });
+        let (key, vk, ty) = key?;
+        // (the first row a scaled one: a byte table's first, not (NOLROWB1))
+        if std::env::var("LROWB1").is_ok() {
+            let mut scaled = false;
+            let mut e2 = e1.clone();
+            walk_mut(&mut e2, &mut |x| {
+                if let ExprKind::Bin(BinOp::Add, _, t) = &x.kind { if x.ty.is_ptr() && matches!(t.kind, ExprKind::Bin(BinOp::Mul, ..)) && base_of(&mut x.clone()).is_some_and(|w| sx(w) == key) { scaled = true; return true; } }
+                if base_of(&mut x.clone()).is_some() { return true; }
+                false
+            });
+            if !scaled { return None; }
+        }
+        let ks = [vk];
+        if writes(&e1, &ks) { return None; }
+        if is_if {
+            let mut w = false;
+            each_expr(&v[i], &mut |e| w |= writes(e, &ks));
+            if w { return None; }
+        }
+        let mut last = i;
+        for b in i + 1..v.len() {
+            if !(lx && (is_if || !matches!(v[b], Stmt::Expr(_)))) && !matches!(v[b], Stmt::Expr(_)) {
+                break;
+            }
+            if has_label_stmt(&v[b]) { break; }
+            let mut w = false;
+            each_expr(&v[b], &mut |e| w |= writes(e, &ks));
+            if w { break; }
+            if base_count(&v[b], &key) > 0 { last = b; }
+        }
+        if last == i { return None; }
+        if std::env::var("DBGLROW").is_ok() { eprintln!("LROWBASE key={} i={} last={}", key, i, last); }
+        let t = atemp(&ty);
+        let ExprKind::Var(tv) = &t.kind else { return None };
+        tv.borrow_mut().name = ".lc".into();
+        let mut first = true;
+        for b in i..=last {
+            stmt_exprs_mut(&mut v[b], &mut |e| { walk_mut(e, &mut |x| {
+                let Some(w) = base_of(x) else { return false };
+                if sx(w) != key { return false; }
+                let line = w.line;
+                let mut z = t.clone();
+                z.line = line;
+                *w = if first {
+                    first = false;
+                    Expr { kind: ExprKind::Assign(None, Box::new(z), Box::new(w.clone())), ty: ty.clone(), line }
+                } else { z };
+                true
+            }); });
+        }
+        let x = tv.clone();
+        LROW_T.with(|m| m.borrow_mut().insert(vkey(&x)));
+        LROW_BF.with(|m| m.borrow_mut().insert(vkey(&x)));
+        LROW_BFD.with(|m| m.borrow_mut().insert(vkey(&x), LROW_DEPTH.with(|c| c.get())));
+        Some(x)
     }
     fn lrow_split(ss: &mut [Stmt], rest: &[Stmt], t: &Expr) -> Option<VarRef> {
         let ExprKind::Var(tv) = &t.kind else { return None };

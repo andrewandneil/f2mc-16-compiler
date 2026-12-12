@@ -2539,6 +2539,14 @@ impl<'a> Gen<'a> {
                     self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (an if's kept far row offset: past the others)
                     self.frame_tmps.sort_by_key(|t| &*t.borrow().name == ".ilr");
+                    // (kept widened locals: the most deeply nested first (NOLROWBFD))
+                    if std::env::var("NOLROWBFD").is_err() {
+                        let d = |t: &VarRef| crate::opt::LROW_BFD.with(|m| m.borrow().get(&crate::opt::vkey(t)).copied());
+                        let pos: Vec<usize> = (0..self.frame_tmps.len()).filter(|&i| d(&self.frame_tmps[i]).is_some()).collect();
+                        let mut vs: Vec<VarRef> = pos.iter().map(|&i| self.frame_tmps[i].clone()).collect();
+                        vs.sort_by_key(|t| std::cmp::Reverse(d(t)));
+                        for (i, v) in pos.into_iter().zip(vs) { self.frame_tmps[i] = v; }
+                    }
                     // (a kept row put in the frame past its elements' addresses)
                     if crate::opt::LC_SPILL.with(|c| c.borrow().is_some()) {
                         let (a, b): (Vec<VarRef>, Vec<VarRef>) = self.frame_tmps.drain(..).partition(|t| &*t.borrow().name == ".fe");
@@ -2585,6 +2593,7 @@ impl<'a> Gen<'a> {
                     crate::opt::CSB_SKIP.with(|m| m.borrow_mut().extend(miss.iter().map(|t| t.borrow().line)));
                     continue;
                 }
+                if std::env::var("DBGMISS").is_ok() { eprintln!("MISS {} {:?}", f.var.borrow().name, miss.iter().map(|t| (t.borrow().name.clone(), t.borrow().line)).collect::<Vec<_>>()); }
                 if !no_scse && miss.iter().any(|t| t.borrow().ty.is_integer()) {
                     no_scse = true;
                     continue;
