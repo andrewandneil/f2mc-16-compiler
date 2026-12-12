@@ -2329,7 +2329,9 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         // enclosing if's end; its lines dropped; NOINVLAB)
                         let lab_next = std::env::var("NOINVLAB").is_err() && matches!(body[j + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_)));
                         for l in &body[i + 1..k] {
-                            if lab_next {
+                            // (not a return's jump out within a loop's body (NOINVLABL))
+                            let to_exit = at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_) | Line::Ins(..))));
+                            if lab_next && !(inloop && to_exit && next != Some(l) && std::env::var("NOINVLABL").is_err()) {
                                 break;
                             }
                             if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) {
@@ -6501,6 +6503,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     for (k, e, n) in &swt {
         let d = sw_node(*e).map_or(0, |i| fl.nodes[i].depth);
         w.insert(*k, n * 10u64.pow(d.min(6)));
+    }
+    if std::env::var("DBGNODES").is_ok() {
+        for (i, n) in fl.nodes.iter().enumerate() { eprintln!("NODE {} d={} call={} succ={:?} {}", i, n.depth, n.call, n.succ, n.expr.map_or(String::new(), |e| sx(unsafe { &*e }))); }
     }
     if std::env::var("DBGLIVE").is_ok() {
         for v in &live { let k = vkey(v); let ln: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.live_out[i].contains(&k)).collect(); let d: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].defs.contains(&k)).collect(); let u: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].uses.contains(&k)).collect(); eprintln!("LIVE {} out={:?} defs={:?} uses={:?}", v.borrow().name, ln, d, u); }

@@ -3735,7 +3735,14 @@ impl<'a> Gen<'a> {
                 if e.line != 0 || self.level() == 0 {
                     self.line(e.line);
                 }
-                if is_struct_discard(e) {
+                // (optimized: a copy between two locals kept in the same
+                // register: nothing (NOSAMECP))
+                let same_cp = self.level() >= 1 && std::env::var("NOSAMECP").is_err() && match &e.kind {
+                    ExprKind::Assign(None, l, r) => matches!((&strip_casts(l).kind, &strip_casts(r).kind), (ExprKind::Var(_), ExprKind::Var(_))) && strip_casts(l).ty.size(&self.m) == strip_casts(r).ty.size(&self.m) && matches!((self.mem_operand(strip_casts(l)), self.mem_operand(strip_casts(r))), (Some(Mem::Rv(a)), Some(Mem::Rv(b))) if a == b),
+                    _ => false,
+                };
+                if same_cp {
+                } else if is_struct_discard(e) {
                     self.struct_discard(e);
                 } else {
                     let at = self.out.len();
@@ -5802,7 +5809,47 @@ impl<'a> Gen<'a> {
         } else {
             self.line(bend);
         }
-        let x = if cont_used {
+        // (optimized: the step reached only by one continue, the code
+        // before it not reached: the step made at the continue, its line
+        // after (NOCONTSTEP))
+        let mut cont_tail: Option<Line> = None;
+        if cont_used && !aw_cont && step.is_some() && self.level() >= 1 && std::env::var("NOCONTSTEP").is_err() {
+            let refs: Vec<usize> = (at_body..self.out.len()).filter(|&i| matches!(&self.out[i], Line::Br(_, _, t) if *t == lcont)).collect();
+            if let [j] = refs[..] {
+                let is_ln = |l: &Line| matches!(l, Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE"));
+                let uncond = matches!(&self.out[j], Line::Br(o, a, _) if o == "BRA" && a.is_empty());
+                let ln_before = j > 0 && is_ln(&self.out[j - 1]);
+                // (after the jump: line markers and labels reached only by
+                // jumps that are not reached themselves)
+                let dead_br = |out: &[Line], k: usize| matches!(out[..k].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty());
+                let after_ok = self.out[j + 1..].iter().all(|l| match l {
+                    Line::Dbg(_) => true,
+                    Line::Label(n) => (0..self.out.len()).filter(|&k| matches!(&self.out[k], Line::Br(_, _, t) if t == n)).all(|k| dead_br(&self.out, k)),
+                    _ => false,
+                });
+                if uncond && ln_before && after_ok {
+                    let ln = self.out.remove(j - 1);
+                    self.out.remove(j - 1);
+                    let mut k = j - 1;
+                    let mut gone: Vec<String> = vec![];
+                    while k < self.out.len() {
+                        if let Line::Label(n) = &self.out[k] { gone.push(n.clone()); }
+                        if is_ln(&self.out[k]) || matches!(self.out[k], Line::Label(_)) { self.out.remove(k); } else { k += 1; }
+                    }
+                    // (the jumps there not reached: gone too)
+                    self.out.retain(|l| !matches!(l, Line::Br(_, _, t) if gone.contains(t)));
+                    cont_tail = Some(ln);
+                }
+            }
+        }
+        let x = if let Some(ln) = cont_tail {
+            self.line(cline);
+            if let Some(st) = step {
+                self.effect(st);
+            }
+            self.out.push(ln);
+            cline
+        } else if cont_used {
             if !aw_cont {
                 self.line(cline);
                 self.label(&lcont);
