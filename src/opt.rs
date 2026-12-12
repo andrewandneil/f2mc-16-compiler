@@ -7416,6 +7416,14 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
             longs.insert(k);
             continue;
         }
+        // (a far row's kept offset live out of two calls or more: the frame; NOLROWFR)
+        if is_long && std::env::var("NOLROWFR").is_err() && LROW_T.with(|m| m.borrow().contains(&k)) && across_call.contains(&k) && fl.nodes.iter().enumerate().filter(|(i, n)| n.call && fl.live_out[*i].contains(&k)).count() >= 2 {
+            continue;
+        }
+        // (an if's kept far row offset: the frame)
+        if is_long && &*v.borrow().name == ".ilr" {
+            continue;
+        }
         if is_long {
             // (a long: the pair RW0, RW1)
             let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
@@ -9932,13 +9940,14 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
         LROW_H.with(|c| c.set(true));
     }
     // (a row with a constant column added: left to the row's own keeping;
-    // not one of two terms or more, no helper in the function)
+    // not when no helper is in the function (NOLROWBADH), nor one of two
+    // terms or more with none (NOLROWB2))
     let mut bad: std::collections::HashSet<String> = Default::default();
     each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
         if let ExprKind::Bin(BinOp::Add, a, c) = &x.kind {
             if const_val(strip_casts(c)).is_some() {
                 if let Some((k, ts)) = chain(a) {
-                    if !(std::env::var("NOLROWB2").is_err() && ts.len() >= 2 && !helper) && !(std::env::var("LROWBADH").is_ok() && !helper) {
+                    if !(std::env::var("NOLROWB2").is_err() && ts.len() >= 2 && !helper) && !(std::env::var("NOLROWBADH").is_err() && !helper) {
                         bad.insert(k);
                     }
                 }
@@ -11215,6 +11224,103 @@ pub fn cse_ifgprod(body: &mut Stmt) -> Vec<VarRef> {
                             walk_mut(c, &mut |y| { if key_of(y, loc) == k { let l = y.line; *y = if first { set.clone() } else { tvar.clone() }; y.line = l; first = false; return true; } false });
                             out.push(tv);
                         }
+                    }
+                }
+                let Stmt::If(_, a, b, _) = s else { unreachable!() };
+                go(a, out);
+                if let Some(b) = b { go(b, out); }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
+    out
+}
+
+/// A far row's offset (a local's long product by a constant) read in an
+/// if's test and again in the test of an if among its then arm's plain
+/// statements, the local not set nor anything called between: kept in a
+/// temporary set in the test (NOIFLROW; src_key).
+pub fn cse_iflrow(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOIFLROW").is_ok() {
+        return out;
+    }
+    fn key_of(x: &Expr) -> Option<String> {
+        let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
+        let k = const_val(c)?;
+        if k < 2 || x.ty.size(&Default::default()) != 4 {
+            return None;
+        }
+        let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+        let vb = v.borrow();
+        if vb.global || vb.storage == Storage::Static || vb.name.starts_with('.') || vb.addr_taken || vb.ty.q & Q_VOLATILE != 0 || !vb.ty.is_integer() {
+            return None;
+        }
+        Some(sx(x))
+    }
+    fn bad(e: &Expr) -> bool {
+        let mut b = false;
+        crate::ast::walk_expr(e, &mut |y| b |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..)));
+        b
+    }
+    fn writes_any(e: &Expr) -> bool {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |y| w |= matches!(y.kind, ExprKind::IncDec(..)) || matches!(&y.kind, ExprKind::Assign(_, l, _) if !matches!(&strip_casts(l).kind, ExprKind::Var(q) if !q.borrow().global && !q.borrow().name.starts_with('.') && q.borrow().storage != Storage::Static)));
+        w
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::If(c, a, b, _) => {
+                let mut key = None;
+                if !bad(c) {
+                    crate::ast::walk_expr(c, &mut |y| if key.is_none() { key = key_of(y).map(|k| (k, y.clone())); });
+                }
+                if let Some((k, x)) = key {
+                    let mut wr = false;
+                    crate::ast::walk_expr(c, &mut |y| wr |= matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)));
+                    let at: Option<usize> = match &**a {
+                        Stmt::Block(v, ..) if !wr => {
+                            let mut r = None;
+                            for (i, st) in v.iter().enumerate() {
+                                match st {
+                                    Stmt::Empty(_) => {}
+                                    Stmt::Expr(e) => {
+                                        let mut n = 0;
+                                        crate::ast::walk_expr(e, &mut |y| n += (key_of(y).as_deref() == Some(&*k)) as usize);
+                                        if n > 0 || bad(e) || writes_any(e) { break; }
+                                    }
+                                    Stmt::If(c2, ..) => {
+                                        let mut n = 0;
+                                        crate::ast::walk_expr(c2, &mut |y| n += (key_of(y).as_deref() == Some(&*k)) as usize);
+                                        if n > 0 && !bad(c2) {
+                                            let mut w2 = false;
+                                            crate::ast::walk_expr(c2, &mut |y| w2 |= matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)));
+                                            if !w2 { r = Some(i); }
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            r
+                        }
+                        _ => None,
+                    };
+                    if let Some(i) = at {
+                        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".ilr".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9300 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
+                        let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
+                        let mut first = true;
+                        walk_mut(c, &mut |y| { if key_of(y).as_deref() == Some(&*k) { let l = y.line; *y = if first { set.clone() } else { tvar.clone() }; y.line = l; first = false; return true; } false });
+                        if let Stmt::Block(v, ..) = &mut **a {
+                            if let Stmt::If(c2, ..) = &mut v[i] {
+                                walk_mut(c2, &mut |y| { if key_of(y).as_deref() == Some(&*k) { let l = y.line; *y = tvar.clone(); y.line = l; return true; } false });
+                            }
+                        }
+                        out.push(tv);
                     }
                 }
                 let Stmt::If(_, a, b, _) = s else { unreachable!() };

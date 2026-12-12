@@ -2157,6 +2157,7 @@ impl<'a> Gen<'a> {
                     crate::opt::lh_cse_merge(&mut b2);
                     tmps.extend(crate::opt::cse_block(&mut b2));
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
+                    tmps.extend(crate::opt::cse_iflrow(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
                     tmps.extend(crate::opt::cse_exitload(&mut b2));
@@ -2300,7 +2301,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".ilr")).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2473,7 +2474,9 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     let ctf = std::env::var("NOCTF").is_err();
-                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr") || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    // (an if's kept far row offset: past the others)
+                    self.frame_tmps.sort_by_key(|t| &*t.borrow().name == ".ilr");
                     // (a kept row put in the frame past its elements' addresses)
                     if crate::opt::LC_SPILL.with(|c| c.borrow().is_some()) {
                         let (a, b): (Vec<VarRef>, Vec<VarRef>) = self.frame_tmps.drain(..).partition(|t| &*t.borrow().name == ".fe");
@@ -5834,7 +5837,8 @@ impl<'a> Gen<'a> {
             }
             _ => self.br("BRA", &lbody),
         }
-        if o3_skip && step.is_some() && !cont_used {
+        // (the body's last if joined right before the step: no markers; NOO3SJ)
+        if o3_skip && step.is_some() && !cont_used && !(step_join && std::env::var("NOO3SJ").is_err()) {
             self.line(bend);
             self.line(cline);
         }
@@ -9509,6 +9513,44 @@ impl<'a> Gen<'a> {
                             return Mem::RegL(2, 0);
                         }
                     }
+                    // (an if's kept far row offset in the frame, or its setting:
+                    // the symbol, the offset added, the column as the
+                    // displacement; NOIFLROW)
+                    if ok && rest.len() == 1 && sym.is_some() && (0..=127).contains(&k) {
+                        let r0 = strip_casts(rest[0]);
+                        let tv = match &r0.kind { ExprKind::Var(v) => Some(v.clone()), ExprKind::Assign(None, l, _) => match &strip_casts(l).kind { ExprKind::Var(v) => Some(v.clone()), _ => None }, _ => None };
+                        if let Some(tv) = tv.filter(|v| &*v.borrow().name == ".ilr") {
+                            let tve = Expr { kind: ExprKind::Var(tv.clone()), ty: tv.borrow().ty.clone(), line: r0.line };
+                            if let Some(m0) = self.mem_operand(&tve).filter(|m| matches!(m, Mem::Frame(_))) {
+                                if member_off.is_some() {
+                                    self.far_member_used = true;
+                                }
+                                if matches!(r0.kind, ExprKind::Assign(..)) {
+                                    self.ev(r0);
+                                }
+                                self.emit("MOVL", &format!("A, #{}", sym.clone().unwrap()));
+                                self.emit("ADDL", &format!("A, {}", m0.fmt()));
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                return Mem::RegL(2, k as i32);
+                            }
+                        }
+                    }
+                    // (or set there, a column added: the setting, then the symbol plus the column; NOLROWFR)
+                    if ok && rest.len() == 1 && sym.is_some() && k != 0 && std::env::var("NOLROWFR").is_err() && matches!(&strip_casts(rest[0]).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if &*v.borrow().name == ".lc" && v.borrow().ty.size(&self.m) == 4) && self.mem_operand(strip_casts(l)).map_or(false, |m| matches!(m, Mem::Frame(_)))) {
+                        let sym = sym.clone().unwrap();
+                        if member_off.is_some() {
+                            self.far_member_used = true;
+                        }
+                        self.ev(strip_casts(rest[0]));
+                        let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
+                        self.emit("ADDL", &format!("A, #{}", s));
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        return Mem::RegL(2, 0);
+                    }
                     if ok && rest.len() == 2 && !helper(rest[1]) {
                         if let Some(sym) = sym {
                             if member_off.is_some() {
@@ -11010,7 +11052,8 @@ impl<'a> Gen<'a> {
                 }
                 let bm = self.mem_operand(strip_casts(b)).filter(|m| strip_casts(b).ty.size(&self.m) == 2 || std::env::var("NOPCOMP").is_err() && matches!(m, Mem::Rv(_)) && !strip_casts(b).ty.is_signed());
                 let am = self.mem_operand(strip_casts(a)).is_some();
-                if am && (strip_casts(a).ty.size(&self.m) == 2 || bm.is_none()) && r > 4 && self.free_mask & (1 << 4) != 0 {
+                // (optimized, nothing held: RW4 free too; NOSHC0)
+                if am && (strip_casts(a).ty.size(&self.m) == 2 || bm.is_none()) && (r > 4 && self.free_mask & (1 << 4) != 0 || r == 0 && self.level() >= 1 && std::env::var("NOSHC0").is_err()) {
                     // RW4 kept free: the count straight into it
                     self.use_reg(4);
                     match bm {
@@ -11824,6 +11867,12 @@ impl<'a> Gen<'a> {
                             self.far_read(*d, &ft);
                         } else {
                             self.load_mem(&first, &ft);
+                        }
+                        // (the second a local in a register, the operation
+                        // either way round: it the operand; NOXRRV)
+                        if let (Mem::Rv(r), true) = (&second, op != BinOp::Sub && std::env::var("NOXRRV").is_err()) {
+                            self.emit(&format!("{}W", ins), &format!("A, VW{}", r));
+                            return;
                         }
                         self.load_mem(&second, &st);
                         self.emit(&format!("{}W", ins), "A");
