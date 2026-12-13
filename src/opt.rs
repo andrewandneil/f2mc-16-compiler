@@ -1733,7 +1733,42 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 go(b, (v, k), global, Some(&t), &mut st);
                 // (a loop inside reading it: a copy of its own, set as that
                 // loop starts)
-                if std::env::var("NOLHNEST").is_err() && k < (1 << 40) {
+                // (-O 3: not for a global's product: a loop inside reads it
+                // where it is kept, statements after such a loop that stores
+                // to memory make it afresh (NOLHNESTG; af_store_freq))
+                let nest_g = std::env::var("NOLHNESTG").is_err() && global && k > 0 && OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get());
+                if nest_g {
+                    // (statements after a loop inside that stores: the
+                    // product made afresh)
+                    fn after(s: &mut Stmt, t: &Expr, m: &Expr, v: VKey) {
+                        let ExprKind::Var(tv) = &t.kind else { return };
+                        let tk = vkey(tv);
+                        match s {
+                            Stmt::Block(w, ..) => {
+                                let mut past = false;
+                                for x in w.iter_mut() {
+                                    if past {
+                                        stmt_exprs_mut(x, &mut |e| walk_mut(e, &mut |y| { if matches!(&y.kind, ExprKind::Var(q) if vkey(q) == tk) { let l = y.line; *y = m.clone(); y.line = l; return true; } false }));
+                                        continue;
+                                    }
+                                    let mut mem = false;
+                                    each_expr(x, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind {
+                                        mem |= !matches!(&strip_casts(l).kind, ExprKind::Var(q) if !q.borrow().global && !q.borrow().addr_taken);
+                                    }));
+                                    if matches!(x, Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..)) && (mem || stmt_clobbers(x, v, true)) {
+                                        past = true;
+                                    } else {
+                                        after(x, t, m, v);
+                                    }
+                                }
+                            }
+                            Stmt::If(_, a, b, _) => { after(a, t, m, v); if let Some(b) = b { after(b, t, m, v); } }
+                            _ => {}
+                        }
+                    }
+                    after(b, &t, &m, v);
+                }
+                if std::env::var("NOLHNEST").is_err() && k < (1 << 40) && !nest_g {
                     fn nest(s: &mut Stmt, t: &Expr) {
                         let ExprKind::Var(tv) = &t.kind else { return };
                         match s {
