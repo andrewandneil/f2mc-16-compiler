@@ -945,7 +945,14 @@ impl<'a> Gen<'a> {
                     Stmt::Expr(e) => matches!(&e.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l)),
                     _ => false,
                 };
-                if reads > 0 && reads < usize::MAX / 2 && sets > 0 && !top {
+                // (or one, when nothing after the loop in the block reads
+                // it (NOPRESINKDEAD))
+                let read_after = std::env::var("NOPRESINKDEAD").is_ok() || v[k + 1..].iter().any(|x| {
+                    let mut hit = false;
+                    walk_s(x, &mut |e| crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk)));
+                    hit
+                });
+                if reads > 0 && reads < usize::MAX / 2 && sets > 0 && (!top || !read_after) {
                     out.insert(j);
                 }
             }
@@ -2323,6 +2330,7 @@ impl<'a> Gen<'a> {
             self.in_a = in_a;
             // (-O 3 and up, late: loops the original unrolls given counters)
             UNR_PLAN.with(|m| m.borrow_mut().clear());
+            UNR_SETS.with(|m| m.borrow_mut().clear());
             self.unr_defer.clear();
             if self.in_late && self.loops_late() && std::env::var("NOUNROLL").is_err() && !self.cfg.kopts.iter().any(|k| k == "NOUNROLL") {
                 let mut ucs = vec![];
@@ -2909,6 +2917,18 @@ impl<'a> Gen<'a> {
                 locs.insert(0, x);
             }
         }
+        // (-O 4, an unrolled body's products kept: the nearest slots,
+        // the longs first)
+        {
+            let mut ux: Vec<VarRef> = locs.iter().filter(|l| &*l.borrow().name == ".ux").cloned().collect();
+            if !ux.is_empty() {
+                locs.retain(|l| &*l.borrow().name != ".ux");
+                ux.sort_by_key(|l| std::cmp::Reverse(l.borrow().ty.size(&self.m)));
+                for (i, x) in ux.into_iter().enumerate() {
+                    locs.insert(i, x);
+                }
+            }
+        }
         // (a long kept for a conditional's or (NOCONDOPX): past the named
         // longs)
         if let Some(i) = locs.iter().position(|l| &*l.borrow().name == ".cxl") {
@@ -3450,7 +3470,24 @@ impl<'a> Gen<'a> {
             }
             crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
             crate::opt::LSPILL_BASE.with(|c| c.set(self.f.as_ref().map_or(0, |f| f.frame)));
+            // (an unrolled while's count: its register busy to the end, so
+            // no scratch word is put in it after the loop (NOUNRWBUSY))
+            let mut busy = vec![];
+            if std::env::var("NOUNRWBUSY").is_err() {
+                for (k, r) in self.reg_vars.iter() {
+                    if UNR_PLAN.with(|m| m.borrow().get(&(*k as usize)).map_or(false, |p| p.n < 0)) && *r < 8 {
+                        busy.push(*r);
+                    }
+                }
+                busy.sort();
+                for r in &busy {
+                    body.push(Line::Ins("\u{5}USE".into(), format!("VW{}", r)));
+                }
+            }
             let (mut used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
+            if !busy.is_empty() {
+                body.retain(|l| !matches!(l, Line::Ins(o, _) if o == "\u{5}USE"));
+            }
             if std::env::var("DBGFIN2").is_ok() { for l in body.iter() { eprintln!("FIN2 {:?}", l); } }
             let sx = crate::opt::LSPILL_EXTRA.with(|c| c.replace(0));
             // (-K SIZE: a kept long row in the frame, the last slot made: the
@@ -5942,9 +5979,9 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
-                        // (a constant put on the right)
+                        // (a constant put on the right (NOGSWAP))
                         if let ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) = &g.kind {
-                            if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("GSWAP").is_ok() {
+                            if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("NOGSWAP").is_err() {
                                 let f = match op {
                                     BinOp::Lt => BinOp::Gt,
                                     BinOp::Le => BinOp::Ge,
@@ -6865,6 +6902,10 @@ impl<'a> Gen<'a> {
         }
         let pre_at = self.out.len();
         self.label(&ltop);
+        // (-O 4: the kept products set in the first copy, past its line)
+        if let Some(v) = UNR_SETS.with(|m| m.borrow().get(&(Rc::as_ptr(uc) as usize)).cloned()) {
+            self.sunk.extend(v);
+        }
         let used = self.unr_copy(body, step, cline, bend);
         // (entered at the body: its line first, the test's when no continue;
         // none with a remainder loop)
@@ -7344,6 +7385,7 @@ impl<'a> Gen<'a> {
                         *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
                     }
                 } else if std::env::var("NOORXLATE").is_err() && self.in_late && two && ctx_ok || and2 {
+                    if std::env::var("DBGORX").is_ok() && !and2 { eprintln!("ORX none line {} ctx={:?}", unsafe { &*root }.line, self.orx_ctx); }
                     self.owner[k].0.clear();
                 } else {
                     self.owner[k].0 = self.new_label();
@@ -23232,6 +23274,8 @@ pub struct UnrPlan {
 thread_local! {
     /// (the counters of loops unrolled, by variable)
     static UNR_PLAN: std::cell::RefCell<std::collections::HashMap<usize, UnrPlan>> = Default::default();
+    /// (an unrolled body's kept products: their sets, made in the first copy)
+    static UNR_SETS: std::cell::RefCell<std::collections::HashMap<usize, Vec<Expr>>> = Default::default();
 }
 
 fn unr_body_ok(s: &Stmt) -> bool {
@@ -23374,10 +23418,78 @@ fn unroll_prep(s: &mut Stmt, out: &mut Vec<VarRef>) {
             *step = Some(Expr { kind: ExprKind::Comma(Box::new(st), Box::new(dec)), ty: sty, line: sline });
             UNR_PLAN.with(|m| m.borrow_mut().insert(Rc::as_ptr(&uc) as usize, p));
             if std::env::var("DBGUNR").is_ok() { eprintln!("UNR line {} {:?}", init.as_ref().map_or(0, |e| e.line), p); }
+            // (-O 4: a product of a local the loop leaves alone by a
+            // constant made once in the first copy, kept, the other copies
+            // reading it (NOUNRCSE))
+            if crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4 && p.rem == 0 && p.k >= 2 && std::env::var("NOUNRCSE").is_err() {
+                let ts = unr_cse(body, &v, Rc::as_ptr(&uc) as usize);
+                if std::env::var("DBGUNR").is_ok() { eprintln!("UNRCSE {} temps", ts.len()); }
+                if !ts.is_empty() {
+                    out.splice(0..0, ts);
+                }
+            }
             out.push(uc);
         }
         _ => {}
     }
+}
+
+/// The products `x * k` (x a local the body leaves alone, not v; a long
+/// helper's product or a word scaled by four or more) of an unrolled body:
+/// read from temporaries, set in the first copy (those sets kept by the
+/// counter's pointer).
+fn unr_cse(body: &mut Stmt, v: &VarRef, ukey: usize) -> Vec<VarRef> {
+    let mut set: Vec<*const std::cell::RefCell<crate::ast::Var>> = vec![Rc::as_ptr(v)];
+    crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => if let ExprKind::Var(w) = &strip_casts(l).kind { set.push(Rc::as_ptr(w)); },
+        ExprKind::Addr(l) => if let ExprKind::Var(w) = &strip_casts(l).kind { set.push(Rc::as_ptr(w)); },
+        _ => {}
+    }));
+    let key = |x: &Expr| -> Option<(usize, i64, u32)> {
+        let ExprKind::Bin(BinOp::Mul, a, k) = &x.kind else { return None };
+        let k = const_of(k)?;
+        let ExprKind::Var(w) = &strip_casts(a).kind else { return None };
+        let b = w.borrow();
+        if b.global || b.addr_taken || b.ty.is_array() || b.ty.is_struct() || b.name.starts_with('.') || set.contains(&Rc::as_ptr(w)) || !x.ty.is_integer() {
+            return None;
+        }
+        let sz = x.ty.size(&Model::default());
+        let ok = sz == 4 && k > 2 && k & (k - 1) != 0 || sz == 2 && k >= 4;
+        ok.then_some((Rc::as_ptr(w) as usize, k, sz))
+    };
+    let mut cands: Vec<((usize, i64, u32), Ty, usize)> = vec![];
+    crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let Some(kk) = key(x) {
+        match cands.iter_mut().find(|c| c.0 == kk) {
+            Some(c) => c.2 += 1,
+            None => cands.push((kk, x.ty.clone(), 1)),
+        }
+    }));
+    if cands.is_empty() {
+        return vec![];
+    }
+    let mut temps = vec![];
+    for c in &cands {
+        let mut t = crate::opt::atemp(&c.1);
+        let ExprKind::Var(tv) = &mut t.kind else { unreachable!() };
+        tv.borrow_mut().name = ".ux".into();
+        temps.push(tv.clone());
+    }
+    let tvar = |i: usize, ty: &Ty, line: u32| Expr { kind: ExprKind::Var(temps[i].clone()), ty: ty.clone(), line };
+    let mut sets: Vec<(usize, Expr)> = vec![];
+    crate::opt::stmt_exprs_mut(body, &mut |e| crate::opt::walk_mut(e, &mut |x| {
+        if let Some(i) = key(x).and_then(|kk| cands.iter().position(|c| c.0 == kk)) {
+            let (ty, line) = (x.ty.clone(), x.line);
+            let old = std::mem::replace(x, tvar(i, &ty, line));
+            if !sets.iter().any(|(j, _)| *j == i) {
+                sets.push((i, Expr { kind: ExprKind::Assign(None, Box::new(tvar(i, &ty, line)), Box::new(old)), ty, line }));
+            }
+            return true;
+        }
+        false
+    }));
+    sets.sort_by_key(|(i, _)| std::cmp::Reverse(cands[*i].0 .2));
+    UNR_SETS.with(|m| m.borrow_mut().insert(ukey, sets.into_iter().map(|x| x.1).collect()));
+    temps
 }
 
 /// `while (v > 0) { ..; v--; }`, v a word local the rest of the body

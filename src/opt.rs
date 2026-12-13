@@ -8321,7 +8321,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             && !(std::env::var("NOPSTLOWRO").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 && !fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k))
                 && !live.iter().any(|x| vkey(x) != k && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && indexing.contains(&vkey(x)) && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOLVBREGS").is_err() && LVB.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6] } else { regs };
-        let regs: &[u8] = if &*v.borrow().name == ".lf" { &[] } else { regs };
+        let regs: &[u8] = if matches!(&*v.borrow().name, ".lf" | ".ux") { &[] } else { regs };
         // (-K SPEED, a division's dividend copy not over a call: RW7 first)
         let kd7 = &*v.borrow().name == ".kd" && !KD_CALL.with(|m| m.borrow().contains(&k)) && !across_call.contains(&k) && std::env::var("NOKDRW7").is_err();
         let regs: &[u8] = if kd7 { &[7, 0, 1, 2, 6] } else { regs };
@@ -11058,7 +11058,7 @@ pub(crate) fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     }
 }
 
-fn stmt_exprs_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
     match s {
         Stmt::Expr(e) | Stmt::Return(Some(e), _) => f(e),
         Stmt::Block(v, ..) => v.iter_mut().for_each(|x| stmt_exprs_mut(x, f)),
