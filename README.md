@@ -77,9 +77,9 @@ column.
 | `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | **`-O 1`** (optimiser) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | `-K SIZE` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
-| `-O 3` | 1635 / 1659 (98.6%) | 1653 / 1659 (99.6%) | in progress |
-| `-O 4` | 1635 / 1659 (98.6%) | 1653 / 1659 (99.6%) | in progress |
-| `-K SPEED` | 1635 / 1659 (98.6%) | 1653 / 1659 (99.6%) | in progress |
+| `-O 3` | 1653 / 1659 (99.6%) | 1655 / 1659 (99.8%) | in progress |
+| `-O 4` | 1654 / 1659 (99.7%) | 1656 / 1659 (99.8%) | in progress |
+| `-K SPEED` | 1654 / 1659 (99.7%) | 1656 / 1659 (99.8%) | in progress |
 
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
@@ -141,6 +141,60 @@ note the following:
 The random-program differential tester in `tools/fuzz/` is the intended way
 to widen coverage. It compiles generated programs with both compilers and
 runs them on an emulator.
+
+## Towards a self-contained toolchain
+
+Today the compiler produces assembly, and the rest of the build still uses
+Softune: the assembler, linker, converter, runtime library and headers. A
+toolchain with no Fujitsu software needs the following.
+
+**Compiler**
+- [x] Byte-identical output at `-O 0`, `-O 1` and `-K SIZE` on the corpus
+- [ ] Byte-identical output at `-O 3`, `-O 4` and `-K SPEED` (in progress)
+- [ ] Floating point (currently fails as an unsupported construct)
+- [ ] Wider testing beyond the corpus: long fuzzing runs against the
+      original, and other F2MC-16 code bases
+- [ ] `-c` without FASM907S: the driver currently calls the original
+      assembler to make objects
+
+**Assembler (replacement for FASM907S)**
+- [ ] Every instruction form and addressing mode encoded, checked against
+      the original's listings
+- [ ] Directives used by compiler output and hand-written code (`.SECTION`,
+      `.DATA.*`, `.RES.*`, `.ALIGN`, `.EQU`, `.GLOBAL`/`.IMPORT`, …)
+- [ ] Debug directives (`._LINE`, `._SYMBOL`, …): accepted, and later
+      emitted as debug information
+- [ ] An object format of our own, with sections, symbols and relocations
+
+**Linker (replacement for FLNK907S)**
+- [ ] Section placement (`-sc`), ordering and alignment as the original
+      does it
+- [ ] Symbol resolution, and relocation of every field kind (8/16/24-bit,
+      bank bytes)
+- [ ] Map file
+
+**Converter (replacement for F2MS)**
+- [ ] Motorola S-record output matching the original's
+- [ ] Raw binary output
+
+**Runtime library and startup**
+- [ ] Integer helpers the compiler calls: `MULL`, `MULUL`, `DIVW`,
+      `DIVUL`, `MODW`, `MODUL`
+- [ ] `memcpy`, `memset`, `memcmp`, and the rest of the C library the
+      headers declare
+- [ ] Floating-point helpers (needed with compiler float support)
+- [ ] Startup code: stack, copying initialised data, clearing
+      zero-initialised data, calling `main`, interrupt vector table
+- [ ] Headers: freely licensed replacements for the standard headers and
+      MCU register definitions
+
+**End-to-end check**
+- [ ] Rebuild a complete firmware image with only these tools, and confirm
+      it is byte-identical to one built with the original toolchain
+
+These tools are to be built in the same black-box way as the compiler:
+from the original tools' outputs and Fujitsu's published documentation,
+without disassembling Fujitsu's binaries or libraries.
 
 ## Layout
 

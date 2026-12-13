@@ -544,7 +544,7 @@ fn switch_excluded(body: &mut Stmt) {
                             }
                             // (its label's number still taken)
                             if std::env::var("DBGIF").is_ok() { eprintln!("DCASE drain line {}", line); }
-                            if std::env::var("DCASEL").is_ok() {
+                            if std::env::var("NODCASEL").is_err() {
                                 w.insert(i, Stmt::Label("\u{0}take1".into(), line));
                                 i += 1;
                             }
@@ -17233,7 +17233,7 @@ fn sink_to_else(s: &mut Stmt) {
         // (-K SIZE: a local's constant read in the test and in the then
         // arm before the arm sets it: the constant put there; NOSINKSUB;
         // SINKSUB=1: at -O 3 and up too, where it moves af's label chain)
-        let sinksub = std::env::var("NOSINKSUB").is_err() && (KSIZE_ON.with(|c| c.get()) || std::env::var("SINKSUB").is_ok());
+        let sinksub = std::env::var("NOSINKSUB").is_err() && (KSIZE_ON.with(|c| c.get()) || std::env::var("NOSINKSUBO3").is_err());
         if sinksub && !global {
             let c0 = match &v[i] {
                 Stmt::Expr(e) => match &e.kind {
