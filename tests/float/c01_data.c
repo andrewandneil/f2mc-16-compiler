@@ -1,0 +1,15 @@
+float f1 = 1.5f;
+float f2 = 0.1;
+double d1 = 0.1;
+double d2 = -2.0;
+long double ld = 3.25;
+float fa[3] = { 1, 2.5, -0.0 };
+double da[2] = { 1e300, 1e-300 };
+struct S { char c; float f; double d; int i; } s = { 1, 2.0f, 3.0, 4 };
+float fz;
+double dz;
+static float sf = 1e10;
+const double cd = 3.14159265358979;
+float fu = 16777217;
+double dx = 1.0/3.0;
+float fq = 1.0f/3.0f;

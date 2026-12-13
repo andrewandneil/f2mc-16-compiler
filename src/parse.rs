@@ -936,6 +936,16 @@ impl<'a> Parser<'a> {
             self.i += 2;
             return (v, false, true);
         }
+        // (a typedef name for void alone: no parameters too)
+        if self.peek_at(1).map(|t| t.is(")")).unwrap_or(false) && std::env::var("NOTDVOID").is_err() {
+            let t = self.peek().text.clone();
+            if let Some(Sym::Typedef(ty)) = self.lookup(&t) {
+                if ty.is_void() && ty.q == 0 {
+                    self.i += 2;
+                    return (v, false, true);
+                }
+            }
+        }
         // K&R identifier list
         if !self.starts_decl() && !self.is("...") {
             while let Some(n) = self.ident() {
@@ -1349,7 +1359,8 @@ impl<'a> Parser<'a> {
             return b;
         }
         if self.eat(";") {
-            return Stmt::Empty(line);
+            // (marked: an empty statement has a line of its own)
+            return Stmt::Empty(if std::env::var("NOEMPTYL").is_err() { line | EMPTY_MARK } else { line });
         }
         let e = self.expr();
         self.expect(";");
@@ -2292,7 +2303,13 @@ pub fn fold(e: &Expr) -> Option<i64> {
 }
 
 /// Constant folding of a node whose operands are constants.
+/// An empty statement written as `;` (its line, or-ed in).
+pub const EMPTY_MARK: u32 = 0x2000_0000;
+
 pub fn fold_expr(e: Expr) -> Expr {
+    if let Some(x) = crate::codegen::fold_float(&e) {
+        return x;
+    }
     let ty = e.ty.clone();
     let line = e.line;
     let v = match &e.kind {

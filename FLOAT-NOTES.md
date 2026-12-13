@@ -1,0 +1,168 @@
+# Floating point in fcc907s: notes
+
+Rules for `float` and `double` code, learnt black-box. Each rule says where
+it came from:
+
+- **run**: a run of the original compiler (V30L10, under Wine) on a probe
+  written for the purpose. The probe is named; the probes are in
+  `tests/float/` (see the end).
+- **doc**: Fujitsu's published documentation.
+
+No Softune executable or library was disassembled or dumped. The runtime
+library has been used only by linking it and watching inputs and outputs.
+
+The code is in `src/float.rs` (a child module of `codegen`), called from
+small hooks in `src/codegen.rs` and `src/parse.rs`.
+
+## 1. Formats and constants
+
+- `float` is 4 bytes, IEEE single; `double` and `long double` are both 8
+  bytes, IEEE double. Debug type codes: float 11, double 12, long double 13
+  (`._BTYPE 11, 4`, `12, 8`, `13, 8`). (run: c01_data)
+- Data: `.FDATA.S H'xxxxxxxx` for a float, `.FDATA.D H'xxxxxxxxxxxxxxxx` for
+  a double, the IEEE bits in hexadecimal. Uninitialised: `.FRES.S 1` /
+  `.FRES.D 1` in INIT, `.RES.B 4` / `.RES.B 8` in DATA. (run: c01_data)
+- Decimal literals round to nearest (`0.1` is `3FB999999999999A`,
+  `16777217` as a float is `4B800000`). (run: c01_data)
+- **-0.0 is never kept**: `-0.0` in data and in code is `+0.0`.
+  (run: c01_data `fa[2]`, d07_args `g1(-0.0)`)
+- **A double below the normal range is zero**: `1e-310` gives 0 (in code and
+  data). A float denormal is kept: `1e-40f` is `H'000116C2`.
+  (run: d02_const f6, f14)
+- Constant expressions are folded at compile time, a float's in single
+  precision and a double's in double: `1.0/3.0`, `1.0 + 2.0`, `(float)1.0`,
+  `-0.5f`, `4294967296.0 + 300`. (run: c01_data, d02_const, d10_cpush)
+- A double constant in code is two long loads: stored low long first, pushed
+  high long first. A long zero pushed is one word pushed twice
+  (`MOVN A, #0; PUSHW A; PUSHW A`); other longs by the usual constant load
+  and `PUSHW AH; PUSHW A`. (run: d02_const, d10_cpush)
+
+## 2. The double machine
+
+A double never lives in A. It is computed on the stack (run: s01_arith,
+d04_expr):
+
+- **push** from memory: `MOVL A, m+4; PUSHW AH; PUSHW A; MOVL A, m; PUSHW
+  AH; PUSHW A` (high long first, so the stack holds the double in memory
+  order). The high half is written as the operand's text plus `+4`
+  (`_s+2+4`, `@RW3+-8+4`, `@RW0+2+4`). (run: d05_mem)
+- **push negated** (a subtraction's right operand, `-y`): `MOVL A, m+4;
+  SWAPW; XORW A, #32768; PUSHW A; PUSHW AH`, then the low long as usual.
+  (run: s01_arith f7, d06_order f15/f16)
+- **pop** to memory: `POPW A; POPW AH; MOVL m, A; POPW A; POPW AH; MOVL
+  m+4, A`. A store through a pointer computes the address after the value
+  (into RW0). (run: d05_mem f6-f8)
+- helpers: `FADDL`, `FMULL`, `FDIVL` (subtraction is `FADDL` with the right
+  operand negated; `FSUBL` is declared but `FADDL` is called) take two
+  doubles and leave one; `FCMPL` takes two and sets the flags (unsigned
+  branches, as `FCMP`); `FTESTL` takes one. `DTOI`, `DTOUI`, `DTOL`,
+  `DTOUL`, `DTOF` take one and leave the result in A. `ITOD`, `UITOD`,
+  `LTOD`, `ULTOD`, `FTOD` take A and push the double. A char converts by
+  `ITOD`. (run: s01_arith, s02_conv, s03_cmp)
+- A comparison with zero is `FTESTL` (`FTEST` for a float).
+  (run: s03_cmp f9, f14)
+
+### Operand order and temporaries (run: d06_order, d08_temps, d09_temps2)
+
+For `a op b` ("heavy" = evaluating it calls a function or a helper, a
+float/double conversion included):
+
+- b not heavy: push a, push b (negated for `-`).
+- b heavy, op commutative (`+`, `*`): a heavy goes to a temporary first;
+  then b is pushed, then a (from its temporary).
+- b heavy, op `-` or `/` (and comparisons): a heavy goes to a temporary,
+  then b to a temporary, then both are pushed in order.
+- Temporaries are 8-byte frame slots laid out after the word-aligned locals
+  (before byte locals and arrays). The lowest free slot is taken; a slot is
+  freed when its value is pushed back. A discarded double result (`fd();`)
+  is stored to a slot that stays taken to the end of the function.
+
+### Assignment (run: d01_move, d04_expr, s01_arith)
+
+- `x = y` (both in memory): an 8-byte block copy, `MOVSI DTB, DTB` even for
+  locals. A computed source address is put in a register first (RW0), the
+  destination's before it if that is computed too (RW0, RW1).
+- `x = const`: two long stores, low long first.
+- `x = -y`: the top byte flipped, then 7 bytes copied: `MOV A, @RW1+7;
+  MOV A, #128; XORW A; MOV @RW0+7, A; MOVW A, RW0; MOVW A, RW1; MOVW RW0,
+  #7; MOVSI DTB, DTB`. `x = -(expr)`: the value into a temporary first.
+- `x = c ? y : z`: a store in each arm; one more label number is taken than
+  used. (run: d04_expr f13, label numbering)
+- `y = x++`: x's old value copied to a temporary, `x = temp + 1.0`, then
+  `y = temp`. (run: d04_expr f18)
+- `x op= y`, `x++`: as `x = x op y`; `--x` adds `-1.0`.
+
+### Calls and returns (run: s04_call, d03_ret, d07_args)
+
+- Arguments are pushed right to left; a double is 8 bytes. A float passed
+  without a prototype (or in the `...` part) is converted to double.
+- Arguments up to the last one that calls something are evaluated first,
+  left to right: a double into a temporary (copied if in memory), a float
+  into RL0, a constant not at all (pushed in its turn).
+- A function returning a double: the caller reserves 8 bytes when the
+  arguments take fewer (`ADDSP #-(8-n)`), passes in A the address of the
+  argument block's top 8 bytes (`MOVW A, SP; MOVN A, #k; ADDW A`), and
+  after the call drops all but those 8 bytes, which hold the result.
+- The callee keeps A on the stack (`PUSHW A` after the register saves, as
+  for a struct result) and stores through it: a variable `MOVW A, SP; MOVW
+  A, @A; MOVW RW4, A`, high long first; a computed value from the stack
+  through `@(SP+8)`; a constant through RW0.
+
+## 3. Bugs of the original (matched or avoided)
+
+- `x = -fd()` (fd returning double) and `x = y - -z` stop the original with
+  `Internal Error at BE4@r_table.c@create_rn_inf()@443`. (run: d06_order)
+
+## 4. Fixes outside floats found on the way
+
+- Struct copy with both addresses computed (`sa[i] = pe->d`) lost the
+  destination address (wrong code). The original keeps the computed
+  addresses in registers. (run: t04_struct)
+- `i = !l` for a long compared only one word (wrong code); the original
+  uses `CMPL A, #0`. (run: s05_lnot)
+- A long zero argument is pushed as one word twice. (run: d10_cpush)
+- An empty statement `;` has a `._LINE` of its own (an empty `{}` none), at
+  every level: `DEBUGOUT(c)` defined as `; {};` gives three. (run: g04_empty)
+- `T_void f(T_void)`, a typedef name for void alone, declares no
+  parameters. (run: g01_quals)
+- A const volatile object's debug type is `._TYPED C` then `._TYPED V`.
+  (run: g01_quals)
+- A volatile object read for nothing: a word into RW0 (RW4 when optimized),
+  a long or float through A into RL0, a byte into A; a word through a
+  pointer: pointer and value both in RW0. (run: g02_vread)
+- String literals in a call's arguments are numbered left to right (they
+  are pushed right to left). (run: g03_strs)
+- At -O 1 and up a block copy with a computed address puts each computed
+  address in a register (RW1, then RW4), saves RW0, loads both addresses
+  and copies. (run: t04_struct, d01_move)
+- A function returning a struct (or a double) has no LINK when it needs no
+  frame, at -O 1 and up. (run: t01_struct g4, d03_ret)
+- At -O 1 and up, RW0 is saved around every block copy
+  (`MOVW A, RW0; PUSHW A ... POPW A; MOVW RW0, A`). (run: t02_struct,
+  t03_struct)
+
+## -O 1 single precision (runs)
+
+- A float or double local left in the frame is named in the debug
+  information as in register RW0 (`._SYMBOL "t", V, 11, R, "RW0"`), with no
+  RW0 save; one removed by copy propagation is `A, 0`. (s06_floc f1, f12;
+  d05_mem f9)
+- `*p op= x` on a float through a global pointer `p`: `p` is loaded again
+  after the helper call, before the store. (s06_floc f6, f14; i01_cmpd f5)
+- A discarded volatile read goes to RW4 only in a leaf function; with a
+  call in the function, RW0 (saved). (g01_quals)
+- Float arguments: the arguments up to the last one that calls a helper
+  or a function are evaluated first (a float into RL0, an int call result
+  into RW4), then all pushed right to left. (s07_fcall f4)
+
+## -O 1 differences found outside floats (not fixed here)
+
+Probes i01_cmpd, i02_cond, i03_idx; integers only:
+- `*p op= x` through a global pointer with a helper operation: the
+  original loads `p` again after the call (`*pl /= g`, `ps->l *= g`); with a
+  helper on the right (`*pl += g * 3`) the right side comes first, into
+  RL0, then the pointer into RW4.
+- `x = c ? x : y` becomes `if (!c) x = y`.
+- `return c ? a : b;`: a `._LINE` after the join label.
+- `a[i] = a[i+1] op x`: the scaled index is computed once into RW0, the
+  two addresses as `MOVEA RW1, @RW0+_a+4` and `MOVEA RW0, @RW0+_a`.
