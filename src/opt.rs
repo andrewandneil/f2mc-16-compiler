@@ -79,6 +79,13 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOGCP").is_err() {
         gconst_prop(&mut body);
     }
+    // (-O 4, not -K SIZE, the file storing or reading through no parameter or global
+    // pointer: a global set from a global struct's member, later reads of
+    // the member read the global (NOBFFWD; md_show, probe mdr J1-J5))
+    if OPT_LEVEL.with(|l| l.get()) >= 4 && !KSIZE_ON.with(|c| c.get()) && !FILE_UDEREF.with(|c| c.get()) && std::env::var("NOBFFWD").is_err() {
+        let mut cps = vec![];
+        mfwd(&mut body, &mut cps);
+    }
     if std::env::var("NOGDSE").is_err() {
         global_dse(&mut body);
     }
@@ -957,6 +964,186 @@ thread_local! {
     pub static LHSUB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// the hoisted candidate is a global's read
     static LH_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// the file reads or stores through a parameter or global pointer
+    pub static FILE_UDEREF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `e` reads or stores through a pointer held in a parameter or a
+/// global.
+pub fn has_udef(e: &Expr) -> bool {
+    fn base(x: &Expr) -> Option<&VarRef> {
+        match &strip_casts(x).kind {
+            ExprKind::Var(v) => Some(v),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) => if strip_casts(a).ty.is_ptr() { base(a) } else if strip_casts(b).ty.is_ptr() { base(b) } else { None },
+            ExprKind::IncDec(_, _, a) => base(a),
+            _ => None,
+        }
+    }
+    let mut hit = false;
+    crate::ast::walk_expr(e, &mut |y| if let ExprKind::Deref(p) = &y.kind {
+        if let Some(v) = base(p) {
+            let b = v.borrow();
+            hit |= b.ty.is_ptr() && (b.param || b.global || matches!(b.storage, Storage::Extern | Storage::Static));
+        }
+    });
+    hit
+}
+
+type MKey = (VarRef, String, VarRef);
+
+/// A global struct's member chain: its root and path.
+fn mpath(e: &Expr) -> Option<(VarRef, String)> {
+    match &strip_casts(e).kind {
+        ExprKind::Member(x, n, ..) => {
+            if let ExprKind::Var(v) = &strip_casts(x).kind {
+                let b = v.borrow();
+                if (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && e.ty.q & (Q_VOLATILE | Q_IO) == 0 {
+                    return Some((v.clone(), n.to_string()));
+                }
+                return None;
+            }
+            mpath(x).map(|(v, p)| (v, format!("{}.{}", p, n)))
+        }
+        _ => None,
+    }
+}
+
+fn mfwd_kill(e: &Expr, cps: &mut Vec<MKey>) {
+    let mut all = false;
+    let mut gone: Vec<VarRef> = vec![];
+    fn root(e: &Expr) -> Option<&VarRef> {
+        match &strip_casts(e).kind {
+            ExprKind::Var(v) => Some(v),
+            ExprKind::Member(x, ..) => root(x),
+            _ => None,
+        }
+    }
+    crate::ast::walk_expr(e, &mut |y| match &y.kind {
+        ExprKind::Call(..) => all = true,
+        ExprKind::Builtin(n, _) if n.contains("asm") => all = true,
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => match root(l) {
+            Some(r) => gone.push(r.clone()),
+            None => all |= !matches!(y.kind, ExprKind::Addr(_)),
+        },
+        _ => {}
+    });
+    if all {
+        cps.clear();
+    }
+    cps.retain(|(r, _, g)| !gone.iter().any(|x| Rc::ptr_eq(x, r) || Rc::ptr_eq(x, g)));
+}
+
+fn mfwd_sub(e: &mut Expr, cps: &[MKey]) {
+    walk_mut(e, &mut |x| match &mut x.kind {
+        ExprKind::Assign(_, l, r) => {
+            if !matches!(strip_casts(l).kind, ExprKind::Var(_) | ExprKind::Member(..)) {
+                mfwd_sub(l, cps);
+            }
+            mfwd_sub(r, cps);
+            true
+        }
+        ExprKind::IncDec(..) | ExprKind::Addr(_) => true,
+        ExprKind::Member(..) => {
+            if let Some((r, p)) = mpath(x) {
+                if let Some((_, _, g)) = cps.iter().find(|(r2, p2, _)| Rc::ptr_eq(r2, &r) && *p2 == p) {
+                    if std::env::var("DBGBFFWD").is_ok() {
+                        eprintln!("BFFWD {}.{} -> {} line {}", r.borrow().name, p, g.borrow().name, x.line);
+                    }
+                    x.ty = g.borrow().ty.clone();
+                    x.kind = ExprKind::Var(g.clone());
+                }
+            }
+            true
+        }
+        _ => false,
+    });
+}
+
+fn mfwd_writes(s: &Stmt, cps: &mut Vec<MKey>) {
+    let mut lab = false;
+    stmts_ref(s, &mut |t| lab |= matches!(t, Stmt::Label(..) | Stmt::Goto(..) | Stmt::Asm(..)));
+    if lab {
+        cps.clear();
+    }
+    each_expr(s, &mut |e| mfwd_kill(e, cps));
+}
+
+fn stmts_ref(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
+    f(s);
+    match s {
+        Stmt::Block(v, ..) => v.iter().for_each(|x| stmts_ref(x, f)),
+        Stmt::If(_, a, b, _) => { stmts_ref(a, f); if let Some(b) = b { stmts_ref(b, f); } }
+        Stmt::Switch(_, b, _) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => stmts_ref(b, f),
+        _ => {}
+    }
+}
+
+fn mfwd(s: &mut Stmt, cps: &mut Vec<MKey>) {
+    match s {
+        Stmt::Block(v, ..) => {
+            for x in v.iter_mut() {
+                mfwd(x, cps);
+            }
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
+            let mut call = false;
+            crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..)));
+            if !cps.is_empty() && !call {
+                mfwd_sub(e, cps);
+            }
+            mfwd_kill(e, cps);
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let (ExprKind::Var(g), Some((root, p))) = (&strip_casts(l).kind, mpath(r)) {
+                    let gb = g.borrow();
+                    let rt = &strip_casts(r).ty;
+                    let bits = match &strip_casts(r).kind { ExprKind::Member(_, _, _, Some((_, w))) => *w, _ => 8 * rt.size(&Default::default()) };
+                    let ok = (gb.global || matches!(gb.storage, Storage::Extern | Storage::Static)) && gb.ty.q & (Q_VOLATILE | Q_IO) == 0 && gb.ty.is_integer() && !gb.ty.is_signed() && rt.is_integer() && !rt.is_signed() && bits < 8 * gb.ty.size(&Default::default()) + if rt.size(&Default::default()) <= gb.ty.size(&Default::default()) { 1 } else { 0 };
+                    drop(gb);
+                    if ok && !Rc::ptr_eq(g, &root) {
+                        cps.push((root, p, g.clone()));
+                    }
+                }
+            }
+        }
+        Stmt::If(c, a, b, _) => {
+            if !cps.is_empty() { let mut call = false; crate::ast::walk_expr(c, &mut |y| call |= matches!(y.kind, ExprKind::Call(..))); if !call { mfwd_sub(c, cps); } }
+            mfwd_kill(c, cps);
+            let mut ca = cps.clone();
+            mfwd(a, &mut ca);
+            let mut cb = cps.clone();
+            if let Some(b) = b { mfwd(b, &mut cb); }
+            cps.retain(|k| ca.iter().any(|x| Rc::ptr_eq(&x.0, &k.0) && x.1 == k.1 && Rc::ptr_eq(&x.2, &k.2)) && cb.iter().any(|x| Rc::ptr_eq(&x.0, &k.0) && x.1 == k.1 && Rc::ptr_eq(&x.2, &k.2)));
+        }
+        Stmt::Switch(c, body, _) => {
+            if !cps.is_empty() { let mut call = false; crate::ast::walk_expr(c, &mut |y| call |= matches!(y.kind, ExprKind::Call(..))); if !call { mfwd_sub(c, cps); } }
+            mfwd_kill(c, cps);
+            let head = cps.clone();
+            if let Stmt::Block(v, ..) = &mut **body {
+                let mut cur = head.clone();
+                for x in v.iter_mut() {
+                    if matches!(x, Stmt::Case(..) | Stmt::Default(..)) {
+                        cur.retain(|k| head.iter().any(|x| Rc::ptr_eq(&x.0, &k.0) && x.1 == k.1 && Rc::ptr_eq(&x.2, &k.2)));
+                    }
+                    mfwd(x, &mut cur);
+                }
+            }
+            mfwd_writes(body, cps);
+        }
+        Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) => {
+            mfwd_writes(s, cps);
+            let mut inner = cps.clone();
+            match s {
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => mfwd(b, &mut inner),
+                Stmt::For(_, _, _, b, ..) => mfwd(b, &mut inner),
+                _ => {}
+            }
+        }
+        Stmt::Label(..) | Stmt::Goto(..) | Stmt::Asm(..) => cps.clear(),
+        _ => {}
+    }
 }
 
 thread_local! {
@@ -9832,6 +10019,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         }
                         let Some(&vs) = span.get(&Reg::V(w)) else { return false };
                         if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if (o == "MOVW" || o == "MOVEA" && std::env::var("NOUBMOVEA").is_err()) && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
+                            return false;
+                        }
+                        // (before any low local is set: not a low local's (NOTMPFIRST))
+                        if std::env::var("NOTMPFIRST").is_err() && w < 4 && !vars.iter().any(|&x| x < 4 && span.get(&Reg::V(x)).map_or(false, |s| s.0 <= sp.1)) {
                             return false;
                         }
                         // (not a register a byte temporary there shares, nor

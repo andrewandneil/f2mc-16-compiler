@@ -1429,6 +1429,15 @@ impl<'a> Gen<'a> {
         let mut first_code = true;
         // (-O 3 and up, not -K SIZE: a function with a loop is generated
         // again after the last one, that version kept)
+        {
+            let mut ud = false;
+            for it in &unit.items {
+                if let TopItem::Func(f) = it {
+                    crate::opt::each_expr(&f.body, &mut |e| ud |= crate::opt::has_udef(e));
+                }
+            }
+            crate::opt::FILE_UDEREF.with(|c| c.set(ud));
+        }
         let late_on = self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOLATE").is_err();
         let mut late: Vec<(usize, usize, &Func, u32, u32)> = vec![];
         self.late_ph = 0;

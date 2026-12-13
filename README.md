@@ -14,6 +14,37 @@ label numbering, register allocation and the optimiser's choices. The
 reference is the original V30L10 `FCC907S.EXE` running under Wine. Rules are
 worked out by comparing our output with the original's.
 
+## How it was made
+
+The compiler was built mainly by black-box reverse engineering. Small C
+programs were compiled with the original compiler, and the rules were inferred
+from its assembly output. The code generator's rules come from these input
+and output comparisons.
+
+V30L10 is the reference because it is the version the target firmware was
+built with. The firmware's decompiled sources were compiled with each
+installed release, and only V30L10 reproduced the original binary.
+
+Two exceptions to the black-box approach:
+
+- At the start, the printable strings in the driver (`FCC907S.EXE`) were
+  listed with `strings`. These were option names and messages. The driver's
+  plain-text option and usage files were also read.
+- Separately, to answer a question about how the installed Softune releases
+  (V30L06, L10, L13 and L14) differ, the compiler back end (`ccoms.exe`) of
+  each release was disassembled with `objdump`. The releases were diffed
+  function by function, and their embedded strings were compared. This
+  showed which internal functions changed between releases. This was out of
+  curiosity, after the work had started, and it played no part in choosing
+  the reference version. None of that disassembly was copied into this
+  project, and the code generator was not written from it.
+
+This is not a formal clean-room implementation. The same developers (with
+AI assistance) observed the original and wrote the reimplementation. There
+were no separate specification and implementation teams, and no reviewed
+specification. Probing the original needs a licensed Softune installation;
+check its licence terms before doing the same.
+
 This project is not affiliated with or endorsed by Fujitsu. It includes no
 Fujitsu binaries, libraries or headers. The tools in `tools/` expect your own
 Softune install.
@@ -56,8 +87,8 @@ column.
 | **`-O 1`** (optimiser) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | `-K SIZE` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | `-O 3` | 1631 / 1659 (98.3%) | 1649 / 1659 (99.4%) | in progress |
-| `-O 4` | 1632 / 1659 (98.4%) | 1651 / 1659 (99.5%) | in progress |
-| `-K SPEED` | 1632 / 1659 (98.4%) | 1651 / 1659 (99.5%) | in progress |
+| `-O 4` | 1633 / 1659 (98.4%) | 1652 / 1659 (99.6%) | in progress |
+| `-K SPEED` | 1633 / 1659 (98.4%) | 1652 / 1659 (99.6%) | in progress |
 
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
