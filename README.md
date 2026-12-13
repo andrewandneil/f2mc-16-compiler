@@ -91,6 +91,35 @@ Other known gaps:
   because the corpus rarely uses them
 - the text of `-E`/`-P` preprocessor output, and diagnostic messages
 
+## Using it on your own code
+
+Parity is measured on one corpus. Every rule was worked out by comparing
+output for those 35 files with the original's, so "100%" above means 100% on
+that corpus, not on C in general. Before using this compiler on other code,
+note the following:
+
+- **It only produces assembly.** Object files and firmware images still need
+  Fujitsu's assembler and linker (FASM907, FLNK907) and the Softune system
+  headers (set `INC907`). None of these are included.
+- **Unsupported constructs stop compilation.** Anything the corpus does not
+  use may be missing. For example, floating-point arithmetic currently fails
+  with `internal error: unsupported construct`. The compiler reports this
+  rather than guessing.
+- **Other code is not byte-identical.** On a small test file outside the
+  corpus (struct return, long multiply, switch, recursion, string copy), the
+  output differed from the original's by 18 to 42 lines, depending on the
+  optimisation level. The differences were in register choice, evaluation
+  order and frame layout. They look equivalent, but that has not been
+  verified.
+- **Treat the output as untrusted.** Many optimiser rules are heuristics
+  that are correct for the corpus. They have not been proven correct in
+  general. Check the generated code, or compare it with the original
+  compiler's, before putting it on hardware.
+
+The random-program differential tester in `tools/fuzz/` is the intended way
+to widen coverage. It compiles generated programs with both compilers and
+runs them on an emulator.
+
 ## Layout
 
 | File | Role |
