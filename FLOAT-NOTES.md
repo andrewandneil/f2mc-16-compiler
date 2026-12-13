@@ -108,6 +108,19 @@ float/double conversion included):
   A, @A; MOVW RW4, A`, high long first; a computed value from the stack
   through `@(SP+8)`; a constant through RW0.
 
+## Runtime helpers
+
+`asm/lib/rtlfp.asm` (entry stubs) and `asm/lib/rtlfpc.c` (arithmetic,
+compiled by our fcc907 into `rtlfpc.asm` with `asm/tools/mkrtlfp.sh`):
+every helper the compiler calls, single and double. Their rules (rounding,
+the original's departures from IEEE 754, NaNs, conversions, condition
+codes, registers) are in `asm/NOTES.md`, each learnt by running
+lib905m.lib as a black box in an emulator. Differential result: the same
+drivers linked with ours and with lib905m.lib give identical output on all
+17 data sets (about 21,000 cases) and identical condition codes on 3,248
+comparisons and tests. There is no FSUB or FSUBL in lib905m.lib, and none
+in ours.
+
 ## 3. Bugs of the original (matched or avoided)
 
 - `x = -fd()` (fd returning double) and `x = y - -z` stop the original with
@@ -140,6 +153,30 @@ float/double conversion included):
 - At -O 1 and up, RW0 is saved around every block copy
   (`MOVW A, RW0; PUSHW A ... POPW A; MOVW RW0, A`). (run: t02_struct,
   t03_struct)
+
+- Wrong code: a long temporary placed in RL2 while a MULUL call inside its
+  span overwrites RL2 (`m = ((u32)ah * bh << 16) + mid + (ll >> 16)` with
+  u16 locals in RW0-RW2, -O 1). The original takes RL3. Fixed: a pair the
+  code writes inside the span is not chosen (NOLCLOB). (run: wc2)
+- Wrong code: RL2 set for MULUL (`MOVL RL2, A`), then a scratch word for an
+  array index placed in RW4 before the call (`(u32)x[i] * y[j]` with local
+  arrays and RW0 holding a local, -O 1). Fixed: RL2 counts as held from its
+  setting to the helper call that reads it (NORL2CALL). (run: wm3)
+- Wrong code: a long temporary that takes over a local's register pair
+  saved the pair inside one conditional block and restored it in another;
+  a path skipping the first restored a value never saved (the local `s` in
+  rtlfp_fdivl). Fixed: the save and restore go round each setting when the
+  whole extent is not entered only at its start and left only at its end
+  (NOLSPCLOSED). (run: rtlfpc.c)
+- Internal error ("MOV R0, #11 overwrites a pending RW4/RW5") for
+  `m->h = ((x->h & M) | K) << 11 | (x->l >> 21)` with members through
+  pointers: the right operand is kept in RL2 and the left's shift count
+  goes through R0. The original keeps the left in RL3 and makes the right
+  second. Not fixed here. (run: ie1)
+- Internal error ("MOVL RL0, A overwrites a held register") for rtlfpc.c at
+  -O 0. Not fixed here.
+- A declaration after a statement (C99) is accepted; the original stops
+  with E4062C. Not fixed here.
 
 ## -O 1 single precision (runs)
 

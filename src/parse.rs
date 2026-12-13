@@ -1359,8 +1359,8 @@ impl<'a> Parser<'a> {
             return b;
         }
         if self.eat(";") {
-            // (marked: an empty statement has a line of its own)
-            return Stmt::Empty(if std::env::var("NOEMPTYL").is_err() { line | EMPTY_MARK } else { line });
+            // (a written empty statement: flagged, its line kept in a block)
+            return Stmt::Empty(line | crate::ast::EMPTY_STMT);
         }
         let e = self.expr();
         self.expect(";");
@@ -2303,9 +2303,6 @@ pub fn fold(e: &Expr) -> Option<i64> {
 }
 
 /// Constant folding of a node whose operands are constants.
-/// An empty statement written as `;` (its line, or-ed in).
-pub const EMPTY_MARK: u32 = 0x2000_0000;
-
 pub fn fold_expr(e: Expr) -> Expr {
     if let Some(x) = crate::codegen::fold_float(&e) {
         return x;

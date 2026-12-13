@@ -1516,7 +1516,7 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
                     }));
                 }
                 // (the store's line stays)
-                let mark = crate::parse::EMPTY_MARK;
+                let mark: u32 = 0x4000_0000;
                 if let Stmt::Decl(var, line) = &v[*i] {
                     let line = *line;
                     var.borrow_mut().init = None;

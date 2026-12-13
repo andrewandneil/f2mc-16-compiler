@@ -104,6 +104,13 @@ in emission order.
   specification (arguments, results and kept registers, as the compiler's
   call sites show them) and was checked against the behaviour of the
   original library in an emulator; see NOTES.md.
+- `lib/rtlfp.asm` with `lib/rtlfpc.asm`: the floating-point helpers
+  (FADD, FMUL, FDIV, FCMP, FTEST, the conversions, and the double versions
+  FADDL ... ULTOD) for the medium model. The arithmetic is in
+  `lib/rtlfpc.c`, compiled by our fcc907 with `tools/mkrtlfp.sh`; the
+  results, flags and kept registers match the original library on every
+  case tried, including its departures from IEEE 754 (NOTES.md). Link both
+  objects with programs that use `float` or `double`.
 - `lib/start907.asm`: sets up the system stack, DTB and DPR, copies the
   initial values of initialised variables (DCONST to INIT, DIRCONST to
   DIRINIT), clears DATA, DIRDATA and DIR, and calls `main`. It also supplies
@@ -116,7 +123,7 @@ A typical link:
 flnk907 -o prog.abs \
   -sc CODE_start907=0xFF0000,CODE_prog,LIBCODE,DCONST,DIRCONST \
   -sc DIRINIT=0x300,DIRDATA,DIR,INIT=0x400,DATA,STACK=0x1800 \
-  start907.obj prog.obj rtl907.obj
+  start907.obj prog.obj rtl907.obj    # + rtlfp.obj rtlfpc.obj for floats
 f2ms prog.abs
 ```
 
