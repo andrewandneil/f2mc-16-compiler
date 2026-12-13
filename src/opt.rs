@@ -7248,6 +7248,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
             let mut ev = vec![];
             order(e, &mut ev);
+            // (a split local's copy read past a loop's setting: live with
+            // what the setting sets before (cse_lsplit))
+            for (i, (isdef, d)) in ev.iter().enumerate() {
+                if !*isdef || !n.defs.contains(d) {
+                    continue;
+                }
+                for (_, o) in &ev[i + 1..] {
+                    if o != d && unsafe { &*(**o).borrow().name == ".ls" } {
+                        inter.insert((*d, *o));
+                        inter.insert((*o, *d));
+                    }
+                }
+            }
             // (a comma's sets (a loop's start with its hoisted values):
             // each live with what the rest reads (NOCOMMAINT))
             let comma = std::env::var("NOCOMMAINT").is_err() && matches!(e.kind, ExprKind::Comma(..));
@@ -7376,7 +7389,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             for k in &csb {
                 for v in live.iter() {
                     let o = vkey(v);
-                    if !csb.contains(&o) && !unread(o) && !(std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw") && !(csblc && &*v.borrow().name == ".lc") && &*v.borrow().name != ".xl" && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) {
+                    if !csb.contains(&o) && !unread(o) && !(std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw") && !(csblc && &*v.borrow().name == ".lc") && &*v.borrow().name != ".xl" && &*v.borrow().name != ".stu" && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) {
                         inter.insert((*k, o));
                         inter.insert((o, *k));
                     }
@@ -8589,6 +8602,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (but not before an index stand-in it meets still to place)
             && !(std::env::var("NOPSTLOWRO").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 && !fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k))
                 && !live.iter().any(|x| vkey(x) != k && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && indexing.contains(&vkey(x)) && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
+        // (one meeting a step's kept sum (`.stu`): RW6/RW7 first (NOSTEPINC;
+        // bus_send))
+        let regs: &[u8] = if regs == &[0, 1, 2] && PSTAND.with(|m| m.borrow().contains(&k)) && live.iter().any(|x| &*x.borrow().name == ".stu" && inter.contains(&(k, vkey(x)))) { &[6, 7, 0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOLVBREGS").is_err() && LVB.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6] } else { regs };
         let regs: &[u8] = if matches!(&*v.borrow().name, ".lf" | ".ux") { &[] } else { regs };
         // (-K SPEED, a division's dividend copy not over a call: RW7 first)
@@ -21213,6 +21229,262 @@ pub fn cse_rowskip(body: &mut Stmt) -> Vec<VarRef> {
                 if let Some(b) = b { walk(b, out); }
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out),
+            _ => {}
+        }
+    }
+    walk(body, &mut out);
+    out
+}
+
+thread_local! {
+    /// locals left in the frame, set just before a loop that tests them:
+    /// the value kept in a register up to the loop's entry (cse_lsplit)
+    pub static LS_FRAME: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// ... the register copy found none: as it was
+    pub static LS_NO: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+
+/// `x = e; s1; ...; for (init; c(x); ...)`: a local x set by a statement,
+/// read by the plain statements up to a `for` whose test reads it and
+/// whose setting does not: the variable and the loop's index.
+fn lsplit_at(v: &[Stmt], k: usize) -> Option<(VarRef, usize)> {
+    let Stmt::Expr(e) = &v[k] else { return None };
+    let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+    let ExprKind::Var(x) = &l.kind else { return None };
+    {
+        let xb = x.borrow();
+        if xb.global || xb.param || xb.addr_taken || xb.name.starts_with('.') || matches!(xb.storage, Storage::Extern | Storage::Static) || !xb.ty.is_integer() || xb.ty.size(&Default::default()) > 2 || xb.ty.q & Q_VOLATILE != 0 {
+            return None;
+        }
+    }
+    let xk = vkey(x);
+    let reads = |e: &Expr| {
+        let mut h = false;
+        crate::ast::walk_expr(e, &mut |y| h |= matches!(&y.kind, ExprKind::Var(z) if vkey(z) == xk));
+        h
+    };
+    let writes = |e: &Expr| {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind { if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == xk) { w = true; } });
+        w
+    };
+    if reads(r) {
+        return None;
+    }
+    let mut used = false;
+    for (m, s) in v.iter().enumerate().skip(k + 1) {
+        match s {
+            Stmt::Expr(e) => {
+                if writes(e) {
+                    return None;
+                }
+                used |= reads(e);
+            }
+            Stmt::Empty(_) => {}
+            Stmt::For(Some(i), Some(c), ..) => return (used && !reads(i) && reads(c)).then(|| (x.clone(), m)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn lsplit_walk(s: &mut Stmt, f: &mut dyn FnMut(&mut Vec<Stmt>)) {
+    match s {
+        Stmt::Block(v, ..) => {
+            f(v);
+            v.iter_mut().for_each(|x| lsplit_walk(x, f));
+        }
+        Stmt::If(_, a, b, _) => {
+            lsplit_walk(a, f);
+            if let Some(b) = b {
+                lsplit_walk(b, f);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => lsplit_walk(b, f),
+        _ => {}
+    }
+}
+
+/// The locals cse_lsplit would split.
+pub fn lsplit_cands(body: &Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOLSPLIT").is_ok() {
+        return out;
+    }
+    let mut b = body.clone();
+    lsplit_walk(&mut b, &mut |v| {
+        for k in 0..v.len() {
+            if let Some((x, _)) = lsplit_at(v, k) {
+                out.push(x);
+            }
+        }
+    });
+    out
+}
+
+/// -O 3 and up: a local left in the frame, set just before a loop whose
+/// test reads it (and read in between): its value kept in a register
+/// (`.ls`) up to the loop, stored past the loop's own setting, the
+/// loop's first test reading the register (NOLSPLIT; lcd_send_seg_a).
+pub fn cse_lsplit(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOLSPLIT").is_ok() {
+        return out;
+    }
+    lsplit_walk(body, &mut |v| {
+        let mut k = 0;
+        while k < v.len() {
+            let Some((x, m)) = lsplit_at(v, k) else { k += 1; continue };
+            let xk = vkey(&x);
+            if !LS_FRAME.with(|s| s.borrow().contains(&xk)) || LS_NO.with(|s| s.borrow().contains(&xk)) {
+                k += 1;
+                continue;
+            }
+            // (the widened type the test reads it as)
+            let mut ity = Ty::base(Base::Int);
+            if let Stmt::For(_, Some(c), ..) = &v[m] {
+                crate::ast::walk_expr(c, &mut |y| if let ExprKind::Cast(z, _) = &y.kind { if matches!(&z.kind, ExprKind::Var(w) if vkey(w) == xk) { ity = y.ty.clone(); } });
+            }
+            let xty = x.borrow().ty.clone();
+            if ity.size(&Default::default()) < xty.size(&Default::default()) {
+                ity = xty.clone();
+            }
+            // (an unsigned byte's: unsigned, compared as such)
+            if !xty.is_signed() && ity.is_signed() {
+                ity = Ty::base(Base::UInt);
+            }
+            let line = match &v[k] { Stmt::Expr(e) => e.line, _ => 0 };
+            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var { name: ".ls".into(), ty: ity.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9800 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let t = Expr { kind: ExprKind::Var(tv.clone()), ty: ity.clone(), line };
+            let narrow = |line: u32| Expr { kind: ExprKind::Cast(Box::new(Expr { line, ..t.clone() }), true), ty: xty.clone(), line };
+            if let Stmt::Expr(e) = &mut v[k] {
+                let ExprKind::Assign(None, l, r) = &mut e.kind else { unreachable!() };
+                let rl = r.line;
+                let wide = if r.ty.is_integer() && r.ty.size(&Default::default()) == ity.size(&Default::default()) && r.ty.is_signed() == ity.is_signed() { (**r).clone() } else { Expr { kind: ExprKind::Cast(r.clone(), true), ty: ity.clone(), line: rl } };
+                **l = Expr { line: l.line, ..t.clone() };
+                **r = wide;
+                e.ty = ity.clone();
+            }
+            for s in v[k + 1..m].iter_mut() {
+                stmt_exprs_mut(s, &mut |e| walk_mut(e, &mut |y| {
+                    let line = y.line;
+                    if let ExprKind::Cast(z, _) = &y.kind {
+                        if y.ty.size(&Default::default()) == ity.size(&Default::default()) && matches!(&z.kind, ExprKind::Var(w) if vkey(w) == xk) {
+                            *y = Expr { line, ..t.clone() };
+                            return true;
+                        }
+                    }
+                    if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == xk) {
+                        *y = narrow(line);
+                        return true;
+                    }
+                    false
+                }));
+            }
+            if let Stmt::For(Some(i), ..) = &mut v[m] {
+                let line = i.line;
+                let set = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(x.clone()), ty: xty.clone(), line }), Box::new(narrow(line))), ty: xty.clone(), line };
+                *i = Expr { kind: ExprKind::Comma(Box::new(i.clone()), Box::new(set)), ty: xty.clone(), line };
+            }
+            out.push(tv);
+            k = m + 1;
+        }
+    });
+    out
+}
+
+/// (-O 3 and up: a loop stepping an unsigned byte local up by one, its
+/// body's one statement storing through a hoisted row plus the local plus
+/// one (a member one byte in): that sum kept (`.stu`; no register
+/// kept from a block's scaled index for it), set before the
+/// statement, the step the local set from it (NOSTEPINC; bus_send))
+pub fn cse_stepinc(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOSTEPINC").is_ok() || OPT_LEVEL.with(|l| l.get()) < 3 {
+        return out;
+    }
+    // (`((&sym + .lh) + (int)i) + 1`: i's key)
+    fn hit(x: &Expr, k: VKey) -> bool {
+        let ExprKind::Bin(BinOp::Add, a, c) = &x.kind else { return false };
+        if !x.ty.is_ptr() || const_val(c) != Some(1) {
+            return false;
+        }
+        let ExprKind::Bin(BinOp::Add, b, iv) = &a.kind else { return false };
+        if !matches!(&iv.kind, ExprKind::Cast(w, _) if matches!(&w.kind, ExprKind::Var(w) if vkey(w) == k)) {
+            return false;
+        }
+        let ExprKind::Bin(BinOp::Add, s, h) = &b.kind else { return false };
+        matches!(&s.kind, ExprKind::Addr(_)) && matches!(&h.kind, ExprKind::Var(t) if is_lh(t))
+    }
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| walk(x, out)),
+            Stmt::If(_, a, b, _) => {
+                walk(a, out);
+                if let Some(b) = b {
+                    walk(b, out);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => walk(b, out),
+            Stmt::For(_, _, step, b, ..) => {
+                walk(b, out);
+                let Some(st) = step else { return };
+                let ExprKind::IncDec(true, _, iv) = &st.kind else { return };
+                let ExprKind::Var(i) = &iv.kind else { return };
+                let i = i.clone();
+                let k = vkey(&i);
+                {
+                    let ib = i.borrow();
+                    if ib.global || ib.addr_taken || ib.name.starts_with('.') || matches!(ib.storage, Storage::Extern | Storage::Static) || !ib.ty.is_integer() || ib.ty.size(&Default::default()) != 1 || ib.ty.is_signed() {
+                        return;
+                    }
+                }
+                let Stmt::Block(v, ..) = &mut **b else { return };
+                let w: Vec<usize> = (0..v.len()).filter(|&j| !matches!(v[j], Stmt::Empty(_))).collect();
+                if w.len() != 1 {
+                    return;
+                }
+                let Stmt::Expr(e) = &mut v[w[0]] else { return };
+                let ExprKind::Assign(None, l, _) = &e.kind else { return };
+                let mut wr = false;
+                crate::ast::walk_expr(e, &mut |x| {
+                    if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                        if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k) { wr = true; }
+                    }
+                });
+                let ExprKind::Deref(p) = &l.kind else { return };
+                if wr || !hit(p, k) {
+                    return;
+                }
+                let ExprKind::Bin(_, a, c) = &p.kind else { return };
+                let ExprKind::Bin(_, _, iv) = &a.kind else { return };
+                let line = e.line;
+                let ty = iv.ty.clone();
+                let d = Expr { kind: ExprKind::Bin(BinOp::Add, iv.clone(), Box::new(Expr { kind: ExprKind::Const(1), ty: ty.clone(), line: c.line })), ty: ty.clone(), line };
+                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".stu".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
+                if let ExprKind::Assign(_, l, _) = &mut e.kind {
+                    if let ExprKind::Deref(p) = &mut l.kind {
+                        let pty = p.ty.clone();
+                        if let ExprKind::Bin(_, a, _) = &mut p.kind {
+                            if let ExprKind::Bin(_, b, _) = &mut a.kind {
+                                let b = (**b).clone();
+                                let pl = p.line;
+                                **p = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(b), Box::new(tvar.clone())), ty: pty, line: pl };
+                            }
+                        }
+                    }
+                }
+                let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(d)), ty: ty.clone(), line };
+                if std::env::var("NOSTILINE").is_err() {
+                    e.line = 0;
+                }
+                v.insert(w[0], Stmt::Expr(set));
+                let ity = i.borrow().ty.clone();
+                let sline = st.line;
+                *st = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(i.clone()), ty: ity.clone(), line: sline }), Box::new(Expr { kind: ExprKind::Cast(Box::new(tvar.clone()), true), ty: ity.clone(), line: sline })), ty: ity, line: sline };
+                out.push(tv);
+            }
             _ => {}
         }
     }

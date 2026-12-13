@@ -2421,6 +2421,8 @@ impl<'a> Gen<'a> {
             crate::opt::GLATE_OK.with(|m| m.borrow_mut().clear());
             crate::opt::GLATE_TOP.with(|m| m.borrow_mut().clear());
             crate::opt::SW_FRAME.with(|m| m.borrow_mut().clear());
+            crate::opt::LS_FRAME.with(|m| m.borrow_mut().clear());
+            crate::opt::LS_NO.with(|m| m.borrow_mut().clear());
             let mut no_scse = false;
             crate::opt::CSB_SKIP.with(|m| m.borrow_mut().clear());
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
@@ -2468,6 +2470,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_iflrow(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
                     tmps.extend(crate::opt::cse_stepidx(&mut b2));
+                    if self.loops_late() { tmps.extend(crate::opt::cse_stepinc(&mut b2)); }
                     if self.loops_late() { tmps.extend(crate::opt::cse_postdec_test(&mut b2)); }
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
                     tmps.extend(crate::opt::cse_ifrowk(&mut b2));
@@ -2514,6 +2517,9 @@ impl<'a> Gen<'a> {
                         tmps.extend(crate::opt::kspeed_div(&mut b2));
                         tmps.extend(crate::opt::kspeed_mod(&mut b2));
                     }
+                }
+                if self.loops_late() {
+                    tmps.extend(crate::opt::cse_lsplit(&mut b2));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
@@ -2724,6 +2730,21 @@ impl<'a> Gen<'a> {
                         crate::opt::SW_FRAME.with(|m| m.borrow_mut().extend(fresh));
                         continue;
                     }
+                }
+                // (-O 3 and up: a local left in the frame, set just before a
+                // loop testing it: again, with a register copy up to the
+                // loop (NOLSPLIT))
+                if miss.is_empty() && self.loops_late() {
+                    let fresh: Vec<_> = crate::opt::lsplit_cands(&b2).iter().filter(|v| !rv.contains_key(&std::rc::Rc::as_ptr(v)) && !crate::opt::LS_FRAME.with(|m| m.borrow().contains(&crate::opt::vkey(v)))).map(|v| crate::opt::vkey(v)).collect();
+                    if !fresh.is_empty() {
+                        crate::opt::LS_FRAME.with(|m| m.borrow_mut().extend(fresh));
+                        continue;
+                    }
+                }
+                if miss.iter().any(|t| &*t.borrow().name == ".ls") {
+                    let all: Vec<_> = crate::opt::LS_FRAME.with(|m| m.borrow().iter().copied().collect());
+                    crate::opt::LS_NO.with(|m| m.borrow_mut().extend(all));
+                    continue;
                 }
                 if miss.is_empty() {
                     let mut shared: std::collections::HashSet<u8> = Default::default();
@@ -5906,10 +5927,10 @@ impl<'a> Gen<'a> {
         // (a hoisted value's set joined to the init: the loop's own init
         // looked at for its first test)
         let ginit: Option<&Expr> = match init {
-            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw"))) => {
+            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && (ls_set(b) || matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw")))) => {
                 let mut a: &Expr = a;
                 while let ExprKind::Comma(x, y) = &a.kind {
-                    if !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw"))) { break; }
+                    if !ls_set(y) && !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw"))) { break; }
                     a = x;
                 }
                 Some(a)
@@ -6321,6 +6342,34 @@ impl<'a> Gen<'a> {
             }
         }
         // (only when they are set past it)
+        // (a split local's copy set with the init: the guard reads the copy)
+        let guard = guard.map(|mut g| {
+            let mut x = init;
+            while let Some(e) = x {
+                let (rest, last) = match &e.kind { ExprKind::Comma(a, b) => (Some(&**a), &**b), _ => (None, e) };
+                if let (true, ExprKind::Assign(None, l, r)) = (ls_set(last), &last.kind) {
+                    if let (ExprKind::Var(v), ExprKind::Cast(t, _)) = (&l.kind, &r.kind) {
+                        let tsz = t.ty.size(&Model::default());
+                        crate::opt::walk_mut(&mut g, &mut |y| {
+                            let line = y.line;
+                            if let ExprKind::Cast(z, _) = &y.kind {
+                                if y.ty.size(&Model::default()) == tsz && matches!(&z.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) {
+                                    *y = Expr { line, ..(**t).clone() };
+                                    return true;
+                                }
+                            }
+                            if matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) {
+                                *y = Expr { line, ..(**r).clone() };
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                }
+                x = rest;
+            }
+            g
+        });
         let guard = if std::env::var("NOGLHSUB").is_err() && (lh_moved.is_some() || !self.pending_lh.is_empty() || self.lh_after_guard(init, c, step)) { guard.map(lh_sub) } else { guard };
         // (GANDKL: numbered with the loop's last labels)
         let gk_owe = if guard.is_some() && std::env::var("GANDKL").is_ok() { std::mem::take(&mut self.gandk_owe) } else { 0 };
@@ -8963,6 +9012,16 @@ impl<'a> Gen<'a> {
             let _ = base;
             matches!(&strip_casts(idx).kind, ExprKind::Var(_)) && matches!(g.mem_operand(strip_casts(idx)), Some(Mem::Rv(_)))
         };
+        // (a volatile byte variable against an element indexed by a
+        // register: the volatile read first (NOVOLFIRST; brk probes))
+        let vol = |g: &mut Self, x: &Expr| { let x = strip_casts(x); x.ty.q & Q_VOLATILE != 0 && x.ty.size(&g.m) == 1 && matches!(x.kind, ExprKind::Var(_)) && matches!(g.mem_operand(x), Some(Mem::Sym(..))) };
+        if self.level() >= 1 && sz <= 2 && std::env::var("NOVOLFIRST").is_err() && !has_call(a) && direct(self, a) && vol(self, b) {
+            self.ev(b);
+            self.ev(a);
+            self.emit("CMPW", "A");
+            self.br(branch_op(swap(op), uns), target);
+            return;
+        }
         if self.level() >= 1 && sz <= 2 && std::env::var("NOCMPIX").is_err() && direct(self, a) && direct(self, b) {
             if std::env::var("DBGCMPIX").is_ok() { eprintln!("cmpix"); }
             self.ev(a);
@@ -21570,6 +21629,11 @@ fn locals_only(e: &Expr) -> bool {
         ExprKind::Bin(_, a, b) => locals_only(a) && locals_only(b),
         _ => false,
     }
+}
+
+/// `x = (T).ls`: a split local's store past a loop's setting (cse_lsplit).
+fn ls_set(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(l.kind, ExprKind::Var(_)) && matches!(&strip_casts(r).kind, ExprKind::Var(t) if &*t.borrow().name == ".ls"))
 }
 
 fn reg_free(e: &Expr) -> bool {
