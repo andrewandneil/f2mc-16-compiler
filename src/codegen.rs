@@ -458,6 +458,8 @@ pub struct Gen<'a> {
     kc_in: bool,
     /// placeholder labels of guarded loops so far
     guard_ph: u32,
+    /// (an if's then arm led by a loop: the loop and the if's test)
+    then_first: std::collections::HashMap<*const Stmt, Expr>,
     aw_pend: Vec<String>,
     m: Model,
     out: Vec<Line>,
@@ -566,6 +568,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             empty_if: false,
             kc_in: false,
             guard_ph: 0,
+            then_first: Default::default(),
             aw_pend: vec![],
             rw0_skip: false,
             reuse_ok: false,
@@ -2160,6 +2163,7 @@ impl<'a> Gen<'a> {
         // (a local put off RW4/RW5 by the code with only kept globals'
         // registers below RW2: the last of those globals dropped, the
         // function made again)
+        self.then_first.clear();
         crate::opt::PRIXK_OFF.with(|m| m.borrow_mut().clear());
         crate::opt::PRIXK_FAIL.with(|c| c.set(None));
         crate::opt::SWSP_OFF.with(|c| c.set(false));
@@ -3769,6 +3773,12 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ statements
 
     fn stmt(&mut self, s: &Stmt) {
+        if let Stmt::If(c, a, _, _) = s {
+            let first = match &**a { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))), x => Some(x) };
+            if let Some(f @ Stmt::For(None, ..)) = first {
+                self.then_first.insert(f as *const Stmt, c.clone());
+            }
+        }
         self.stmt_t(s, false);
         // (in a loop, on its cycle, past an if whose arm never falls
         // through: a register read again (NOKEEPCYC))
@@ -5476,7 +5486,9 @@ impl<'a> Gen<'a> {
     /// -O 3: a loop with no init of its own (only hoisted values' sets)
     /// and a step: guarded by its own test, the hoisted values set past it.
     fn gnoinit(&self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> bool {
-        std::env::var("GNOINIT").is_ok() && self.loops_late() && std::env::var("NOO3LOOP").is_err() && step.is_some()
+        // (entered first thing past an if whose test implies its own: not)
+        let implied = init.is_none() && std::env::var("NOGNIIMP").is_err() && self.this_loop.and_then(|p| self.then_first.get(&p)).map_or(false, |ic| c.map_or(false, |c| cond_implies(ic, c)));
+        (std::env::var("GNOINIT").is_ok() || std::env::var("GNOINITN").is_ok() && init.is_none()) && !implied && self.loops_late() && std::env::var("NOO3LOOP").is_err() && step.is_some()
             && c.map_or(false, |c| const_of(strip_casts(c)).is_none())
             && init.map_or(true, |i| std::env::var("GNOINIT").as_deref() == Ok("2") && only_lh(i))
     }
@@ -5727,6 +5739,21 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
+                        // (the constant against a signed word not widened
+                        // from a byte: compared signed, as the source does
+                        // (NOGUSGN))
+                        if std::env::var("NOGUSGN").is_err() {
+                            if let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) = &mut g.kind {
+                                let wide_s = |e: &Expr| e.ty.is_integer() && e.ty.is_signed() && e.ty.size(&Model::default()) >= 2 && !matches!(&e.kind, ExprKind::Cast(y, _) if y.ty.size(&Model::default()) < 2);
+                                let (a, b) = (&**l, &**r);
+                                let fix = |k: &Expr, o: &Expr| matches!(k.kind, ExprKind::Const(_)) && k.ty.is_integer() && !k.ty.is_signed() && k.ty.size(&Model::default()) < o.ty.size(&Model::default()) && wide_s(o);
+                                if fix(a, b) {
+                                    l.ty = r.ty.clone();
+                                } else if fix(b, a) {
+                                    r.ty = l.ty.clone();
+                                }
+                            }
+                        }
                         // (a constant put on the right)
                         if let ExprKind::Bin(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) = &g.kind {
                             if const_of(strip_casts(a)).is_some() && const_of(strip_casts(b)).is_none() && std::env::var("GSWAP").is_ok() {
@@ -5802,6 +5829,41 @@ impl<'a> Gen<'a> {
             None
         };
         let guard = if guard.is_none() && (empty_w || se_test) && o3 { Some(c.unwrap().clone()) } else { guard };
+        // (a hoisted value set with the init, read by the guard: the guard
+        // tests its expression, the value not yet set (NOGLHSUB))
+        let lh_sub = |mut g: Expr| {
+            {
+                let mut defs: Vec<(*const std::cell::RefCell<crate::ast::Var>, Expr)> = vec![];
+                let mut x = init;
+                while let Some(e) = x {
+                    let (rest, last) = match &e.kind { ExprKind::Comma(a, b) => (Some(&**a), &**b), _ => (None, e) };
+                    if let ExprKind::Assign(None, l, r) = &last.kind {
+                        if let ExprKind::Var(t) = &l.kind {
+                            if crate::opt::is_lh(t) || &*t.borrow().name == ".lw" {
+                                defs.push((Rc::as_ptr(t), (**r).clone()));
+                            }
+                        }
+                    }
+                    x = rest;
+                }
+                if !defs.is_empty() {
+                    crate::opt::walk_mut(&mut g, &mut |y| {
+                        if let ExprKind::Var(t) = &y.kind {
+                            if let Some((_, r)) = defs.iter().find(|(p, _)| *p == Rc::as_ptr(t)) {
+                                let (ty, line) = (y.ty.clone(), y.line);
+                                *y = r.clone();
+                                if y.ty.size(&Model::default()) != ty.size(&Model::default()) || y.ty.is_signed() != ty.is_signed() {
+                                    *y = Expr { kind: ExprKind::Cast(Box::new(y.clone()), true), ty, line };
+                                }
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                }
+            }
+            g
+        };
         let o3_skip = o3 && (known || guard.is_some());
         let tail = self.tail_loops.contains(&(body as *const Stmt));
         // (a loop holding another directly: entered at its test)
@@ -5859,14 +5921,31 @@ impl<'a> Gen<'a> {
         if !skip_first {
             self.br("BRA", &ltop);
         }
-        // (-O 3, a guarded loop: its hoisted sets after the guard's test)
+        // (-O 3, a guarded loop: its hoisted sets after the guard's test;
+        // one the guard reads kept before it unless the loop starts at a
+        // constant (NOLHGK))
+        let ginit_k = ginit.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, _, r) if const_of(strip_casts(r)).is_some()));
+        let guard_reads_lh = guard.as_ref().map_or(false, |g| {
+            let mut hit = false;
+            crate::ast::walk_expr(g, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(t) if crate::opt::is_lh(t) || &*t.borrow().name == ".lw"));
+            hit
+        });
         let lh_moved: Option<Vec<Line>> = match self.lh_at {
-            Some(p) if guard.is_some() && o3_skip && std::env::var("NOLHGUARD").is_err() && p <= self.out.len() && !self.out[p..].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) => {
+            Some(p) if guard.is_some() && o3_skip && std::env::var("NOLHGUARD").is_err() && (std::env::var("NOLHGK").is_ok() || !guard_reads_lh || ginit_k) && p <= self.out.len() && !self.out[p..].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) => {
                 self.lh_at = None;
                 Some(self.out.drain(p..).collect())
             }
             _ => None,
         };
+        // (one the guard reads, the loop not starting at a constant: set
+        // before the guard (NOLHGK))
+        if guard_reads_lh && !ginit_k && std::env::var("NOLHGK").is_err() && lh_moved.is_none() {
+            for e in std::mem::take(&mut self.pending_lh) {
+                self.effect(&e);
+            }
+        }
+        // (only when they are set past it)
+        let guard = if std::env::var("NOGLHSUB").is_err() && (lh_moved.is_some() || !self.pending_lh.is_empty() || self.lh_after_guard(init, c, step)) { guard.map(lh_sub) } else { guard };
         if let Some(g) = &guard {
             for _ in 0..std::mem::take(&mut self.gandk_owe) {
                 let _ = self.new_label();
@@ -6254,7 +6333,7 @@ impl<'a> Gen<'a> {
                 let n = if known_pass {
                     std::env::var("KNOWNN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + if std::env::var("KNBRK").is_ok() { sole_breaks(body).max((brk.is_some() && std::env::var("NOKNBRK").is_err()) as u32) } else { (brk.is_some() && std::env::var("NOKNBRK").is_err()) as u32 } - self.kn1pre(body) as u32
                 } else {
-                    std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + (brk.is_some() && match std::env::var("GBRK").as_deref() { Ok("1") => self.gnoinit(init, c, step), Ok("2") => true, Ok("3") => self.gnoinit(init, c, step) || last_if_break(body), _ => false }) as u32 - self.kn1pre(body) as u32
+                    std::env::var("GUARDN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(2) + if init.is_none() && self.gnoinit(init, c, step) { std::env::var("GNIN").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0) } else { 0 } + (brk.is_some() && match std::env::var("GBRK").as_deref() { Ok("1") => self.gnoinit(init, c, step), Ok("2") => true, Ok("3") => self.gnoinit(init, c, step) || last_if_break(body), _ => false }) as u32 - self.kn1pre(body) as u32
                 };
                 let mut names = vec![];
                 for _ in 0..n {
@@ -21066,6 +21145,26 @@ fn fold_sym(s: &str) -> String {
         0 => name.to_string(),
         v if v > 0 => format!("{}+{}", name, v),
         v => format!("{}{}", name, v),
+    }
+}
+
+/// `a` true makes `b` true: the same variable against constants (or the
+/// same test).
+fn cond_implies(a: &Expr, b: &Expr) -> bool {
+    let lower = |e: &Expr| -> Option<(*const std::cell::RefCell<crate::ast::Var>, i64)> {
+        let ExprKind::Bin(op, x, k) = &strip_casts(e).kind else { return None };
+        let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
+        let k = const_of(strip_casts(k))?;
+        match op {
+            BinOp::Ge => Some((Rc::as_ptr(v), k)),
+            BinOp::Gt => Some((Rc::as_ptr(v), k + 1)),
+            BinOp::Ne if k == 0 && !v.borrow().ty.is_signed() => Some((Rc::as_ptr(v), 1)),
+            _ => None,
+        }
+    };
+    match (lower(a), lower(b)) {
+        (Some((va, ka)), Some((vb, kb))) => va == vb && ka >= kb,
+        _ => false,
     }
 }
 
