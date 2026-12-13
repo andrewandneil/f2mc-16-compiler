@@ -1438,7 +1438,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
             // (-O 1: a global's too, the loop calling nothing (NOLHAFTG))
             // (a store to a named scalar global no store to memory here
             // (NOLHAFTGX; gold probe lx a3/a4))
-            let gok = LH_TD.with(|c| c.get()) && std::env::var("NOLHAFTG").is_err() && !stmt_has_call(&v[i]) && !(if std::env::var("NOLHAFTGX").is_err() { stmt_stores_mem_ind(&v[i]) } else { stmt_stores_mem(&v[i]) });
+            let gok = (LH_TD.with(|c| c.get()) || (OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOLHG3").is_err())) && std::env::var("NOLHAFTG").is_err() && !stmt_has_call(&v[i]) && !(if std::env::var("NOLHAFTGX").is_err() { stmt_stores_mem_ind(&v[i]) } else { stmt_stores_mem(&v[i]) });
             // (products only: no global read's key left from the loops' pass
             // (NOLHAFTLD; gold probe lx a6))
             if std::env::var("NOLHAFTLD").is_err() { LH_LOAD.with(|c| c.set(false)); }
@@ -1493,6 +1493,49 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                                 }
                             }
                         }));
+                        // (-O 3, a global's product: the later loop reads the
+                        // earlier one's kept value itself, no copy (NOLHG3; af_store_freq))
+                        if glob && !LH_TD.with(|c| c.get()) {
+                            fn strip(e: &mut Expr, tk: VKey, got: &mut Vec<VKey>) -> bool {
+                                match &mut e.kind {
+                                    ExprKind::Assign(None, l, r) => {
+                                        if let (ExprKind::Var(a), ExprKind::Var(b)) = (&l.kind, &r.kind) {
+                                            if &*a.borrow().name == ".lh" && vkey(b) == tk { got.push(vkey(a)); return true; }
+                                        }
+                                        false
+                                    }
+                                    ExprKind::Comma(x, y) => {
+                                        let (dx, dy) = (strip(x, tk, got), strip(y, tk, got));
+                                        match (dx, dy) {
+                                            (true, true) => true,
+                                            (true, false) => { *e = (**y).clone(); false }
+                                            (false, true) => { *e = (**x).clone(); false }
+                                            _ => false,
+                                        }
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            fn fold(s: &mut Stmt, tk: VKey, got: &mut Vec<VKey>) {
+                                match s {
+                                    Stmt::For(init, _, _, b, ..) => {
+                                        if let Some(i) = init.as_mut() { if strip(i, tk, got) { *init = None; } }
+                                        fold(b, tk, got);
+                                    }
+                                    Stmt::Block(v, ..) => v.iter_mut().for_each(|x| fold(x, tk, got)),
+                                    Stmt::If(_, a, b, _) => { fold(a, tk, got); if let Some(b) = b { fold(b, tk, got); } }
+                                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => fold(b, tk, got),
+                                    _ => {}
+                                }
+                            }
+                            let mut got = vec![];
+                            fold(&mut v[j], tk, &mut got);
+                            if !got.is_empty() {
+                                stmt_exprs_mut(&mut v[j], &mut |e| walk_mut(e, &mut |y| { if matches!(&y.kind, ExprKind::Var(w) if got.contains(&vkey(w))) { let l = y.line; *y = t.clone(); y.line = l; return true; } false }));
+                                LH_AFTCP.with(|m| m.borrow_mut().retain(|(a, _)| !got.contains(a)));
+                                LH_NEST.with(|m| m.borrow_mut().retain(|(a, _)| !got.contains(a)));
+                            }
+                        }
                         // (-O 1: in that loop's arms leaving it, the earlier
                         // product read, not the copy (NOLHXSRC))
                         if std::env::var("NOLHXSRC").is_err() && LH_TD.with(|c| c.get()) {
@@ -7054,6 +7097,7 @@ thread_local! {
 /// (a named local left in the frame: a loop's row-and-index sums ahead of
 /// the named locals, and allocated again (NOCSRSPILL))
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
+    CSET_FR.with(|m| m.borrow_mut().clear());
     let r = allocate_w0(body, locals, dead, given, gregs);
     // (a leaf function's test value sharing RW4/RW5 with another local:
     // the two kept low, ahead of kept globals as ordered (NOCTLOW;
@@ -8759,6 +8803,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 continue;
             }
             if *r == 0 && sw0.contains(&k) {
+                continue;
+            }
+            // (-O 3 and up, a kept value used only inside a loop: not
+            // RW6/RW7, left in the frame instead (NOCSETFR; gold
+            // probe sf p1/p3, af_store_freq))
+            if *r >= 6 && std::env::var("NOCSETFR").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 && &*v.borrow().name == ".cset" && {
+                let ns: Vec<&_> = fl.nodes.iter().filter(|n| n.defs.contains(&k) || n.uses.contains(&k)).collect();
+                !ns.is_empty() && ns.iter().all(|n| n.depth >= 1)
+            } {
+                CSET_FR.with(|m| m.borrow_mut().insert(k));
                 continue;
             }
             // (a named local not in RW7 with another in RW6, nor the reverse (NO67))
@@ -12395,6 +12449,8 @@ thread_local! {
     /// a nested loop's copy of a hoisted value: (copy, source)
     pub static LH_NEST: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
     /// (those made by a read after an earlier loop (NOLHAFT))
+    /// (a loop's kept value barred from RW6/RW7: in the frame (CSETFR))
+    pub static CSET_FR: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     pub static LH_AFTCP: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
     pub static LH_TD: std::cell::Cell<bool> = Default::default();
     /// (-O 1 hoisting a global's product: inside how many arms leaving the loop (NOLHXARM))
@@ -21659,6 +21715,136 @@ pub fn cse_ikrow(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     walk(body, &mut out);
+    out
+}
+
+/// (-O 3 and up, not -K SIZE) A local union or struct read and written
+/// only whole through one member at offset 0, set just before a loop whose
+/// step updates it in place (`x.l = e; for (..; ..; .., x.l op= k)`):
+/// the member a temporary of its own in the frame, its value kept in a
+/// register: set from e, copied as the loop starts, stored to the frame at
+/// the top of the body, the step made from the frame into the register,
+/// the body's reads from the register (NOUSCAL; gold probe rf r1, r3, r5;
+/// rds_pi_fast_match).
+pub fn union_scalar(body: &mut Stmt, locals: &[VarRef]) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOUSCAL").is_ok() || OPT_LEVEL.with(|l| l.get()) < 3 || KSIZE_ON.with(|c| c.get()) {
+        return out;
+    }
+    for x in locals {
+        let (xk, sz) = {
+            let b = x.borrow();
+            if b.global || b.addr_taken || b.param || b.storage == Storage::Static || !b.ty.is_struct() { continue; }
+            (vkey(x), b.ty.size(&Default::default()))
+        };
+        if sz != 4 { continue; }
+        // (every mention a member at offset 0 of the whole's size)
+        let mut ok = true;
+        let mut mty: Option<Ty> = None;
+        let mut mname: Option<Rc<str>> = None;
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| {
+            match &y.kind {
+                ExprKind::Member(b, n, 0, None) if matches!(&b.kind, ExprKind::Var(w) if vkey(w) == xk) => {
+                    if y.ty.size(&Default::default()) != 4 || !y.ty.is_integer() || mname.as_ref().map_or(false, |m| m != n) { ok = false; }
+                    mname = Some(n.clone());
+                    mty = Some(y.ty.clone());
+                }
+                ExprKind::Member(b, ..) if matches!(&b.kind, ExprKind::Var(w) if vkey(w) == xk) => ok = false,
+                _ => {}
+            }
+        }));
+        let mut bare = 0usize;
+        let mut mem = 0usize;
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+            ExprKind::Var(w) if vkey(w) == xk => bare += 1,
+            ExprKind::Member(b, ..) if matches!(&b.kind, ExprKind::Var(w) if vkey(w) == xk) => mem += 1,
+            _ => {}
+        }));
+        if !ok || bare != mem || mem == 0 { continue; }
+        let Some(mty) = mty else { continue };
+        let is_m = |e: &Expr| matches!(&e.kind, ExprKind::Member(b, _, 0, None) if matches!(&b.kind, ExprKind::Var(w) if vkey(w) == xk));
+        // (the setting and the loop, in one block)
+        fn find<'a>(s: &'a mut Stmt, is_m: &dyn Fn(&Expr) -> bool) -> Option<(&'a mut Vec<Stmt>, usize)> {
+            match s {
+                Stmt::Block(v, ..) => {
+                    let at = (0..v.len().saturating_sub(1)).find(|&a| matches!(&v[a], Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(None, l, _) if is_m(l))) && matches!(&v[a + 1], Stmt::For(Some(_), Some(_), Some(_), ..)));
+                    match at { Some(a) => Some((v, a)), None => None }
+                }
+                _ => None,
+            }
+        }
+        let Some((v, a)) = find(body, &is_m) else { continue };
+        // (the step's last part updates it in place from itself)
+        let step_ok = matches!(&v[a + 1], Stmt::For(_, _, Some(st), ..) if {
+            let last = match &st.kind { ExprKind::Comma(_, b) => &**b, _ => st };
+            matches!(&last.kind, ExprKind::Assign(Some(_), l, r) if is_m(l) && !mentions(r, xk))
+        });
+        // (no other mention past the loop, none in its test or start)
+        let rest_ok = v[a + 2..].iter().all(|y| { let mut h = false; each_expr(y, &mut |e| h |= mentions(e, xk)); !h })
+            && matches!(&v[a + 1], Stmt::For(Some(i), Some(c), ..) if !mentions(i, xk) && !mentions(c, xk))
+            && v[..a].iter().all(|y| { let mut h = false; each_expr(y, &mut |e| h |= mentions(e, xk)); !h });
+        // (not written in the body)
+        let body_ro = matches!(&v[a + 1], Stmt::For(_, _, _, b, ..) if {
+            let mut w = false;
+            each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if mentions(l, xk) => w = true,
+                ExprKind::Addr(l) if mentions(l, xk) => w = true,
+                _ => {}
+            }));
+            !w
+        });
+        if !step_ok || !rest_ok || !body_ro { continue; }
+        let mk = |name: &str| { let t = atemp(&mty); if let ExprKind::Var(tv) = &t.kind { tv.borrow_mut().name = name.into(); } t };
+        let r = mk(".usr");
+        let r2 = mk(".usr");
+        let t = mk(".ust");
+        if let ExprKind::Var(tv) = &t.kind { tv.borrow_mut().addr_taken = true; }
+        let line = match &v[a + 1] { Stmt::For(_, _, _, _, l, ..) => *l, _ => 0 };
+        let asg = |l: &Expr, rv: Expr| Expr { kind: ExprKind::Assign(None, Box::new(l.clone()), Box::new(rv)), ty: l.ty.clone(), line };
+        if let Stmt::Expr(e) = &mut v[a] {
+            if let ExprKind::Assign(None, l, _) = &mut e.kind { let ln = l.line; **l = r.clone(); l.line = ln; }
+        }
+        if let Stmt::For(Some(i), _, Some(st), b, ..) = &mut v[a + 1] {
+            let il = i.line;
+            let old = std::mem::replace(i, Expr { kind: ExprKind::Const(0), ty: mty.clone(), line: il });
+            *i = Expr { kind: ExprKind::Comma(Box::new(old), Box::new(asg(&r2, r.clone()))), ty: mty.clone(), line: il };
+            let last: &mut Expr = match &mut st.kind { ExprKind::Comma(_, b) => &mut **b, _ => st };
+            if let ExprKind::Assign(Some(op), _, rv) = &last.kind {
+                let ll = last.line;
+                let bin = Expr { kind: ExprKind::Bin(*op, Box::new(t.clone()), rv.clone()), ty: mty.clone(), line: ll };
+                *last = asg(&r2, bin);
+                last.line = ll;
+            }
+            // (stored on the body's first line)
+            let bl = match &**b {
+                Stmt::Block(w, ..) => match w.iter().find(|x| !matches!(x, Stmt::Empty(_))) {
+                    Some(Stmt::Expr(e)) => e.line,
+                    Some(Stmt::If(c, ..)) => c.line,
+                    _ => line,
+                },
+                Stmt::Expr(e) => e.line,
+                Stmt::If(c, ..) => c.line,
+                _ => line,
+            };
+            stmt_exprs_mut(b, &mut |e| walk_mut(e, &mut |y| { if is_m(y) { let l = y.line; *y = r2.clone(); y.line = l; return true; } false }));
+            let head = Expr { line: bl, ..asg(&t, r2.clone()) };
+            // (joined to the first statement: one line)
+            let join = |x: &mut Expr| { let (ty, l) = (x.ty.clone(), x.line); let o = std::mem::replace(x, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line: l }); *x = Expr { kind: ExprKind::Comma(Box::new(head.clone()), Box::new(o)), ty, line: l }; };
+            let first: Option<&mut Stmt> = match &mut **b {
+                Stmt::Block(w, ..) => w.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))),
+                other => Some(other),
+            };
+            match first {
+                Some(Stmt::Expr(e)) => join(e),
+                Some(Stmt::If(c, ..)) => join(c),
+                _ => match &mut **b {
+                    Stmt::Block(w, ..) => w.insert(0, Stmt::Expr(head.clone())),
+                    other => { let o = std::mem::replace(other, Stmt::Empty(bl)); *other = Stmt::Block(vec![Stmt::Expr(head.clone()), o], bl, bl); }
+                },
+            }
+        }
+        for q in [r, r2, t] { if let ExprKind::Var(tv) = &q.kind { out.push(tv.clone()); } }
+    }
     out
 }
 

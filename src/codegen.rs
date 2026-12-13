@@ -1656,6 +1656,20 @@ impl<'a> Gen<'a> {
             }
         }
 
+        // (-O 3 and up: a library helper that a function's first pass
+        // called but its late pass made in line, e.g. -K SPEED's signed
+        // remainder by 2^k, is not declared (NOHLPPRUNE))
+        if self.level() >= 3 && std::env::var("NOHLPPRUNE").is_err() {
+            let called = |h: &str| code.lines().any(|l| {
+                let mut w = l.split_whitespace();
+                matches!(w.next(), Some("CALLP" | "CALL" | "JMPP")) && w.next() == Some(h)
+            });
+            self.helpers.retain(|h| {
+                let name = match h.as_str() { "FSUB" => "FADD", "FSUBL" => "FADDL", x => x };
+                called(h) || called(name)
+            });
+        }
+
         let hdr = self.header_walk(unit, stem);
         text.push_str(&hdr);
         text.push_str(&code);
@@ -2490,6 +2504,7 @@ impl<'a> Gen<'a> {
                 if !no_ct && self.level() >= 1 {
                     tmps.extend(crate::opt::cse_iftest_mk(&mut b2));
                 }
+                if self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE") { tmps.extend(crate::opt::union_scalar(&mut b2, &flocals)); }
                 tmps.extend(crate::opt::cse_lhprev(&mut b2));
                 tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
                 if !no_scse {
@@ -2675,7 +2690,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp")).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -2881,7 +2896,7 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     let ctf = std::env::var("NOCTF").is_err();
-                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct") && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp" | ".ust") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct" || crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (an if's kept far row offset: past the others)
                     self.frame_tmps.sort_by_key(|t| &*t.borrow().name == ".ilr");
                     // (kept widened locals: the most deeply nested first (NOLROWBFD))
@@ -6008,10 +6023,10 @@ impl<'a> Gen<'a> {
         // (a hoisted value's set joined to the init: the loop's own init
         // looked at for its first test)
         let ginit: Option<&Expr> = match init {
-            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && (ls_set(b) || matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw")))) => {
+            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && (ls_set(b) || matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr")))) => {
                 let mut a: &Expr = a;
                 while let ExprKind::Comma(x, y) = &a.kind {
-                    if !ls_set(y) && !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw"))) { break; }
+                    if !ls_set(y) && !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr"))) { break; }
                     a = x;
                 }
                 Some(a)
@@ -22024,7 +22039,7 @@ fn first_test_uns(init: &Expr, c: &Expr) -> bool {
 fn first_test_passes(init: &Expr, c: &Expr) -> bool {
     // (a loop's hoisted row offset set after: as without it)
     if let ExprKind::Comma(a, b) = &init.kind {
-        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if (crate::opt::is_lh(v) || &*v.borrow().name == ".lw"))) {
+        if matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if (crate::opt::is_lh(v) || &*v.borrow().name == ".lw" || &*v.borrow().name == ".usr"))) {
             return first_test_passes(a, c);
         }
     }
@@ -23086,7 +23101,7 @@ fn envd(name: &str, default: &str) -> String {
 fn only_lh(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Comma(a, b) => only_lh(a) && only_lh(b),
-        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw")),
+        ExprKind::Assign(None, l, _) => matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr")),
         _ => false,
     }
 }

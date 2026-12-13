@@ -77,35 +77,30 @@ column.
 | `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | **`-O 1`** (optimiser) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | `-K SIZE` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
-| `-O 3` | 1657 / 1659 (99.9%) | 1657 / 1659 (99.9%) | in progress |
-| `-O 4` | 1658 / 1659 (99.9%) | 1658 / 1659 (99.9%) | in progress |
-| `-K SPEED` | 1658 / 1659 (99.9%) | 1658 / 1659 (99.9%) | in progress |
+| `-O 3` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
+| `-O 4` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
+| `-K SPEED` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
 
 ### Optimiser status
 
-The non-optimising code generator covers everything the corpus uses, and
-`-O 1` and `-K SIZE` now match the original on every function and file.
-Current work is on `-O 3`, `-O 4` and `-K SPEED`.
+The code generator and optimiser now match the original on every function
+and file of the corpus at every optimisation level: `-O 0`, `-O 1`,
+`-O 3`, `-O 4`, `-K SIZE` and `-K SPEED`.
 
-Done so far:
+Implemented:
 
 - common-subexpression elimination of addresses and scaled indexes, including
   the block-local `MOVEA` form
 - register allocation of locals and of compiler temporaries, such as switch
   values and kept addresses
-- constant propagation of single-assignment locals
+- constant propagation of single-assignment locals, and store forwarding
 - jump threading and branch relaxation
+- the higher levels' loop optimisations: hoisting, loop rotation and guards,
+  and unrolling of counted loops
 - many peephole rules
-
-Remaining gaps:
-
-- register allocation: which local gets which register, and when a parameter
-  or global address is promoted to a register
-- hoisting of `__far` table addresses, which needs long register variables
-- the loop optimisations of the higher levels
 
 Other known gaps:
 
@@ -150,7 +145,7 @@ toolchain with no Fujitsu software needs the following.
 
 **Compiler**
 - [x] Byte-identical output at `-O 0`, `-O 1` and `-K SIZE` on the corpus
-- [ ] Byte-identical output at `-O 3`, `-O 4` and `-K SPEED` (in progress)
+- [x] Byte-identical output at `-O 3`, `-O 4` and `-K SPEED` on the corpus
 - [ ] Floating point (currently fails as an unsupported construct)
 - [ ] Wider testing beyond the corpus: long fuzzing runs against the
       original, and other F2MC-16 code bases
