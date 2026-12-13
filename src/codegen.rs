@@ -223,6 +223,8 @@ pub struct Gen<'a> {
     far_ix: bool,
     /// far element indices made beforehand: (index, its long register)
     pre_ix: Vec<(*const Expr, usize)>,
+    /// a bit field stored in the function needs R0's shift
+    bf_r0_fn: bool,
     /// calls returning a struct already made (their temporaries filled)
     ctemp_made: Vec<*const Expr>,
     /// the INIT section's lines (initialized variables)
@@ -541,6 +543,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             adb_long: false,
             far_ix: false,
             pre_ix: vec![],
+            bf_r0_fn: false,
             ctemp_made: vec![],
             incdec_prefix: false,
             init_res: vec![],
@@ -2451,6 +2454,17 @@ impl<'a> Gen<'a> {
         let mut calls = false;
         crate::opt::each_expr(&f.body, &mut |e| calls |= has_call(e));
         self.fn_leaf = !calls;
+        let mut bfr0 = false;
+        crate::opt::each_expr(&f.body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(_, l, _) = &x.kind {
+                if let ExprKind::Member(_, _, _, Some((bo, w))) = &l.kind {
+                    let bo = if bo / 8 == (bo + w - 1) / 8 { bo % 8 } else { *bo };
+                    let rs = 16i32 - *w as i32 - bo as i32;
+                    bfr0 |= *w > 1 && *w % 8 != 0 && bo != 0 && (16 - *w > 3 || rs != 8 && rs > 3);
+                }
+            }
+        }));
+        self.bf_r0_fn = bfr0;
         if self.level() >= 1 {
             if std::env::var("DBGA").is_ok() {
                 eprintln!("FUNC {}", f.var.borrow().name);
@@ -12699,7 +12713,8 @@ impl<'a> Gen<'a> {
         }
         let w = if sz == 4 { "L" } else { "W" };
         // x | 0 and x * 1 are x
-        if (op == BinOp::Or && const_of(b) == Some(0) || op == BinOp::Mul && const_of(b) == Some(1)) && sz <= 2 {
+        if (op == BinOp::Or && const_of(b) == Some(0) || op == BinOp::Mul && const_of(b) == Some(1)
+            || op == BinOp::Add && const_of(b) == Some(0) && self.level() >= 1 && std::env::var("NOADD0").is_err()) && sz <= 2 {
             self.ev(a);
             return;
         }
@@ -16954,7 +16969,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         if std::env::var("DBGGR").is_ok() {
                             eprintln!("GR m={:?} gref={} plain_r={} l={:?}", m, gref, plain_r, std::mem::discriminant(&strip_casts(l).kind));
                         }
-                        if self.level() >= 1 && sz == 1 && (matches!(m, Mem::Sym(..)) || gref) && !self.m.far_data && const_of(r).is_none() && (plain_r || bop == BinOp::Sub) {
+                        // (or a byte through a pointer variable kept in a register (NOPRMW))
+                        let pref = std::env::var("NOPRMW").is_err() && matches!(m, Mem::Vp(_, 0)) && matches!(&strip_casts(l).kind, ExprKind::Deref(x) if matches!(&strip_casts(x).kind, ExprKind::Var(_)));
+                        if self.level() >= 1 && sz == 1 && (matches!(m, Mem::Sym(..)) || gref || pref) && !self.m.far_data && const_of(r).is_none() && (plain_r || bop == BinOp::Sub) {
                             // optimized: a byte's difference loaded; else in memory
                             if bop == BinOp::Sub {
                                 let tmp = Expr { kind: ExprKind::Bin(bop, Box::new(l.clone()), Box::new(r.clone())), ty: r.ty.clone(), line: l.line };
@@ -19265,7 +19282,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let needs_r0 = f.bo != 0 && (16 - f.w > 3 || rs != 8 && rs > 3);
         let ob = match f.mem {
             Mem::Reg(r, _) => next_reg(r as usize),
-            _ if self.level() >= 1 && self.fn_leaf && self.rt == 0 && !needs_r0 && self.reg_vars.is_empty() && std::env::var("NOBFLEAF").is_err() => 4,
+            _ if self.level() >= 1 && self.fn_leaf && self.rt == 0 && !needs_r0 && !(self.bf_r0_fn && std::env::var("NOBFR0FN").is_err()) && self.reg_vars.is_empty() && std::env::var("NOBFLEAF").is_err() => 4,
             _ => self.rt,
         };
         self.use_reg(ob);
@@ -21910,7 +21927,7 @@ static FAR_DATA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static IO_SYMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn needs_r0(e: &Expr) -> bool {
+pub(crate) fn needs_r0(e: &Expr) -> bool {
     let f16 = F16.load(std::sync::atomic::Ordering::Relaxed);
     let mut c = false;
     crate::ast::walk_expr(e, &mut |x| {

@@ -2176,6 +2176,52 @@ fn cond_in_test(s: &mut Stmt) {
 }
 
 fn cond_temp(s: &mut Stmt) {
+    // (a conditional's value returned: through a register temporary (NOCONDRET))
+    if let Stmt::Return(Some(e), rl) = s {
+        let cv = strip_casts(e);
+        if OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOCONDRET").is_err() && matches!(cv.kind, ExprKind::Cond(..)) && cv.ty.is_integer() && cv.ty.size(&Default::default()) <= 2
+            || OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOCONDRET").is_err() && matches!(cv.kind, ExprKind::Cond(..)) && cv.ty.is_ptr() && cv.ty.size(&Default::default()) == 2
+        {
+            let line = e.line;
+            let rl = *rl;
+            let cv = cv.clone();
+            let mut t = atemp(&cv.ty);
+            if let ExprKind::Var(x) = &t.kind {
+                x.borrow_mut().name = ".lv".into();
+            }
+            t.line = line;
+            let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
+            let rv = if e.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && e.ty.is_signed() == cv.ty.is_signed() { let mut t = t; t.ty = e.ty.clone(); t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: e.ty.clone(), line } };
+            *s = Stmt::Block(vec![set, Stmt::Return(Some(rv), rl)], line, 0);
+        }
+        return;
+    }
+    // (a conditional's value as a call's argument, the others constants:
+    // through a register temporary (NOCONDARG))
+    if let Stmt::Expr(e) = s {
+        if let ExprKind::Call(f, args) = &e.kind {
+            let ci: Vec<usize> = (0..args.len()).filter(|&i| matches!(strip_casts(&args[i]).kind, ExprKind::Cond(..))).collect();
+            if OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOCONDARG").is_err() && ci.len() == 1 && (0..args.len()).all(|i| i == ci[0] || const_val(&args[i]).is_some()) {
+                let a = &args[ci[0]];
+                let cv = strip_casts(a).clone();
+                if cv.ty.is_integer() && cv.ty.size(&Default::default()) <= 2 && a.ty.is_integer() && a.ty.size(&Default::default()) <= cv.ty.size(&Default::default()) {
+                    let line = e.line;
+                    let mut t = atemp(&cv.ty);
+                    if let ExprKind::Var(x) = &t.kind {
+                        x.borrow_mut().name = ".lv".into();
+                    }
+                    t.line = line;
+                    let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
+                    let rv = if a.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && a.ty.is_signed() == cv.ty.is_signed() { t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: a.ty.clone(), line } };
+                    let mut nargs = args.clone();
+                    nargs[ci[0]] = rv;
+                    let call = Expr { kind: ExprKind::Call(f.clone(), nargs), ty: e.ty.clone(), line };
+                    *s = Stmt::Block(vec![set, Stmt::Expr(call)], line, 0);
+                    return;
+                }
+            }
+        }
+    }
     let Stmt::Expr(e) = s else { return };
     let line = e.line;
     // (a named long or'ed or added with a conditional's word: the word
@@ -7210,6 +7256,19 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
 }
 
 fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
+    let mut lv_r0: std::collections::HashSet<VKey> = Default::default();
+    if std::env::var("NOLVR0").is_err() {
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(None, l, r) = &x.kind {
+                if let (ExprKind::Var(v), ExprKind::Cond(_, a, b)) = (&l.kind, &strip_casts(r).kind) {
+                    let bf = |z: &Expr| { let mut h = false; crate::ast::walk_expr(z, &mut |y| h |= matches!(&y.kind, ExprKind::Member(_, _, _, Some((_, w))) if *w > 1 && *w < 13)); h };
+                    if &*v.borrow().name == ".lv" && (crate::codegen::needs_r0(a) || crate::codegen::needs_r0(b) || bf(a) || bf(b)) {
+                        lv_r0.insert(vkey(v));
+                    }
+                }
+            }
+        }));
+    }
     let cands = candidates(locals);
     let live: Vec<&VarRef> = locals.iter().filter(|v| cands.contains(&vkey(v)) && !dead.contains(&vkey(v)) && &*v.borrow().name != ".cxl").collect();
     let fl = flow(body);
@@ -8860,6 +8919,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // in RL0 or one live where it is (NOCSBL012))
         let l012i = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBL012").is_err() && &*v.borrow().name == ".csb";
         let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().any(|o| out.get(o) == Some(&0) || !(std::env::var("NOLCRL3").is_err() && out.get(o) == Some(&6)) && span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
+        // (a conditional's temporary whose arms shift through R0: set in
+        // the arms, so not RW4/RW5 (NOLVR0))
+        let lvr0_owned: Vec<u8>;
+        let regs: &[u8] = if lv_r0.contains(&k) {
+            let mut o: Vec<u8> = regs.iter().copied().filter(|r| *r != 4 && *r != 5).collect();
+            o.sort_by_key(|r| if *r <= 2 { *r } else { 3 + *r });
+            lvr0_owned = o;
+            &lvr0_owned
+        } else {
+            regs
+        };
         for r in regs {
             if l012 && *r > 2 && !csb_tc && !kd7 && !v.borrow().name.starts_with(".km") && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
                 continue;
