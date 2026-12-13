@@ -228,10 +228,19 @@ impl Ty {
                     }
                     return m.far_code;
                 }
-                if t.q & Q_FAR != 0 {
+                // (a pointer to an array: the elements' memory qualifier)
+                let mut q = t.q;
+                if std::env::var_os("NOARRPFAR").is_none() {
+                    let mut e: &Ty = t;
+                    while let TyKind::Array(x, _) = &e.kind {
+                        e = x;
+                        q |= e.q;
+                    }
+                }
+                if q & Q_FAR != 0 {
                     return true;
                 }
-                if t.q & (Q_NEAR | Q_IO) != 0 || t.q & Q_DIRECT != 0 && !m.far_data {
+                if q & (Q_NEAR | Q_IO) != 0 || q & Q_DIRECT != 0 && !m.far_data {
                     return false;
                 }
                 m.far_data

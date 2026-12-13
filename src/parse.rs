@@ -1632,6 +1632,8 @@ impl<'a> Parser<'a> {
                 };
                 let l = self.convert(l, &ct);
                 let r = self.convert(r, &ct);
+                // k + x: made as x + k (NOKADD)
+                let (l, r) = if op == Add && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
                 let e = self.mk(ExprKind::Bin(op, Box::new(l), Box::new(r)), ct, line);
                 fold_expr(e)
             }
@@ -2017,6 +2019,12 @@ impl<'a> Parser<'a> {
                         let c = self.mk(ExprKind::Const(total as i64), Ty::int(), line);
                         return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
                     }
+                    // p->m at offset 0: the pointer itself (NOMEMB0)
+                    if let (ExprKind::Deref(p), true) = (&x.kind, total == 0 && !std::ptr::eq(x, &e) && std::env::var_os("NOMEMB0").is_none() && matches!(&x.kind, ExprKind::Deref(p) if matches!(p.kind, ExprKind::Var(_)))) {
+                        let mut base = (**p).clone();
+                        base.ty = ty.clone();
+                        return base;
+                    }
                 }
                 if let ExprKind::Member(b, _, off, None) = &e.kind {
                     if *off > 0 {
@@ -2166,7 +2174,22 @@ impl<'a> Parser<'a> {
     }
 
     pub fn convert(&self, e: Expr, to: &Ty) -> Expr {
-        let e = self.decay(e);
+        let mut e = self.decay(e);
+        // a far row's address taken as a value, `&sym + e1 + e2`: the
+        // subscripts summed, the symbol added last (NOFARROWSUM)
+        if e.ty.is_far_ptr(&self.o.model) && std::env::var_os("NOFARROWSUM").is_none() {
+            if let ExprKind::Bin(BinOp::Add, q0, e2) = &e.kind {
+                if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
+                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    if sym && const_of_expr(e1).is_none() && const_of_expr(e2).is_none() && !e1.ty.is_ptr() && !e2.ty.is_ptr() {
+                        let mut ity = e2.ty.clone();
+                        ity.q |= Q_ROWSUM;
+                        let sum = self.mk(ExprKind::Bin(BinOp::Add, e1.clone(), e2.clone()), ity, e.line);
+                        e = self.mk(ExprKind::Bin(BinOp::Add, q.clone(), Box::new(sum)), e.ty.clone(), e.line);
+                    }
+                }
+            }
+        }
         if to.is_struct() || to.is_void() {
             return e;
         }

@@ -8,3 +8,6 @@ license = "MIT"
 
 [profile.release]
 debug = "line-tables-only"
+
+[workspace]
+members = [".", "asm"]

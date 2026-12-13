@@ -139,52 +139,57 @@ runs them on an emulator.
 
 ## Towards a self-contained toolchain
 
-Today the compiler produces assembly, and the rest of the build still uses
-Softune: the assembler, linker, converter, runtime library and headers. A
-toolchain with no Fujitsu software needs the following.
+The compiler produces assembly. The assembler, linker, S-record converter,
+runtime library and startup code in `asm/` (see [asm/README.md](asm/README.md))
+take it from there. With them, the firmware image used as the reference has
+been rebuilt byte for byte with no Softune tool. What is still missing for
+a toolchain with no Fujitsu software:
 
 **Compiler**
 - [x] Byte-identical output at `-O 0`, `-O 1` and `-K SIZE` on the corpus
 - [x] Byte-identical output at `-O 3`, `-O 4` and `-K SPEED` on the corpus
 - [ ] Floating point (currently fails as an unsupported construct)
-- [ ] Wider testing beyond the corpus: long fuzzing runs against the
-      original, and other F2MC-16 code bases
-- [ ] `-c` without FASM907S: the driver currently calls the original
-      assembler to make objects
+- [ ] Wider testing beyond the corpus (in progress): fuzzing against the
+      original, a second private code base, and public F2MC-16 code (see
+      Acknowledgements)
+- [ ] `-c` without FASM907S: the driver still calls the original
+      assembler to make objects (`fasm907` can now take its place)
 
 **Assembler (replacement for FASM907S)**
-- [ ] Every instruction form and addressing mode encoded, checked against
+- [x] Every instruction form and addressing mode encoded, checked against
       the original's listings
-- [ ] Directives used by compiler output and hand-written code (`.SECTION`,
+- [x] Directives used by compiler output and hand-written code (`.SECTION`,
       `.DATA.*`, `.RES.*`, `.ALIGN`, `.EQU`, `.GLOBAL`/`.IMPORT`, …)
-- [ ] Debug directives (`._LINE`, `._SYMBOL`, …): accepted, and later
-      emitted as debug information
-- [ ] An object format of our own, with sections, symbols and relocations
+- [x] Debug directives (`._LINE`, `._SYMBOL`, …) accepted
+- [ ] Debug information emitted from them
+- [x] An object format of our own, with sections, symbols and relocations
+- [ ] Objects byte-identical to the original's
 
 **Linker (replacement for FLNK907S)**
-- [ ] Section placement (`-sc`), ordering and alignment as the original
+- [x] Section placement (`-sc`), ordering and alignment as the original
       does it
-- [ ] Symbol resolution, and relocation of every field kind (8/16/24-bit,
+- [x] Symbol resolution, and relocation of every field kind (8/16/24-bit,
       bank bytes)
-- [ ] Map file
+- [x] Map file (our own layout)
 
 **Converter (replacement for F2MS)**
-- [ ] Motorola S-record output matching the original's
+- [x] Motorola S-record output matching the original's
 - [ ] Raw binary output
 
 **Runtime library and startup**
-- [ ] Integer helpers the compiler calls: `MULL`, `MULUL`, `DIVW`,
-      `DIVUL`, `MODW`, `MODUL`
-- [ ] `memcpy`, `memset`, `memcmp`, and the rest of the C library the
-      headers declare
+- [x] Integer helpers the compiler calls: `MULL`, `MULUL`, `DIVW`,
+      `DIVUL`, `MODW`, `MODUL` (and `DIVL`, `MODL`)
+- [x] `memcpy`, `memset`, `memcmp`
+- [ ] The rest of the C library the headers declare
 - [ ] Floating-point helpers (needed with compiler float support)
-- [ ] Startup code: stack, copying initialised data, clearing
-      zero-initialised data, calling `main`, interrupt vector table
+- [x] Startup code: stack, copying initialised data, clearing
+      zero-initialised data, calling `main`, reset vector
+- [ ] Interrupt vector table
 - [ ] Headers: freely licensed replacements for the standard headers and
       MCU register definitions
 
 **End-to-end check**
-- [ ] Rebuild a complete firmware image with only these tools, and confirm
+- [x] Rebuild a complete firmware image with only these tools, and confirm
       it is byte-identical to one built with the original toolchain
 
 These tools are to be built in the same black-box way as the compiler:
@@ -207,6 +212,7 @@ without disassembling Fujitsu's binaries or libraries.
 | `tools/compare.py` | compiles the corpus with ours and compares per function (`-x` exact, `VAR=O1` for a variant) |
 | `tools/probe.sh`, `tools/pbatch.py` | run C snippets through the original to work out its rules |
 | `tools/fuzz/` | random-program differential testing against the original |
+| `asm/` | assembler (`fasm907`), linker (`flnk907`), S-record converter (`f2ms`), runtime library and startup code; see `asm/README.md` and `asm/NOTES.md` |
 
 ## Workflow
 

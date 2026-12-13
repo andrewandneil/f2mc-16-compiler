@@ -1,0 +1,20 @@
+[package]
+name = "f2asm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Assembler, linker and S-record converter for the F2MC-16 family, compatible with Softune FASM907S, FLNK907S and F2MS"
+
+[dependencies]
+
+[[bin]]
+name = "fasm907"
+path = "src/bin/fasm907.rs"
+
+[[bin]]
+name = "flnk907"
+path = "src/bin/flnk907.rs"
+
+[[bin]]
+name = "f2ms"
+path = "src/bin/f2ms.rs"

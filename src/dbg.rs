@@ -165,6 +165,14 @@ impl Dbg {
                 // an array level carries no io qualifier (its elements do)
                 let mut a = t.clone();
                 a.q &= !Q_IO;
+                // (and is far when its elements are)
+                if a.q & (Q_FAR | Q_NEAR) == 0 && std::env::var_os("NOARRPFAR").is_none() {
+                    let mut e = t;
+                    while let TyKind::Array(x, _) = &e.kind {
+                        e = x;
+                    }
+                    a.q |= e.q & Q_FAR;
+                }
                 Self::quals(tail, &a, m);
             } else {
                 Self::quals(tail, t, m);
