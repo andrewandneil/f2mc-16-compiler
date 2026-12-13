@@ -4441,6 +4441,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = if std::env::var("NOSAMETEST").is_err() { same_test(body) } else { body };
     let body = if std::env::var("NOREDTEST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 { red_test(body) } else { body };
     let body = if std::env::var("NOPASSTEST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 { passed_test(body) } else { body };
+    let body = if std::env::var("NOTERNCHAIN").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 { tern_chain(body) } else { body };
     let body = if std::env::var("NOELSESINK").is_err() { else_sink(body) } else { body };
     ptrace(9, &body);
     // (-O 3: dead jumps dropped first, a jump to just past them going too (NODAJ3; timer_start))
@@ -8315,6 +8316,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let pm1 = |v: &VarRef| -> u64 { if psacr(v) { 1 } else { 0 } };
         let wa = (w.get(&vkey(a.1)).copied().unwrap_or(0) * if ps(a.1) { pm } else if fa(a.1) { mul } else { 1 }).saturating_sub(pm1(a.1));
         let wb = (w.get(&vkey(b.1)).copied().unwrap_or(0) * if ps(b.1) { pm } else if fa(b.1) { mul } else { 1 }).saturating_sub(pm1(b.1));
+        // (a kept global's address against a parameter's stand-in whose load
+        // is not counted: its penalty one less (NOGPSACR; mod
+        // tuner_fm_seek_up))
+        let gpa = |v: &VarRef, o: &VarRef| -> u64 { (std::env::var("NOGPSACR").is_err() && &*v.borrow().name == ".g" && psacr(o)) as u64 };
+        let (wa, wb) = (wa + gpa(a.1, b.1), wb + gpa(b.1, a.1));
         let cf = std::env::var("CSEFIRST").is_ok();
         let ca = cf && a.1.borrow().name.starts_with(".cse");
         let cb = cf && b.1.borrow().name.starts_with(".cse");
@@ -22680,4 +22686,120 @@ fn a_dead_past<'a>(it: &mut impl Iterator<Item = &'a Line>) -> bool {
         }
     }
     false
+}
+
+/// Optimized (-O 3 and up): two conditional values in a row on one unchanged
+/// zero test (`x = c ? a : b; y = c ? d : e;`): the second test dropped,
+/// each arm going on into the matching arm of the second, the code between
+/// copied into both (NOTERNCHAIN; mod tuner_fm_select, audio_set_tone).
+fn tern_chain(mut body: Vec<Line>) -> Vec<Line> {
+    let is_line = |l: &Line| matches!(l, Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE"));
+    // (the tested operand: a register word or a frame slot)
+    let test_of = |l: &Line| -> Option<(String, String)> {
+        let Line::Ins(o, a) = l else { return None };
+        if !matches!(o.as_str(), "MOV" | "MOVW") { return None; }
+        let r = a.strip_prefix("A, ")?;
+        let reg = (r.starts_with("RW") || r.starts_with("VW")) && r.len() >= 3 && r[2..].bytes().all(|b| b.is_ascii_digit());
+        let fr = r.strip_prefix("@RW3+").map_or(false, |k| k.parse::<i32>().is_ok());
+        if reg || fr { Some((o.clone(), a.clone())) } else { None }
+    };
+    let rl_of = |r: &str| -> Option<String> { r.strip_prefix("RW").and_then(|n| n.parse::<u32>().ok()).map(|n| format!("RL{}", n / 2)) };
+    // (an arm's instruction leaving the tested operand alone)
+    let keeps = |l: &Line, opnd: &str| -> bool {
+        match l {
+            Line::Dbg(_) => true,
+            Line::Ins(o, a) => {
+                if o.starts_with("CALL") || o.starts_with("RET") || o == "JMP" || o.starts_with("INT") || o.starts_with("MOVS") || o.starts_with("SCEQ") || o.starts_with("FILS") || o.starts_with("XCH") || o.starts_with("PUSH") || o.starts_with("POP") || o.starts_with('.') {
+                    return false;
+                }
+                let first = a.split(',').next().unwrap_or("").trim();
+                if let Some(k) = opnd.strip_prefix("@RW3+") {
+                    let k: i32 = k.parse().unwrap();
+                    if first.contains('@') || first.contains(':') {
+                        match first.strip_prefix("@RW3+").and_then(|m| m.parse::<i32>().ok()) {
+                            Some(m) if (m - k).abs() >= 4 => {}
+                            _ => return false,
+                        }
+                    }
+                    !first.starts_with("RW3") && !first.starts_with("RL1")
+                } else {
+                    let rl = if opnd.starts_with("RW") { rl_of(opnd).unwrap() } else { "VL".to_string() };
+                    let toks: Vec<&str> = a.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+                    !(toks.contains(&opnd) || toks.contains(&rl.as_str()) || opnd.starts_with("VW") && toks.iter().any(|t| t.starts_with("VL"))) || (matches!(o.as_str(), "MOV" | "MOVW") && a == &format!("A, {}", opnd))
+                }
+            }
+            _ => false,
+        }
+    };
+    // (an arm reading neither A nor AH before loading A)
+    let fresh_a = |arm: &[Line]| -> bool {
+        for l in arm {
+            let Line::Ins(o, a) = l else { continue };
+            if a == "A" || o.starts_with("SWAP") || o.starts_with("EXT") || o.starts_with("ZEXT") { return false; }
+            if matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVL") && a.starts_with("A, ") && !a[3..].contains('A') {
+                return true;
+            }
+            let toks: Vec<&str> = a.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            if toks.contains(&"A") || toks.contains(&"AH") || toks.contains(&"AL") { return false; }
+        }
+        true
+    };
+    loop {
+        let used = |b: &[Line], n: &str| b.iter().filter(|l| matches!(l, Line::Br(_, _, t) if t == n) || matches!(l, Line::Ins(_, a) if a.contains(&format!("#{}", n)))).count();
+        let mut done = false;
+        'outer: for i in 0..body.len() {
+            let Line::Br(op, pre, la) = &body[i] else { continue };
+            if !pre.is_empty() || !matches!(op.as_str(), "BEQ" | "BNE") { continue; }
+            let Some(t0) = (0..i).rev().find(|&k| !matches!(body[k], Line::Dbg(_))) else { continue };
+            let Some((to, ta)) = test_of(&body[t0]) else { continue };
+            let opnd = ta[3..].to_string();
+            // (the first arm, to its jump on)
+            let mut j = i + 1;
+            while j < body.len() && keeps(&body[j], &opnd) { j += 1; }
+            let Some(Line::Br(bo, bp, lb)) = body.get(j) else { continue };
+            if bo != "BRA" || !bp.is_empty() || !matches!(body.get(j + 1), Some(Line::Label(n)) if n == la) { continue; }
+            let t1 = (i + 1, j);
+            let mut k = j + 2;
+            while k < body.len() && keeps(&body[k], &opnd) { k += 1; }
+            if !matches!(body.get(k), Some(Line::Label(n)) if n == lb) { continue; }
+            let f1 = (j + 2, k);
+            // (the code between, then the same test)
+            let mut m = k + 1;
+            while m < body.len() && keeps(&body[m], &opnd) { m += 1; }
+            let Some(Line::Br(op2, pre2, lc)) = body.get(m) else { continue };
+            if op2 != op || !pre2.is_empty() { continue; }
+            let Some(t2) = (k + 1..m).rev().find(|&q| !matches!(body[q], Line::Dbg(_))) else { continue };
+            if body[t2] != Line::Ins(to.clone(), ta.clone()) { continue; }
+            if body[k + 1..t2].iter().any(|l| matches!(l, Line::Dbg(_)) && !is_line(l)) || body[t2 + 1..m].iter().any(|l| !is_line(l)) { continue; }
+            let join: Vec<Line> = body[k + 1..t2].iter().filter(|l| !matches!(l, Line::Dbg(_))).cloned().collect();
+            // (the second arms: any code with no label or jump)
+            let plain = |l: &Line| matches!(l, Line::Dbg(_) | Line::Ins(..));
+            let mut n = m + 1;
+            while n < body.len() && plain(&body[n]) { n += 1; }
+            let Some(Line::Br(bo2, bp2, ld)) = body.get(n) else { continue };
+            if bo2 != "BRA" || !bp2.is_empty() || !matches!(body.get(n + 1), Some(Line::Label(x)) if x == lc) { continue; }
+            let mut p = n + 2;
+            while p < body.len() && plain(&body[p]) { p += 1; }
+            if !matches!(body.get(p), Some(Line::Label(x)) if x == ld) { continue; }
+            let (t2a, f2a) = ((m + 1, n), (n + 2, p));
+            if !fresh_a(&body[t2a.0..t2a.1]) || !fresh_a(&body[f2a.0..f2a.1]) { continue; }
+            if used(&body, la) != 1 || used(&body, lb) != 1 || used(&body, lc) != 1 || ld == la || ld == lb {
+                continue;
+            }
+            let mut out: Vec<Line> = body[..=i].to_vec();
+            out.extend_from_slice(&body[t1.0..t1.1]);
+            out.extend(join.iter().cloned());
+            out.extend_from_slice(&body[t2a.0..t2a.1]);
+            out.push(Line::Br("BRA".into(), String::new(), ld.clone()));
+            out.push(Line::Label(la.clone()));
+            out.extend_from_slice(&body[f1.0..f1.1]);
+            out.extend(join.iter().cloned());
+            out.extend_from_slice(&body[f2a.0..f2a.1]);
+            out.extend_from_slice(&body[p..]);
+            body = out;
+            done = true;
+            break 'outer;
+        }
+        if !done { return body; }
+    }
 }
