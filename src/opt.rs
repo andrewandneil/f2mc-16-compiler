@@ -6295,7 +6295,9 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                         let mut all = 0usize;
                                         walk_expr(e2, &mut |y| {
                                             if let ExprKind::Bin(BinOp::Mul, a2, k2) = &y.kind {
-                                                if matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key) && matches!(const_val(k2), Some(c) if c > 0 && (c & (c - 1) != 0 || std::env::var("NOFLMUL2").is_err() && c > 1)) && y.ty.size(&Default::default()) == 4 {
+                                                // (a word product by a power of two, kept by cse_block, so too (NOROWKW))
+                                                let kw = std::env::var("NOROWKW").is_err() && y.ty.size(&Default::default()) == 2 && matches!(const_val(k2), Some(c) if c > 1 && c & (c - 1) == 0);
+                                                if matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key) && (matches!(const_val(k2), Some(c) if c > 0 && (c & (c - 1) != 0 || std::env::var("NOFLMUL2").is_err() && c > 1)) && y.ty.size(&Default::default()) == 4 || kw) {
                                                     here += 1;
                                                     prods.push(sx(y));
                                                 }
@@ -6327,6 +6329,14 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     }
                                     p2
                                 };
+                                // (a word row (NOROWKW): kept by cse_block, set first)
+                                let row_keep_w = row_keep && n.get(&key).copied() != Some(1) && std::env::var("NOROWKW").is_err() && {
+                                    let mut w = false;
+                                    if let Stmt::Expr(e2) = &v[j] {
+                                        walk_expr(e2, &mut |y| if let ExprKind::Bin(BinOp::Mul, a2, _) = &y.kind { w |= y.ty.size(&Default::default()) == 2 && matches!(&strip_casts(a2).kind, ExprKind::Var(z) if vkey(z) == key); });
+                                    }
+                                    w
+                                };
                                 // (a copy into a local never read, then the read: past it)
                                 let mut copied_dead = false;
                                 if std::env::var("NOFWDCOPY").is_err() && j + 1 < v.len() && n.get(&key).copied() == Some(2) {
@@ -6340,13 +6350,13 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     }
                                 }
                                 if std::env::var("DBGFWD").ok().as_deref() == Some(&*x.borrow().name) {
-                                    eprintln!("FWD cand={} n={:?} tree={} next={}", cands.contains(&key), n.get(&key), tree, match &v[j] { Stmt::Expr(e) => sx(e), Stmt::Switch(e, ..) => format!("switch {}", sx(e)), _ => "other".into() });
+                                    eprintln!("FWD cand={} n={:?} tree={} ro={} rk={} rkw={} next={}", cands.contains(&key), n.get(&key), tree, row_once, row_keep, row_keep_w, match &v[j] { Stmt::Expr(e) => sx(e), Stmt::Switch(e, ..) => format!("switch {}", sx(e)), _ => "other".into() });
                                 }
                                 // (a compound assignment folded: not carried in A)
                                 let sw_val = std::env::var("NOFOLDKEEP").is_err() && FOLDED.with(|m| m.borrow().contains(&e.line));
                                 if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && (x.borrow().ty.size(&Default::default()) <= 2 || std::env::var("NOFWDLONG").is_err() && x.borrow().ty.size(&Default::default()) == 4 && x.borrow().ty.is_integer()) && !tree && !sw_val {
-                                    if let Some(u) = stmt_first_leaf(&v[j]) {
-                                        if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
+                                    if let Some(u) = stmt_first_leaf(&v[j]).or(if row_keep_w { Some(&**l) } else { None }) {
+                                        if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) || row_keep_w {
                                             if copied_dead {
                                                 COPY_DEAD.with(|m| m.borrow_mut().insert(key));
                                             }

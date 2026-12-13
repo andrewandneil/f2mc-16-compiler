@@ -11266,7 +11266,8 @@ impl<'a> Gen<'a> {
                 if let ExprKind::Bin(BinOp::Add, gx, k) = &strip_casts(p).kind {
                     if let (ExprKind::Bin(BinOp::Add, g, x), Some(k)) = (&strip_casts(gx).kind, const_of(k)) {
                         let g = match &g.kind { ExprKind::Cast(y, false) if y.ty.size(&self.m) == 2 => &**y, _ => &**g };
-                        if k > 0 && matches!(&strip_casts(g).kind, ExprKind::Var(v) if &*v.borrow().name == ".g") && matches!(&strip_casts(x).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb") {
+                        // (a named pointer local so too (NOGCSBKP))
+                        if k > 0 && matches!(&strip_casts(g).kind, ExprKind::Var(v) if &*v.borrow().name == ".g" || std::env::var("NOGCSBKP").is_err() && !v.borrow().name.starts_with('.') && strip_casts(g).ty.is_ptr() && !v.borrow().global) && matches!(&strip_casts(x).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb") {
                             if let (Some(mg @ Mem::Rv(_)), Some(mx @ Mem::Rv(_))) = (self.mem_operand(strip_casts(g)), self.mem_operand(strip_casts(x))) {
                                 self.emit("MOVW", &format!("A, {}", mx.fmt()));
                                 if k <= 15 {
@@ -11534,7 +11535,10 @@ impl<'a> Gen<'a> {
                             let _ = start;
                             // (RL3 when the second is scaled itself)
                             let scaled = matches!(&strip_casts(rest[1]).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, ..));
-                            let t = if scaled { 3 } else { 2 };
+                            // (optimized, RW0/RW1 free of locals: RL0 for
+                            // both (NOFROWRL0))
+                            let free01 = !scaled && self.rt == 0 && self.level() >= 1 && !self.reg_vars.values().any(|r| *r <= 1) && std::env::var("NOFROWRL0").is_err();
+                            let t = if scaled { 3 } else if free01 { 0 } else { 2 };
                             self.use_reg(2 * t);
                             self.use_reg(2 * t + 1);
                             self.emit("MOVL", &format!("RL{}, A", t));
@@ -11542,6 +11546,10 @@ impl<'a> Gen<'a> {
                             self.emit("ADDL", &format!("A, RL{}", t));
                             let s = if k == 0 { sym } else if k < 0 { format!("{}{}", sym, k) } else { format!("{}+{}", sym, k) };
                             self.emit("ADDL", &format!("A, #{}", s));
+                            if free01 {
+                                self.emit("MOVL", "RL0, A");
+                                return Mem::RegL(0, 0);
+                            }
                             self.use_reg(4);
                             self.use_reg(5);
                             self.emit("MOVL", "RL2, A");
@@ -18626,7 +18634,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // (a local left in A for a kept row: the value, a byte extended)
         if matches!(m, Mem::InA) && std::env::var("NOFLMUL2").is_err() {
             self.ev(r);
-            if sz == 1 {
+            // (a call's byte: as it comes back (NOROWKWZ))
+            if sz == 1 && !(std::env::var("NOROWKWZ").is_err() && matches!(strip_casts(r).kind, ExprKind::Call(..))) {
                 self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
             }
             return;
