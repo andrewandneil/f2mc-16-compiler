@@ -450,7 +450,8 @@ pub struct Func {
 pub enum TopItem {
     Func(Func),
     Var(VarRef),
-    Asm(String),
+    /// `#pragma asm` at file level: its text and each line's (file, line)
+    Asm(String, Vec<(u32, u32)>),
     Pragma(Vec<String>),
 }
 

@@ -887,7 +887,8 @@ impl Pp {
             cands.push((p, disp));
         }
         for d in &self.opts.include_dirs {
-            let disp = format!("{}\\{}", d.to_string_lossy().replace('/', "\\"), fname.replace('/', "\\"));
+            // (the name as written: the original keeps its `/`, "include\\IO/x.h")
+            let disp = format!("{}\\{}", d.to_string_lossy().replace('/', "\\"), fname);
             cands.push((d.join(&fname_n), disp));
         }
         for d in &self.opts.sys_dirs {
@@ -895,7 +896,7 @@ impl Pp {
                 Some(s) => s.clone(),
                 None => d.to_string_lossy().to_string(),
             };
-            let disp = format!("{}\\{}", base, fname.replace('/', "\\"));
+            let disp = format!("{}\\{}", base, fname);
             cands.push((d.join(&fname_n), disp));
         }
         for (p, disp) in cands {
@@ -1213,11 +1214,12 @@ fn paste(mut lhs: Vec<Tok>, mut rhs: Vec<Tok>) -> Vec<Tok> {
 
 fn display_join(parent: &str, name: &str) -> String {
     // Names of quoted includes are relative to the including file's
-    // directory, printed the way the original does ("include\\io.h").
-    let name = name.replace('/', "\\");
+    // directory, printed the way the original does ("include\\io.h",
+    // ".\\io.h" next to a main file given without a directory), the name
+    // as written (a `/` in it kept)
     match parent.rfind('\\') {
         Some(p) => format!("{}\\{}", &parent[..p], name),
-        None => name,
+        None => format!(".\\{}", name),
     }
 }
 

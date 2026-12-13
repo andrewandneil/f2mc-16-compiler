@@ -533,9 +533,13 @@ thread_local! {
     /// whole file, wherever the pragma stands; after any `-s` of the same
     /// section) (NOPRAGSEC)
     static PRAGMA_SECS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `#pragma section DEF=NAME, .., locate=ADDR`: the sections placed at an
+    /// address (`LOCATE=H'ADDR` for their ALIGN) (NOPRAGLOC)
+    static PRAGMA_LOCS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Model) -> String {
+    PRAGMA_LOCS.with(|l| l.borrow_mut().clear());
     PRAGMA_SECS.with(|p| {
         let mut p = p.borrow_mut();
         p.clear();
@@ -549,6 +553,17 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
                 if let Some((d, n)) = spec.split_once('=') {
                     if !d.is_empty() && !n.is_empty() {
                         p.push((d.to_string(), n.to_string()));
+                        if std::env::var("NOPRAGLOC").is_err() {
+                            for part in t.split(',').skip(1) {
+                                if let Some((k, a)) = part.split_once('=') {
+                                    if k.eq_ignore_ascii_case("locate") {
+                                        if let Some(a) = crate::pp::parse_int(a) {
+                                            PRAGMA_LOCS.with(|l| l.borrow_mut().push((n.to_string(), a)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -749,6 +764,10 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
     if !m.far_code {
         g.code_section = "CODE".into();
     }
+    // (a `#pragma section` naming the code's section (NOPRAGCODE))
+    if std::env::var("NOPRAGCODE").is_err() {
+        g.code_section = if m.far_code { g.far_sec("CODE", stem) } else { g.section_name("CODE") };
+    }
     F16.store(g.f16, std::sync::atomic::Ordering::Relaxed);
     FAR_DATA.store(g.m.far_data, std::sync::atomic::Ordering::Relaxed);
     if cfg.inf.as_deref() == Some("SRCIN") {
@@ -756,7 +775,26 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
         let t = String::from_utf8_lossy(&b).to_string();
         g.inf_src = Some(t.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect());
     }
-    g.unit(unit, files, stem)
+    let text = g.unit(unit, files, stem);
+    // (a section placed by `#pragma section .. locate=`: LOCATE for its ALIGN)
+    let locs = PRAGMA_LOCS.with(|l| l.borrow().clone());
+    if locs.is_empty() {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for l in text.split_inclusive('\n') {
+        if let Some(rest) = l.strip_prefix("\t.SECTION\t") {
+            let name = rest.split(',').next().unwrap_or("");
+            if let (Some((_, a)), Some(p)) = (locs.iter().find(|(n, _)| n == name), l.find(", ALIGN=")) {
+                let tail = &l[p + 8..];
+                let tail = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+                out.push_str(&format!("{}, LOCATE=H'{:X}{}", &l[..p], a, tail));
+                continue;
+            }
+        }
+        out.push_str(l);
+    }
+    out
 }
 
 fn lib_name(cfg: &Config) -> String {
@@ -1652,8 +1690,25 @@ impl<'a> Gen<'a> {
                         late.push((at, code.len(), f, self.late_ph - ph0, ln0, self.local_n));
                     }
                 }
-                TopItem::Asm(s) => {
-                    code.push_str(s);
+                TopItem::Asm(s, lines) => {
+                    // (in the code's section, each line marked; the section
+                    // opened again after it; a label numbered (NOPASMSEC))
+                    if std::env::var("NOPASMSEC").is_err() {
+                        if first_code {
+                            let _ = writeln!(code, "\n\t.SECTION\t{}, CODE, ALIGN=1", self.code_section);
+                        }
+                        first_code = true;
+                        self.label_n += 1;
+                        for (l, (fi, ln)) in s.lines().zip(lines.iter().chain(std::iter::repeat(&(0, 0)))) {
+                            if self.dbg_on {
+                                let _ = writeln!(code, "\t._LINE\t{}, {}", fi, ln);
+                            }
+                            code.push_str(l);
+                            code.push('\n');
+                        }
+                    } else {
+                        code.push_str(s);
+                    }
                 }
                 TopItem::Var(v) => self.alloc_var(v),
                 _ => {}
@@ -1825,7 +1880,15 @@ impl<'a> Gen<'a> {
         for v in io {
             let _ = writeln!(s, "\t.GLOBAL\t_{}", v.borrow().name);
         }
-        let rest: Vec<&VarRef> = vars.iter().filter(|v| !is_io(v)).collect();
+        // (defined io variables first, in declaration order, the words not
+        // put ahead (NOIODEF1; probe pe_io))
+        let io_def = |v: &VarRef| std::env::var("NOIODEF1").is_err() && v.borrow().ty.q & Q_IO != 0 && v.borrow().defined;
+        let mut iod: Vec<&VarRef> = vars.iter().filter(|v| io_def(v)).collect();
+        iod.reverse();
+        for v in iod {
+            self.walk_var(&mut s, v, &mut cur_sec, &mut far_const_started, stem);
+        }
+        let rest: Vec<&VarRef> = vars.iter().filter(|v| !is_io(v) && !io_def(v)).collect();
         let (big, small): (Vec<&VarRef>, Vec<&VarRef>) = rest.into_iter().partition(|v| v.borrow().ty.align(&self.m) >= 2);
         // word-aligned: with the aligned local initializer images, in
         // reverse declaration order
@@ -2101,7 +2164,8 @@ impl<'a> Gen<'a> {
             return;
         }
         let ty = vb.ty.clone();
-        let is_const = elem_q(&ty) & Q_CONST != 0;
+        // (const volatile: as an initialized variable (NOCVOLDATA; probe pf_cint))
+        let is_const = elem_q(&ty) & Q_CONST != 0 && !(elem_q(&ty) & Q_VOLATILE != 0 && std::env::var("NOCVOLDATA").is_err());
         let far = ty.q & Q_FAR != 0;
         let dir_split = std::env::var("NODIRINIT").is_err();
         let (sec, kind) = if ty.q & Q_IO != 0 {
@@ -7334,8 +7398,9 @@ impl<'a> Gen<'a> {
         if !(c.is_none() && std::env::var("NOFORNOLN").is_err()) || ret_only {
             self.line(x);
         }
-        // (an empty body's closing line once more)
-        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !(empty_w && o3_skip) && matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) {
+        // (an empty body's closing line once more; so too a bare `;` body's
+        // (NOEMPTYS; ext i2c_Func I2C_Stop))
+        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !(empty_w && o3_skip) && (matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || std::env::var("NOEMPTYS").is_err() && matches!(body, Stmt::Empty(_))) {
             self.line(x);
         }
         // the value the test loaded still in A for the body's first use
@@ -16575,7 +16640,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             self.store_mem(&m, &ty);
                             return;
                         }
-                        if sz <= 2 && !want && same_lvalue(strip_casts(x), l) && !in_reg && !opt_a {
+                        // (optimized too, ~ in place (NONOTMEM; ext global.c InitWatchDog))
+                        if sz <= 2 && !want && same_lvalue(strip_casts(x), l) && !in_reg && (!opt_a || *uop == UnOp::Not && std::env::var("NONOTMEM").is_err()) {
                             let ins = if *uop == UnOp::Neg { "NEG" } else { "NOT" };
                             self.emit(&format!("{}{}", ins, if sz == 2 { "W" } else { "" }), &m.fmt());
                             return;
@@ -17183,7 +17249,23 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             return;
                         }
                     }
-                    if disp == 0 && sz <= 2 && self.mem_operand(pb).is_some() && !pb.ty.is_far_ptr(&self.m) {
+                    // (not an io variable's value: the address first
+                    // (NOIOADDR1; probe pe_io))
+                    let mut io_rd = false;
+                    if std::env::var("NOIOADDR1").is_err() {
+                        crate::ast::walk_expr(r, &mut |x| io_rd |= matches!(&x.kind, ExprKind::Var(v) if v.borrow().ty.q & Q_IO != 0));
+                    }
+                    if io_rd && disp == 0 && sz <= 2 && self.rt == 0 && !pb.ty.is_far_ptr(&self.m) && matches!(self.mem_operand(pb), Some(Mem::Frame(_))) {
+                        let m = self.mem_operand(pb).unwrap();
+                        self.use_reg(0);
+                        self.emit("MOVW", &format!("RW0, {}", m.fmt()));
+                        self.rt = 1;
+                        self.ev(r);
+                        self.rt = 0;
+                        self.store_mem(&Mem::Reg(0, 0), &ty);
+                        return;
+                    }
+                    if disp == 0 && sz <= 2 && self.mem_operand(pb).is_some() && !pb.ty.is_far_ptr(&self.m) && !io_rd {
                         // value, then address: MOVW @AL, AH (no long form)
                         self.ev(r);
                         let m = self.mem_operand(pb).unwrap();
@@ -17922,6 +18004,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.use_reg(0);
             self.emit("MOVSI", "SPB, DTB");
             return;
+        }
+        // (-O 0: a long returned as a byte: loaded whole, extended
+        // (NORETL1; ext bootloader OstatokDiv10))
+        if let ExprKind::Cast(x, _) = &e.kind {
+            if self.level() == 0 && std::env::var("NORETL1").is_err() && e.ty.size(&self.m) == 1 && e.ty.is_integer() && x.ty.is_integer() && x.ty.size(&self.m) == 4 && matches!(&x.kind, ExprKind::Var(_)) {
+                self.ev(x);
+                self.emit0(if e.ty.is_signed() { "EXT" } else { "ZEXT" });
+                return;
+            }
         }
         // (a chain's value of its own, returned as a byte: extended)
         if let ExprKind::Cast(x, _) = &e.kind {

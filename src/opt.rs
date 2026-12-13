@@ -22493,6 +22493,10 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
     fn simple(s: &Stmt) -> bool {
         let mut ok = true;
         walk_stmts(s, &mut |t| if matches!(t, Stmt::Return(..) | Stmt::Label(..) | Stmt::Goto(..) | Stmt::Asm(..)) || matches!(t, Stmt::Decl(v, _) if v.borrow().storage != Storage::Static) { ok = false; });
+        // (nor one with an __asm statement (NOINLASM; probe pe_asminl))
+        if ok && std::env::var("NOINLASM").is_err() {
+            each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Builtin(n, _) if n.starts_with("__asm")) { ok = false; }));
+        }
         ok
     }
     fn walk_stmts(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
@@ -22604,3 +22608,4 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
     });
     let _ = done;
 }
+

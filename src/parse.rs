@@ -12,6 +12,9 @@ pub struct Opts {
     pub uchar: bool,
     pub ubit: bool,
     pub model: Model,
+    /// -O 1 and up: a file-level const integer variable with a constant
+    /// initializer, not volatile, read as its value (NOCONSTG; probe pf_cint)
+    pub fold_const: bool,
 }
 
 #[derive(Clone)]
@@ -60,6 +63,8 @@ pub struct Parser<'a> {
     scopes: Vec<Scope>,
     pub unit: Unit,
     files: Vec<String>,
+    /// parsing the operand of a unary `&`
+    in_addr: bool,
     // current function state
     locals: Vec<VarRef>,
     params: Vec<VarRef>,
@@ -114,6 +119,7 @@ impl<'a> Parser<'a> {
                 tok_lines: Default::default(),
             },
             files,
+            in_addr: false,
             locals: vec![],
             params: vec![],
             cur_ret: None,
@@ -245,8 +251,10 @@ impl<'a> Parser<'a> {
         self.i += 1; // newline
         if words.first().map(|w| w == "asm").unwrap_or(false) {
             let mut body = String::new();
+            let mut lines = vec![];
             while self.is("#asmline") {
                 self.i += 1;
+                lines.push((self.peek().file, self.peek().line));
                 body.push_str(&self.peek().text);
                 body.push('\n');
                 self.i += 1;
@@ -260,9 +268,9 @@ impl<'a> Parser<'a> {
                 self.i += 1;
             }
             if top {
-                self.unit.items.push(TopItem::Asm(body));
+                self.unit.items.push(TopItem::Asm(body, lines));
             } else {
-                self.pending_items.push(TopItem::Asm(body));
+                self.pending_items.push(TopItem::Asm(body, lines));
             }
             return;
         }
@@ -1064,7 +1072,7 @@ impl<'a> Parser<'a> {
             if self.is("#pragma") {
                 let line = self.line();
                 self.pragma(false);
-                if let Some(TopItem::Asm(s)) = self.pending_items.last() {
+                if let Some(TopItem::Asm(s, _)) = self.pending_items.last() {
                     let s = s.clone();
                     self.pending_items.pop();
                     stmts.push(Stmt::Asm(s, line));
@@ -1222,7 +1230,7 @@ impl<'a> Parser<'a> {
         let line = self.line();
         if self.is("#pragma") {
             self.pragma(false);
-            if let Some(TopItem::Asm(s)) = self.pending_items.last() {
+            if let Some(TopItem::Asm(s, _)) = self.pending_items.last() {
                 let s = s.clone();
                 self.pending_items.pop();
                 return Stmt::Asm(s, line);
@@ -1657,6 +1665,10 @@ impl<'a> Parser<'a> {
                 };
                 let l = self.convert(l, &ct);
                 let r = self.convert(r, &ct);
+                // (x / 1: x (NODIV1; ext global.c msDelay))
+                if op == Div && ct.is_integer() && const_of_expr(&r) == Some(1) && std::env::var_os("NODIV1").is_none() {
+                    return l;
+                }
                 // k + x: made as x + k (NOKADD)
                 let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
                 // (x + k1) + k2: x + (k1 + k2), so for | & ^ (NOKREASSOC; ext
@@ -1693,7 +1705,9 @@ impl<'a> Parser<'a> {
                 }
                 "&" => {
                     self.i += 1;
+                    self.in_addr = true;
                     let e = self.cast_expr();
+                    self.in_addr = false;
                     return self.addr_of(e, line);
                 }
                 "*" => {
@@ -1916,6 +1930,19 @@ impl<'a> Parser<'a> {
                         v.borrow_mut().referenced = true;
                         REF_COUNT.with(|m| *m.borrow_mut().entry(Rc::as_ptr(&v) as usize).or_insert(0) += 1);
                         let ty = v.borrow().ty.clone();
+                        // (not as the operand of `&`)
+                        let in_addr = std::mem::take(&mut self.in_addr);
+                        if self.o.fold_const && !in_addr && (v.borrow().global || v.borrow().storage == Storage::Static) && !ty.is_func() && ty.is_integer() && ty.q & crate::ast::Q_CONST != 0 && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                            if let Some(Init::Expr(e)) = &v.borrow().init {
+                                if let Some(k) = const_of_expr(e) {
+                                    let bits = 8 * ty.size(&self.o.model) as u32;
+                                    let k = if bits >= 64 { k } else if ty.is_signed() { (k << (64 - bits)) >> (64 - bits) } else { k & ((1i64 << bits) - 1) };
+                                    let mut cty = ty.clone();
+                                    cty.q &= !crate::ast::Q_CONST;
+                                    return self.mk(ExprKind::Const(k), cty, line);
+                                }
+                            }
+                        }
                         return self.mk(ExprKind::Var(v), ty, line);
                     }
                     Some(Sym::EnumConst(val, ty)) => {
