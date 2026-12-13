@@ -15,6 +15,9 @@ pub struct Opts {
     /// -O 1 and up: a file-level const integer variable with a constant
     /// initializer, not volatile, read as its value (NOCONSTG; probe pf_cint)
     pub fold_const: bool,
+    /// -O 0: a global's member array decays to its constant address, the
+    /// member offset folded into the symbol (NOO0MEMARR; ext probe fc2)
+    pub o0_memarr: bool,
 }
 
 #[derive(Clone)]
@@ -1620,7 +1623,7 @@ impl<'a> Parser<'a> {
                     if !matches!(i.kind, ExprKind::Const(_)) {
                         // (&sym + e) + i -> &sym + (e + i): the symbol is added last
                         if let ExprKind::Bin(Add, q, e1) = &p.kind {
-                            let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                            let sym = gsym_addr(q, self.o.o0_memarr);
                             if sym && !matches!(e1.kind, ExprKind::Const(_)) && !e1.ty.is_ptr() && pty.pointee().map_or(false, |t| t.is_scalar()) {
                                 let mut ity = i.ty.clone();
                                 ity.q |= Q_ROWSUM;
@@ -1670,6 +1673,16 @@ impl<'a> Parser<'a> {
                 } else if r.ty.is_ptr() && !l.ty.is_ptr() {
                     let t = r.ty.clone();
                     (self.convert(l, &t), r)
+                } else if l.ty.is_ptr() && r.ty.is_ptr() && l.ty.is_far_ptr(&self.o.model) != r.ty.is_far_ptr(&self.o.model) && std::env::var_os("NOFARNULL").is_none() && [&l, &r].iter().any(|x| matches!(x.kind, ExprKind::Const(0))) {
+                    // (a far pointer against `(void *)0`: the null made far
+                    // as a near pointer is (NOFARNULL))
+                    if l.ty.is_far_ptr(&self.o.model) {
+                        let t = l.ty.clone();
+                        (l, self.convert(r, &t))
+                    } else {
+                        let t = r.ty.clone();
+                        (self.convert(l, &t), r)
+                    }
                 } else {
                     (l, r)
                 };
@@ -2121,7 +2134,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let ExprKind::Member(b, _, off, None) = &e.kind {
-                    if *off > 0 {
+                    if *off > 0 && !(self.o.o0_memarr && gsym_member(&e) && !el.is_scalar()) {
                         // &s.m == (char *)&s + off, the offset kept as a displacement
                         let mut base = match &b.kind {
                             ExprKind::Deref(p) => (**p).clone(),
@@ -2149,7 +2162,7 @@ impl<'a> Parser<'a> {
         let rewrite = |g: &mut Self, ptr: &Expr| -> Option<Expr> {
             if let ExprKind::Bin(BinOp::Add, q0, e2) = &ptr.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
-                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    let sym = gsym_addr(q, g.o.o0_memarr);
                     if sym && const_of_expr(e1).is_none() && const_of_expr(e2).is_none() && !e1.ty.is_ptr() && !e2.ty.is_ptr() {
                         let mut ity = e2.ty.clone();
                         ity.q |= Q_ROWSUM;
@@ -2193,7 +2206,7 @@ impl<'a> Parser<'a> {
             // &sym[x][i] (an aggregate element): the symbol added last
             if let ExprKind::Bin(BinOp::Add, p, ix) = &i.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &p.kind {
-                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    let sym = gsym_addr(q, self.o.o0_memarr);
                     if sym && const_of_expr(e1).is_none() && const_of_expr(ix).is_none() && !e1.ty.is_ptr() && !ix.ty.is_ptr() {
                         let ity = ix.ty.clone();
                         let sum = self.mk(ExprKind::Bin(BinOp::Add, e1.clone(), ix.clone()), ity, line);
@@ -2274,7 +2287,7 @@ impl<'a> Parser<'a> {
         if e.ty.is_ptr() && std::env::var_os("NOFARROWSUM").is_none() {
             if let ExprKind::Bin(BinOp::Add, q0, e2) = &e.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
-                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    let sym = gsym_addr(q, self.o.o0_memarr);
                     if sym && const_of_expr(e1).is_none() && const_of_expr(e2).is_none() && !e1.ty.is_ptr() && !e2.ty.is_ptr() {
                         let mut ity = e2.ty.clone();
                         ity.q |= Q_ROWSUM;
@@ -2306,6 +2319,12 @@ impl<'a> Parser<'a> {
             return e;
         }
         let line = e.line;
+        // (a near null pointer, `(void *)0`, made far: widened with DTB,
+        // DTB:0000, not folded to the far null (NOFARNULL; an original
+        // compiler bug, gold probe nl1))
+        if matches!(e.kind, ExprKind::Const(0)) && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.o.model) && to.is_ptr() && to.is_far_ptr(&self.o.model) && std::env::var_os("NOFARNULL").is_none() {
+            return self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line);
+        }
         fold_expr(self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line))
     }
 
@@ -2448,6 +2467,20 @@ fn cmpu(x: i64, y: i64, uns: bool, f: fn(i64, i64) -> bool) -> i64 {
     } else {
         f(x, y) as i64
     }
+}
+
+/// s.a.m of a global s (a chain of members, no pointer)
+fn gsym_member(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Member(b, _, _, None) => gsym_member(b),
+        ExprKind::Var(v) => v.borrow().global,
+        _ => false,
+    }
+}
+
+/// &sym, or (at -O 0, o0) &sym.m: a global's constant address
+fn gsym_addr(q: &Expr, o0: bool) -> bool {
+    matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global) || o0 && matches!(v.kind, ExprKind::Member(..)) && gsym_member(v))
 }
 
 fn const_of_expr(e: &Expr) -> Option<i64> {
