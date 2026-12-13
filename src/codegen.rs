@@ -5620,6 +5620,8 @@ impl<'a> Gen<'a> {
                     flat(body, &mut v);
                     v.iter().enumerate().any(|(i, x)| matches!(x, Stmt::Default(_)) && (matches!(v.get(i + 1), Some(Stmt::Break(_)) | None) || std::env::var("NODEFCONT").is_err() && matches!(v.get(i + 1), Some(Stmt::Continue(_)))))
                         // (or a default last, its arm left by a return (NONDURET))
+                        // (or a default last, its arm left by a break (NDUBRK; probe swd d2, d6))
+                        || std::env::var("NONDUBRK").is_err() && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) && matches!(v.last(), Some(Stmt::Break(..))) && v.iter().rposition(|x| matches!(x, Stmt::Default(_))).map_or(false, |d| !v[d..].iter().any(|x| matches!(x, Stmt::Case(..))) && v[d..].iter().filter(|x| matches!(x, Stmt::Break(_))).count() == 1)
                         || std::env::var("NONDURET").is_err() && matches!(v.last(), Some(Stmt::Return(..))) && v.iter().rposition(|x| matches!(x, Stmt::Default(_))).map_or(false, |d| !v[d..].iter().any(|x| matches!(x, Stmt::Case(..) | Stmt::Break(_))))
                 } && !self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef) || matches!(x, Line::Ins(o, a) if o == ".DATA.H" && *a == lnodef));
                 let lnodef = if nd_unused || lthr && envd("LTHR", "2") == "2" && !self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef)) {
@@ -5640,7 +5642,11 @@ impl<'a> Gen<'a> {
                 // (-O 3, late: the label for none unused, numbered after the
                 // break's: the break's that number)
                 let (lnodef, lbrk) = match lbrk {
-                    Some(b) if std::env::var("LNDSWAP").is_ok() && self.in_late && late_nd && !lnodef.is_empty()
+                    Some(b) if (std::env::var("LNDSWAP").is_ok() || std::env::var("NOLNDLAST").is_err() && {
+                        // (or the last arm falling out of the switch, not left by a break (LNDLAST; af_check_start))
+                        fn last(s: &Stmt) -> Option<&Stmt> { match s { Stmt::Block(v, ..) => v.iter().rev().find_map(|x| if matches!(x, Stmt::Empty(_)) { None } else { Some(last(x).unwrap_or(x)) }), _ => Some(s) } }
+                        !matches!(last(body), Some(Stmt::Break(_) | Stmt::Return(..) | Stmt::Continue(_) | Stmt::Goto(..)) | None)
+                    }) && self.in_late && late_nd && !lnodef.is_empty()
                         && b[2..].parse::<u32>().ok().zip(lnodef[2..].parse::<u32>().ok()).map_or(false, |(x, y)| x < y && y < 50000)
                         && !self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef) || matches!(x, Line::Ins(o, a) if o == ".DATA.H" && *a == lnodef)) => {
                         for x in self.out.iter_mut() {
@@ -6418,6 +6424,11 @@ impl<'a> Gen<'a> {
             for _ in 0..std::mem::take(&mut self.gandk_owe) {
                 let _ = self.new_label();
             }
+            // (a known-true lead dropped: the test's line again at the
+            // second operand, as the original reaches it (NOGANDKLN; af_merge_heard))
+            if gk_owe > 0 && std::env::var("NOGANDKLN").is_err() {
+                self.line(cline);
+            }
             self.cond_with(g, false, &lend, &lbody);
         }
         if let Some(p) = self.ifk_move.take() {
@@ -6693,6 +6704,16 @@ impl<'a> Gen<'a> {
                                 match x {
                                     Line::Label(u) | Line::Br(_, _, u) if *u == t => *u = n.clone(),
                                     _ => {}
+                                }
+                            }
+                            // (the inner loop's break line dropped, the step's
+                            // lines as after an inner loop (NOOSMBL, OSMBL=1 lines only; af_mark_heard))
+                            if std::env::var("NOOSMBL").is_err() {
+                                while matches!(self.out.last(), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+                                    self.out.pop();
+                                }
+                                if std::env::var("OSMBL").as_deref() != Ok("1") {
+                                    os_reuse = true;
                                 }
                             }
                         }
@@ -9980,7 +10001,8 @@ impl<'a> Gen<'a> {
             }
             // (optimized: a ?: whose value is not used: an if)
             ExprKind::Cond(c, a, b) if self.level() >= 1 && expr_pure(b) && CONDEFF_LINES.with(|m| m.borrow().contains(&e.line)) => {
-                let skip1 = self.tskip1();
+                // (-O 3, late: anywhere (NOTSKIPEFF; tuner_init, probes ce, tsk))
+                let skip1 = self.tskip1() || std::env::var("NOTSKIPEFF").is_err() && self.in_late;
                 if skip1 {
                     self.label_n += 1;
                 }
