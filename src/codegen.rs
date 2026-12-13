@@ -2231,6 +2231,7 @@ impl<'a> Gen<'a> {
                     crate::opt::lh_cse_merge(&mut b2);
                     tmps.extend(crate::opt::cse_rowsum(&mut b2));
                     tmps.extend(crate::opt::cse_block(&mut b2));
+                    tmps.extend(crate::opt::cse_gprod(&mut b2));
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
                     tmps.extend(crate::opt::cse_iflrow(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
@@ -8135,7 +8136,10 @@ impl<'a> Gen<'a> {
                     }
                     _ => false,
                 };
-                if let Some(m) = rv(self, b).filter(|_| self.is_simple(a) || far_el(self, a) || ix_el || ix_el2) {
+                // (or any byte element read through a computed address (NOCMPRVD;
+                // af_demote_freq at -K SIZE))
+                let el_d = std::env::var("NOCMPRVD").is_err() && !has_call(a) && matches!(strip_casts(a).kind, ExprKind::Deref(_)) && strip_casts(a).ty.size(&self.m) == 1;
+                if let Some(m) = rv(self, b).filter(|_| self.is_simple(a) || far_el(self, a) || ix_el || ix_el2 || el_d) {
                     self.ev(a);
                     self.emit("CMPW", &format!("A, {}", m.fmt()));
                     self.br(branch_op(op, uns), target);
@@ -11139,7 +11143,7 @@ impl<'a> Gen<'a> {
                 }
                 // (a kept row offset plus a register less a constant: the
                 // constant's negation added (NOIXSUBKR))
-                let krow = std::env::var("NOIXSUBKR").is_err() && [a, b].iter().any(|x| matches!(&strip_casts(x).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh" && matches!(self.mem_operand(strip_casts(x)), Some(Mem::Rv(q)) if q == r)));
+                let krow = std::env::var("NOIXSUBKR").is_err() && [a, b].iter().any(|x| matches!(&strip_casts(x).kind, ExprKind::Var(v) if (&*v.borrow().name == ".lh" || std::env::var("NOIXCSG").is_err() && &*v.borrow().name == ".csg") && matches!(self.mem_operand(strip_casts(x)), Some(Mem::Rv(q)) if q == r)));
                 if krow {
                     if let ExprKind::Bin(BinOp::Sub, x, k) = &strip_casts(other).kind {
                         if let (Some(Mem::Rv(xr)), Some(k)) = (self.mem_operand(strip_casts(x)).filter(|_| matches!(strip_casts(x).kind, ExprKind::Var(_))), const_of(k).filter(|k| (1..=15).contains(k))) {
@@ -12267,7 +12271,7 @@ impl<'a> Gen<'a> {
                 // constant: the register, the constant's negation added, then
                 // the pointer)
                 // (a kept row offset so too (NOIXSUBKR))
-                let krow = std::env::var("NOIXSUBKR").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh");
+                let krow = std::env::var("NOIXSUBKR").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if &*v.borrow().name == ".lh" || std::env::var("NOIXCSG").is_err() && &*v.borrow().name == ".csg");
                 if (a.ty.is_ptr() || krow) && op == BinOp::Add && self.level() >= 1 && std::env::var("NOIXSUBK").is_err() {
                     if let (Some(Mem::Rv(pr)), ExprKind::Bin(BinOp::Sub, x, k)) = (self.mem_operand(strip_casts(a)), &strip_casts(b).kind) {
                         if let (Some(Mem::Rv(xr)), Some(k)) = (self.mem_operand(strip_casts(x)).filter(|_| matches!(strip_casts(x).kind, ExprKind::Var(_))), const_of(k).filter(|k| (1..=15).contains(k))) {
@@ -12754,6 +12758,15 @@ impl<'a> Gen<'a> {
                             self.emit(&format!("{}W", ins), &format!("A, {}", ma.fmt()));
                             return;
                         }
+                    }
+                }
+                // (a global's product kept in its statement plus a local in a
+                // register: the product first, the local its operand (NOCSGFIRST))
+                if op == BinOp::Add && sz == 2 && std::env::var("NOCSGFIRST").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if &*v.borrow().name == ".csg") && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Rv(_))) && matches!(&strip_casts(b).kind, ExprKind::Var(_)) && !(strip_casts(b).ty.size(&self.m) == 1 && strip_casts(b).ty.is_signed()) {
+                    if let Some(mb @ Mem::Rv(_)) = self.mem_operand(strip_casts(b)) {
+                        self.ev(a);
+                        self.emit("ADDW", &format!("A, {}", mb.fmt()));
+                        return;
                     }
                 }
                 if op != BinOp::Sub && sz <= 2 && const_of(a).is_none() {
