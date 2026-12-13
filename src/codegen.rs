@@ -13019,6 +13019,20 @@ impl<'a> Gen<'a> {
         let from = &x.ty;
         let fs = from.size(&self.m);
         let ts = to.size(&self.m);
+        // a near data pointer made far: its bank DTB, not 0 (NONEARFAR;
+        // wrong code before: ZEXTW gave bank 0; gold probe nl1 t8)
+        if ts == 4 && fs == 2 && to.is_ptr() && from.is_ptr() && !from.is_far_ptr(&self.m) && !from.pointee().map_or(false, |t| t.is_func()) && std::env::var("NONEARFAR").is_err() {
+            if let ExprKind::Const(k) = x.kind {
+                self.emit("MOV", "A, DTB");
+                self.load_const(k & 0xffff, 2, false);
+                return;
+            }
+            if let Some(m) = self.mem_operand(x) {
+                self.emit("MOV", "A, DTB");
+                self.load_mem(&m, from);
+                return;
+            }
+        }
         if let ExprKind::Const(k) = x.kind {
             // (optimized: a near pointer's constant taken unsigned (NOPTRKU;
             // ext dynamicmem sbrk (char *)-1, gold probe sb1 s10))
