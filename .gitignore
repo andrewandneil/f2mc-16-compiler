@@ -1,4 +1,4 @@
-golden/
+/golden
 target/
 *.obj
 __pycache__/

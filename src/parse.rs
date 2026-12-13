@@ -1659,6 +1659,17 @@ impl<'a> Parser<'a> {
                 let r = self.convert(r, &ct);
                 // k + x: made as x + k (NOKADD)
                 let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
+                // (x + k1) + k2: x + (k1 + k2), so for | & ^ (NOKREASSOC; ext
+                // tcp.c `blen + MIN_TCP_HLEN + 1`)
+                if let (ExprKind::Bin(op2, x, k1), Some(k2)) = (&l.kind, const_of_expr(&r)) {
+                    if *op2 == op && matches!(op, Add | And | Or | Xor) && ct.is_integer() && [&l.ty, &x.ty].iter().all(|t| t.is_integer() && t.size(&self.o.model) == ct.size(&self.o.model) && t.is_signed() == ct.is_signed()) && matches!(k1.kind, ExprKind::Const(_)) && std::env::var_os("NOKREASSOC").is_none() {
+                        let k = fold_expr(self.mk(ExprKind::Bin(op, k1.clone(), Box::new(r.clone())), ct.clone(), line));
+                        if const_of_expr(&k).is_some() {
+                            let _ = k2;
+                            return self.mk(ExprKind::Bin(op, x.clone(), Box::new(k)), ct, line);
+                        }
+                    }
+                }
                 let e = self.mk(ExprKind::Bin(op, Box::new(l), Box::new(r)), ct, line);
                 fold_expr(e)
             }
@@ -1919,6 +1930,14 @@ impl<'a> Parser<'a> {
                         if t.text.starts_with("__") && self.is("(") {
                             let name = t.text.to_string();
                             self.i += 1;
+                            // __asm("text"): the text as it is (NOASMSTR; ext
+                            // bootloader.c)
+                            if name == "__asm" && !self.at_end() && self.peek().kind == TK::Str && std::env::var_os("NOASMSTR").is_none() {
+                                let b = self.string_lit_bytes();
+                                self.expect(")");
+                                let txt: String = b.iter().map(|&c| c as char).collect();
+                                return self.mk(ExprKind::Builtin(format!("__asm\u{0}{}", txt), vec![]), Ty::base(Base::Void), line);
+                            }
                             let mut args = vec![];
                             if !self.is(")") {
                                 loop {

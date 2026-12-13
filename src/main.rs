@@ -360,6 +360,9 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     if unit.errors > 0 {
         return false;
     }
+    if cfg.level() >= 1 {
+        opt::inline_pragma(&mut unit);
+    }
     let asm = codegen::generate(cfg, &unit, &files, &stem, &model);
     // a construct the code generator does not handle: refuse rather than
     // write code that is wrong

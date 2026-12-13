@@ -22386,3 +22386,145 @@ pub fn lh_cse_split(body: &mut Stmt) {
     }
     walk(body);
 }
+
+/// Optimized: a call statement to a `#pragma inline` function taking and
+/// giving nothing, with no locals, returns or labels: its body in place,
+/// with its closing line; a static one so made everywhere and not
+/// otherwise referenced is not made (NOPINLINE; ext MXenZen init/debug).
+thread_local! {
+    /// functions made but not written (inlined everywhere)
+    pub static NOEMIT: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default();
+}
+pub fn inline_pragma(unit: &mut crate::parse::Unit) {
+    if std::env::var("NOPINLINE").is_ok() {
+        return;
+    }
+    let mut names: Vec<String> = vec![];
+    for (_, w) in &unit.pragmas {
+        if w.first().map_or(false, |x| x == "inline") {
+            for x in &w[1..] {
+                for n in x.split(',') {
+                    if !n.is_empty() {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    fn simple(s: &Stmt) -> bool {
+        let mut ok = true;
+        walk_stmts(s, &mut |t| if matches!(t, Stmt::Return(..) | Stmt::Label(..) | Stmt::Goto(..) | Stmt::Asm(..)) || matches!(t, Stmt::Decl(v, _) if v.borrow().storage != Storage::Static) { ok = false; });
+        ok
+    }
+    fn walk_stmts(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
+        f(s);
+        match s {
+            Stmt::Block(v, ..) => v.iter().for_each(|x| walk_stmts(x, f)),
+            Stmt::If(_, a, b, _) => {
+                walk_stmts(a, f);
+                if let Some(b) = b {
+                    walk_stmts(b, f);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk_stmts(b, f),
+            _ => {}
+        }
+    }
+    // the inlinable ones: (var, body with its closing line)
+    let mut cands: Vec<(VarRef, Stmt)> = vec![];
+    for it in &unit.items {
+        if let TopItem::Func(f) = it {
+            let vb = f.var.borrow();
+            if !names.iter().any(|n| **n == *vb.name) {
+                continue;
+            }
+            let Some(ft) = vb.ty.func() else { continue };
+            let mut stl = false;
+            crate::ast::walk_stmt(&f.body, &mut |e| if let ExprKind::Var(v) = &e.kind { let b = v.borrow(); stl |= b.storage == Storage::Static && !b.global; });
+            let _ = stl;
+            if !matches!(ft.ret.kind, TyKind::Base(Base::Void)) || !f.params.is_empty() || f.locals.iter().any(|l| l.borrow().storage != Storage::Static) || ft.interrupt || !simple(&f.body) {
+                continue;
+            }
+            let mut v = match &f.body {
+                Stmt::Block(v, ..) => v.clone(),
+                b => vec![b.clone()],
+            };
+            // (an empty one: marked, no line)
+            v.push(Stmt::Empty(if v.is_empty() { INLINE_END } else { f.close_line | INLINE_END }));
+            cands.push((f.var.clone(), Stmt::Block(v, f.close_line, f.open_line)));
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    let find = |e: &Expr| -> Option<usize> {
+        if let ExprKind::Call(g, a) = &e.kind {
+            if a.is_empty() {
+                if let ExprKind::Addr(x) = &g.kind {
+                    if let ExprKind::Var(v) = &x.kind {
+                        return cands.iter().position(|(c, _)| Rc::ptr_eq(c, v));
+                    }
+                }
+            }
+        }
+        None
+    };
+    fn rep(s: &mut Stmt, find: &dyn Fn(&Expr) -> Option<usize>, cands: &[(VarRef, Stmt)], done: &mut Vec<bool>) {
+        match s {
+            Stmt::Expr(e) => {
+                if let Some(i) = find(e) {
+                    done[i] = true;
+                    *s = cands[i].1.clone();
+                }
+            }
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| rep(x, find, cands, done)),
+            Stmt::If(_, a, b, _) => {
+                rep(a, find, cands, done);
+                if let Some(b) = b {
+                    rep(b, find, cands, done);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => rep(b, find, cands, done),
+            _ => {}
+        }
+    }
+    let mut done = vec![false; cands.len()];
+    for it in unit.items.iter_mut() {
+        if let TopItem::Func(f) = it {
+            if cands.iter().any(|(c, _)| Rc::ptr_eq(c, &f.var)) {
+                continue;
+            }
+            rep(&mut f.body, &find, &cands, &mut done);
+        }
+    }
+    // a static one referenced nowhere now: not made
+    let mut refd = vec![false; cands.len()];
+    for it in &unit.items {
+        if let TopItem::Func(f) = it {
+            if cands.iter().any(|(c, _)| Rc::ptr_eq(c, &f.var)) {
+                continue;
+            }
+            crate::ast::walk_stmt(&f.body, &mut |e| {
+                if let ExprKind::Var(v) = &e.kind {
+                    if let Some(i) = cands.iter().position(|(c, _)| Rc::ptr_eq(c, v)) {
+                        refd[i] = true;
+                    }
+                }
+            });
+        }
+    }
+    // (still made, for its labels, but not written)
+    NOEMIT.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        for (i, (c, _)) in cands.iter().enumerate() {
+            if !refd[i] && c.borrow().storage == Storage::Static {
+                m.insert(Rc::as_ptr(c) as usize);
+            }
+        }
+    });
+    let _ = done;
+}
