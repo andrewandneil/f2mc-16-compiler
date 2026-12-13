@@ -7081,6 +7081,8 @@ thread_local! {
     pub static PRIXK_N: std::cell::Cell<u32> = std::cell::Cell::new(0);
     pub static PRIXK_OFF: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     pub static PRIXK_FAIL: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
+    /// a temporary left in a local's register (no register free for it)
+    pub static TEMP_CLASH: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 thread_local! {
@@ -10516,6 +10518,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     }
     if std::env::var("DBGT").is_ok() {
         eprintln!("temps {:?} vars {:?} map {:?} first {:?} held {:?} span {:?}", temps, vars, map, body.iter().find(|l| matches!(l, Line::Ins(..))), held, span);
+    }
+    // (a temporary left in a local's register, none to be had: the
+    // function to be made again without unrolling (NOTCLASH))
+    if std::env::var("NOTCLASH").is_err() && PRIXK_FAIL.with(|c| c.get().is_none()) && temps.contains(&Reg::W(1)) && !map.contains_key(&Reg::W(1)) && vars.contains(&1) {
+        TEMP_CLASH.with(|c| c.set(true));
+        if std::env::var("DBGTCLASH").is_ok() { eprintln!("TCLASH {:?} vars={:?} map={:?}", temps.iter().filter(|r| !matches!(r, Reg::V(_)) && !map.contains_key(r)).collect::<Vec<_>>(), vars, map); }
     }
     for v in vars {
         map.insert(Reg::V(*v), Reg::W(*v));

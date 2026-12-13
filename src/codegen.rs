@@ -450,6 +450,10 @@ pub struct Gen<'a> {
     late_ph0: u32,
     /// generating a function in the late pass
     in_late: bool,
+    /// a function made again without unrolling (its temporaries had no register)
+    no_unroll: bool,
+    /// the function unrolled a loop
+    unrolled_any: bool,
     /// (-O 3: unrolled copies numbered at the function's end: placeholder
     /// range, labels taken first)
     unr_defer: Vec<(u32, u32, u32)>,
@@ -587,6 +591,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             outer_lvs: Vec::new(),
             late_ph0: 0,
             in_late: false,
+            no_unroll: false,
+            unrolled_any: false,
             unr_defer: Vec::new(),
             unr_n: 0,
             unr_while_done: false,
@@ -2331,9 +2337,23 @@ impl<'a> Gen<'a> {
         }
         let snap = (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops, self.out.len(), self.strings.len(), self.templates.len(), self.init_res.len(), self.cinit_res.len());
         crate::opt::EVICT_NEED.with(|c| c.set(None));
+        crate::opt::TEMP_CLASH.with(|c| c.set(false));
+        self.no_unroll = false;
         self.func_once(f);
         let (mut nev, mut npx) = (0, 0);
         loop {
+            // (unrolled, a temporary with no register: made again rolled)
+            if crate::opt::TEMP_CLASH.with(|c| c.replace(false)) && self.unrolled_any && !self.no_unroll {
+                self.no_unroll = true;
+                (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops) = (snap.0, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6);
+                self.out.truncate(snap.7);
+                self.strings.truncate(snap.8);
+                self.templates.truncate(snap.9);
+                self.init_res.truncate(snap.10);
+                self.cinit_res.truncate(snap.11);
+                self.func_once(f);
+                continue;
+            }
             // (the swap-loop rule's code not of the forms handled: made
             // again without it)
             let swf = crate::opt::SWSP_FAIL.with(|c| c.replace(false));
@@ -2365,6 +2385,7 @@ impl<'a> Gen<'a> {
     }
 
     fn func_once(&mut self, f: &Func) {
+        self.unrolled_any = false;
         crate::opt::PRIXK_N.with(|c| c.set(0));
         crate::opt::PRIXK_FAIL.with(|c| c.set(None));
         if std::env::var("DBGL").is_ok() || std::env::var("DBGPRE").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
@@ -2448,7 +2469,7 @@ impl<'a> Gen<'a> {
             UNR_PLAN.with(|m| m.borrow_mut().clear());
             UNR_SETS.with(|m| m.borrow_mut().clear());
             self.unr_defer.clear();
-            if self.in_late && self.loops_late() && std::env::var("NOUNROLL").is_err() && !self.cfg.kopts.iter().any(|k| k == "NOUNROLL") {
+            if self.in_late && self.loops_late() && !self.no_unroll && std::env::var("NOUNROLL").is_err() && !self.cfg.kopts.iter().any(|k| k == "NOUNROLL") {
                 let mut ucs = vec![];
                 unroll_prep(&mut body, &mut ucs);
                 // (an unrolled while's count kept to the end: its register
@@ -2464,6 +2485,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                self.unrolled_any |= !ucs.is_empty();
                 flocals.extend(ucs);
             }
             // a frame array's address kept in a register when used again

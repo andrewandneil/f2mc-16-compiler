@@ -53,6 +53,7 @@ def init_state(rng):
 
 def run(asm_funcs, labels, name, mem, syms, param):
     m = Machine(asm_funcs, labels, syms, bytearray(mem), STUBS)
+    m.watch = {syms['_vc']} if '_vc' in syms else set()
     m.push(param)          # the argument
     # garbage in the registers the caller does not rely on
     m.rw = [0x1111, 0x2222, 0, 0, 0x5555, 0x6666, 0x7777, 0x8888]
@@ -73,7 +74,7 @@ def compare(name, rtype, of, ol, uf, ul, rng):
             try:
                 m = run(f, l, name, mem, syms, param)
                 ret = {'int': m.AL, 'long': m.A, 'unsigned': m.AL}.get(rtype)
-                res.append(('ok', ret, bytes(m.mem[0x100:0x200]) + bytes(m.mem[0x2000:0x2080]), m.rw[0:3] + m.rw[6:8]))
+                res.append(('ok', ret, bytes(m.mem[0x100:0x200]) + bytes(m.mem[0x2000:0x2080]), m.rw[0:3] + m.rw[6:8], m.wreads))
             except EmuError as e:
                 res.append(('err', str(e)))
             except KeyError as e:
@@ -92,6 +93,8 @@ def compare(name, rtype, of, ol, uf, ul, rng):
             return 'memory differs at %s' % [hex(0x100 + i if i < 0x100 else 0x2000 + i - 0x100) for i in diffs[:4]]
         if o[3] != u[3]:
             return 'callee-saved register differs'
+        if o[4] != u[4]:
+            return 'volatile reads differ (orig %d, ours %d) param %d' % (o[4], u[4], param)
     return None
 
 

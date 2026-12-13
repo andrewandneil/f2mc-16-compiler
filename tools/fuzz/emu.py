@@ -88,9 +88,14 @@ class Machine:
         self.ncc = False
         self.steps = 0
         self.at_load = False   # the last instruction loaded A through @A
+        self.watch = set()
+        self.wreads = 0
 
     # --- memory
     def rb(self, a):
+        # (reads of watched (volatile) addresses counted)
+        if a & M16 in self.watch:
+            self.wreads += 1
         return self.mem[a & M16]
 
     def wb(self, a, v):

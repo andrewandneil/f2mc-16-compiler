@@ -99,8 +99,9 @@ def func(i):
         return '%s t%d(int pi) { unsigned char n = %s; %s *p = %s; int sum = 0; while (n--) { %s } gi = sum; gc = n;%s }' % (ty, i, C(['guc & 15', 'pi & 3', '6', 'st.b & 7']), pt, p, el, ret)
     if k == 6:   # row products in a counted loop
         return '%s t%d(int pi) { int i; int t = 0; for (i = 0; i < %d; i++) { t += %s * %d; aw[i & 15] = i * %d + %s; } gi = t;%s }' % (ty, i, n, C(['i', 'gi', 'st.w', 'pi']), C([2, 3, 6, 10]), C([2, 4, 6, 12]), leaf(), ret)
-    if k == 7:   # while with decrement of a global
-        return '%s t%d(int pi) { n8 = %s; while (n8 > 0) { %s n8--; } %s}' % (ty, i, C(['guc & 7', 'pi & 15', '5']), body(None, R(1, 2)), ret)
+    if k == 7:   # while with decrement of a global (the body leaves n8 alone)
+        b = body(None, R(1, 2)).replace('n8 =', 'guc =').replace('n8 +=', 'guc +=').replace('n8 -=', 'guc -=').replace('n8 |=', 'guc |=').replace('n8 ^=', 'guc ^=').replace('n8 = st.b;', 'guc = st.b;')
+        return '%s t%d(int pi) { n8 = %s; while (n8 > 0) { %s n8--; } %s}' % (ty, i, C(['guc & 7', 'pi & 15', '5']), b, ret)
     if k == 8:   # nested counted loops
         return '%s t%d(int pi) { char i, j; for (i = 0; i < %d; i++) { for (j = 0; j < %d; j++) { %s } %s } %s}' % (ty, i, R(2, 6), R(5, 8), body('j', 1), stmt('i'), ret)
     if k == 9:   # guarded loop on a value
