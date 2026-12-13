@@ -558,3 +558,5 @@ pub fn walk_expr_post(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 
 /// Stmt::Empty from a written `;` (the line in the low bits)
 pub const EMPTY_STMT: u32 = 0x2000_0000;
+/// an inlined body's closing line (written past its loop's jump back)
+pub const INLINE_END: u32 = 0x1000_0000;

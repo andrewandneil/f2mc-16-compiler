@@ -1040,7 +1040,13 @@ impl Pp {
             }
             hs.insert(t.text.clone());
             let hs = Rc::new(hs);
-            let body = self.subst(&m, &args, &hs, &t);
+            // (a call over several lines: its expansion is on the line of
+            // its closing parenthesis; ext appLED.c)
+            let mut call = t.clone();
+            if rp.file == t.file && rp.line > t.line && std::env::var_os("NOPPRPLINE").is_none() {
+                call.line = rp.line;
+            }
+            let body = self.subst(&m, &args, &hs, &call);
             for b in body.into_iter().rev() {
                 input.push_front(b);
             }

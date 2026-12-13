@@ -451,6 +451,29 @@ enum Held {
 }
 
 impl<'a> Gen<'a> {
+
+    /// `a && b`, `a || b` as a value: a frame temporary set to 0, then
+    /// to 1 when true.
+    pub(super) fn bool_logic(&mut self, whole: &Expr) {
+        // a frame temporary set to 0, then to 1 when true
+        let f = self.f.as_mut().unwrap();
+        let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
+        let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(3);
+        let t = Mem::Frame(-(off.max(2) as i32));
+        f.temp_next += 1;
+        self.emit("MOVN", "A, #0");
+        self.emit("MOVW", &format!("{}, A", t.fmt()));
+        let ltrue = self.new_label();
+        let lfalse = self.new_label();
+        self.cond_other = Some(ltrue.clone());
+        self.cond(whole, false, &lfalse);
+        self.cond_other = None;
+        self.label(&ltrue);
+        self.emit("MOVN", "A, #1");
+        self.emit("MOVW", &format!("{}, A", t.fmt()));
+        self.label(&lfalse);
+        self.emit("MOVW", &format!("A, {}", t.fmt()));
+    }
     fn d_slot_off(&self, i: usize) -> i32 {
         DT.with(|d| d.borrow().slots.get(i).map(|v| v.borrow().offset))
             .unwrap_or(0)
@@ -577,6 +600,20 @@ impl<'a> Gen<'a> {
             return m;
         }
         if let Some(m) = self.reg_address(e) {
+            // (optimized: a member's displacement added to the symbol just
+            // added (NODFOLD; gold probe d05_mem))
+            if let Mem::Reg(r, d) = m {
+                let n = self.out.len();
+                if d > 0 && self.level() >= 1 && std::env::var("NODFOLD").is_err() && n >= 2
+                    && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOVW" && *a == format!("RW{}, A", r))
+                    && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "ADDW" && a.starts_with("A, #_") && !a[4..].contains(['+', '-']))
+                {
+                    if let Line::Ins(_, a) = &mut self.out[n - 2] {
+                        *a = format!("{}+{}", a, d);
+                    }
+                    return Mem::Reg(r, 0);
+                }
+            }
             return m;
         }
         self.emit("???", "double operand");
@@ -821,10 +858,18 @@ impl<'a> Gen<'a> {
                 let end = self.new_label();
                 // (a third label number taken, not used)
                 self.new_label();
+                // (optimized: the statement's line at each arm (NODARML))
+                let arm_line = if std::env::var("NODARML").is_err() { self.arm_line() } else { None };
                 self.cond(c, false, &else_l);
+                if let Some(n) = arm_line {
+                    self.line(n);
+                }
                 self.d_assign(None, l, a, false);
                 self.br("BRA", &end);
                 self.label(&else_l);
+                if let Some(n) = arm_line {
+                    self.line(n);
+                }
                 self.d_assign(None, l, b, false);
                 self.label(&end);
             }
@@ -846,7 +891,9 @@ impl<'a> Gen<'a> {
                 // l = x++: x's old value kept in a temporary
                 let t = self.d_alloc();
                 self.d_copy_temp_from(t, x);
-                let m = self.d_tmem(t);
+                // (optimized: the sum made from x itself (NODPOSTX; gold
+                // probe d04_expr))
+                let m = if self.level() >= 1 && std::env::var("NODPOSTX").is_err() && matches!(strip_dcasts(x).kind, ExprKind::Var(_)) { self.d_mem(x) } else { self.d_tmem(t) };
                 self.d_push_mem(&m, false);
                 self.d_push_const(if *inc { 1f64 } else { -1f64 }.to_bits());
                 self.call_helper("FADDL");
@@ -1251,7 +1298,9 @@ impl<'a> Gen<'a> {
         let cr = self.const_object_parts(r).is_some();
         let so_l = !cl && self.sym_offset(l).map_or(false, |(_, o, _)| o.ty.size(&self.m) == 2);
         let so_r = !cr && self.sym_offset(r).map_or(false, |(_, o, _)| o.ty.size(&self.m) == 2);
-        if so_l || so_r {
+        // (a double's copy: a row element's address computed as any other
+        // (NODCPSO; gold probe d01_move))
+        if (so_l || so_r) && !(DCOPY.with(|c| c.get()) && std::env::var("NODCPSO").is_err()) {
             return false;
         }
         let n = self.out.len();
@@ -1452,6 +1501,7 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
     if std::env::var("NODCOPY").is_ok() {
         return gone;
     }
+    ddead_stores(body);
     for l in locals {
         let ok = { let b = l.borrow(); dbl(&b.ty) && !b.addr_taken && b.ty.q & crate::ast::Q_VOLATILE == 0 && b.storage != crate::ast::Storage::Static && !b.name.starts_with('.') };
         if !ok {
@@ -1563,5 +1613,331 @@ fn visit_lists_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Vec<Stmt>)) {
         }
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => visit_lists_mut(b, f),
         _ => {}
+    }
+}
+
+/// Optimized, a function making no call: a scratch RW0 (no variable's,
+/// not a block copy's count, not in a form only RW0..RW3 have) moved to
+/// RW4 when neither RW4 nor RW5 is otherwise used (NOLEAFR4).
+pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
+    let args = |l: &Line| -> Option<String> {
+        match l {
+            Line::Ins(_, a) | Line::Br(_, a, _) => Some(a.clone()),
+            _ => None,
+        }
+    };
+    let mut any0 = false;
+    for l in body.iter() {
+        match l {
+            Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW0\"") => return,
+            Line::Raw(_) => return,
+            Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("INT") || o.starts_with("MOVS") || o.starts_with("SC") || o.starts_with("FILS") || o == "RETI" => return,
+            _ => {}
+        }
+        let Some(a) = args(l) else { continue };
+        let toks: Vec<&str> = a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+        if toks.iter().any(|t| matches!(*t, "RW4" | "RW5" | "RL2" | "R0" | "R1" | "R2" | "R3" | "RL0" | "VW0")) {
+            return;
+        }
+        if toks.contains(&"RW0") {
+            any0 = true;
+            // (forms only RW0..RW3 have: @RW0, @RW0+ and @RW0+RW7)
+            let mut s = a.as_str();
+            while let Some(i) = s.find("@RW0") {
+                let rest = &s[i + 4..];
+                let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+                if !ok {
+                    return;
+                }
+                s = rest;
+            }
+        }
+    }
+    if !any0 || !used[0] || used[4] || used[5] {
+        return;
+    }
+    for l in body.iter_mut() {
+        if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+            let mut out = String::new();
+            let mut cur = String::new();
+            for c in a.chars().chain(std::iter::once('\0')) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    cur.push(c);
+                } else {
+                    out.push_str(if cur == "RW0" { "RW4" } else { &cur });
+                    cur.clear();
+                    if c != '\0' {
+                        out.push(c);
+                    }
+                }
+            }
+            *a = out;
+        }
+    }
+    used[0] = false;
+    used[4] = true;
+}
+
+/// Optimized: a double computed and stored to an object at a fixed
+/// address (a member of a global, or reached through a local or
+/// parameter pointer), the object read by the next statement: the value
+/// kept in a frame temporary (`.df`), copied to the object, and read from
+/// the temporary (NODSTFWD; gold probes d05_mem, d14_fwd).
+pub(crate) fn dstore_fwd(body: &mut Stmt) {
+    if std::env::var("NODSTFWD").is_ok() {
+        return;
+    }
+    // (an address the store cannot change: no memory read for it)
+    fn fixed(e: &Expr, addr: bool) -> bool {
+        match &e.kind {
+            ExprKind::Var(v) => {
+                let b = v.borrow();
+                b.ty.q & crate::ast::Q_VOLATILE == 0 && (addr || !b.addr_taken && !b.global && !matches!(b.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern))
+            }
+            ExprKind::Const(_) => true,
+            ExprKind::Member(x, ..) => fixed(x, true),
+            ExprKind::Addr(x) => fixed(x, true),
+            ExprKind::Deref(x) => fixed(x, false),
+            ExprKind::Cast(x, _) => fixed(x, addr),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl, a, b) => fixed(a, addr) && fixed(b, addr),
+            _ => false,
+        }
+    }
+    fn reads(e: &Expr, l: &Expr) -> usize {
+        let mut n = 0;
+        crate::ast::walk_expr(e, &mut |x| if crate::codegen::same_lvalue(x, l) { n += 1 });
+        n
+    }
+    visit_lists_mut(body, &mut |v| {
+        let mut i = 0;
+        while i + 1 < v.len() {
+            let hit = match (&v[i], &v[i + 1]) {
+                (Stmt::Expr(e1), Stmt::Expr(e2)) => match &e1.kind {
+                    ExprKind::Assign(None, l, r) => {
+                        let r = strip_dcasts(r);
+                        dbl(&l.ty) && !matches!(l.kind, ExprKind::Var(_)) && l.ty.q & crate::ast::Q_VOLATILE == 0
+                            && (!is_lvalue(r) || matches!(r.kind, ExprKind::Var(_)) && fixed(r, true) && r.ty.q & crate::ast::Q_VOLATILE == 0 && std::env::var("NODSTFWDV").is_err()) && dconst_bits(r).is_none() && fixed(l, true)
+                            && reads(e2, l) > 0
+                            && !matches!(&e2.kind, ExprKind::Assign(_, l2, _) if crate::codegen::same_lvalue(l2, l))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if hit {
+                let Stmt::Expr(e1) = v[i].clone() else { unreachable!() };
+                let ExprKind::Assign(None, l, r) = e1.kind else { unreachable!() };
+                let line = e1.line;
+                // (a variable's value stored: the variable read instead)
+                if let ExprKind::Var(_) = strip_dcasts(&r).kind {
+                    let src = strip_dcasts(&r).clone();
+                    if let Stmt::Expr(e2) = &mut v[i + 1] {
+                        crate::opt::walk_mut(e2, &mut |x| {
+                            if crate::codegen::same_lvalue(x, &l) {
+                                *x = Expr { line: x.line, ..src.clone() };
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                    i += 1;
+                    continue;
+                }
+                let mut t = crate::opt::atemp(&l.ty.unqual());
+                if let ExprKind::Var(x) = &t.kind {
+                    x.borrow_mut().name = ".df".into();
+                }
+                t.line = line;
+                let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), r), ty: l.ty.unqual(), line });
+                let store = Stmt::Expr(Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(t.clone())), ty: l.ty.unqual(), line: 0 });
+                v[i] = Stmt::Block(vec![set, store], line, 0);
+                if let Stmt::Expr(e2) = &mut v[i + 1] {
+                    // (the temporary the left operand of a sum or product)
+                    if std::env::var("NODSTFWDSW").is_err() {
+                        crate::opt::walk_mut(e2, &mut |x| {
+                            if let ExprKind::Bin(BinOp::Add | BinOp::Mul, a, b) = &mut x.kind {
+                                if crate::codegen::same_lvalue(strip_dcasts(b), &l) && !crate::codegen::same_lvalue(strip_dcasts(a), &l) {
+                                    std::mem::swap(a, b);
+                                }
+                            }
+                            false
+                        });
+                    }
+                    crate::opt::walk_mut(e2, &mut |x| {
+                        if crate::codegen::same_lvalue(x, &l) {
+                            *x = Expr { line: x.line, ..t.clone() };
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            }
+            i += 1;
+        }
+    });
+}
+
+/// Optimized, a function without loops or jumps: a store to a double
+/// local or parameter with no side effects, read by no later statement,
+/// dropped, its line kept (NODDEAD; gold probe d12_copy).
+fn ddead_stores(body: &mut Stmt) {
+    if std::env::var("NODDEAD").is_ok() {
+        return;
+    }
+    fn flat(s: &Stmt) -> bool {
+        match s {
+            Stmt::Block(v, ..) => v.iter().all(flat),
+            Stmt::If(_, a, b, _) => flat(a) && b.as_deref().map_or(true, flat),
+            Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) | Stmt::Goto(..) | Stmt::Label(..) | Stmt::Asm(..) => false,
+            _ => true,
+        }
+    }
+    if !flat(body) {
+        return;
+    }
+    let Stmt::Block(v, ..) = body else { return };
+    let mark: u32 = 0x4000_0000;
+    for i in 0..v.len() {
+        let k = match &v[i] {
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Assign(None, l, r) => match &l.kind {
+                    ExprKind::Var(x) => {
+                        let b = x.borrow();
+                        let ok = dbl(&b.ty) && !b.addr_taken && !b.global && !matches!(b.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern) && b.ty.q & crate::ast::Q_VOLATILE == 0 && !b.name.starts_with('.');
+                        let mut pure = true;
+                        crate::ast::walk_expr(r, &mut |y| pure &= !matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) && !matches!(&y.kind, ExprKind::Var(z) if z.borrow().ty.q & crate::ast::Q_VOLATILE != 0));
+                        if ok && pure { Some(std::rc::Rc::as_ptr(x)) } else { None }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(k) = k else { continue };
+        if v[i + 1..].iter().all(|s| stmt_reads(s, k) == Some(0)) {
+            let line = match &v[i] { Stmt::Expr(e) => e.line, _ => 0 };
+            v[i] = Stmt::Empty(line | mark);
+        }
+    }
+}
+
+thread_local! {
+    /// the tests of the loops being put out, innermost last
+    static LOOP_TESTS: RefCell<Vec<Option<*const Expr>>> = RefCell::new(vec![]);
+}
+
+/// A loop's test kept while the loop is put out.
+pub(super) struct LoopTest(bool);
+
+impl LoopTest {
+    pub(super) fn enter(s: &Stmt) -> LoopTest {
+        let c = match s {
+            Stmt::While(c, ..) => Some(Some(c as *const Expr)),
+            Stmt::For(_, c, ..) => Some(c.as_ref().map(|c| c as *const Expr)),
+            Stmt::DoWhile(_, c, ..) => Some(Some(c as *const Expr)),
+            _ => None,
+        };
+        match c {
+            Some(c) => {
+                LOOP_TESTS.with(|t| t.borrow_mut().push(c));
+                LoopTest(true)
+            }
+            None => LoopTest(false),
+        }
+    }
+
+    /// Whether the innermost loop's test leaves RW0's variable in A: the
+    /// variable compared with something not a constant.
+    pub(super) fn reads_rw0(rv: &HashMap<*const std::cell::RefCell<crate::ast::Var>, u8>) -> bool {
+        let Some(Some(c)) = LOOP_TESTS.with(|t| t.borrow().last().copied()) else { return false };
+        let c: &Expr = unsafe { &*c };
+        match &strip_casts(c).kind {
+            ExprKind::Bin(op, a, b) if is_cmp(*op) => {
+                matches!(&strip_casts(a).kind, ExprKind::Var(v) if rv.get(&std::rc::Rc::as_ptr(v)) == Some(&0)) && !matches!(strip_casts(b).kind, ExprKind::Const(_))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for LoopTest {
+    fn drop(&mut self) {
+        if self.0 {
+            LOOP_TESTS.with(|t| {
+                t.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+/// Optimized: the original takes the value of `a || a` or `a && a` (one
+/// object, read twice) as 1, whatever a holds (NOLVSAME; gold probe
+/// i08_oror: `i = j || j;` stores 1).  Done for an assignment's value;
+/// a test of the same form is made rightly.
+pub(crate) fn lv_same(body: &mut Stmt) {
+    if std::env::var("NOLVSAME").is_ok() {
+        return;
+    }
+    crate::opt::stmt_exprs_mut(body, &mut |e| crate::opt::walk_mut(e, &mut |x| {
+        if let ExprKind::Assign(None, _, r) = &mut x.kind {
+            let hit = matches!(&strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b)
+                if crate::codegen::same_lvalue(strip_casts(a), strip_casts(b)) && strip_casts(a).ty.q & crate::ast::Q_VOLATILE == 0 && !strip_casts(a).ty.is_float());
+            if hit {
+                let ty = r.ty.clone();
+                let line = r.line;
+                **r = Expr { kind: ExprKind::Const(1), ty, line };
+            }
+        }
+        false
+    }));
+}
+
+/// `a || a` or `a && a`: one object tested twice.
+pub(super) fn same_logic(e: &Expr) -> bool {
+    std::env::var("NOLVSAME").is_err() && matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b)
+        if crate::codegen::same_lvalue(strip_casts(a), strip_casts(b)) && strip_casts(a).ty.q & crate::ast::Q_VOLATILE == 0 && !strip_casts(a).ty.is_float())
+}
+
+/// The test of `a || a` (`a && a`) put out from n as the original makes
+/// it: the second test alone, the first and its label gone.
+pub(super) fn same_logic_cond(out: &mut Vec<Line>, n: usize) {
+    let code: Vec<usize> = (n..out.len()).filter(|&i| !matches!(out[i], Line::Dbg(_))).collect();
+    let Some(&last) = code.last() else { return };
+    let brs: Vec<usize> = code.iter().copied().filter(|&i| matches!(out[i], Line::Br(..))).collect();
+    if brs.len() != 2 {
+        return;
+    }
+    let Line::Br(_, _, lt) = out[brs[0]].clone() else { return };
+    // (its label placed here, or later by the statement)
+    let here = matches!(&out[last], Line::Label(t) if *t == lt);
+    if !here && (last != brs[1] || code.iter().any(|&i| matches!(&out[i], Line::Label(t) if *t == lt))) {
+        return;
+    }
+    let first: Vec<Line> = out[n..brs[0]].iter().filter(|x| !matches!(x, Line::Dbg(_))).cloned().collect();
+    let second: Vec<Line> = out[brs[0] + 1..brs[1]].iter().filter(|x| !matches!(x, Line::Dbg(_))).cloned().collect();
+    if first != second {
+        return;
+    }
+    if here {
+        out.remove(last);
+    } else {
+        DROP_LABELS.with(|d| d.borrow_mut().push(lt));
+    }
+    out.drain(n..=brs[0]);
+}
+
+thread_local! {
+    /// labels whose only branch was dropped, removed at the function's end
+    static DROP_LABELS: RefCell<Vec<String>> = RefCell::new(vec![]);
+}
+
+/// The labels same_logic_cond dropped the branches to, removed.
+pub(super) fn drop_labels(body: &mut Vec<Line>) {
+    let d = DROP_LABELS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    if !d.is_empty() {
+        body.retain(|l| !matches!(l, Line::Label(t) if d.contains(t)));
     }
 }

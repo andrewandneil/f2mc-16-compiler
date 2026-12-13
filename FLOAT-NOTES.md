@@ -192,7 +192,71 @@ in ours.
   or a function are evaluated first (a float into RL0, an int call result
   into RW4), then all pushed right to left. (s07_fcall f4)
 
+## -O 1 doubles and block copies (runs)
+
+All learnt by running the original on the probes named.
+- `x = arr[i]`, `arr[i] = x` for doubles: the element's address made into a
+  register of its own first, RW0 saved after it, then the copy (the struct
+  case keeps the symbol-plus-offset form). (d01_move f8, f9)
+- `sa[i].d`: the member's displacement added to the symbol
+  (`ADDW A, #_sa+2`), then `@RW0` and `@RW0+4`. (d05_mem f10)
+- A struct-returning call's value copied: the call first, then RW0 saved.
+  (t01_struct)
+- A function whose only calls are block copies is not a leaf for register
+  order. A local set and read once that lives across a copy, in a function
+  with no branch, avoids RW0 (RW1 then RW4). Read more, or with a branch
+  anywhere in the function: RW0. (t05_leaf, t07_blk, t08_blk; two ties
+  among such locals, g6 and h6, still differ)
+- A copy just after a loop head: A holds RW0 only when the loop's test
+  compares RW0's variable with something not a constant; a head that a
+  forward branch reaches: A is unknown. (t03_struct, t05_leaf, d12_copy,
+  d04_expr f13)
+- In a function making no call, a scratch pointer goes in RW4 (no save),
+  not RW0: `pw->f = gi` is `MOVW RW4, _pw`. With a call: RW0. Integers too.
+  (i04_pst, d13_pstore)
+- A float global used often has its address kept in a register (RW0) as an
+  integer one does; a float negated while RW0 or RW1 holds a variable goes
+  through RL2 (`XORW RW5, A`), otherwise RL0. (d04_expr f16, f17)
+- `x = c ? y : z` on doubles: a `._LINE` at the start of each arm, and the
+  copies' common tail merged after the join. (d04_expr f13)
+- `y = x++` on doubles: the old value copied to a temporary, the sum made
+  from x itself. (d04_expr f18)
+- `L = e; ... L ...` with L a double at a fixed address (a member of a
+  global, or reached through a local or parameter pointer) and e computed:
+  e kept in a frame temporary, copied to L, and the next statement reads
+  the temporary (a sum's left operand). Through a global pointer, into a
+  plain variable, past another store, or with e a constant: no. With e a
+  variable: the next statement reads the variable. (d14_fwd, d05_mem f11)
+- A store to a double local or parameter that nothing later reads is
+  dropped, its line kept, in a function without loops. (d12_copy f5)
+
+## 3a. A miscompilation by the original, matched
+
+- At -O 1 and up the value of `a || a` and of `a && a` (one object read
+  twice) is taken as 1 whatever `a` holds: `i = j || j;` stores 1, and
+  `i = i && x; ... i = i || i;` drops the first statement. As a branch's
+  test it is made rightly, as a test of `a` alone. The labels the dropped
+  code would have taken are still used. Matched (NOLVSAME). (i08_oror,
+  d08_temps f4)
+
 ## -O 1 differences found outside floats (not fixed here)
+
+Found with the probes t05_leaf, t06_loop, i05_lv, i06_lv, i07_wdec (in
+master too):
+- A constant-bound `for` loop at -O 1: one `._LINE` fewer than the original
+  before the test, and one fewer after it. (t06_loop)
+- `i = j && k` (a logical value) at -O 1: the original keeps the value in
+  a register local (RW4, RW5 in a leaf), set to 0 then to 1, and forwards
+  it into the next statement's read of `i`; ours uses the -O 0 frame
+  temporary. (i05_lv, i06_lv)
+- `while (i--)` on a global at -O 3: the original keeps `&i` in RW0.
+  (i07_wdec)
+- At -O 0, `for (...) g += i; sx = sy;`: a `._LINE` after the closing copy
+  is missing. (t05_leaf f2)
+- A double global set to a constant is propagated into the next
+  statement (`y = 1.0; x = *p + y;` pushes 1.0). (d14_fwd f6)
+
+
 
 Probes i01_cmpd, i02_cond, i03_idx; integers only:
 - `*p op= x` through a global pointer with a helper operation: the
