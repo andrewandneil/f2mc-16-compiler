@@ -3165,7 +3165,11 @@ fn reuse_stored_byte(body: Vec<Line>) -> Vec<Line> {
 /// Cross-jumping: when every way into a label (jumps to it, all plain
 /// BRA, and the fall from above) ends with the same instructions, those
 /// are made once after the label (after its first line marker).
-fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
+fn cross_jump(body: Vec<Line>) -> Vec<Line> {
+    cross_jump_x(body, false)
+}
+
+fn cross_jump_x(mut body: Vec<Line>, only_bra: bool) -> Vec<Line> {
     let ends = |l: &Line| match l {
         Line::Br(o, a, _) => o == "BRA" && a.is_empty() || o == "JMP",
         Line::Ins(o, _) => matches!(o.as_str(), "RETP" | "RET" | "RETI" | "JMP" | "JMPP" | "BRA16"),
@@ -3183,6 +3187,9 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
                 continue;
             }
             let n = n.clone();
+            if only_bra && !(matches!(body[i + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty()) && body[i + 1..].iter().take_while(|l| matches!(l, Line::Dbg(_))).any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}entry"))) {
+                continue;
+            }
             // the jumps to it: all plain BRA
             let mut preds: Vec<usize> = vec![];
             let mut bad = false;
@@ -3252,6 +3259,11 @@ fn cross_jump(mut body: Vec<Line>) -> Vec<Line> {
                 }
             }
             if m == 0 {
+                continue;
+            }
+            // (early: an if's arms each storing a value just made in A, the
+            // store alone)
+            if only_bra && !(m == 1 && preds.len() == 2 && matches!(&body[tails[0][0]], Line::Ins(o, a) if (o == "MOV" || o == "MOVW") && a.ends_with(", A") && !a.starts_with("A,")) && tails.iter().all(|t| matches!(t.get(1).map(|&k| &body[k]), Some(Line::Ins(o, a)) if (o == "MOV" || o == "MOVW" || o == "MOVN") && a.starts_with("A, #")) && t.len() == 2)) {
                 continue;
             }
             let mut moved: Vec<Line> = tails[0][..m].iter().rev().map(|&k| body[k].clone()).collect();
@@ -3929,6 +3941,9 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     } else { body };
     let body = if std::env::var("NOMOVJB").is_err() { move_jump_block(body) } else { body };
     let body = if std::env::var("NOINVPRE").is_err() { invert_over(body) } else { body };
+    // (a join whose arms end alike, a jump on next: merged before the
+    // jumps to it are sent on (NOXJBRA))
+    let body = if std::env::var("NOXJBRA").is_err() { cross_jump_x(body, true) } else { body };
     let body = if std::env::var("NOTHR0").is_err() { thread_jumps(body) } else { body };
     ptrace(6, &body);
     let body = merge_labels(body);
