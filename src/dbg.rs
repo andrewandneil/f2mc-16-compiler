@@ -139,12 +139,11 @@ impl Dbg {
     }
 
     fn quals(tail: &mut String, t: &Ty, m: &Model) {
-        // (const before volatile (ext: volatile T const *))
-        if t.q & Q_CONST != 0 {
-            tail.push_str("\t._TYPED\tC\n");
-        }
         if t.q & Q_VOLATILE != 0 {
             tail.push_str("\t._TYPED\tV\n");
+        }
+        if t.q & Q_CONST != 0 {
+            tail.push_str("\t._TYPED\tC\n");
         }
         if t.q & Q_IO != 0 {
             tail.push_str("\t._TYPED\tI\n");

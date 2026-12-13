@@ -555,6 +555,3 @@ pub fn walk_expr_post(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
     f(e);
 }
-
-/// Stmt::Empty from a written `;` (the line in the low bits)
-pub const EMPTY_STMT: u32 = 0x2000_0000;

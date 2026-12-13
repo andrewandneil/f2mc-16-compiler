@@ -966,11 +966,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(")");
-        // (a lone unnamed void through a typedef: no parameters, as (void)
-        // (NOTDVOID; ext MXenZen T_void))
-        if !variadic && v.len() == 1 && v[0].0.is_none() && matches!(v[0].1.as_base(), Some(Base::Void)) && std::env::var("NOTDVOID").is_err() {
-            v.clear();
-        }
         (v, variadic, true)
     }
 
@@ -1173,14 +1168,6 @@ impl<'a> Parser<'a> {
     }
 
     fn initializer(&mut self, ty: &Ty) -> Init {
-        // (a byte array's string in braces: the string itself)
-        if self.is("{") && self.peek_at(1).map_or(false, |t| t.kind == TK::Str) && matches!(&ty.kind, TyKind::Array(e, _) if e.size(&self.o.model) == 1) {
-            self.i += 1;
-            let s = self.string_lit_bytes();
-            self.eat(",");
-            self.expect("}");
-            return Init::Str(s);
-        }
         if self.is("{") {
             self.i += 1;
             let mut list = vec![];
@@ -1349,8 +1336,7 @@ impl<'a> Parser<'a> {
             return b;
         }
         if self.eat(";") {
-            // (a written empty statement: flagged, its line kept in a block)
-            return Stmt::Empty(line | crate::ast::EMPTY_STMT);
+            return Stmt::Empty(line);
         }
         let e = self.expr();
         self.expect(";");
@@ -1597,17 +1583,6 @@ impl<'a> Parser<'a> {
                                 return self.mk(ExprKind::Bin(Add, q.clone(), Box::new(sum)), pty, line);
                             }
                         }
-                        // (far pointer variable + e) + i -> p + (i + e): the
-                        // column first, the pointer added last (NOPROWSUM)
-                        if let ExprKind::Bin(Add, q, e1) = &p.kind {
-                            let pv = matches!(&q.kind, ExprKind::Var(_)) && q.ty.is_far_ptr(&self.o.model);
-                            if pv && const_of_expr(e1).is_none() && !e1.ty.is_ptr() && pty.pointee().map_or(false, |t| t.is_scalar()) && std::env::var_os("NOPROWSUM").is_none() {
-                                let mut ity = i.ty.clone();
-                                ity.q |= Q_ROWSUM;
-                                let sum = self.mk(ExprKind::Bin(Add, Box::new(i), e1.clone()), ity, line);
-                                return self.mk(ExprKind::Bin(Add, q.clone(), Box::new(sum)), pty, line);
-                            }
-                        }
                         if let ExprKind::Bin(Add, q, c) = &p.kind {
                             if let ExprKind::Const(_) = c.kind {
                                 let inner = self.mk(ExprKind::Bin(Add, q.clone(), Box::new(i)), pty.clone(), line);
@@ -1658,7 +1633,7 @@ impl<'a> Parser<'a> {
                 let l = self.convert(l, &ct);
                 let r = self.convert(r, &ct);
                 // k + x: made as x + k (NOKADD)
-                let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
+                let (l, r) = if op == Add && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
                 let e = self.mk(ExprKind::Bin(op, Box::new(l), Box::new(r)), ct, line);
                 fold_expr(e)
             }
@@ -2202,7 +2177,7 @@ impl<'a> Parser<'a> {
         let mut e = self.decay(e);
         // a far row's address taken as a value, `&sym + e1 + e2`: the
         // subscripts summed, the symbol added last (NOFARROWSUM)
-        if e.ty.is_ptr() && std::env::var_os("NOFARROWSUM").is_none() {
+        if e.ty.is_far_ptr(&self.o.model) && std::env::var_os("NOFARROWSUM").is_none() {
             if let ExprKind::Bin(BinOp::Add, q0, e2) = &e.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
                     let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
