@@ -10070,7 +10070,10 @@ impl<'a> Gen<'a> {
                 _ => None,
             };
             if let Some((p, moff)) = far_deref {
-                if p.ty.is_far_ptr(&self.m) && self.mem_operand(strip_casts(b)).is_none() && const_of(a).is_none() {
+                // (a long there: a widened word is read and converted
+                // first (was CMPL on the word and the next one: wrong code;
+                // rtl fputc `cptr - bptr >= bsize`))
+                if p.ty.is_far_ptr(&self.m) && self.mem_operand(strip_casts(b)).is_none() && const_of(a).is_none() && strip_casts(b).ty.size(&self.m) == 4 {
                     let (base, d) = split_disp(p);
                     let d = d + moff;
                     let am = self.mem_operand(strip_casts(a)).filter(|_| strip_casts(a).ty.size(&self.m) == 4);
@@ -22595,6 +22598,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             if let Mem::Reg(r, _) = m {
                 self.rt = next_reg(r as usize);
             }
+            // (a far address in RLn: the value past the pair, RW4 after
+            // RL0 (was RW0 over the address: wrong code; farord s13))
+            let far_rl = matches!(m, Mem::RegL(r, _) if r & 0x80 == 0);
+            if let Mem::RegL(r, _) = m {
+                if r & 0x80 == 0 {
+                    let past = match r { 0 => 4, r => r as usize * 2 + 2 };
+                    if past <= 6 {
+                        self.rt = self.rt.max(past);
+                    }
+                }
+            }
             let v = self.rt;
             self.load_mem(&m, &x.ty);
             if pre {
@@ -22609,7 +22623,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             } else {
                 self.use_reg(v);
                 self.emit("MOVW", &format!("RW{}, A", v));
-                if sz == 1 {
+                if sz == 1 || far_rl {
                     self.emit("MOVW", &format!("A, RW{}", v));
                 }
                 self.step_word(inc, step);
