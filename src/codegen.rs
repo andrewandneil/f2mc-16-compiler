@@ -2554,7 +2554,12 @@ impl<'a> Gen<'a> {
                     if hi {
                         let drop: Vec<_> = gs.iter().filter(|(t, k, w)| *w <= mx && rv.contains_key(&std::rc::Rc::as_ptr(t)) && !gskip.contains(k)).map(|(_, k, w)| (*k, *w)).collect();
                         let rc = |k: &*const std::cell::RefCell<crate::ast::Var>| crate::parse::REF_COUNT.with(|m| m.borrow().get(&(*k as usize)).copied().unwrap_or(0));
-                        if let Some((k, _)) = drop.iter().min_by_key(|x| (x.1, std::cmp::Reverse(rc(&x.0)))) {
+                        // (-O 3 and up: an array's before a scalar's
+                        // (NOGHI6ARR; sq_send_frame_data))
+                        let arr_first = self.level() >= 3 && std::env::var("NOGHI6ARR").is_err();
+                        let arr = |k: &*const std::cell::RefCell<crate::ast::Var>| arr_first && unsafe { (**k).borrow().ty.is_array() };
+                        if std::env::var("DBGG").is_ok() { eprintln!("GHI6 {} {:?}", f.var.borrow().name, drop.iter().map(|(k, w)| (unsafe { (**k).borrow().name.to_string() }, *w, rc(k))).collect::<Vec<_>>()); }
+                        if let Some((k, _)) = drop.iter().min_by_key(|x| (x.1, !arr(&x.0), std::cmp::Reverse(rc(&x.0)))) {
                             gskip.insert(*k);
                             continue;
                         }
@@ -5785,7 +5790,11 @@ impl<'a> Gen<'a> {
         let empty_w = std::env::var("NOEMPTYWG").is_err() && self.loops_late() && !always && step.is_none() && stmt_empty(body)
             || self.gnoinit(init, c, step);
         // (a test stepping a variable: guarded too)
-        let se_test = std::env::var("NOSEGUARD").is_err() && self.loops_late() && !always && step.is_none() && { let mut x = false; crate::ast::walk_expr(c.unwrap(), &mut |e| x |= matches!(e.kind, ExprKind::IncDec(_, false, _))); x };
+        // (a while nothing set before in its block (an arm's first
+        // statement): guarded too (NOWFGUARD))
+        let w_first = std::env::var("NOWFGUARD").is_err() && self.loops_late() && !always && step.is_none() && init.is_none();
+        let se_test = std::env::var("NOSEGUARD").is_err() && self.loops_late() && !always && step.is_none() && { let mut x = false; crate::ast::walk_expr(c.unwrap(), &mut |e| x |= matches!(e.kind, ExprKind::IncDec(_, false, _))); x }
+            || w_first;
         let guarded = known_pass || empty_w || se_test || self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
             && !ginit.map_or(false, |i| (first_test_passes(i, c.unwrap()) || self.loops_late() && first_test_uns(i, c.unwrap())))
             && ginit.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
@@ -6700,7 +6709,8 @@ impl<'a> Gen<'a> {
                 let _ = self.new_label();
             }
         }
-        if !o3_few && !aw_nf {
+        // (one so guarded left by a break: its exit numbered still (NOWFBRK))
+        if (!o3_few || w_first && std::env::var("NOWFBRK").is_err() && has_break(body)) && !aw_nf {
             let _ = self.new_label();
         }
         self.label(&lend);

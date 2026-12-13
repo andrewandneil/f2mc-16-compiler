@@ -75,6 +75,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOSWNE").is_err() {
         switch_excluded(&mut body);
     }
+    GCP_SUB.with(|m| m.borrow_mut().clear());
     if std::env::var("NOGCP").is_err() {
         gconst_prop(&mut body);
     }
@@ -110,6 +111,10 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         LH_AFTCP.with(|m| m.borrow_mut().clear());
         LH_LW.with(|m| m.borrow_mut().clear());
         loop_hoist(&mut body);
+        if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOLHPCP").is_err() {
+            lh_prev_def(&mut body);
+        }
+        GCP_SUB.with(|m| m.borrow_mut().clear());
     }
     if std::env::var("NOFDEC").is_err() {
         field_dec(&mut body);
@@ -120,7 +125,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOCONDTST").is_err() {
         cond_in_test(&mut body);
     }
-    if std::env::var("NOCVT").is_err() && (OPT_LEVEL.with(|l| l.get()) < 3 || std::env::var("NOCVTKS").is_err() && KSIZE_ON.with(|c| c.get()) || std::env::var("NOCVT4").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4) {
+    if std::env::var("NOCVT").is_err() && (OPT_LEVEL.with(|l| l.get()) < 3 || std::env::var("NOCVTKS").is_err() && KSIZE_ON.with(|c| c.get()) || std::env::var("NOCVT4").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3) {
         cond_value_temps(&mut body);
     }
     if std::env::var("NOLCONST").is_err() {
@@ -644,6 +649,7 @@ fn gconst_prop(s: &mut Stmt) {
                         if std::env::var("DBGGFWD").is_ok() {
                             eprintln!("GCOPY {} <- {} line {}", v.borrow().name, l.borrow().name, x.line);
                         }
+                        GCP_SUB.with(|m| m.borrow_mut().push((vkey(v), vkey(l))));
                         x.kind = ExprKind::Var(l.clone());
                     }
                     true
@@ -954,6 +960,8 @@ thread_local! {
 }
 
 thread_local! {
+    /// (gconst_prop's global reads made reads of the local it was set from)
+    static GCP_SUB: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
     /// (loop_hoist's kept widened locals, with their locals)
     static LH_LW: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
 }
@@ -967,6 +975,71 @@ fn stmt_clobbers_any(s: &Stmt, v: VKey) -> bool {
         _ => {}
     }));
     hit
+}
+
+/// -O 3: a loop's kept product of a global, the statement just before the
+/// loop reading it as the product of the local the global was just set from
+/// (and storing only to locals, calling nothing): the kept value set ahead
+/// of that statement, from the local's product (NOLHPCP; ebus_send)
+fn lh_prev_def(s: &mut Stmt) {
+    match s {
+        Stmt::Block(v, ..) => {
+            for i in 1..v.len() {
+                let Stmt::For(Some(init), ..) = &v[i] else { continue };
+                let mut defs: Vec<(Expr, Expr)> = vec![];
+                crate::ast::walk_expr(init, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
+                    if matches!(&l.kind, ExprKind::Var(w) if &*w.borrow().name == ".lh") && matches!(&r.kind, ExprKind::Bin(BinOp::Mul, a, k) if const_val(k).is_some() && matches!(&strip_casts(a).kind, ExprKind::Var(_))) {
+                        defs.push(((**l).clone(), (**r).clone()));
+                    }
+                });
+                for (t, x) in defs {
+                    let ExprKind::Bin(_, a, k) = &x.kind else { continue };
+                    let ExprKind::Var(av) = &strip_casts(a).kind else { continue };
+                    let ak = vkey(av);
+                    let Stmt::Expr(e) = &v[i - 1] else { continue };
+                    // (the operand a global read in it as the local it was
+                    // set from: the product of that local)
+                    let subs: Vec<VKey> = GCP_SUB.with(|m| m.borrow().iter().filter(|(g, _)| *g == ak).map(|(_, l)| *l).collect());
+                    let mut found: Option<Expr> = None;
+                    let mut bad = false;
+                    crate::ast::walk_expr(e, &mut |y| {
+                        if let ExprKind::Bin(BinOp::Mul, a2, k2) = &y.kind {
+                            if const_val(k2) == const_val(k) && y.ty.size(&Default::default()) == x.ty.size(&Default::default()) && matches!(&strip_casts(a2).kind, ExprKind::Var(w) if subs.contains(&vkey(w))) {
+                                found = Some(y.clone());
+                            }
+                        }
+                        match &y.kind {
+                            ExprKind::Call(..) => bad = true,
+                            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => bad |= !matches!(&strip_casts(l).kind, ExprKind::Var(w) if { let b = w.borrow(); !b.global && !b.addr_taken && matches!(b.storage, Storage::Auto | Storage::Register) && !b.ty.is_array() && !b.ty.is_struct() && !subs.contains(&vkey(w)) }),
+                            _ => {}
+                        }
+                    });
+                    let Some(y) = found.filter(|_| !bad) else { continue };
+                    if std::env::var("DBGLHP").is_ok() { eprintln!("LHP FIRE {} as {}", sx(&x), sx(&y)); }
+                    // (taken out of the loop's setting)
+                    let Stmt::For(Some(init), ..) = &mut v[i] else { unreachable!() };
+                    fn drop_def(e: &mut Expr, t: &Expr) -> bool {
+                        if let ExprKind::Comma(a, b) = &mut e.kind {
+                            if matches!(&b.kind, ExprKind::Assign(None, l, _) if crate::codegen::same_lvalue(l, t)) { *e = (**a).clone(); return true; }
+                            if matches!(&a.kind, ExprKind::Assign(None, l, _) if crate::codegen::same_lvalue(l, t)) { *e = (**b).clone(); return true; }
+                            return drop_def(a, t) || drop_def(b, t);
+                        }
+                        false
+                    }
+                    if !drop_def(init, &t) { continue; }
+                    let Stmt::Expr(e) = &mut v[i - 1] else { unreachable!() };
+                    let line = e.line;
+                    let d = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(y)), ty: t.ty.clone(), line };
+                    let ty = e.ty.clone();
+                    *e = Expr { kind: ExprKind::Comma(Box::new(d), Box::new(e.clone())), ty, line };
+                }
+            }
+            v.iter_mut().for_each(lh_prev_def);
+        }
+        Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => lh_prev_def(b),
+        Stmt::If(_, a, b, _) => { lh_prev_def(a); if let Some(b) = b { lh_prev_def(b); } }
+        _ => {}
+    }
 }
 
 fn loop_hoist(s: &mut Stmt) {
