@@ -48,6 +48,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         stmts(&mut body, &mut dup_arms);
     }
     SINK_ORDER.with(|m| m.borrow_mut().clear());
+    SINKVAR_LINES.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOSINKELSE").is_err() {
         stmts(&mut body, &mut sink_to_else);
     }
@@ -4791,7 +4792,8 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let reg = (r.starts_with("VW") || r.starts_with("RW")) && r[2..].parse::<u32>().is_ok();
                     // (a label passed too, as above; NOPDLAB2)
                     let lab2 = std::env::var("NOPDLAB2").is_err();
-                    let mut ins2 = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)) && !(lab2 && matches!(x, Line::Label(_))));
+                    let nop2 = std::env::var("NOPDNOP").is_err();
+                    let mut ins2 = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)) && !(lab2 && matches!(x, Line::Label(_))) && !(nop2 && matches!(x, Line::Ins(o, _) if o == "NOP")));
                     let next = ins2.next();
                     // (a load into A then an operation on both: the old A,
                     // the parameter, read (NOPDBOTH2; probe brk n2))
@@ -8044,7 +8046,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let psl = |v: &VarRef| std::env::var("NOPSLAST").is_err() && leafnl && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !v.borrow().ty.is_ptr() && !indexing.contains(&vkey(v)) && !deref0.contains(&vkey(v));
     let nlv = |v: &VarRef| !v.borrow().name.starts_with('.');
     let brf = |v: &VarRef| std::env::var("NOBRFIRST").is_err() && leafnl && BRL.with(|m| m.borrow().contains(&vkey(v)));
+    // (a named far pointer before a temporary long (NOFPFIRST; seg_digit))
+    let fpn = |v: &VarRef| std::env::var("NOFPFIRST").is_err() && { let b = v.borrow(); !b.name.starts_with('.') && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 };
+    let tl = |v: &VarRef| { let b = v.borrow(); (b.name.starts_with('.') || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr()) && b.ty.size(&Default::default()) == 4 || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr() && b.ty.size(&Default::default()) <= 2 };
     order.sort_by(|a, b| {
+        if fpn(a.1) && tl(b.1) { return std::cmp::Ordering::Less; }
+        if fpn(b.1) && tl(a.1) { return std::cmp::Ordering::Greater; }
         if psl(a.1) && nlv(b.1) { return std::cmp::Ordering::Greater; }
         if psl(b.1) && nlv(a.1) { return std::cmp::Ordering::Less; }
         if brf(a.1) && nlv(b.1) && !brf(b.1) { return std::cmp::Ordering::Less; }
@@ -8598,6 +8605,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     }
     let mut out: std::collections::HashMap<VKey, u8> = Default::default();
     let mut longs: std::collections::HashSet<VKey> = Default::default();
+    let mut fplongs: std::collections::HashSet<VKey> = Default::default();
     let mut has_long = std::env::var("NOLONGRV").is_err() && live.iter().any(|v| v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some());
     let mut has_far = false;
     if std::env::var("NOFARNO45").is_err() && !has_long && !RESV01.with(|c| c.get()) {
@@ -8675,7 +8683,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if &*v.borrow().name == ".fe" {
             continue;
         }
-        let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some();
+        // (a far pointer: as a long (NOFPLONG; a word register made it RL1 or VLn))
+        let fptr = std::env::var("NOFPLONG").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&Default::default()) == 4;
+        let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && (!v.borrow().ty.is_ptr() || fptr) && !v.borrow().ty.is_float() && (v.borrow().ty.as_base().is_some() || fptr);
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
             continue;
         }
@@ -8765,7 +8775,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (a named long whose shifts, the uses needing it in a
             // register, are all outside the deepest loop a named word
             // local is used in, it used in a loop: the frame (NOLONGRANK))
-            let clash = clash || std::env::var("NOLONGRANK").is_err() && !v.borrow().name.starts_with('.') && {
+            let clash = clash || std::env::var("NOLONGRANK").is_err() && !(fptr && std::env::var("NOFPRANK").is_err()) && !v.borrow().name.starts_with('.') && {
                 let wd = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && vkey(x) != k && b.ty.size(&Default::default()) <= 2 && !b.ty.is_array() })
                     .flat_map(|x| { let xk = vkey(x); fl.nodes.iter().filter(move |n| n.uses.contains(&xk) || n.defs.contains(&xk)).map(|n| n.depth as i64) }).max();
                 let sd = fl.nodes.iter().filter(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= match &y.kind {
@@ -8777,6 +8787,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if !clash && !sw0.contains(&k) && !RESV01.with(|c| c.get()) && &*v.borrow().name != ".ul" && &*v.borrow().name != ".lf" {
                 out.insert(k, 0);
                 longs.insert(k);
+                if fptr { fplongs.insert(k); }
             }
             if std::env::var("DBGA").is_ok() {
                 eprintln!("LONG {} w={} reg={:?}", v.borrow().name, w.get(&k).copied().unwrap_or(0), out.get(&k));
@@ -8918,7 +8929,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a block's kept scaled index: barred from RW4..RW7 only by a long
         // in RL0 or one live where it is (NOCSBL012))
         let l012i = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBL012").is_err() && &*v.borrow().name == ".csb";
-        let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().any(|o| out.get(o) == Some(&0) || !(std::env::var("NOLCRL3").is_err() && out.get(o) == Some(&6)) && span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
+        let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().filter(|o| !(fplongs.contains(*o) && std::env::var("NOFPCSB45").is_err())).any(|o| out.get(o) == Some(&0) || !(std::env::var("NOLCRL3").is_err() && out.get(o) == Some(&6)) && span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         // (a conditional's temporary whose arms shift through R0: set in
         // the arms, so not RW4/RW5 (NOLVR0))
         let lvr0_owned: Vec<u8>;
@@ -17085,6 +17096,9 @@ thread_local! {
     pub static LEAD_DUP: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// ifs whose else a constant store was sunk into, substituted (SINKSUB)
     pub static SINKSUB_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// Ifs whose test had the variable's source put in by sink_to_else
+    /// (their late else label numbered at the function's start).
+    pub static SINKVAR_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// ifs whose test's later part shares a value with the then arm: a
     /// label numbered for the split test
     /// the last allocation's order of trial
@@ -17622,6 +17636,39 @@ fn sink_to_else(s: &mut Stmt) {
                 }
             }
         }
+        // (`x = y; if (x op k) { x = ..; }` with y a plain variable of x's
+        // type: y tested in its place (NOSINKVAR; vol_init))
+        let mut svar = None;
+        if std::env::var("NOSINKVAR").is_err() && j == i + 1 {
+            let src = match &v[i] {
+                Stmt::Expr(e) => match &e.kind {
+                    ExprKind::Assign(None, l, r) => match (&strip_casts(l).kind, &r.kind) {
+                        (ExprKind::Var(_), ExprKind::Var(y)) if vkey(y) != k && r.ty.size(&Model::default()) == l.ty.size(&Model::default()) && r.ty.is_signed() == l.ty.is_signed() && pure_read(r) => Some((**r).clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(src), Some(Stmt::If(c, a, None, ln))) = (src, cand.as_ref()) {
+                let cs = strip_casts(c);
+                let cmp = matches!(&cs.kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, ..));
+                if cmp && mentions(c, k) && pure_read(c) {
+                    let mut c2 = c.clone();
+                    walk_mut(&mut c2, &mut |x| {
+                        if matches!(&x.kind, ExprKind::Var(y) if vkey(y) == k) {
+                            let line = x.line;
+                            *x = src.clone();
+                            x.line = line;
+                            return true;
+                        }
+                        false
+                    });
+                    svar = Some(*ln);
+                    cand = Some(Stmt::If(c2, a.clone(), None, *ln));
+                }
+            }
+        }
         let fits = match cand.as_ref() {
             Some(Stmt::If(c, a, b0, _)) if (b0.is_none() || std::env::var("NOSINKRUN").is_err() && matches!(b0.as_deref(), Some(Stmt::Block(_, _, st)) if *st == LATE_ELSE)) && !mentions(c, k) && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => {
                 // (the then arm: x set at its top level before any read, or
@@ -17665,6 +17712,9 @@ fn sink_to_else(s: &mut Stmt) {
             _ => 0,
         };
         let st = std::mem::replace(&mut v[i], Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: Ty::int(), line }));
+        if let Some(ln) = svar {
+            SINKVAR_LINES.with(|m| m.borrow_mut().insert(ln));
+        }
         if let Some(c) = cand {
             v[j] = c;
         }

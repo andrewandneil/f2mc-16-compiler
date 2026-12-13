@@ -288,6 +288,8 @@ pub struct Gen<'a> {
     /// optimized: the statement before (an expression), for a loop's
     /// first test
     prev_stmt: Option<Expr>,
+    /// the statement before in the block an if without an else
+    prev_ifne: bool,
     /// optimized: the statement before that (both expressions) with the
     /// variables set before it, for a while's first test (WPREV2)
     /// (GANDKN) labels owed for the known-true tests dropped from a guard
@@ -648,6 +650,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             rt: 0,
             dead_locals: Default::default(),
             prev_stmt: None,
+            prev_ifne: false,
             prev_stmt2: None,
             gandk_owe: 0,
             expr_at_prev: 0,
@@ -2479,6 +2482,11 @@ impl<'a> Gen<'a> {
                 crate::opt::zero_left(&mut b0);
             }
             let mut body = crate::opt::optimize(b0);
+            // (-O 3, late: an else made for a test given the variable's
+            // source: its label taken first (NOSVLAB; vol_init))
+            if self.in_late && std::env::var("NOSVLAB").is_err() {
+                self.label_n += crate::opt::SINKVAR_LINES.with(|m| m.borrow().len()) as u32;
+            }
             if std::env::var("DUMPG").is_ok() {
                 crate::opt::dump_globals(&f.var.borrow().name, &body);
             }
@@ -4446,6 +4454,7 @@ impl<'a> Gen<'a> {
                 let sink = self.pre_loop_sinks(v);
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
+                    self.prev_ifne = k > 0 && matches!(&v[k - 1], Stmt::If(_, _, None, _));
                     self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
@@ -4590,6 +4599,7 @@ impl<'a> Gen<'a> {
                 let sink = self.pre_loop_sinks(v);
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
+                    self.prev_ifne = k > 0 && matches!(&v[k - 1], Stmt::If(_, _, None, _));
                     self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
@@ -5045,7 +5055,7 @@ impl<'a> Gen<'a> {
                         self.inf_sync(st);
                     }
                 }
-                if envd("LELX", "2") == "2" && !(std::env::var("NOLELXS").is_err() && matches!(s, Stmt::If(_, _, _, l) if crate::opt::SINKSUB_LINES.with(|m| m.borrow().contains(l)))) && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(v, _, st)) if *st == crate::opt::LATE_ELSE && (std::env::var("LELX3").is_ok() || !matches!(v.first(), Some(Stmt::Expr(Expr { kind: ExprKind::Assign(None, _, r), .. })) if matches!(&strip_casts(r).kind, ExprKind::Var(t) if t.borrow().name.starts_with('.'))))) {
+                if envd("LELX", "2") == "2" && !(std::env::var("NOLELXS").is_err() && matches!(s, Stmt::If(_, _, _, l) if crate::opt::SINKSUB_LINES.with(|m| m.borrow().contains(l)))) && !(std::env::var("NOSVLAB").is_err() && matches!(s, Stmt::If(_, _, _, l) if crate::opt::SINKVAR_LINES.with(|m| m.borrow().contains(l)))) && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(v, _, st)) if *st == crate::opt::LATE_ELSE && (std::env::var("LELX3").is_ok() || !matches!(v.first(), Some(Stmt::Expr(Expr { kind: ExprKind::Assign(None, _, r), .. })) if matches!(&strip_casts(r).kind, ExprKind::Var(t) if t.borrow().name.starts_with('.'))))) {
                     self.label_n += 1;
                 }
                 // (the then arm's last statement an if left by its arm, no else: marked;
@@ -5357,6 +5367,7 @@ impl<'a> Gen<'a> {
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
                 let at0 = self.out.len();
+                let ifne0 = std::mem::take(&mut self.prev_ifne);
                 // (-O 3, late: a known-true if's closing line just before:
                 // put past the loop's setting, if it is entered at its body
                 // (NOIFKMOVE))
@@ -5411,7 +5422,16 @@ impl<'a> Gen<'a> {
                 }
                 // (-O 3, numbered again late: `for (;;)` with nothing to set:
                 // no line of its own ahead of its top)
-                if std::env::var("NOFORINFL").is_err() && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
+                // (after an if without an else: the line twice (NOFORIFNE;
+                // gold probe fl m3, msg_idle))
+                let ifne = ifne0 && std::env::var("NOFORIFNE").is_err();
+                if ifne && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
+                    let want = format!("._LINE\t0, {}", line);
+                    if let Some(i) = (at0..self.out.len()).take_while(|&i| matches!(self.out[i], Line::Dbg(_))).find(|&i| matches!(&self.out[i], Line::Dbg(d) if d.trim_start_matches('\u{0}') == want)) {
+                        let d = self.out[i].clone();
+                        self.out.insert(i + 1, d);
+                    }
+                } else if std::env::var("NOFORINFL").is_err() && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
                     let mut i = at0;
                     while i < self.out.len() {
                         match &self.out[i] {
@@ -21072,6 +21092,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.load_mem(&m, &x.ty);
             return;
         }
+        if let Some(Mem::Rv(r)) = self.mem_operand(x).filter(|m| std::env::var("NOPREINCRV").is_err() && self.level() >= 1 && pre && sz == 2 && step == 1 && x.ty.is_integer() && matches!(m, Mem::Rv(_))) {
+            // ++x on a word register local: stepped in place, then read
+            // (DWBNZ when tested; gold probe pw w4)
+            self.use_reg(r as usize);
+            self.emit(if inc { "INCW" } else { "DECW" }, &format!("VW{}", r));
+            self.emit("MOVW", &format!("A, VW{}", r));
+            return;
+        }
         if let Some(m) = self.mem_operand(x).filter(|_| !pre && sz <= 2) {
             // x++: the old value kept in a register
             self.load_mem(&m, &x.ty);
@@ -22952,7 +22980,7 @@ fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
         let label_at: HashMap<&str, usize> = lines.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
         let a_free = |from: usize| -> bool {
             let mut j = from;
-            while matches!(lines.get(j), Some(Line::Dbg(_)) | Some(Line::Label(_)) | Some(Line::Raw(_))) || matches!(lines.get(j), Some(Line::Ins(o, _)) if o.starts_with('.')) {
+            while matches!(lines.get(j), Some(Line::Dbg(_)) | Some(Line::Label(_)) | Some(Line::Raw(_))) || matches!(lines.get(j), Some(Line::Ins(o, _)) if o.starts_with('.') || o == "NOP" && std::env::var("NODBNZNOP").is_err()) {
                 j += 1;
             }
             match lines.get(j) {
@@ -22974,7 +23002,8 @@ fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
                 "DECW" => ("DWBNZ", "MOVW"),
                 _ => continue,
             };
-            if !(x.starts_with('_') || x.starts_with("@RW") && !x.contains('+')) || x.starts_with("S:") {
+            let rwn = std::env::var("NODBNZRW").is_err() && bop == "DWBNZ" && x.len() == 3 && x.starts_with("RW");
+            if !(x.starts_with('_') || x.starts_with("@RW") && !x.contains('+') || rwn) || x.starts_with("S:") {
                 continue;
             }
             let mut j = i + 1;
