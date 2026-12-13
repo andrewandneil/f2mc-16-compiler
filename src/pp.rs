@@ -321,6 +321,13 @@ impl Lexer {
         s.push(self.bump() as char);
         loop {
             let c = self.cur();
+            // (a raw new line in a string: dropped, the string going on, as
+            // the original does (ext https_callbacks.c))
+            if c == b'\n' && q == b'"' && self.pos + 1 < self.src.len() {
+                self.bump();
+                self.line += 1;
+                continue;
+            }
             if c == 0 || c == b'\n' {
                 break;
             }
@@ -1052,6 +1059,31 @@ impl Pp {
                 r.kind = TK::Str;
                 let n = &self.files[t.file as usize].name;
                 r.text = Rc::from(format!("\"{}\"", n.replace('\\', "\\\\")));
+            }
+            // (the translation's date and time: UTC, or SOURCE_DATE_EPOCH's;
+            // ext NDD21.c)
+            "__DATE__" | "__TIME__" => {
+                let secs: i64 = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|x| x.parse().ok()).unwrap_or_else(|| {
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+                });
+                let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+                // (civil from days)
+                let z = days + 719468;
+                let era = z.div_euclid(146097);
+                let doe = z - era * 146097;
+                let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let d = doy - (153 * mp + 2) / 5 + 1;
+                let m = if mp < 10 { mp + 3 } else { mp - 9 };
+                let y = yoe + era * 400 + (m <= 2) as i64;
+                const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                r.kind = TK::Str;
+                r.text = Rc::from(if &*t.text == "__DATE__" {
+                    format!("\"{} {:2} {}\"", MON[(m - 1) as usize], d, y)
+                } else {
+                    format!("\"{:02}:{:02}:{:02}\"", rem / 3600, rem / 60 % 60, rem % 60)
+                });
             }
             "__STDC__" => {
                 r.kind = TK::Number;

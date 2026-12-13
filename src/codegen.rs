@@ -844,7 +844,7 @@ impl<'a> Gen<'a> {
         let mut parts = args.splitn(2, ',');
         let dst = parts.next().unwrap_or("").trim();
         let src = parts.next().unwrap_or("").trim();
-        let helper = |t: &str| matches!(t, "MULL" | "MULUL" | "DIVL" | "DIVUL" | "MODL" | "MODUL");
+        let helper = |t: &str| matches!(t, "MULL" | "MULUL" | "DIVL" | "DIVUL" | "MODL" | "MODUL" | "FADD" | "FSUB" | "FMUL" | "FDIV" | "FCMP");
         let call = matches!(op, "CALLP" | "CALL");
         let plain_mov = matches!(op, "MOV" | "MOVW" | "MOVL" | "MOVEA" | "MOVN" | "MOVX" | "POPW");
         // reads
@@ -7443,6 +7443,11 @@ impl<'a> Gen<'a> {
     /// six cases or more, else a tree of compares split at the middle case
     /// (sets under six compared in turn).
     fn switch_opt(&mut self, e: &Expr, vals: &[(i64, String)], dt: &str) {
+        // (no cases: straight to the default, the value not read (ext Uart.c))
+        if vals.is_empty() {
+            self.br("BRA", dt);
+            return;
+        }
         let n = vals.len() as i64;
         let (lo, hi) = (vals[0].0, vals[vals.len() - 1].0);
         let se = strip_casts(e);
@@ -9585,6 +9590,21 @@ impl<'a> Gen<'a> {
                 self.ev(a);
                 self.emit("CMPL", "A, RL2");
                 self.br(branch_op(op, uns), target);
+                return;
+            }
+            // (-O 0: the right using R0, the left a plain variable: the
+            // right first, kept in RL0 (NOLCMPR0Z; ext https_callbacks.c;
+            // a computed left still first: corpus rds_start))
+            if std::env::var("NOLCMPR0Z").is_err() && self.level() == 0 && self.rt == 0 && needs_r0(b) && !needs_r0(a) && self.mem_operand(strip_casts(a)).is_some() && !has_call(a) && !has_call(b) && !self.value_cmp {
+                self.ev(b);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.bump(2);
+                self.ev(a);
+                self.unbump(2);
+                self.emit("CMPL", "A, RL0");
+                self.br(branch_op(swap(op), uns), target);
                 return;
             }
             // both computed: the first kept in a long register
@@ -13372,7 +13392,10 @@ impl<'a> Gen<'a> {
                     // (a promoted operand after a running sum: the sum first)
                     let chain = matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, ..));
                     let light = |g: &mut Self, x: &Expr| (g.mem_operand(strip_casts(x)).is_some() && !(chain && !std::ptr::eq(strip_casts(x), x))) || const_of(x).is_some();
-                    if op != BinOp::Sub && !helper(a) && !helper(b) && !arow && self.rt <= 1 && !row(self, b) && !light(self, b)
+                    // (a widened word against a long whose address uses R0
+                    // too (NOLADDR0; ext https_callbacks.c))
+                    let wide_r0 = std::env::var("NOLADDR0").is_err() && needs_r0(a) && const_of(b).is_none() && strip_casts(b).ty.size(&self.m) < 4;
+                    if op != BinOp::Sub && !helper(a) && !helper(b) && !arow && self.rt <= 1 && !row(self, b) && (!light(self, b) || wide_r0)
                         && strip_casts(a).ty.size(&self.m) == 4
                         && matches!(strip_casts(a).kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None))
                         && self.mem_operand(strip_casts(a)).is_none()
@@ -21166,8 +21189,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     }
                 }
             }
-            let mut regs = vec![];
+            let mut regs: Vec<(usize, Option<&str>)> = vec![];
+            let mut kargs: Vec<&Expr> = vec![];
             for a in &args[..saved] {
+                // (a constant: pushed in its turn, not kept (NOARGKSAVE; ext
+                // CAN.c: configure_msgbox_0(i, 0, 0, SET_ID(getNodeId()), 2)))
+                if std::env::var("NOARGKSAVE").is_err() && const_of(strip_casts(a)).is_some() && a.ty.size(&self.m) <= 2 && !a.ty.is_float() {
+                    regs.push((usize::MAX, None));
+                    kargs.push(a);
+                    continue;
+                }
                 let r = self.rt;
                 let sz = a.ty.size(&self.m);
                 let sa = strip_casts(a);
@@ -21560,6 +21591,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 }
             }
             for (r, conv) in regs.into_iter().rev() {
+                if r == usize::MAX {
+                    let a = kargs.pop().unwrap();
+                    self.ev(a);
+                    self.emit("PUSHW", "A");
+                    bytes += 2;
+                    continue;
+                }
                 self.emit("MOVW", &format!("A, RW{}", r));
                 if let Some(c) = conv {
                     self.emit0(c);
@@ -21939,6 +21977,22 @@ pub(crate) fn needs_r0(e: &Expr) -> bool {
                 (Some(k), 2) => k > 3 && k != 8,
                 (Some(k), _) => k != 0 && k != 16,
             };
+        }
+        // (a long product by a power of two: a shift through R0 too
+        // (NOMULR0; ext timer_api: (*p * 128UL) / 125UL))
+        if let ExprKind::Bin(BinOp::Mul, p, q) = &x.kind {
+            if x.ty.size(&Model::default()) == 4 && !f16 && std::env::var("NOMULR0").is_err() {
+                if let Some(k) = const_of(q).or_else(|| const_of(p)) {
+                    c |= k > 1 && k & (k - 1) == 0 && k != 1 << 16;
+                }
+            }
+            // (a word one by more than 8, not 256 (NOMULR0W; an element's
+            // index scaled by 16))
+            if x.ty.size(&Model::default()) == 2 && !f16 && std::env::var("NOMULR0W").is_err() {
+                if let Some(k) = const_of(q).or_else(|| const_of(p)) {
+                    c |= k > 8 && k & (k - 1) == 0 && k != 256 && k < 1 << 16;
+                }
+            }
         }
     });
     c

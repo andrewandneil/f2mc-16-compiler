@@ -966,6 +966,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(")");
+        // (a lone unnamed void through a typedef: no parameters, as (void)
+        // (NOTDVOID; ext MXenZen T_void))
+        if !variadic && v.len() == 1 && v[0].0.is_none() && matches!(v[0].1.as_base(), Some(Base::Void)) && std::env::var("NOTDVOID").is_err() {
+            v.clear();
+        }
         (v, variadic, true)
     }
 
@@ -1168,6 +1173,14 @@ impl<'a> Parser<'a> {
     }
 
     fn initializer(&mut self, ty: &Ty) -> Init {
+        // (a byte array's string in braces: the string itself)
+        if self.is("{") && self.peek_at(1).map_or(false, |t| t.kind == TK::Str) && matches!(&ty.kind, TyKind::Array(e, _) if e.size(&self.o.model) == 1) {
+            self.i += 1;
+            let s = self.string_lit_bytes();
+            self.eat(",");
+            self.expect("}");
+            return Init::Str(s);
+        }
         if self.is("{") {
             self.i += 1;
             let mut list = vec![];
