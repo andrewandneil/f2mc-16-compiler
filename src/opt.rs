@@ -4345,6 +4345,8 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
                                 || o.starts_with("MOV") && !a.contains('A') && !a.contains("RW")
+                                // (a register copied to another (NOPDRR))
+                                || std::env::var("NOPDRR").is_err() && o == "MOVW" && { let p: Vec<&str> = a.split(", ").collect(); p.len() == 2 && p.iter().all(|x| (x.starts_with("RW") || x.starts_with("VW")) && x[2..].parse::<u32>().is_ok()) }
                                 || matches!(o.as_str(), "CALLP" | "CALL" | "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A")
                         }
                         Some(Line::Br(o, p, _)) => o == "BRA" && p.is_empty(),
