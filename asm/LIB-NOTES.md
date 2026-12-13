@@ -171,9 +171,10 @@ left in `_ptr_file->info1`.
 
 | Rule | Source |
 |---|---|
-| Flags `- + space # 0`, width and precision as digits or `*` (a negative `*` width means `-`, a negative `*` precision means none), `h`, `l`, `L` | std; emu (pf1–pf9: 720 random sprintf cases, all matching) |
+| Flags `- + space # 0`, width and precision as digits or `*` (a negative `*` width means `-`, a negative `*` precision means none), `h`, `l`, `L` | std; emu (pf1–pf9: 720 random sprintf cases; all match but one in pf3, where the generator passed 65535 as a `long` and `%s` then prints from address 0, whose bytes differ between the two builds) |
 | `%p`: `0x` and four upper-case hex digits; `%lp`: a 32-bit (far) argument and eight digits; only the width applies | emu (pf_n, pf1–pf9) |
 | `%%` takes a width; an unknown conversion is copied from its `%` | emu (pf1–pf9) |
+| A zero printed with precision 0 gives no characters at all: no digit and no `+` or space sign (`%+.0d`, `% .0d`) | emu (pf1, pf2) |
 | `%s` with a NULL pointer prints what is at address 0, as the original | emu (pf_n) |
 | `%e`, `%f`, `%g`: the argument (8 bytes) is skipped and nothing printed until `double` is supported | — |
 
@@ -316,12 +317,15 @@ area itself is placed differently in the two links.
 
 ## Memory models
 
-The library is built and checked for the medium model only
-(`lib905m.lib`). Compiling its C sources for the other models: small,
-all 98 compile and assemble; compact and large, 93 do and 5 stop at the
-far-pointer issue above. Each model also needs its own `rtl907.asm`,
-`setjmp.asm` and start-up code (near or far calls, near or far data
-pointers) and its own emulator checks; none of that is done yet.
+| Rule | Source |
+|---|---|
+| Medium (far code, near data): `lib905m.lib`, `lib905mif.lib`, `start907.obj` | — |
+| Small (near code, near data): `mklib.py -m small` builds `lib905s.lib`, `lib905sif.lib` and `start907s.obj` from the same sources. The C files are compiled with `-model SMALL`; the assembler files are written for the medium model and `mklib.py` derives the small version: lines ending `;@far` go, lines starting `;@near` are used, and after a `;@near-calls` line `RETP` becomes `RET`, `CALLP _f` `CALL _f`, and stack arguments move down by 2 (`@RW3+6` is `@RW3+4`) | — |
+| In every model both compilers call the arithmetic helpers (`MULL`, `DIVL`, `DIVW`…) with `CALLP`, so they stay far; C functions, `memcpy` included, are called near in the small model, with the first argument at `@RW3+4` | probe (sm/t.c, FCC907S `-model SMALL`) |
+| In the small model `setjmp` keeps no PCB (offset 14 is unused) and `longjmp` returns with `RET` | std; emu (sj1 in the small model) |
+| Softune's small library places its code in `CODE`, not `LIBCODE` | probe (FLNK907S map) |
+| Every probe gives the same result in the small model as in the medium model (71 programs: the ones that match Softune in medium match in small, the known deviations stay the same), except ex1_23 and ex1_24, which match only in the small model because what Softune's overflowing `atexit` table overwrites differs | emu (all probes, both models) |
+| Compact and large (far data): not built; see the far-pointer issue under "Compiler issues found". Compiling the library's C sources: 93 of 98 compile and assemble | — |
 
 ## Assembler differences
 

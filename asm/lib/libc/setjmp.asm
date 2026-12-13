@@ -1,4 +1,6 @@
-; setjmp, longjmp (C90 7.6): medium model (far code, near data).
+; setjmp, longjmp (C90 7.6): medium model (far code, near data), and the
+; small model as mklib.py derives it (near calls: no PCB, lines marked
+; ;@far dropped, ;@near lines used, RETP -> RET, arguments 2 lower).
 ; SPDX-License-Identifier: MIT
 ;
 ;   int  _setjmp(jmp_buf env)          (setjmp.h: #define setjmp _setjmp)
@@ -20,6 +22,7 @@
 	.SECTION	LIBCODE, CODE, ALIGN=1
 
 	.GLOBAL	__setjmp, _longjmp
+;@near-calls
 
 __setjmp:
 	LINK	#0
@@ -39,10 +42,11 @@ __setjmp:
 	MOVW	@RW4+10, A
 	MOVW	A, @RW3+2
 	MOVW	@RW4+12, A
-	MOVW	A, @RW3+4
-	MOVW	@RW4+14, A
+	MOVW	A, @RW3+4		;@far
+	MOVW	@RW4+14, A		;@far
 	MOVW	A, RW3
-	ADDW	A, #6
+	ADDW	A, #6			;@far
+;@near	ADDW	A, #4
 	MOVW	@RW4+16, A
 	MOVN	A, #0
 	MOVW	@RW4+18, A
@@ -70,8 +74,8 @@ L_val:
 	MOVW	RW7, A
 	MOVW	A, @RW4+16
 	MOVW	SP, A
-	MOVW	A, @RW4+14
-	PUSHW	A
+	MOVW	A, @RW4+14		;@far
+	PUSHW	A			;@far
 	MOVW	A, @RW4+12
 	PUSHW	A
 	MOVW	A, @RW4+6

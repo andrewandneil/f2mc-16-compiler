@@ -1,5 +1,6 @@
 ; start907: startup code for F2MC-16LX programs built with fcc907
-; (medium model: far code, near data).
+; (medium model: far code, near data; mklib.py derives the small model's
+; start907s from it: lines marked ;@far dropped, ;@near lines used).
 ;
 ; Written from the CPU's documented reset state (F2MC-16LX Programming
 ; Manual 3.x: ILM = 0, I = 0, S = 1, DTB = ADB = SSB = USB = 0, DPR = 01H,
@@ -98,7 +99,8 @@ __start:
 	MOVN	A, #0
 	FILSI	DTB
 
-	CALLP	_main
+	CALLP	_main			;@far
+;@near	CALL	_main
 halt:
 	BRA	halt			; main returned
 

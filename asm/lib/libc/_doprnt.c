@@ -68,6 +68,8 @@ static void number(struct out *o, unsigned long v, int neg, int base, int upper,
     if (conv == 'd' || conv == 'i') {
         if (neg)
             pre[np++] = '-';
+        else if (nd == 0 && prec == 0)
+            ;   /* no characters at all, not even the sign (as the original) */
         else if (flags & FPLUS)
             pre[np++] = '+';
         else if (flags & FSPACE)

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Builds the runtime libraries with our own tools.
 
-  mklib.py [-o DIR] [-O "COMPILER OPTIONS"] [-v]
+  mklib.py [-o DIR] [-m medium|small] [-O "COMPILER OPTIONS"] [-v]
 
 Writes DIR/lib905m.lib (the C library and the compiler's helpers) and
 DIR/lib905mif.lib (low-level I/O for the emulator/simulator: see
-LIB-NOTES.md), plus DIR/start907.obj. DIR defaults to target/lib in the
-repository. Each C source is compiled by fcc907 with our headers
+LIB-NOTES.md), plus DIR/start907.obj and DIR/mb90540.obj; with -m small,
+lib905s.lib, lib905sif.lib and start907s.obj. DIR defaults to target/lib
+in the repository. Each C source is compiled by fcc907 with our headers
 (include/), assembled by fasm907, and added to the library by flib907.
 """
-import os, subprocess, sys, shutil
+import os, re, subprocess, sys, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -72,11 +73,35 @@ def units():
     return out
 
 
+def near(text):
+    """The small-model (near code) version of an assembler source written
+    for the medium model: lines ending in ;@far go, lines starting ;@near
+    are used, and after a ;@near-calls line RETP becomes RET, CALLP to a C
+    function CALL, and stack arguments (@RW3+4 and up) move down by 2, as
+    the return address is a word shorter."""
+    out, calls = [], False
+    for line in text.split('\n'):
+        if line.rstrip().endswith(';@far'):
+            continue
+        if line.startswith(';@near-calls'):
+            calls = True
+            continue
+        if line.startswith(';@near'):
+            line = line[len(';@near'):]
+        if calls:
+            line = re.sub(r'\bRETP\b', 'RET', line)
+            line = re.sub(r'\bCALLP(\s+)_', r'CALL\1_', line)
+            line = re.sub(r'@RW3\+(\d+)', lambda m: '@RW3+%d' % (int(m.group(1)) - 2 if int(m.group(1)) >= 4 else int(m.group(1))), line)
+        out.append(line)
+    return '\n'.join(out)
+
+
 def main():
     a = sys.argv[1:]
     out = os.path.join(ROOT, 'target', 'lib')
     copts = ['-O', '4', '-K', 'SIZE']
     verbose = False
+    model = 'medium'
     while a:
         x = a.pop(0)
         if x == '-o':
@@ -85,16 +110,27 @@ def main():
             copts = a.pop(0).split()
         elif x == '-v':
             verbose = True
-    obj = os.path.join(out, 'obj')
+        elif x == '-m':
+            model = a.pop(0).lower()
+    if model not in ('medium', 'small'):
+        sys.exit('mklib.py: model medium or small')
+    m = model[0]
+    sfx = '' if m == 'm' else '_' + m
+    obj = os.path.join(out, 'obj' + sfx)
     shutil.rmtree(obj, ignore_errors=True)
     os.makedirs(obj)
-    env_flags = ['-cpu', 'MB90F549G', '-model', 'MEDIUM', *copts, '-s', 'CODE=LIBCODE']
+    env_flags = ['-cpu', 'MB90F549G', '-model', model.upper(), *copts, '-s', 'CODE=LIBCODE']
     os.environ['INC907'] = INC
 
     def build(name, src, defs, where):
         o = os.path.join(where, name + '.obj')
         orig = src
         if src.endswith('.asm'):
+            if m == 's':
+                a = os.path.join(where, name + '.asm')
+                with open(a, 'w') as f:
+                    f.write(near(open(src).read()))
+                src = a
             run([os.path.join(BIN, 'fasm907'), '-o', o, src], verbose=verbose)
             return o
         if defs:
@@ -116,22 +152,22 @@ def main():
 
     objs = [build(n, s, d, obj) for n, s, d in units()]
     objs.append(build('rtl907', os.path.join(HERE, 'rtl907.asm'), None, obj))
-    lib = os.path.join(out, 'lib905m.lib')
+    lib = os.path.join(out, f'lib905{m}.lib')
     if os.path.exists(lib):
         os.remove(lib)
     run([os.path.join(BIN, 'flib907'), lib, '-a', ','.join(objs)], verbose=verbose)
 
-    ioobj = os.path.join(out, 'objio')
+    ioobj = os.path.join(out, 'objio' + sfx)
     shutil.rmtree(ioobj, ignore_errors=True)
     os.makedirs(ioobj)
     if os.path.isdir(LIBIO):
         ios = [build(os.path.splitext(f)[0], os.path.join(LIBIO, f), None, ioobj)
                for f in sorted(os.listdir(LIBIO)) if f.endswith(('.c', '.asm'))]
-        iolib = os.path.join(out, 'lib905mif.lib')
+        iolib = os.path.join(out, f'lib905{m}if.lib')
         if os.path.exists(iolib):
             os.remove(iolib)
         run([os.path.join(BIN, 'flib907'), iolib, '-a', ','.join(ios)], verbose=verbose)
-    build('start907', os.path.join(HERE, 'start907.asm'), None, out)
+    build('start907' if m == 'm' else 'start907' + m, os.path.join(HERE, 'start907.asm'), None, out)
     # the MCU's I/O registers (include/mb90540.h), each at its address
     build('mb90540', os.path.join(HERE, 'io', 'mb90540.asm'), None, out)
     print(f'{len(objs)} modules in {lib}')
