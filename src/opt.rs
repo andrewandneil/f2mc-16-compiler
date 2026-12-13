@@ -7906,6 +7906,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             })
         });
     }
+    let leafx = !fl.nodes.iter().any(|n| n.call);
     each_expr(body, &mut |e| {
         // (a kept scaled index's own setting: its index not indexing)
         if std::env::var("CSBNOIDX").is_ok() && matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb")) {
@@ -7934,6 +7935,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                         }
                         if let ExprKind::Bin(BinOp::Mul | BinOp::Shl, y, _) = &strip_casts(i).kind {
                             if let ExprKind::Var(v) = &strip_casts(y).kind {
+                                // (in a leaf function, a scaled index: not kept low on
+                                // that account (NOLEAFSCIX; mod rds_find_offset))
+                                if leafx && std::env::var("NOLEAFSCIX").is_err() { return false; }
                                 indexing.insert(vkey(v));
                             }
                         }
@@ -10242,7 +10246,21 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // (the pair: RW5's local first when its run covers RW4's)
             let rev = std::env::var("NOP54N").is_err() && match (vspan(5), vspan(4)) { (Some((a, b)), Some((c, d))) => a < c && b > d, _ => false };
             if std::env::var("DBGP54").is_ok() && pend5 { eprintln!("P54 rev={} {:?} {:?}", rev, vspan(5), vspan(4)); }
-            let todo: Vec<u8> = if pend5 { if rev { vec![5, 4] } else { vec![4, 5] } } else { vec![v] };
+            // (two locals only, RW5's set once and the code using neither
+            // RW4 nor RW5 itself, its one temporary elsewhere: RW4's local
+            // alone moved, RW1 first, the temporary into RW4 (NOPAIR5KEEP;
+            // mod rds_find_offset))
+            let phys = |w: u8| body.iter().any(|l| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| !matches!(t.2, Reg::V(_)) && words(t.2).contains(&w))));
+            let others1: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_))).collect();
+            let p1 = std::env::var("NOPAIR5KEEP").is_err() && pend5 && v == 5 && vars.len() == 2 && !indexes && !rev && !phys(4) && !phys(5) && keep4.is_none()
+                && others1.len() == 1 && matches!(others1[0], Reg::W(t) if t != 4 && t != 5)
+                // (RW5's local set once, then only read)
+                && body.iter().filter(|l| matches!(l, Line::Ins(o, x) if x.starts_with("VW5, ") || (o.starts_with("INC") || o.starts_with("DEC")) && x == "VW5")).count() == 1;
+            let todo: Vec<u8> = if p1 { vec![4] } else if pend5 { if rev { vec![5, 4] } else { vec![4, 5] } } else { vec![v] };
+            let order: &[u8] = if p1 { &[1, 0, 2, 6, 7] } else { order };
+            if p1 {
+                keep4 = Some((others1.clone(), 4));
+            }
             let mspan = std::env::var("NOMOVESPAN").is_err();
             for v in todo {
                 let sv = vspan(v);
@@ -12744,7 +12762,30 @@ pub fn cse_scaled_tail2(body: &mut Stmt, brk: bool) -> Vec<VarRef> {
                     }
                 }
             }
-            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::Block(v, ..) => {
+                // (break mode: an if with no else just before a return, its
+                // arm's statements past the last setting the index: kept
+                // from there on (NOTAILSUF; mod rds_station_get))
+                if BRKARM.with(|c| c.get()) && std::env::var("NOTAILSUF").is_err() {
+                    for i in 0..v.len().saturating_sub(1) {
+                        if !matches!(&v[i + 1], Stmt::Return(..)) { continue; }
+                        let Stmt::If(_, a, None, _) = &mut v[i] else { continue };
+                        if returns(a) { continue; }
+                        let Stmt::Block(av, x1, x2) = &mut **a else { continue };
+                        let (x1, x2) = (*x1, *x2);
+                        for p in 1..av.len() {
+                            let mut suf = Stmt::Block(av[p..].to_vec(), x1, x2);
+                            if arm(&mut suf, None, out) {
+                                let Stmt::Block(nv, ..) = suf else { unreachable!() };
+                                av.truncate(p);
+                                av.extend(nv);
+                                break;
+                            }
+                        }
+                    }
+                }
+                v.iter_mut().for_each(|x| go(x, out))
+            }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
@@ -19249,6 +19290,7 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
         while j < body.len() && matches!(body[j], Line::Label(_) | Line::Dbg(_)) {
             j += 1;
         }
+        let j0 = j;
         let mut ok = true;
         for q in &seq {
             while j < body.len() && matches!(body[j], Line::Dbg(_)) {
@@ -19259,6 +19301,31 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
                 break;
             }
             j += 1;
+        }
+        // (the value just stored to a register, then compared with a
+        // constant: the same test as that register loaded and compared
+        // (NOSTSTORE; mod rds_station_get))
+        let alt_l;
+        if !ok && !zt && std::env::var("NOSTSTORE").is_err() && seq.len() >= 2 {
+            let n = seq.len();
+            if let (Line::Ins(o1, a1), Line::Ins(o2, a2)) = (seq[n - 2], seq[n - 1]) {
+                let r = a1.strip_suffix(", A").filter(|r| o1 == "MOVW" && r.len() == 3 && (r.starts_with("RW") || r.starts_with("VW")));
+                if let (Some(r), true) = (r, o2 == "CMPW" && a2.starts_with("A, #")) {
+                    alt_l = [Line::Ins("MOVW".into(), format!("A, {}", r)), seq[n - 1].clone()];
+                    j = j0;
+                    ok = true;
+                    for q in alt_l.iter() {
+                        while j < body.len() && matches!(body[j], Line::Dbg(_)) {
+                            j += 1;
+                        }
+                        if body.get(j) != Some(q) {
+                            ok = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+            }
         }
         while j < body.len() && matches!(body[j], Line::Dbg(_)) {
             j += 1;

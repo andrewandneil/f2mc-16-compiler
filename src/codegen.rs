@@ -4070,6 +4070,23 @@ impl<'a> Gen<'a> {
             crate::opt::LSPILL_BASE.with(|c| c.set(self.f.as_ref().map_or(0, |f| f.frame)));
             // (an unrolled while's count: its register busy to the end, so
             // no scratch word is put in it after the loop (NOUNRWBUSY))
+            // (the code's own long scratch kept in RL0 for an add, read by
+            // it alone: the pairs, before the variables get registers)
+            let rl0_pre = body.len();
+            let mut rl0_tmp: Vec<(usize, usize)> = vec![];
+            if self.level() >= 1 && std::env::var("NORL0TMP").is_err() {
+                for i in 0..body.len() {
+                    if !matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL0, A") { continue; }
+                    for j in i + 1..body.len() {
+                        match &body[j] {
+                            Line::Ins(o, a) if o == "ADDL" && a == "A, RL0" => { rl0_tmp.push((i, j)); break; }
+                            Line::Ins(o, a) if a.contains("RL0") || a.contains("RW0") || a.contains("RW1") || o.starts_with("CALL") && a.starts_with('_') => break,
+                            Line::Ins(..) | Line::Dbg(_) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
             let mut busy = vec![];
             if std::env::var("NOUNRWBUSY").is_err() {
                 for (k, r) in self.reg_vars.iter() {
@@ -4142,6 +4159,39 @@ impl<'a> Gen<'a> {
                 }
             }
             // (NOSELFCP's copies: gone, A read afresh after them)
+            // (such a scratch, a variable in RW0 or RW1: kept in RL2, or RL3
+            // when RW4 or RW5 is used meanwhile (NORL0TMP; mod
+            // audio_set_fade_bal))
+            if !rl0_tmp.is_empty() && body.len() == rl0_pre && self.reg_vars.values().any(|r| *r <= 1) {
+                fn ment(a: &str, ks: &[&str]) -> bool {
+                    ks.iter().any(|k| {
+                        let mut i = 0;
+                        while let Some(j) = a[i..].find(k) {
+                            let at = i + j;
+                            let after = a[at + k.len()..].chars().next();
+                            let before = a[..at].chars().last();
+                            if !after.map_or(false, |c| c.is_ascii_alphanumeric()) && !before.map_or(false, |c| c.is_ascii_alphanumeric() || c == '_') {
+                                return true;
+                            }
+                            i = at + k.len();
+                        }
+                        false
+                    })
+                }
+                let k45 = ["RW4", "RW5", "RL2", "R0", "R1", "R2", "R3"];
+                let k67 = ["RW6", "RW7", "RL3", "R4", "R5", "R6", "R7"];
+                let v67 = self.reg_vars.values().any(|r| *r >= 6);
+                for (i, j) in rl0_tmp.iter().copied() {
+                    if !matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL0, A") || !matches!(&body[j], Line::Ins(o, a) if o == "ADDL" && a == "A, RL0") { continue; }
+                    let win = |ks: &[&str]| body[i + 1..j].iter().any(|l| matches!(l, Line::Ins(o, a) if ment(a, ks) || o.starts_with("CALL")));
+                    let r = if !win(&k45) { "RL2" } else if !v67 && !win(&k67) { "RL3" } else { continue };
+                    if r == "RL3" {
+                        for w in [6u8, 7] { if !used.contains(&w) { used.push(w); } }
+                    }
+                    body[i] = Line::Ins("MOVL".into(), format!("{}, A", r));
+                    body[j] = Line::Ins("ADDL".into(), format!("A, {}", r));
+                }
+            }
             crate::opt::drop_selfcp(&mut body);
             // (RW0 or RW1 holding a variable: a far address read through RL2,
             // or RL3 when RW4 or RW5 holds a value)
@@ -11318,7 +11368,7 @@ impl<'a> Gen<'a> {
     /// A byte or word through a far pointer kept in a long register, at a
     /// byte's displacement: @RLn+d (the moves' operand alone).
     fn rvl_deref(&mut self, e: &Expr) -> Option<Mem> {
-        if std::env::var("NORVLDEREF").is_ok() || !self.m.far_data || e.ty.size(&self.m) > 2 || e.ty.is_struct() || matches!(e.kind, ExprKind::Member(_, _, _, Some(_))) {
+        if std::env::var("NORVLDEREF").is_ok() || !self.m.far_data && std::env::var("NORVLNEAR").is_ok() || e.ty.size(&self.m) > 2 || e.ty.is_struct() || matches!(e.kind, ExprKind::Member(_, _, _, Some(_))) {
             return None;
         }
         let (gb, gd) = ptr_disp(e)?;
@@ -12489,7 +12539,11 @@ impl<'a> Gen<'a> {
                             // MOVEA, the offset as the displacement)
                             if d != 0 && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && !(std::env::var("NOLC3IX").is_err() && crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))) && (crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
-                                !self.out.iter().any(|l| matches!(l, Line::Ins(o, a) if (o != "MOVEA" || std::env::var("NOCSBMVA").is_ok()) && a.ends_with(&plain) || a.contains(&format!("{},", plain))))
+                                // (only since the register was last set: another
+                                // value's uses before not counted (NOCSBPLSET))
+                                let set = format!("VW{}, ", r);
+                                let from = if std::env::var("NOCSBPLSET").is_err() { self.out.iter().rposition(|l| matches!(l, Line::Ins(o, a) if a.starts_with(&set) && o.starts_with("MOV"))).map_or(0, |k| k + 1) } else { 0 };
+                                !self.out[from..].iter().any(|l| matches!(l, Line::Ins(o, a) if (o != "MOVEA" || std::env::var("NOCSBMVA").is_ok()) && a.ends_with(&plain) || a.contains(&format!("{},", plain))))
                             })) {
                                 let t = self.rt;
                                 self.use_reg(t);
