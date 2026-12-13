@@ -2717,7 +2717,12 @@ impl<'a> Gen<'a> {
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 crate::opt::PSTAND_RO.with(|m| m.borrow_mut().clear());
-                let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
+                // (a pointer wider in this model than the optimizer sizes
+                // it (a code pointer, medium model): left in the frame
+                // (NOFPSTAND))
+                let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p)))
+                    .filter(|p| std::env::var("NOFPSTAND").is_ok() || { let t = &p.borrow().ty; !(t.is_ptr() && t.size(&self.m) != t.size(&Model::default())) })
+                    .cloned().collect();
                 let (pt, promoted) = crate::opt::cse_params(&mut b2, &pparams);
                 tmps.extend(pt);
                 self.promoted = promoted;
@@ -4227,7 +4232,14 @@ impl<'a> Gen<'a> {
         let no_link = self.level() >= 1 && (fs.frame == 0 || std::env::var("NOUNREFLINK").is_err()) && !fs.ret_struct
             && !body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains("RW3")));
         if !no_link {
-            pro.push(Line::Ins("LINK".into(), format!("#{}", fs.frame)));
+            // (LINK's operand is a byte: a frame of 255 bytes or more made
+            // by ADDSP after an empty link (NOBIGLINK))
+            if fs.frame > 254 && std::env::var("NOBIGLINK").is_err() {
+                pro.push(Line::Ins("LINK".into(), "#0".into()));
+                pro.push(Line::Ins("ADDSP".into(), format!("#{}", -fs.frame)));
+            } else {
+                pro.push(Line::Ins("LINK".into(), format!("#{}", fs.frame)));
+            }
         }
         let mut saved: Vec<usize> = (0..3).filter(|r| fs.used[*r]).collect();
         if !fs.interrupt {
@@ -11298,13 +11310,36 @@ impl<'a> Gen<'a> {
                 if sz == 4 {
                     match op {
                         UnOp::Neg => {
-                            self.load_const(0, 4, false);
+                            // (a long as another of its size: the same bits)
+                            let x = match &x.kind {
+                                ExprKind::Cast(y, _) if std::env::var("NONEGLCAST").is_err() && y.ty.size(&self.m) == 4 && !y.ty.is_float() && !x.ty.is_float() && !y.ty.is_ptr() => &**y,
+                                _ => &**x,
+                            };
+                            let simple_ptr = std::env::var("NONEGLPTR").is_err() && !x.ty.is_float() && matches!(ptr_disp(x), Some((pb, _)) if !pb.ty.is_far_ptr(&self.m) && matches!(strip_casts(pb).kind, ExprKind::Var(_)));
                             if let Some(m) = self.mem_operand(x) {
+                                self.load_const(0, 4, false);
+                                self.emit("SUBL", &format!("A, {}", m.fmt()));
+                            } else if simple_ptr {
+                                // (through a pointer: 0, then the address)
+                                self.load_const(0, 4, false);
+                                // (optimized, a leaf: RW4)
+                                let rt0 = self.rt;
+                                if self.level() >= 1 && self.fn_leaf && rt0 == 0 && !self.reg_vars.values().any(|r| *r == 4 || *r == 5) {
+                                    self.rt = 4;
+                                }
+                                let m = self.reg_address(x).unwrap();
+                                self.rt = rt0;
                                 self.emit("SUBL", &format!("A, {}", m.fmt()));
                             } else {
-                                self.emit("MOVL", "RL2, A");
+                                // (0 - x: x first, kept in a long register;
+                                // SUBL takes A less it)
                                 self.ev(x);
-                                self.emit("SUBL", "A, RL2");
+                                let r = self.rt;
+                                self.use_reg(r);
+                                self.use_reg(r + 1);
+                                self.emit("MOVL", &format!("RL{}, A", r / 2));
+                                self.load_const(0, 4, false);
+                                self.emit("SUBL", &format!("A, RL{}", r / 2));
                             }
                         }
                         UnOp::Not => {
@@ -21815,6 +21850,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 let var = matches!(fv.kind, ExprKind::Var(_));
                 match self.mem_operand(fv).filter(|_| var) {
                     Some(m @ Mem::Sym(..)) => target_mem = Some(m),
+                    // (one in the frame too (NOCALLFRAME; gold probe rb_vl1))
+                    Some(m @ Mem::Frame(_)) if std::env::var("NOCALLFRAME").is_err() => target_mem = Some(m),
                     _ if rt0 != 0 => {}
                     _ if self.far_code0 => {
                         self.ev(f);
