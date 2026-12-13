@@ -1851,9 +1851,11 @@ impl<'a> Gen<'a> {
         for l in std::mem::take(&mut self.init_res) {
             if let Some(m) = l.strip_prefix('\u{1}') {
                 let far = m == "1";
-                if cur_init != Some(far) {
-                    cur_init = Some(far);
-                    if far {
+                if cur_init != Some(m.to_string()) {
+                    cur_init = Some(m.to_string());
+                    if m == "2" {
+                        let _ = writeln!(s, "\n\t.SECTION\tDIRINIT, DIR, ALIGN=2");
+                    } else if far {
                         let _ = writeln!(s, "\n\t.SECTION\tINIT_{}, DATA, ALIGN=2", stem);
                         if self.far_secs & 8 == 0 {
                             self.far_secs |= 8;
@@ -2023,10 +2025,19 @@ impl<'a> Gen<'a> {
         let ty = vb.ty.clone();
         let is_const = elem_q(&ty) & Q_CONST != 0;
         let far = ty.q & Q_FAR != 0;
+        let dir_split = std::env::var("NODIRINIT").is_err();
         let (sec, kind) = if ty.q & Q_IO != 0 {
             ("IO".to_string(), "IO")
         } else if ty.q & Q_DIRECT != 0 {
-            ("DIR".to_string(), "DIR")
+            // (initialized: the values in DIRCONST, the space in DIRINIT;
+            // the rest in DIRDATA (NODIRINIT))
+            if dir_split && vb.init.is_some() {
+                ("DIRCONST".to_string(), "DIRCONST")
+            } else if dir_split {
+                ("DIRDATA".to_string(), "DIR")
+            } else {
+                ("DIR".to_string(), "DIR")
+            }
         } else if is_const && vb.has_init {
             if far {
                 (format!("CONST_{}", stem), "CONST")
@@ -2069,7 +2080,8 @@ impl<'a> Gen<'a> {
         // -ramconst: a const object lives in RAM too (its image in CONST,
         // its space in CINIT)
         let ram_const = is_const && vb.has_init && self.cfg.ramconst && !far && kind == "CONST";
-        if kind == "CONST" && (!is_const || ram_const) {
+        let dir_init = kind == "DIRCONST";
+        if dir_init || kind == "CONST" && (!is_const || ram_const) {
             let res = if ram_const { std::mem::take(&mut self.cinit_res) } else { std::mem::take(&mut self.init_res) };
             let saved = std::mem::replace(&mut self.init_res, res);
             let mut items = vec![];
@@ -2079,7 +2091,7 @@ impl<'a> Gen<'a> {
             }
             if !ram_const {
                 // (which INIT section: a marker for the header walk)
-                self.init_res.push(format!("\u{1}{}", if far { 1 } else { 0 }));
+                self.init_res.push(format!("\u{1}{}", if dir_init { 2 } else if far { 1 } else { 0 }));
             }
             if ty.align(&self.m) >= 2 {
                 self.init_res.push("\t.ALIGN\t2".into());
