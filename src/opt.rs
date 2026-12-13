@@ -5921,6 +5921,18 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                     dead.remove(&vkey(v));
                 }
             }
+            // (a volatile or io variable's value: stored all the same
+            // (NOVOLKEEP; probe irq1 n2/n8/n9))
+            let mut rb = strip_casts(r);
+            let rq = rb.ty.q;
+            while let ExprKind::Member(b, _, _, _) = &rb.kind {
+                rb = b;
+            }
+            if let (ExprKind::Var(v), ExprKind::Var(g)) = (&l.kind, &rb.kind) {
+                if (g.borrow().ty.q | rq | rb.ty.q) & (Q_VOLATILE | Q_IO) != 0 && std::env::var("NOVOLKEEP").is_err() {
+                    dead.remove(&vkey(v));
+                }
+            }
         }
     });
     // (-O 1: one read only through a constant carried past an if: the
