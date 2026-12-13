@@ -2426,6 +2426,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
                     tmps.extend(crate::opt::cse_fe(&mut b2));
                     tmps.extend(crate::opt::cse_rowskip(&mut b2));
+                    crate::opt::lh_cse_split(&mut b2);
                     for k in crate::opt::FE_GONE.with(|m| m.borrow().clone()) {
                         self.dead_locals.insert(k);
                     }
@@ -3925,7 +3926,7 @@ impl<'a> Gen<'a> {
     fn stmt(&mut self, s: &Stmt) {
         if let Stmt::If(c, a, _, _) = s {
             let first = match &**a { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))), x => Some(x) };
-            if let Some(f @ Stmt::For(None, ..)) = first {
+            if let Some(f) = first.filter(|f| matches!(f, Stmt::For(i, ..) if i.as_ref().map_or(true, only_lh))) {
                 self.then_first.insert(f as *const Stmt, c.clone());
             }
         }
@@ -5697,7 +5698,7 @@ impl<'a> Gen<'a> {
     /// and a step: guarded by its own test, the hoisted values set past it.
     fn gnoinit(&self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> bool {
         // (entered first thing past an if whose test implies its own: not)
-        let implied = init.is_none() && std::env::var("NOGNIIMP").is_err() && self.this_loop.and_then(|p| self.then_first.get(&p)).map_or(false, |ic| c.map_or(false, |c| cond_implies(ic, c)));
+        let implied = init.map_or(true, only_lh) && std::env::var("NOGNIIMP").is_err() && self.this_loop.and_then(|p| self.then_first.get(&p)).map_or(false, |ic| c.map_or(false, |c| cond_implies(ic, c)));
         (std::env::var("GNOINIT").is_ok() || std::env::var("GNOINITN").is_ok() && init.is_none()) && !implied && self.loops_late() && std::env::var("NOO3LOOP").is_err() && step.is_some()
             && c.map_or(false, |c| const_of(strip_casts(c)).is_none())
             && init.map_or(true, |i| std::env::var("GNOINIT").as_deref() == Ok("2") && only_lh(i))
@@ -5929,6 +5930,9 @@ impl<'a> Gen<'a> {
         // (-O 3: the first test known to pass is enough)
         let o3 = self.loops_late() && std::env::var("NOO3LOOP").is_err();
         let known = !always && ginit.map_or(false, |i| (first_test_passes(i, c.unwrap()) || self.loops_late() && first_test_uns(i, c.unwrap())));
+        // (-O 3, no init of its own, entered first thing past an if whose
+        // test implies its own: known to pass (NOIMPKN))
+        let known = known || !always && o3 && std::env::var("IMPKN").is_ok() && init.map_or(true, only_lh) && self.this_loop.and_then(|p| self.then_first.get(&p)).map_or(false, |ic| cond_implies(ic, c.unwrap()));
         if known || always && std::env::var("KNOWNALWAYS").is_ok() {
             self.known_loops += 1;
         }
@@ -11390,7 +11394,10 @@ impl<'a> Gen<'a> {
                                 _ => (&**y, disp),
                             };
                             if std::env::var("NOLHIDX").is_err() && disp1 > 0 && matches!(&s.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)) && matches!(&strip_casts(o).kind, ExprKind::Var(v) if crate::opt::is_lh(v) || csb_lh(v)) && matches!(&strip_casts(y1).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOLHCSB").is_err() && &*v.borrow().name == ".csb") {
-                                if let (Some(ml @ Mem::Rv(_)), Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(o)), self.mem_operand(strip_casts(y1)), self.sym_address(s)) {
+                                // (-O 3: the row in the frame too (NOLHIDXFR))
+                                let fr_ok = std::env::var("NOLHIDXFR").is_err() && self.loops_late();
+                                let lhfr = |m: &Mem| matches!(m, Mem::Rv(_)) || fr_ok && matches!(m, Mem::Frame(_));
+                                if let (Some(ml), Some(mj @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(strip_casts(o)).filter(|m| lhfr(m)), self.mem_operand(strip_casts(y1)), self.sym_address(s)) {
                                     self.emit("MOVW", &format!("A, {}", mj.fmt()));
                                     self.load_const(disp1 as i64, 2, false);
                                     self.emit("ADDW", "A");
