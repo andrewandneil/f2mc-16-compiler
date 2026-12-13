@@ -54,7 +54,7 @@ column.
 | `-except`, `-ilm`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-J c` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | **`-O 1`** (optimiser) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
-| `-K SIZE` | 1658 / 1659 (99.9%) | 1658 / 1659 (99.9%) | in progress |
+| `-K SIZE` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | `-O 3` | 1593 / 1659 (96.0%) | 1624 / 1659 (97.9%) | in progress |
 | `-O 4` | 1591 / 1659 (95.9%) | 1624 / 1659 (97.9%) | in progress |
 | `-K SPEED` | 1589 / 1659 (95.8%) | 1621 / 1659 (97.7%) | in progress |
@@ -65,8 +65,8 @@ matches. The remaining file differs only outside the functions.
 ### Optimiser status
 
 The non-optimising code generator covers everything the corpus uses, and
-`-O 1` now matches the original on every function and file. Current work is
-on `-K SIZE`, then `-O 3`, `-O 4` and `-K SPEED`.
+`-O 1` and `-K SIZE` now match the original on every function and file.
+Current work is on `-O 3`, `-O 4` and `-K SPEED`.
 
 Done so far:
 

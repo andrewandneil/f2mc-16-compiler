@@ -2246,6 +2246,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
                     tmps.extend(crate::opt::cse_fe(&mut b2));
+                    tmps.extend(crate::opt::cse_rowskip(&mut b2));
                     for k in crate::opt::FE_GONE.with(|m| m.borrow().clone()) {
                         self.dead_locals.insert(k);
                     }
@@ -5473,7 +5474,7 @@ impl<'a> Gen<'a> {
             let d = format!("VW{}, ", r);
             self.out[..lim].iter().rev().take_while(|x| !matches!(x, Line::Label(_) | Line::Br(..))).find(|x| matches!(x, Line::Ins(_, a) if a.starts_with(&d))).map_or(false, |x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a[d.len()..].starts_with('#')))
         });
-        let other_live = std::env::var("OLOFF").is_err() && defs.iter().any(|k| Some(*k) != lv && !kset(k) && self.var_lines.get(k).map_or(false, |(_, u)| *u >= if std::env::var("OLEND").is_ok() { bend.max(cline) + 1 } else { cline }));
+        let other_live = std::env::var("NOROWSKIPBRA").is_err() && crate::opt::ROWSKIP_LOOPS.with(|m| m.borrow().contains(&(cline, bend))) || std::env::var("OLOFF").is_err() && defs.iter().any(|k| Some(*k) != lv && !kset(k) && self.var_lines.get(k).map_or(false, |(_, u)| *u >= if std::env::var("OLEND").is_ok() { bend.max(cline) + 1 } else { cline }));
         // (the init's constant stored to memory before it in the block: the
         // variable taken as a copy of that, its value not known)
         let copied = init.and_then(|i| match &i.kind {
