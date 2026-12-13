@@ -6633,6 +6633,15 @@ impl<'a> Gen<'a> {
         let guard: Option<Expr> = if o3 && !always && !known && std::env::var("NOO3GUARD").is_err() {
             ginit.and_then(|i| match &strip_casts(i).kind {
                 ExprKind::Assign(None, l, r) => match &strip_casts(l).kind {
+                    // (a test that steps the variable: not substituted, the
+                    // step must reach the variable itself (wrong code before:
+                    // `n = k; while (n-- > 0)` stepped k, then the loop's own
+                    // copy, unstepped; NOGUSTEP))
+                    ExprKind::Var(v) if std::env::var("NOGUSTEP").is_err() && {
+                        let mut w = false;
+                        crate::ast::walk_expr(c.unwrap(), &mut |x| w |= matches!(&x.kind, ExprKind::IncDec(_, _, y) | ExprKind::Assign(_, y, _) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if Rc::ptr_eq(v, z))));
+                        w
+                    } => None,
                     ExprKind::Var(v) => {
                         let mut g = c.unwrap().clone();
                         let mut hit = false;

@@ -4785,11 +4785,12 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let mut ins = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)) && !(lab && matches!(x, Line::Label(_))));
                     let next = ins.next();
                     // (a load into A then an operation on both: the old A read)
-                    let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.next(), Some(Line::Ins(_, a)) if a == "A");
+                    let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(_, a)) if a == "A");
                     let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
-                                || matches!(o.as_str(), "CALLP" | "CALL" | "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A")
+                                || matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('A') && !a.contains(", A")
+                                || matches!(o.as_str(), "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A") && a_dead_past(&mut ins)
                         }
                         Some(Line::Br(o, p, _)) => o == "BRA" && p.is_empty(),
                         _ => false,
@@ -4813,14 +4814,15 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let next = ins2.next();
                     // (a load into A then an operation on both: the old A,
                     // the parameter, read (NOPDBOTH2; probe brk n2))
-                    let then_both = std::env::var("NOPDBOTH2").is_err() && matches!(ins2.next(), Some(Line::Ins(o, a)) if a == "A" && matches!(o.as_str(), "CMPW" | "CMP" | "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "MULUW" | "MULU" | "MULW" | "MUL" | "DIVU" | "DIVUW" | "DIVW" | "DIV"));
+                    let then_both = std::env::var("NOPDBOTH2").is_err() && matches!(ins2.clone().next(), Some(Line::Ins(o, a)) if a == "A" && matches!(o.as_str(), "CMPW" | "CMP" | "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "MULUW" | "MULU" | "MULW" | "MUL" | "DIVU" | "DIVUW" | "DIVW" | "DIV"));
                     let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
                                 || o.starts_with("MOV") && !a.contains('A') && !a.contains("RW")
                                 // (a register copied to another (NOPDRR))
                                 || std::env::var("NOPDRR").is_err() && o == "MOVW" && { let p: Vec<&str> = a.split(", ").collect(); p.len() == 2 && p.iter().all(|x| (x.starts_with("RW") || x.starts_with("VW")) && x[2..].parse::<u32>().is_ok()) }
-                                || matches!(o.as_str(), "CALLP" | "CALL" | "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A")
+                                || matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('A') && !a.contains(", A")
+                                || matches!(o.as_str(), "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A") && a_dead_past(&mut ins2)
                         }
                         Some(Line::Br(o, p, _)) => o == "BRA" && p.is_empty(),
                         _ => false,
@@ -22642,3 +22644,28 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
     let _ = done;
 }
 
+
+/// Past a step of something not A (the step itself read already): A dead
+/// if, going on over steps that leave it, it is next set without being
+/// read; live if read (or unknown) (NOPDSTEPA: dead at the step, wrong
+/// code: `MOVW RWn,@RW3+k; DECW RWn; NEGW A` read an A never loaded).
+fn a_dead_past<'a>(it: &mut impl Iterator<Item = &'a Line>) -> bool {
+    if std::env::var("NOPDSTEPA").is_ok() {
+        return true;
+    }
+    while let Some(x) = it.next() {
+        match x {
+            Line::Ins(o, a) if matches!(o.as_str(), "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A") => continue,
+            Line::Ins(o, a) => {
+                // (a load into A pushes the old A to AH: dead only if what
+                // follows does not read both)
+                let load = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A');
+                return load && !matches!(it.find(|y| !matches!(y, Line::Dbg(_))), Some(Line::Ins(_, b)) if b == "A")
+                    || matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('A') && !a.contains(", A");
+            }
+            Line::Br(o, p, _) => return o == "BRA" && p.is_empty(),
+            _ => return false,
+        }
+    }
+    false
+}
