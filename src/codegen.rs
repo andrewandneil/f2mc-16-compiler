@@ -6292,7 +6292,10 @@ impl<'a> Gen<'a> {
             "2" => self.f.as_ref().map_or(false, |f| !f.conts.is_empty()),
             // (default: directly in a loop's body, not in an if inside it;
             // TSKIP1=0 with KN1PRE=3 the former rule)
-            "3" => self.loop_ifn.last() == Some(&self.if_nest),
+            "3" => self.loop_ifn.last() == Some(&self.if_nest)
+                // (or at the top, before any loop, in no if (NOTSKIPTOP;
+                // lcd_draw_sw_beep at -O 3))
+                || std::env::var("NOTSKIPTOP").is_err() && self.loop_ifn.is_empty() && self.if_nest == 0,
             _ => false,
         }
     }
@@ -16904,6 +16907,72 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         ExprKind::Bin(BinOp::Add, e1, i2) if sz <= 2 && !plain && self.level() == 0 && idx.ty.size(&self.m) == 4 && helper(e1) && !calls_helper(i2) && !has_call(idx) && const_of(i2).is_none() && std::env::var("NOFRCST").is_err() => Some((e1.as_ref(), i2.as_ref())),
                         _ => None,
                     };
+                    // (optimized, so too with RW0/RW1 a local's, RW2 free: the
+                    // row in RL2, the column in RL3, the target's address in
+                    // RW2 (NOFRCST2; lcd_draw_beep_level at -O 4))
+                    let rc2 = match &strip_casts(idx).kind {
+                        ExprKind::Bin(BinOp::Add, e1, i2) if sz <= 2 && !plain && self.level() >= 1 && std::env::var("NOFRCST2").is_err() && idx.ty.size(&self.m) == 4 && helper(e1) && !calls_helper(i2) && !has_call(idx) && const_of(i2).is_none()
+                            && self.reg_vars.values().any(|r| *r <= 1) && !self.reg_vars.values().any(|r| *r == 2 || *r >= 4) && self.is_simple(strip_casts(i2)) => Some((e1.as_ref(), i2.as_ref())),
+                        _ => None,
+                    };
+                    if let Some((e1, i2)) = rc2 {
+                        self.ev(e1);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        let tm = self.taken_mask;
+                        self.taken_mask |= 0x30;
+                        self.ev(i2);
+                        self.use_reg(6);
+                        self.use_reg(7);
+                        self.emit("MOVL", "RL3, A");
+                        let saved = self.rt;
+                        self.rt = 2;
+                        let m = self.rmw_address(l);
+                        self.rt = saved;
+                        self.taken_mask = tm;
+                        self.emit("MOVL", "A, RL2");
+                        self.emit("ADDL", "A, RL3");
+                        self.emit("ADDL", &format!("A, #{}", sym));
+                        let rty = strip_casts(r).ty.clone();
+                        self.emit("MOVL", "RL2, A");
+                        self.load_mem(&Mem::RegL(2, d), &rty);
+                        self.store_mem(&m, &ty);
+                        if matches!(m, Mem::Reg(2, _)) {
+                            if let Some(Line::Ins(_, x)) = self.out.last_mut() { if !x.contains("DTB:") { *x = x.replace("@RW2", "DTB:@RW2"); } }
+                        }
+                        return;
+                    }
+                    // (optimized, the row a kept long temporary: the column
+                    // (RL2), the target's address (RW7), then the row, the
+                    // column and the symbol (NOFRCSTK; lcd_draw_sw_beep))
+                    let rck = match &strip_casts(idx).kind {
+                        ExprKind::Bin(BinOp::Add, e1, i2) if sz <= 2 && !plain && self.level() >= 1 && idx.ty.size(&self.m) == 4 && !calls_helper(i2) && !has_call(idx) && const_of(i2).is_none() && std::env::var("NOFRCSTK").is_err()
+                            && matches!(&strip_casts(e1).kind, ExprKind::Var(v) if v.borrow().name.starts_with('.')) && matches!(self.mem_operand(strip_casts(e1)), Some(Mem::RvL(_)))
+                            && !matches!(self.mem_operand(strip_casts(i2)), Some(Mem::RvL(_))) && i2.ty.size(&self.m) == 4 => Some((e1.as_ref(), i2.as_ref())),
+                        _ => None,
+                    };
+                    if let Some((e1, i2)) = rck {
+                        let saved = self.rt;
+                        self.rt = 4;
+                        self.ev(i2);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.rt = 7;
+                        let m = self.rmw_address(l);
+                        self.rt = saved;
+                        let Some(Mem::RvL(rv)) = self.mem_operand(strip_casts(e1)) else { unreachable!() };
+                        self.use_reg(rv as usize);
+                        self.use_reg(rv as usize + 1);
+                        self.emit("MOVL", &format!("A, VL{}", rv));
+                        self.emit("ADDL", "A, RL2");
+                        self.emit("ADDL", &format!("A, #{}", sym));
+                        let rty = strip_casts(r).ty.clone();
+                        self.far_read(d, &rty);
+                        self.store_mem(&m, &ty);
+                        return;
+                    }
                     if let Some((e1, i2)) = rc {
                         self.ev(e1);
                         self.use_reg(0);
@@ -17276,6 +17345,27 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 }
                                 self.emit("???", &format!("FPIXST address {:?}", m));
                                 return;
+                            }
+                        }
+                    }
+                }
+                // (optimized, `*p++ = v` with p a byte pointer kept in a
+                // register: v, stored through p, then p stepped in place
+                // (NOPINCST; mod i2c_read))
+                if !want && self.rt == 0 && sz == 1 && self.level() >= 1 && std::env::var("NOPINCST").is_err() {
+                    if let ExprKind::Deref(p) = &l.kind {
+                        if let ExprKind::IncDec(inc, false, x) = &p.kind {
+                            if let (ExprKind::Var(xv), Some(Mem::Rv(n))) = (&strip_casts(x).kind, self.mem_operand(x)) {
+                                let xk = crate::opt::vkey(xv);
+                                let mut refs = false;
+                                crate::ast::walk_expr(r, &mut |y| refs |= matches!(&y.kind, ExprKind::Var(v) if crate::opt::vkey(v) == xk));
+                                if !refs && !x.ty.is_far_ptr(&self.m) && x.ty.pointee().map(|t| t.size(&self.m)) == Some(1) && !has_call(r) && !calls_helper(r) {
+                                    self.ev(r);
+                                    self.use_reg(n as usize);
+                                    self.store_mem(&Mem::Vp(n, 0), &ty);
+                                    self.emit(if *inc { "INCW" } else { "DECW" }, &format!("VW{}", n));
+                                    return;
+                                }
                             }
                         }
                     }
