@@ -4936,7 +4936,10 @@ impl<'a> Gen<'a> {
                 if envd("LELX", "2") == "1" && self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE) {
                     self.label_n += 1;
                 }
-                let baft = std::mem::take(&mut self.brk_aft) && self.brk_mid && b.is_none();
+                // (an and's test: the break's label after the if's two as well
+                // (NOBRKANDAFT; probe mr5 s7))
+                let andc = std::env::var("NOBRKANDAFT").is_err() && { let mut cc = strip_casts(c); while let ExprKind::Comma(_, y) = &cc.kind { cc = strip_casts(y); } matches!(cc.kind, ExprKind::Bin(BinOp::LAnd, ..)) };
+                let baft = (std::mem::take(&mut self.brk_aft) || andc) && self.brk_mid && b.is_none();
                 if std::mem::take(&mut self.brk_mid) && b.is_none() && !baft {
                     // (a || chain: the break's label numbered as the chain's own)
                     if std::env::var("NOBRKOR").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) {
@@ -4978,7 +4981,9 @@ impl<'a> Gen<'a> {
                 } else {
                     lend_pre
                 };
-                if baft {
+                // (an and's test: numbered after the test's own (probe mr5 s1))
+                let baft_late = baft && andc;
+                if baft && !baft_late {
                     let l = self.new_label();
                     *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
                 }
@@ -5009,6 +5014,10 @@ impl<'a> Gen<'a> {
                 self.cond_with(c, false, &lelse, &lthen);
                 self.orx_ctx = None;
                 self.orx_cond = std::ptr::null();
+                if baft_late {
+                    let l = self.new_label();
+                    *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                }
                 self.if_cond_end.insert(s as *const Stmt, self.label_n);
                 if std::env::var("NOCONDROW").is_err() && self.level() >= 1 && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr | BinOp::LAnd, ..)) {
                     self.cond_row(cat, c.line);
@@ -6715,7 +6724,12 @@ impl<'a> Gen<'a> {
         self.brk_mid = brk_first;
         // (the next if left by a break too: the label after that if's two)
         self.brk_aft = brk_first && std::env::var("NOBRKAFT").is_err() && match body {
-            Stmt::Block(v, ..) => matches!(v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).nth(1), Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))),
+            Stmt::Block(v, ..) => {
+                let ifbrk = |x: &Stmt| matches!(x, Stmt::If(_, a, None, _) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..)))));
+                let mut w = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).skip(1);
+                // (or a later one, past plain statements (NOBRKAFT2; rds_station_get, probe mr5 s6))
+                if std::env::var("NOBRKAFT2").is_err() { w.find(|x| !matches!(x, Stmt::Expr(_))).map_or(false, |x| ifbrk(x)) } else { w.next().map_or(false, |x| ifbrk(x)) }
+            }
             _ => false,
         };
         // (-O 3: a break leaves for the loop's own end)
@@ -8134,7 +8148,12 @@ impl<'a> Gen<'a> {
         if let ExprKind::Comma(a, b) = &e.kind {
             if self.level() >= 1 && std::env::var("NOCOMMACOND").is_err() && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.'))) {
                 self.effect(a);
-                self.cond_inner(b, when, target);
+                // (the test a chain: its labels reserved as any (NOCOMMARES; probe mr5 s1))
+                if std::env::var("NOCOMMARES").is_err() && matches!(b.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".csb")) {
+                    self.cond(b, when, target);
+                } else {
+                    self.cond_inner(b, when, target);
+                }
                 return;
             }
         }
@@ -9879,7 +9898,10 @@ impl<'a> Gen<'a> {
             }
         }
         if word(self, a) && const_of(b).is_none() && !self.value_cmp && !via_gptr {
-            if let Some(m) = self.mem_operand(a) {
+            // (a word re-typed to its unsigned self: the same operand (NOCMPWC;
+            // beep_start))
+            let wc = std::env::var("NOCMPWC").is_err() && strip_casts(a).ty.size(&self.m) == 2 && matches!(strip_casts(a).kind, ExprKind::Var(_));
+            if let Some(m) = self.mem_operand(a).or_else(|| if wc { self.mem_operand(strip_casts(a)) } else { None }) {
                 self.ev(b);
                 self.emit("CMPW", &format!("A, {}", m.fmt()));
                 self.br(branch_op(swap(op), uns), target);
@@ -14064,6 +14086,41 @@ impl<'a> Gen<'a> {
                         }
                         return;
                     }
+                }
+                // (-O 0: a member through a pointer in memory with a variable
+                // shift: the pointer first, the shift, then the member over
+                // it (NOMEMSHL; rds_ps_collect, probe mr4 q1))
+                if self.level() == 0 && sz == 2 && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && std::env::var("NOMEMSHL").is_err() && !has_call(a) && !has_call(b)
+                    && matches!(&strip_casts(b).kind, ExprKind::Bin(BinOp::Shl, _, c) if const_of(c).is_none())
+                    && matches!(strip_casts(a).kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && self.mem_operand(strip_casts(a)).is_none()
+                    && matches!(ptr_disp(strip_casts(a)), Some((p, _)) if !p.ty.is_far_ptr(&self.m) && matches!(strip_casts(p).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(p)), Some(Mem::Frame(_) | Mem::Sym(..))))
+                {
+                    let sa = strip_casts(a);
+                    let m = self.read_operand(sa);
+                    if let Mem::Reg(..) = m {
+                        self.bump(1);
+                        self.ev(b);
+                        self.unbump(1);
+                        self.load_mem(&m, &sa.ty);
+                        self.emit(&format!("{}W", ins), "A");
+                        return;
+                    }
+                    // (not expected: the member read, kept in a register)
+                    self.read_mem(&m, &sa.ty);
+                    let r = self.to_reg();
+                    self.bump(1);
+                    self.ev(b);
+                    self.unbump(1);
+                    self.emit(&format!("{}W", ins), &format!("A, RW{}", r));
+                    return;
+                }
+                // (the right the low byte of a word in memory: one byte load,
+                // the left pushed into AH by it (NOLBOR; beep_start))
+                if op == BinOp::Or && sz == 2 && std::env::var("NOLBOR").is_err() && !self.is_simple(b) && matches!(&strip_casts(b).kind, ExprKind::Bin(BinOp::And, x, k) if const_of(k) == Some(0xff) && strip_casts(x).ty.size(&self.m) == 2 && matches!(self.mem_operand(strip_casts(x)), Some(m) if !matches!(m, Mem::Rv(_)))) {
+                    self.ev(a);
+                    self.ev(b);
+                    self.emit("ORW", "A");
+                    return;
                 }
                 if !self.is_simple(b) {
                     if let Some(m) = self.mem_operand(a).filter(|_| a.ty.size(&self.m) == 2) {
@@ -22152,6 +22209,9 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
                 conds.push(b.as_ref() as *const Expr);
             }
             ExprKind::Un(UnOp::LNot, a) if me => conds.push(a.as_ref() as *const Expr),
+            // (a test behind a comma's sets: still a test (NOCOMMACT;
+            // rds_station_get))
+            ExprKind::Comma(_, b) if me && std::env::var("NOCOMMACT").is_err() => conds.push(b.as_ref() as *const Expr),
             _ => {}
         }
     });

@@ -8967,7 +8967,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // not an index itself: RW1 first (NOLHC1))
         let regs: &[u8] = if std::env::var("NOLHC1").is_err() && regs.first() == Some(&0) && !v.borrow().name.starts_with('.') && !indexing.contains(&k) && lhadd.contains(&k) { &[1, 0, 2, 6, 7] } else { regs };
         let regs: &[u8] = if blt.contains(&k) { &[4, 5, 7, 6, 0, 1, 2] } else { regs };
-        if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?} deref0={} idx={} loff={}", v.borrow().name, regs, deref0.contains(&k), indexing.contains(&k), CSB_LOFF.with(|m| m.borrow().contains(&k))); }
+        if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?} deref0={} idx={} loff={} ac={} else={}", v.borrow().name, regs, deref0.contains(&k), indexing.contains(&k), CSB_LOFF.with(|m| m.borrow().contains(&k)), across_call.contains(&k), CSB_ELSE.with(|m| m.borrow().contains(&k))); }
         // (a kept scaled index beside a kept long row in RL3: RW5 before RW4)
         let lc3 = std::env::var("NOLCRL3").is_err() && &*v.borrow().name == ".csb" && longs.iter().any(|o| out.get(o) == Some(&6) && inter.contains(&(k, *o)));
         // (one beside a kept long row put in the frame at -K SIZE: RW7
