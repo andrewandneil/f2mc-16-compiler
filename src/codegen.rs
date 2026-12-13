@@ -167,6 +167,8 @@ struct Fn {
     fbf_slot: Option<(i32, i32)>,
     /// a far sum's spilled product (FAR3SP), one slot per function
     far3_slot: Option<i32>,
+    /// two frame slots for a sum of four helper-calling terms (NOHELPSUM)
+    hsum_slots: Option<i32>,
     /// ?: temporaries: used so far, and their sizes
     temp_next: usize,
     temp_sizes: Vec<u32>,
@@ -3618,6 +3620,7 @@ impl<'a> Gen<'a> {
         self.f = Some(Fn {
             fbf_slot: None,
             far3_slot: None,
+            hsum_slots: None,
             case_labels,
             temp_next: 0,
             copy_temps,
@@ -14210,6 +14213,100 @@ impl<'a> Gen<'a> {
                         if let Some(h) = self.hh_parts(whole) {
                             let rr = if self.rt == 0 { 0 } else { 3 };
                             self.hh_emit(&h, rr, &mut |_| {});
+                            return;
+                        }
+                    }
+                    // (a sum of two to four terms each calling a helper (or a
+                    // difference of two): left to right, each but the last
+                    // held (RL0, RL3, frame slots; RW0/RW1 holding a variable:
+                    // RL3 and slots), the last in A (two terms) or RL2, then
+                    // summed (NOHELPSUM))
+                    if matches!(op, BinOp::Add | BinOp::Sub) && self.rt == 0 && std::env::var("NOHELPSUM").is_err() {
+                        let mut terms: Vec<&Expr> = vec![];
+                        let mut cur = whole;
+                        while let ExprKind::Bin(BinOp::Add, x, y) = &cur.kind {
+                            if op == BinOp::Sub || cur.ty.size(&self.m) != 4 || x.ty.size(&self.m) != 4 || y.ty.size(&self.m) != 4 {
+                                break;
+                            }
+                            terms.push(y);
+                            cur = x;
+                        }
+                        if op == BinOp::Sub {
+                            terms.push(b);
+                            cur = a;
+                        }
+                        terms.push(cur);
+                        terms.reverse();
+                        let n = terms.len();
+                        let held01 = self.level() >= 1 && self.reg_vars.values().any(|r| *r <= 1);
+                        let held67 = self.level() >= 1 && self.reg_vars.values().any(|r| *r == 6 || *r == 7);
+                        let holders: Option<Vec<&str>> = match (n, held01) {
+                            (2, false) => Some(vec!["RL0"]),
+                            (2, true) => Some(vec!["RL3"]),
+                            (3, false) if op == BinOp::Add => Some(vec!["RL0", "RL3"]),
+                            (3, true) if op == BinOp::Add => Some(vec!["S0", "RL3"]),
+                            (4, false) if op == BinOp::Add => Some(vec!["S0", "RL3", "RL0"]),
+                            (4, true) if op == BinOp::Add => Some(vec!["S0", "S1", "RL3"]),
+                            _ => None,
+                        };
+                        if let Some(hs) = holders.filter(|h| !(held67 && h.contains(&"RL3")) && terms.iter().all(|t| t.ty.size(&self.m) == 4 && helper(t) && !has_call(t)) && !arow) {
+                            let nslots = hs.iter().filter(|h| h.starts_with('S')).count() as i32;
+                            let base = if nslots > 0 {
+                                let fr = self.f.as_mut().unwrap();
+                                if nslots == 1 {
+                                    if fr.far3_slot.is_none() {
+                                        fr.frame += 4;
+                                        fr.far3_slot = Some(-fr.frame);
+                                    }
+                                    fr.far3_slot.unwrap()
+                                } else {
+                                    if fr.hsum_slots.is_none() {
+                                        fr.frame += 8;
+                                        fr.hsum_slots = Some(-fr.frame);
+                                    }
+                                    fr.hsum_slots.unwrap()
+                                }
+                            } else {
+                                0
+                            };
+                            let hs: Vec<String> = hs.iter().map(|h| match *h {
+                                "S0" => format!("@RW3+{}", base),
+                                "S1" => format!("@RW3+{}", base + 4),
+                                r => r.to_string(),
+                            }).collect();
+                            let tm = self.taken_mask;
+                            for (i, t) in terms.iter().enumerate() {
+                                self.ev(t);
+                                if i + 1 == n {
+                                    break;
+                                }
+                                let h = &hs[i];
+                                if h == "RL0" {
+                                    self.use_reg(0);
+                                    self.use_reg(1);
+                                } else if h == "RL3" {
+                                    self.use_reg(6);
+                                    self.use_reg(7);
+                                }
+                                self.rt = 0;
+                                self.emit("MOVL", &format!("{}, A", h));
+                                self.taken_mask |= if h == "RL0" { 0x03 } else if h == "RL3" { 0xc0 } else { 0 };
+                                self.rt = 4;
+                            }
+                            self.taken_mask = tm;
+                            self.rt = 0;
+                            if n == 2 && op == BinOp::Add {
+                                self.emit("ADDL", &format!("A, {}", hs[0]));
+                                return;
+                            }
+                            self.use_reg(4);
+                            self.use_reg(5);
+                            self.emit("MOVL", "RL2, A");
+                            self.emit("MOVL", &format!("A, {}", hs[0]));
+                            for h in &hs[1..] {
+                                self.emit("ADDL", &format!("A, {}", h));
+                            }
+                            self.emit(if op == BinOp::Sub { "SUBL" } else { "ADDL" }, "A, RL2");
                             return;
                         }
                     }
