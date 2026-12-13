@@ -307,6 +307,22 @@ area itself is placed differently in the two links.
   whose target is out of range; the assembler stops with E4541A. Seen in
   `_doscan.c`, which is built at `-O 0`.
 
+- In the compact and large models (far data), at every `-O` level, the
+  difference of two pointers read through a pointer
+  (`f->cptr - f->bptr`) is written as `MOVL A, @RL3+4`, an addressing
+  form the F2MC-16LX does not have; fasm907 refuses it (E4535A). fcc907s
+  compiles it. Five library sources hit this (`fflush`, `fputc`,
+  `ftell`, `_heap`, `strtok`), so the far-data libraries wait for a fix.
+
+## Memory models
+
+The library is built and checked for the medium model only
+(`lib905m.lib`). Compiling its C sources for the other models: small,
+all 98 compile and assemble; compact and large, 93 do and 5 stop at the
+far-pointer issue above. Each model also needs its own `rtl907.asm`,
+`setjmp.asm` and start-up code (near or far calls, near or far data
+pointers) and its own emulator checks; none of that is done yet.
+
 ## Assembler differences
 
 - FASM907S warns (W1527A) about a symbol that is used but neither defined
