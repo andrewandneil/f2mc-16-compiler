@@ -1627,6 +1627,12 @@ impl<'a> Gen<'a> {
             vb.ty.is_func() && (vb.referenced || unit.intvects.iter().any(|(n, _, _)| **n == *vb.name)) && !vb.defined
         }).collect();
         funcs.sort_by_key(|v| std::cmp::Reverse(v.borrow().ord));
+        // -O 4 and -K SPEED (not -K SIZE): the library's mem functions after
+        // the others, memcmp, memset, memcpy (NOMEMLAST)
+        if self.cfg.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOMEMLAST").is_err() {
+            const MEM: &[&str] = &["memcmp", "memset", "memcpy"];
+            funcs.sort_by_key(|v| MEM.iter().position(|m| **m == *v.borrow().name).map_or(0, |p| p + 1));
+        }
         for v in funcs {
             let _ = writeln!(s, "\t.GLOBAL\t_{}", v.borrow().name);
         }
@@ -2278,6 +2284,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
                     if self.level() >= 4 && self.cfg.kopts.iter().any(|k| k == "SPEED") {
                         tmps.extend(crate::opt::kspeed_div(&mut b2));
+                        tmps.extend(crate::opt::kspeed_mod(&mut b2));
                     }
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
@@ -3983,7 +3990,7 @@ impl<'a> Gen<'a> {
                     // -K SIZE: p->m = (x = v): the pointer loaded after the
                     // inner assignment, just before the value stored
                     let chain = matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(strip_casts(l).kind, ExprKind::Member(..) | ExprKind::Deref(_)) && matches!(strip_casts(r).kind, ExprKind::Assign(None, ..)));
-                    if chain && std::env::var("NOKSPTR").is_err() && self.cfg.kopts.iter().any(|k| k == "SIZE") {
+                    if chain && std::env::var("NOKSPTR").is_err() && (self.cfg.kopts.iter().any(|k| k == "SIZE") || self.level() >= 4 && std::env::var("NOKSPTR4").is_err()) {
                         let ins: Vec<usize> = (at..self.out.len()).filter(|&k| matches!(self.out[k], Line::Ins(..))).collect();
                         if let (Some(&f), Some(&last)) = (ins.first(), ins.last()) {
                             if let (Line::Ins(o, a), Line::Ins(_, sa)) = (self.out[f].clone(), self.out[last].clone()) {
@@ -6075,12 +6082,18 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        let mut ct_late: Option<Line> = None;
         let x = if let Some(ln) = cont_tail {
             self.line(cline);
             if let Some(st) = step {
                 self.effect(st);
             }
-            self.out.push(ln);
+            // (-O 3, late: the continue's line after the jump back (NOCTLATE))
+            if self.loops_late() && std::env::var("NOCTLATE").is_err() {
+                ct_late = Some(ln);
+            } else {
+                self.out.push(ln);
+            }
             cline
         } else if cont_used {
             if !aw_cont {
@@ -6158,6 +6171,9 @@ impl<'a> Gen<'a> {
         if o3_skip && step.is_some() && !cont_used && !(step_join && std::env::var("NOO3SJ").is_err()) {
             self.line(bend);
             self.line(cline);
+        }
+        if let Some(ln) = ct_late {
+            self.out.push(ln);
         }
         // (no test at all: nothing after the jump back)
         if !(c.is_none() && std::env::var("NOFORNOLN").is_err()) {
@@ -9055,7 +9071,7 @@ impl<'a> Gen<'a> {
     /// a scratch word, then the set, then the source read by adding the
     /// symbol to it (NOFLDPRE; ser_load).
     fn fld_src_first(&mut self, e: &Expr) -> bool {
-        if std::env::var("NOFLDPRE").is_ok() || !self.cfg.kopts.iter().any(|k| k == "SIZE") || self.level() < 1 || self.fld_pre.is_some() {
+        if std::env::var("NOFLDPRE").is_ok() || !(self.cfg.kopts.iter().any(|k| k == "SIZE") || self.level() >= 4 && std::env::var("NOFLDPRE4").is_err()) || self.level() < 1 || self.fld_pre.is_some() {
             return false;
         }
         let ExprKind::Comma(set, asg) = &e.kind else { return false };
@@ -15239,7 +15255,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 let dirg = std::env::var("NOSTDIRG").is_err() && sz == 1 && matches!(&strip_casts(r).kind, ExprKind::Var(v) if v.borrow().global);
                 // (-K SIZE: a call's value stored through a global pointer:
                 // the call first, then the pointer)
-                if std::env::var("NOKCALLST").is_err() && crate::opt::KSIZE_ON.with(|c| c.get()) && self.rt == 0 && sz <= 2 && matches!(strip_casts(r).kind, ExprKind::Call(..))
+                if std::env::var("NOKCALLST").is_err() && (crate::opt::KSIZE_ON.with(|c| c.get()) || self.level() >= 4 && std::env::var("NOKCALLST4").is_err()) && self.rt == 0 && sz <= 2 && matches!(strip_casts(r).kind, ExprKind::Call(..))
                     && matches!(&l.kind, ExprKind::Member(d, _, _, None) if matches!(&d.kind, ExprKind::Deref(p) if { let p = strip_casts(p); p.ty.is_ptr() && (matches!(&p.kind, ExprKind::Var(v) if v.borrow().global) || matches!(&p.kind, ExprKind::Deref(g) if matches!(&strip_casts(g).kind, ExprKind::Var(v) if &*v.borrow().name == ".g"))) }))
                 {
                     self.ev_narrow(r, &ty);
