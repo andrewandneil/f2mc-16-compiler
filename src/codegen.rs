@@ -2272,8 +2272,12 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
                     tmps.extend(crate::opt::cse_ifpmem(&mut b2));
                     tmps.extend(crate::opt::cse_gpair(&mut b2));
-                    tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE")));
+                    // (-O 4 as -K SIZE: the pointer read again (NORAO4))
+                    tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE") && (self.level() < 4 || std::env::var("NORAO4").is_ok())));
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
+                    if self.level() >= 4 && self.cfg.kopts.iter().any(|k| k == "SPEED") {
+                        tmps.extend(crate::opt::kspeed_div(&mut b2));
+                    }
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
@@ -2374,7 +2378,7 @@ impl<'a> Gen<'a> {
                 // whole file references most)
                 if std::env::var("NOGHI6").is_err() && self.level() >= 1 {
                     let mx: u64 = 1;
-                    let hi = all.iter().any(|v| &*v.borrow().name != ".g" && rv.get(&std::rc::Rc::as_ptr(v)).map_or(false, |r| *r >= 6));
+                    let hi = all.iter().any(|v| &*v.borrow().name != ".g" && &*v.borrow().name != ".kd" && rv.get(&std::rc::Rc::as_ptr(v)).map_or(false, |r| *r >= 6));
                     if hi {
                         let drop: Vec<_> = gs.iter().filter(|(t, k, w)| *w <= mx && rv.contains_key(&std::rc::Rc::as_ptr(t)) && !gskip.contains(k)).map(|(_, k, w)| (*k, *w)).collect();
                         let rc = |k: &*const std::cell::RefCell<crate::ast::Var>| crate::parse::REF_COUNT.with(|m| m.borrow().get(&(*k as usize)).copied().unwrap_or(0));
@@ -8735,6 +8739,23 @@ impl<'a> Gen<'a> {
             self.free_mask = fm;
             self.emit("CMPW", &format!("A, RW{}", r));
             self.br(branch_op(swap(op), uns), target);
+            return;
+        }
+        // (-K SPEED, a division made in line against a call's or a
+        // helper's value: that value first, kept in a register (NOKDCMP))
+        let kd_a = {
+            let mut h = false;
+            crate::ast::walk_expr(a, &mut |y| if let ExprKind::Var(v) = &y.kind { h |= &*v.borrow().name == ".kd"; });
+            h
+        };
+        if kd_a && !has_call(a) && !calls_helper(a) && (has_call(b) || calls_helper(b)) && std::env::var("NOKDCMP").is_err() {
+            self.ev(b);
+            let r = self.to_reg();
+            self.bump(1);
+            self.ev(a);
+            self.unbump(1);
+            self.emit("CMPW", &format!("A, RW{}", r));
+            self.br(branch_op(op, uns), target);
             return;
         }
         if !self.is_simple(a) && !self.is_simple(b) || far_a {

@@ -6009,6 +6009,9 @@ impl Cfg {
             let mut call = false;
             refs(e, &mut n.uses, &mut n.defs, &mut call);
             n.call = call;
+            // (a division's dividend copy: set first, then read)
+            let dk: Vec<VKey> = n.defs.iter().copied().filter(|k| &*unsafe { &**k }.borrow().name == ".kd").collect();
+            n.uses.retain(|u| !dk.contains(u));
             // (a temporary set first, then read: not live before)
             if std::env::var("NOCOMMADEF").is_err() {
                 if let ExprKind::Comma(a, _) = &e.kind {
@@ -6939,7 +6942,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let mut ev = vec![];
             order(e, &mut ev);
             for (i, (isdef, d)) in ev.iter().enumerate() {
-                if !*isdef || !n.defs.contains(d) || !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".csg" || ctue && v.borrow().name.starts_with(".ct"))) {
+                if !*isdef || !n.defs.contains(d) || !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
                 for (_, o) in &ev[i + 1..] {
@@ -7790,7 +7793,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (a conditional's read-modify-write temporaries: after the rest; its
     // value, then the pointer, then the old value)
     if std::env::var("NOCRMW").is_err() {
-        let rk = |v: &VarRef| match &*v.borrow().name { ".rc" => 1, ".ra" => 2, ".rb" => 3, _ => 0 };
+        // (-O 4: a long value first of all (NORCFIRST; gold probe icl c0, c1))
+        // (a long one only: a word's after the rest still (iic_check_next))
+        let rc0 = std::env::var("NORCFIRST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4;
+        let rk = |v: &VarRef| match &*v.borrow().name { ".rc" if rc0 && v.borrow().ty.size(&Default::default()) == 4 => -1, ".rc" => 1, ".ra" => 2, ".rb" => 3, _ => 0 };
         order.sort_by_key(|x| rk(x.1));
     }
     // (in a leaf function, a switch's temporary first, in RW4, and the
@@ -8271,6 +8277,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 && !live.iter().any(|x| vkey(x) != k && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && indexing.contains(&vkey(x)) && inter.contains(&(k, vkey(x))) && !out.contains_key(&vkey(x)))) { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOLVBREGS").is_err() && LVB.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".lf" { &[] } else { regs };
+        // (-K SPEED, a division's dividend copy not over a call: RW7 first)
+        let kd7 = &*v.borrow().name == ".kd" && !KD_CALL.with(|m| m.borrow().contains(&k)) && !across_call.contains(&k) && std::env::var("NOKDRW7").is_err();
+        let regs: &[u8] = if kd7 { &[7, 0, 1, 2, 6] } else { regs };
         let regs: &[u8] = if CT_LOW.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if heldcall && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') { &[0, 1, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOCRMW").is_err() && matches!(&*v.borrow().name, ".ra" | ".rb" | ".rc") { if v.borrow().ty.size(&Default::default()) == 4 { &[0] } else { &[0, 1, 2] } } else { regs };
@@ -8327,7 +8336,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let l012i = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBL012").is_err() && &*v.borrow().name == ".csb";
         let l012 = std::env::var("NOLONG012").is_err() && (!l012i && !longs.is_empty() || l012i && longs.iter().any(|o| out.get(o) == Some(&0) || !(std::env::var("NOLCRL3").is_err() && out.get(o) == Some(&6)) && span.get(&k).map_or(true, |&(a, b)| (a..=b).any(|i| fl.live_out[i].contains(o) || fl.nodes[i].uses.contains(o) || fl.nodes[i].defs.contains(o)))) || has_far && !matches!(&*v.borrow().name, ".csb" | ".g" | ".p")) && (std::env::var("LONG012G").is_ok() || !matches!(&*v.borrow().name, ".g" | ".p"));
         for r in regs {
-            if l012 && *r > 2 && !csb_tc && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
+            if l012 && *r > 2 && !csb_tc && !kd7 && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
                 continue;
             }
             if far3 && *r >= 6 {
@@ -13241,6 +13250,86 @@ pub fn cse_ifpmem(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// -K SPEED: a signed word's division by 2^k made in line from a register
+/// copy of the dividend: `t = x, ((unsigned)(t >> 1) >> (16 - k)) + t >> k`
+/// (NOKSPDIV; iic_adj_on_level, iic_cand_on_level).
+pub fn kspeed_div(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    KD_CALL.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOKSPDIV").is_ok() {
+        return out;
+    }
+    stmt_exprs_mut(body, &mut |e| walk_mut(e, &mut |x| {
+        let ExprKind::Bin(BinOp::Div, a, c) = &x.kind else { return false };
+        let Some(k) = const_val(c) else { return false };
+        if k < 2 || k & (k - 1) != 0 || x.ty.size(&Default::default()) != 2 || !x.ty.is_signed() || !x.ty.is_integer() || !crate::codegen::expr_pure(a) {
+            return false;
+        }
+        let n = k.trailing_zeros() as i64;
+        let line = x.line;
+        let ty = x.ty.clone();
+        let mut t = atemp(&ty);
+        if let ExprKind::Var(v) = &t.kind { v.borrow_mut().name = ".kd".into(); out.push(v.clone()); }
+        t.line = line;
+        let mk = |kind: ExprKind, ty: &Ty| Expr { kind, ty: ty.clone(), line };
+        let cst = |v: i64| mk(ExprKind::Const(v), &Ty::int());
+        let uty = Ty::base(Base::UInt);
+        let set = mk(ExprKind::Assign(None, Box::new(t.clone()), a.clone()), &ty);
+        let s1 = mk(ExprKind::Bin(BinOp::Shr, Box::new(t.clone()), Box::new(cst(1))), &ty);
+        let u1 = mk(ExprKind::Cast(Box::new(s1), false), &uty);
+        let s2 = mk(ExprKind::Bin(BinOp::Shr, Box::new(u1), Box::new(cst(16 - n))), &uty);
+        let i2 = mk(ExprKind::Cast(Box::new(s2), false), &ty);
+        let ad = mk(ExprKind::Bin(BinOp::Add, Box::new(i2), Box::new(t.clone())), &ty);
+        let sh = mk(ExprKind::Bin(BinOp::Shr, Box::new(ad), Box::new(cst(n))), &ty);
+        *x = mk(ExprKind::Comma(Box::new(set), Box::new(sh)), &ty);
+        true
+    }));
+    // (the left operand of a binary: the copy made before the whole)
+    if !out.is_empty() && std::env::var("NOKSPDIVL").is_err() {
+        stmt_exprs_mut(body, &mut |e| walk_mut(e, &mut |x| {
+            let ExprKind::Bin(op, l, r) = &mut x.kind else { return false };
+            let ExprKind::Comma(set, rest) = &l.kind else { return false };
+            if !matches!(&set.kind, ExprKind::Assign(None, t, _) if matches!(&t.kind, ExprKind::Var(v) if &*v.borrow().name == ".kd")) {
+                return false;
+            }
+            let (set, rest) = ((**set).clone(), (**rest).clone());
+            if crate::codegen::has_call(r) || {
+                let mut h = false;
+                crate::ast::walk_expr(r, &mut |y| if let ExprKind::Bin(o, _, d) = &y.kind { h |= helper_op(*o, &y.ty, d); });
+                h
+            } {
+                if let ExprKind::Assign(_, t, _) = &set.kind { if let ExprKind::Var(v) = &t.kind { KD_CALL.with(|m| m.borrow_mut().insert(vkey(v))); } }
+            }
+            let b = Expr { kind: ExprKind::Bin(*op, Box::new(rest), r.clone()), ty: x.ty.clone(), line: x.line };
+            x.kind = ExprKind::Comma(Box::new(set), Box::new(b));
+            false
+        }));
+    }
+    // (read at once: the copy made from A, the shift going on in A (NOKDINA))
+    if !out.is_empty() && std::env::var("NOKDINA").is_err() {
+        stmt_exprs_mut(body, &mut |e| walk_mut(e, &mut |x| {
+            let ExprKind::Comma(set, rest) = &x.kind else { return false };
+            let tk = match &set.kind {
+                ExprKind::Assign(None, t, _) => match &t.kind { ExprKind::Var(v) if &*v.borrow().name == ".kd" => vkey(v), _ => return false },
+                _ => return false,
+            };
+            if KD_CALL.with(|m| m.borrow().contains(&tk)) {
+                return false;
+            }
+            let set = (**set).clone();
+            let mut rest = (**rest).clone();
+            let mut done = false;
+            walk_mut(&mut rest, &mut |y| {
+                if !done && matches!(&y.kind, ExprKind::Var(v) if vkey(v) == tk) { let l = y.line; *y = set.clone(); y.line = l; done = true; return true; }
+                done
+            });
+            if done { *x = rest; }
+            false
+        }));
+    }
+    out
+}
+
 /// Optimized: `*p op= c ? a : b` (a long through a pointer): the pointer,
 /// the old value and the conditional's value each made into a temporary of
 /// its own, then combined and stored.
@@ -13548,6 +13637,8 @@ thread_local! {
     static CSB_GLOB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// (cse_rowsum's temporaries)
     pub static RSUM_T: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (kspeed_div's copies made before a call in their own expression)
+    pub static KD_CALL: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 /// A global's product by a constant read in an if's test (where the then
 /// arm is reached only through it) and again by the then arm's first
@@ -13755,6 +13846,43 @@ pub fn cse_iflrow(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+fn rsum_term(e: &Expr) -> bool {
+    let ExprKind::Bin(BinOp::Mul, g, k) = &strip_casts(e).kind else { return false };
+    if const_val(k).is_none() || e.ty.size(&Default::default()) != 2 {
+        return false;
+    }
+    let ExprKind::Var(v) = &strip_casts(g).kind else { return false };
+    let vb = v.borrow();
+    vb.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && vb.ty.is_integer() && !vb.addr_taken && !vb.name.starts_with('.')
+}
+
+/// `(*(&sym + p + q)).m`: the struct's base summed q first.
+fn rsum_swap(m: &mut Expr) -> bool {
+    // (a struct's base only: `(*(..)).m`)
+    let ExprKind::Member(d, ..) = &mut m.kind else { return false };
+    let ExprKind::Deref(x) = &mut d.kind else { return false };
+    let ExprKind::Bin(BinOp::Add, a, q) = &mut x.kind else { return false };
+    if !rsum_term(q) { return false; }
+    let ExprKind::Bin(BinOp::Add, s, p) = &mut a.kind else { return false };
+    if !matches!(&strip_casts(s).kind, ExprKind::Addr(_)) || !rsum_term(p) { return false; }
+    let (sv, pv, qv) = ((**s).clone(), (**p).clone(), (**q).clone());
+    let line = x.line;
+    let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(qv), Box::new(pv.clone())), ty: pv.ty.clone(), line };
+    x.kind = ExprKind::Bin(BinOp::Add, Box::new(sv), Box::new(sum));
+    false
+}
+
+/// rsum_swap in every member access at a nonzero offset (`*(&.. + k)`).
+fn rsum_loads(e: &mut Expr) {
+    walk_mut(e, &mut |d| {
+        if matches!(&d.kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, a, k) if matches!(&strip_casts(a).kind, ExprKind::Addr(_)) && const_val(k).map_or(false, |k| k != 0))) {
+            walk_mut(d, &mut rsum_swap);
+            return true;
+        }
+        false
+    });
+}
+
 /// -O 4: a 2-D row not hoisted, a sum of products (`g*k + n*m`), read
 /// twice in one statement: kept in a block temporary (.csb), its terms
 /// made last first (NOCSBRSUM).
@@ -13765,15 +13893,7 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("NOCSBRSUM").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 {
         return out;
     }
-    fn term(e: &Expr) -> bool {
-        let ExprKind::Bin(BinOp::Mul, g, k) = &strip_casts(e).kind else { return false };
-        if const_val(k).is_none() || e.ty.size(&Default::default()) != 2 {
-            return false;
-        }
-        let ExprKind::Var(v) = &strip_casts(g).kind else { return false };
-        let vb = v.borrow();
-        vb.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && vb.ty.is_integer() && !vb.addr_taken && !vb.name.starts_with('.')
-    }
+    fn term(e: &Expr) -> bool { rsum_term(e) }
     fn is_sum(e: &Expr) -> bool {
         matches!(&e.kind, ExprKind::Bin(BinOp::Add, a, b) if term(a) && term(b)) && e.ty.size(&Default::default()) == 2
     }
@@ -13791,6 +13911,7 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
                 if let Some(b) = b { go(b, out); }
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            Stmt::Return(Some(e), _) if std::env::var("NOCSBRSUMN").is_err() && std::env::var("NOCSBRSUML").is_err() => rsum_loads(e),
             Stmt::Expr(e) => {
                 // (`(&sym + p) + q`, a row's two products: the row summed
                 // first (NOCSBRSUMN))
@@ -13799,22 +13920,13 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
                 let dok = |l: &Expr| std::env::var("NOCSBRSUMD").is_ok() || matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, a, k) if matches!(&strip_casts(a).kind, ExprKind::Addr(_)) && const_val(k).map_or(false, |k| k != 0)));
                 if let (Err(_), ExprKind::Assign(_, lhs, _)) = (std::env::var("NOCSBRSUMN"), &mut e.kind) {
                   if dok(lhs) {
-                    walk_mut(lhs, &mut |m| {
-                        // (a struct's base only: `(*(..)).m`)
-                        let ExprKind::Member(d, ..) = &mut m.kind else { return false };
-                        let ExprKind::Deref(x) = &mut d.kind else { return false };
-                        let ExprKind::Bin(BinOp::Add, a, q) = &mut x.kind else { return false };
-                        if !term(q) { return false; }
-                        let ExprKind::Bin(BinOp::Add, s, p) = &mut a.kind else { return false };
-                        if !matches!(&strip_casts(s).kind, ExprKind::Addr(_)) || !term(p) { return false; }
-                        let (sv, pv, qv) = ((**s).clone(), (**p).clone(), (**q).clone());
-                        let line = x.line;
-                        let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(qv), Box::new(pv.clone())), ty: pv.ty.clone(), line };
-                        x.kind = ExprKind::Bin(BinOp::Add, Box::new(sv), Box::new(sum));
-                        false
-                    });
-                }
+                    walk_mut(lhs, &mut rsum_swap);
                   }
+                }
+                // (a load's too, at a nonzero offset (NOCSBRSUML))
+                if std::env::var("NOCSBRSUMN").is_err() && std::env::var("NOCSBRSUML").is_err() {
+                    rsum_loads(e);
+                }
                 let mut cnt: Vec<(String, Expr, usize)> = vec![];
                 rows(e, &mut |l| { let k = sx(l); if let Some(c) = cnt.iter_mut().find(|c| c.0 == k) { c.2 += 1; } else { cnt.push((k, l.clone(), 1)); } });
                 let Some((key, sum, _)) = cnt.into_iter().find(|c| c.2 >= 2) else { return };
