@@ -526,7 +526,32 @@ pub struct Gen<'a> {
     code_section: String,
 }
 
+thread_local! {
+    /// `#pragma section DEF=NAME[,attr..]`: the file's section renames (the
+    /// whole file, wherever the pragma stands; after any `-s` of the same
+    /// section) (NOPRAGSEC)
+    static PRAGMA_SECS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Model) -> String {
+    PRAGMA_SECS.with(|p| {
+        let mut p = p.borrow_mut();
+        p.clear();
+        if std::env::var("NOPRAGSEC").is_err() {
+            for (_, w) in &unit.pragmas {
+                if w.first().map(|x| x.as_str()) != Some("section") {
+                    continue;
+                }
+                let t: String = w[1..].concat();
+                let spec = t.split(',').next().unwrap_or("");
+                if let Some((d, n)) = spec.split_once('=') {
+                    if !d.is_empty() && !n.is_empty() {
+                        p.push((d.to_string(), n.to_string()));
+                    }
+                }
+            }
+        }
+    });
     let mut g = Gen {
         cfg,
         m: m.clone(),
@@ -1733,7 +1758,16 @@ impl<'a> Gen<'a> {
                 return n.clone();
             }
         }
+        if let Some(n) = PRAGMA_SECS.with(|p| p.borrow().iter().find(|(d, _)| d == def).map(|(_, n)| n.clone())) {
+            return n;
+        }
         def.to_string()
+    }
+    /// A far section (`CONST_<file>` and the like), renamed by `FAR_<kind>`
+    fn far_sec(&self, kind: &str, stem: &str) -> String {
+        let far = format!("FAR_{}", kind);
+        let n = self.section_name(&far);
+        if n == far { format!("{}_{}", kind, stem) } else { n }
     }
 
     /// The symbol-table walk the original does before the code: extern
@@ -1815,7 +1849,7 @@ impl<'a> Gen<'a> {
                 W::T(i) => {
                     let (k, _, ty, init) = &tmpls[*i];
                     // (far data: in the module's far constants)
-                    let sec = if self.m.far_data { format!("CONST_{}", stem) } else { self.section_name("CONST") };
+                    let sec = if self.m.far_data { self.far_sec("CONST", stem) } else { self.section_name("CONST") };
                     if cur_sec != sec {
                         let _ = writeln!(s, "\n\t.SECTION\t{}, CONST, ALIGN=2", sec);
                         cur_sec = sec;
@@ -1836,7 +1870,7 @@ impl<'a> Gen<'a> {
                 }
                 W::S(id, k) => {
                     // (far data: in the module's far constants)
-                    let sec = if self.m.far_data { format!("CONST_{}", stem) } else { self.section_name("CONST") };
+                    let sec = if self.m.far_data { self.far_sec("CONST", stem) } else { self.section_name("CONST") };
                     if cur_sec != sec {
                         let _ = writeln!(s, "\n\t.SECTION\t{}, CONST, ALIGN=2", sec);
                         cur_sec = sec;
@@ -1859,8 +1893,8 @@ impl<'a> Gen<'a> {
         }
         // far data: its extent, for clearing at startup
         if self.far_secs & 4 != 0 {
-            if cur_sec != format!("DATA_{}", stem) {
-                let _ = writeln!(s, "\n\t.SECTION\tDATA_{}, DATA, ALIGN=2", stem);
+            if cur_sec != self.far_sec("DATA", stem) {
+                let _ = writeln!(s, "\n\t.SECTION\t{}, DATA, ALIGN=2", self.far_sec("DATA", stem));
             }
             let _ = writeln!(s, "FAR_DATA_E:");
             let _ = writeln!(s, "\n\t.SECTION\tDCLEAR, CONST, ALIGN=2\n\t.DATA.L\tFAR_DATA_S\n\t.DATA.H\tFAR_DATA_E - FAR_DATA_S");
@@ -1875,7 +1909,7 @@ impl<'a> Gen<'a> {
                     if m == "2" {
                         let _ = writeln!(s, "\n\t.SECTION\tDIRINIT, DIR, ALIGN=2");
                     } else if far {
-                        let _ = writeln!(s, "\n\t.SECTION\tINIT_{}, DATA, ALIGN=2", stem);
+                        let _ = writeln!(s, "\n\t.SECTION\t{}, DATA, ALIGN=2", self.far_sec("INIT", stem));
                         if self.far_secs & 8 == 0 {
                             self.far_secs |= 8;
                             let _ = writeln!(s, "FAR_INIT_S:");
@@ -1889,7 +1923,7 @@ impl<'a> Gen<'a> {
             let _ = writeln!(s, "{}", l);
         }
         if self.far_secs & 8 != 0 {
-            let _ = writeln!(s, "\n\t.SECTION\tINIT_{}, DATA, ALIGN=2\nFAR_INIT_E:", stem);
+            let _ = writeln!(s, "\n\t.SECTION\t{}, DATA, ALIGN=2\nFAR_INIT_E:", self.far_sec("INIT", stem));
             let _ = writeln!(s, "\n\t.SECTION\tDTRANS, CONST, ALIGN=2\n\t.DATA.L\tFAR_DCONST_S\n\t.DATA.L\tFAR_INIT_S\n\t.DATA.H\tFAR_INIT_E - FAR_INIT_S");
         }
         if !self.cinit_res.is_empty() {
@@ -2059,19 +2093,19 @@ impl<'a> Gen<'a> {
             }
         } else if is_const && vb.has_init {
             if far {
-                (format!("CONST_{}", stem), "CONST")
+                (self.far_sec("CONST", stem), "CONST")
             } else {
                 (self.section_name("CONST"), "CONST")
             }
         } else if vb.init.is_some() {
             // initialized: the values in DCONST, the space in INIT
             if far {
-                (format!("DCONST_{}", stem), "CONST")
+                (self.far_sec("DCONST", stem), "CONST")
             } else {
                 (self.section_name("DCONST"), "CONST")
             }
         } else if far {
-            (format!("DATA_{}", stem), "DATA")
+            (self.far_sec("DATA", stem), "DATA")
         } else {
             (self.section_name("DATA"), "DATA")
         };
