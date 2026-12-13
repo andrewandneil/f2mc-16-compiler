@@ -14940,6 +14940,22 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 plain = plain - occ + 1;
             }
         }
+        // (-O 3: a loop's test, set first, tested once more before it is
+        // entered: read there too (NOPGUARD))
+        if std::env::var("NOPGUARD").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && casts.is_empty() {
+            let mut b1 = body.clone();
+            let mut extra = 0usize;
+            stmts(&mut b1, &mut |y| {
+                if let Stmt::For(Some(_), Some(c), ..) = y {
+                    crate::ast::walk_expr(c, &mut |x| {
+                        if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) {
+                            extra += 1;
+                        }
+                    });
+                }
+            });
+            plain += extra;
+        }
         if std::env::var("DBGP").is_ok() {
             eprintln!("PARAM {} written={} plain={} casts={}", p.borrow().name, written, plain, casts.len());
         }

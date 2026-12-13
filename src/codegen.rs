@@ -447,6 +447,12 @@ pub struct Gen<'a> {
     pre_at: Option<*const Stmt>,
     /// a loop body's last if, left by a break: its false branch to the step
     cont_tail: Option<*const Stmt>,
+    /// a known-true if's closing line: where it was put
+    ifk_at: Option<usize>,
+    /// -O 3, late: that line, to go past the next loop's setting
+    ifk_move: Option<usize>,
+    /// -O 3, late: constant sets before a loop, made past its setting
+    pre_sink: Vec<Expr>,
     empty_if: bool,
     /// (inside a chain decided whole by known conditions)
     kc_in: bool,
@@ -554,6 +560,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             fold_sz: 0,
             pre_at: None,
             cont_tail: None,
+            ifk_at: None,
+            ifk_move: None,
+            pre_sink: Vec::new(),
             empty_if: false,
             kc_in: false,
             guard_ph: 0,
@@ -833,6 +842,79 @@ impl<'a> Gen<'a> {
     }
     /// -O 3, late: a label whose only code is a jump to placeholder `ph`:
     /// the placeholder takes that label's number (label and jump dropped).
+    /// -O 3, late: the constant sets of locals right before a `for` with a
+    /// setting of its own, each local read in the loop and set there only
+    /// on some paths (not by a statement of the body's own): made past the
+    /// loop's setting, their lines where they are (NOPRESINK).
+    fn pre_loop_sinks(&self, v: &[Stmt]) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        if !self.in_late || std::env::var("NOPRESINK").is_ok() {
+            return out;
+        }
+        for k in 0..v.len() {
+            let Stmt::For(Some(_), fc, fst, body, ..) = &v[k] else { continue };
+            let mut j = k;
+            while j > 0 {
+                // (a set dropped: passed over)
+                if matches!(&v[j - 1], Stmt::Empty(_)) {
+                    j -= 1;
+                    continue;
+                }
+                let Stmt::Expr(e) = &v[j - 1] else { break };
+                let ExprKind::Assign(None, l, r) = &e.kind else { break };
+                let ExprKind::Var(var) = &strip_casts(l).kind else { break };
+                if const_of(strip_casts(r)).is_none() {
+                    break;
+                }
+                {
+                    let b = var.borrow();
+                    if b.global || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || b.ty.is_float() {
+                        break;
+                    }
+                }
+                j -= 1;
+                let vk = Rc::as_ptr(var);
+                let is_v = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk);
+                // (read in the loop; set there)
+                let (mut reads, mut sets) = (0usize, 0usize);
+                fn walk_s(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
+                    match s {
+                        Stmt::Expr(e) | Stmt::Return(Some(e), _) => f(e),
+                        Stmt::Block(v, ..) => v.iter().for_each(|x| walk_s(x, f)),
+                        Stmt::If(c, a, b, _) => { f(c); walk_s(a, f); if let Some(b) = b { walk_s(b, f); } }
+                        Stmt::While(c, b, ..) => { f(c); walk_s(b, f); }
+                        Stmt::DoWhile(b, c, ..) => { walk_s(b, f); f(c); }
+                        Stmt::For(i, c, st, b, ..) => { for x in [i, c, st].into_iter().flatten() { f(x); } walk_s(b, f); }
+                        Stmt::Switch(e, b, _) => { f(e); walk_s(b, f); }
+                        _ => {}
+                    }
+                }
+                // (reads other than its own updates': a set's left side and
+                // an update's own read not counted)
+                let mut count = |e: &Expr| {
+                    crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l) => { sets += 1; reads = reads.wrapping_sub(1); }
+                        ExprKind::Var(w) if Rc::as_ptr(w) == vk => reads = reads.wrapping_add(1),
+                        _ => {}
+                    });
+                };
+                for x in [fc, fst].into_iter().flatten() {
+                    count(x);
+                }
+                walk_s(body, &mut count);
+                // (nor one a statement of the body's own sets)
+                let top = match &**body {
+                    Stmt::Block(w, ..) => w.iter().any(|x| matches!(x, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l)))),
+                    Stmt::Expr(e) => matches!(&e.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l)),
+                    _ => false,
+                };
+                if reads > 0 && reads < usize::MAX / 2 && sets > 0 && !top {
+                    out.insert(j);
+                }
+            }
+        }
+        out
+    }
     fn thread_ph(&mut self, ph: &str, from: usize) -> Option<String> {
         if !self.in_late || envd("LTHR", "2") == "0" {
             return None;
@@ -857,8 +939,16 @@ impl<'a> Gen<'a> {
         }
         let (i, j, x) = found?;
         if std::env::var("DBGL").is_ok() { eprintln!("thread {} -> {}", ph, x); }
+        // (the label past a jump: its block not reached, gone up to the
+        // next label, lines too, as the unreached blocks are (NOTHRDEAD))
+        let after_jump = matches!(self.out[..i].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty());
+        if after_jump && std::env::var("NOTHRDEAD").is_err() {
+            let k = (j + 1..self.out.len()).find(|&k| matches!(self.out[k], Line::Label(_))).unwrap_or(self.out.len());
+            self.out.drain(i..k);
+        } else {
         self.out.remove(j);
         self.out.remove(i);
+        }
         for l in self.out.iter_mut() {
             match l {
                 Line::Label(t) | Line::Br(_, _, t) if *t == ph => *t = x.clone(),
@@ -3917,11 +4007,19 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                let sink = self.pre_loop_sinks(v);
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
+                    if sink.contains(&k) {
+                        if let Stmt::Expr(e) = s {
+                            self.line(e.line);
+                            self.pre_sink.push(e.clone());
+                            continue;
+                        }
+                    }
                     self.stmt_t(s, k + 1 == v.len());
                 }
                 if *st != 0 {
@@ -4053,12 +4151,20 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                let sink = self.pre_loop_sinks(v);
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
                     self.last_real = v[k + 1..].iter().all(|x| matches!(x, Stmt::Empty(_)));
+                    if sink.contains(&k) {
+                        if let Stmt::Expr(e) = s {
+                            self.line(e.line);
+                            self.pre_sink.push(e.clone());
+                            continue;
+                        }
+                    }
                     self.stmt(s);
                 }
                 if *st != 0 {
@@ -4329,6 +4435,7 @@ impl<'a> Gen<'a> {
                 }
                 self.stmt(a);
                 if *line != crate::opt::NOLINE {
+                    self.ifk_at = Some(self.out.len());
                     self.line(*line);
                 }
                 // (its join still a block's start)
@@ -4771,6 +4878,14 @@ impl<'a> Gen<'a> {
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
                 let at0 = self.out.len();
+                // (-O 3, late: a known-true if's closing line just before:
+                // put past the loop's setting, if it is entered at its body
+                // (NOIFKMOVE))
+                self.ifk_move = None;
+                if self.in_late && std::env::var("NOIFKMOVE").is_err() && init.is_some() && at0 >= 2 && self.ifk_at == Some(at0 - 2)
+                    && matches!(&self.out[at0 - 1], Line::Dbg(d) if d == "\u{0}blk") && crate::opt::is_line(&self.out[at0 - 2]) {
+                    self.ifk_move = Some(at0 - 2);
+                }
                 self.line(*line);
                 self.init_at = Some(self.out.len());
                 self.lh_at = None;
@@ -5597,10 +5712,12 @@ impl<'a> Gen<'a> {
                                 false
                             });
                         }
-                        // (an unsigned byte against a constant: compared as bytes)
+                        // (an unsigned byte against a constant: compared as bytes,
+                        // its widening kept so the byte compare is chosen;
+                        // NOGUKEEP: the widening dropped, compared as words)
                         if std::env::var("NOGUCONST").is_err() {
                             let kb = matches!(&g.kind, ExprKind::Bin(_, l, r) if [l, r].iter().any(|x| matches!(x.kind, ExprKind::Const(_)) && matches!(x.ty.as_base(), Some(Base::UChar))));
-                            if let (true, ExprKind::Bin(_, l, r)) = (kb, &mut g.kind) {
+                            if let (true, ExprKind::Bin(_, l, r)) = (kb && std::env::var("NOGUKEEP").is_ok(), &mut g.kind) {
                                 for p in [l, r] {
                                     if let ExprKind::Cast(y, _) = &p.kind {
                                         if matches!(y.ty.as_base(), Some(Base::UChar)) && matches!(y.kind, ExprKind::Var(_)) {
@@ -5675,7 +5792,7 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
-                        if hit { Some(g) } else { None }
+                                                if hit { Some(g) } else { None }
                     }
                     _ => None,
                 },
@@ -5756,9 +5873,18 @@ impl<'a> Gen<'a> {
             }
             self.cond_with(g, false, &lend, &lbody);
         }
+        if let Some(p) = self.ifk_move.take() {
+            if o3_skip && p < self.out.len() && crate::opt::is_line(&self.out[p]) {
+                let l = self.out.remove(p);
+                self.out.push(l);
+            }
+        }
         if o3_skip {
             let k = self.out.len();
             self.line(cline);
+            for e in std::mem::take(&mut self.pre_sink) {
+                self.effect(&e);
+            }
             if let Some(v) = lh_moved {
                 self.out.extend(v);
             }
@@ -5771,6 +5897,9 @@ impl<'a> Gen<'a> {
             }
         }
         self.lh_at = None;
+        for e in std::mem::take(&mut self.pre_sink) {
+            self.effect(&e);
+        }
         // (-O 3: hoisted values set past the guard)
         if self.lh_after_guard(init, c, step) {
             self.effect(init.unwrap());
