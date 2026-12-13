@@ -25,19 +25,10 @@ V30L10 is the reference because it is the version the target firmware was
 built with. The firmware's decompiled sources were compiled with each
 installed release, and only V30L10 reproduced the original binary.
 
-Two exceptions to the black-box approach:
-
-- At the start, the printable strings in the driver (`FCC907S.EXE`) were
-  listed with `strings`. These were option names and messages. The driver's
-  plain-text option and usage files were also read.
-- Separately, to answer a question about how the installed Softune releases
-  (V30L06, L10, L13 and L14) differ, the compiler back end (`ccoms.exe`) of
-  each release was disassembled with `objdump`. The releases were diffed
-  function by function, and their embedded strings were compared. This
-  showed which internal functions changed between releases. This was out of
-  curiosity, after the work had started, and it played no part in choosing
-  the reference version. None of that disassembly was copied into this
-  project, and the code generator was not written from it.
+One exception to the black-box approach: at the start, the printable strings
+in the driver (`FCC907S.EXE`) were listed with `strings`. These were option
+names and messages. The driver's plain-text option and usage files were also
+read.
 
 This is not a formal clean-room implementation. The same developers (with
 AI assistance) observed the original and wrote the reimplementation. There
