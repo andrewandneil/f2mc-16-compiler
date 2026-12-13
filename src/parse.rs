@@ -46,6 +46,8 @@ pub struct Unit {
     pub globals: Vec<VarRef>,
     pub errors: usize,
     pub intvects: Vec<(String, u32, u32)>,
+    /// `#pragma defvect f`: every vector no intvect sets
+    pub defvect: Option<String>,
     pub pragmas: Vec<(u32, Vec<String>)>,
     /// lines of the main file holding tokens (-INF)
     pub tok_lines: std::collections::BTreeSet<u32>,
@@ -115,6 +117,7 @@ impl<'a> Parser<'a> {
                 globals: vec![],
                 errors: 0,
                 intvects: vec![],
+                defvect: None,
                 pragmas: vec![],
                 tok_lines: Default::default(),
             },
@@ -277,6 +280,9 @@ impl<'a> Parser<'a> {
         if words.first().map(|w| w == "intvect").unwrap_or(false) && words.len() >= 3 {
             let n = crate::pp::parse_int(&words[2]).unwrap_or(0) as u32;
             self.unit.intvects.push((words[1].clone(), n, line));
+        }
+        if words.first().map(|w| w == "defvect").unwrap_or(false) && words.len() >= 2 && std::env::var("NODEFVECT").is_err() {
+            self.unit.defvect = Some(words[1].clone());
         }
         self.unit.pragmas.push((line, words.clone()));
         if top {
@@ -1427,7 +1433,15 @@ impl<'a> Parser<'a> {
             Some(BinOp::Shl) | Some(BinOp::Shr) => self.promote(r),
             Some(o) => {
                 if lt.is_ptr() && (o == BinOp::Add || o == BinOp::Sub) {
-                    let r = self.convert(r, &Ty::int());
+                    // (a far pointer: stepped as a long, the step widened as
+                    // in p + i (NOFPCOMP))
+                    let r = if lt.is_far_ptr(&self.o.model) && std::env::var("NOFPCOMP").is_err() {
+                        let r = self.promote(r);
+                        let it = if r.ty.is_signed() { Ty::base(Base::Long) } else { Ty::base(Base::ULong) };
+                        self.convert(r, &it)
+                    } else {
+                        self.convert(r, &Ty::int())
+                    };
                     self.scale(r, &lt)
                 } else {
                     // operand converted to the common type of l and r
@@ -1547,12 +1561,14 @@ impl<'a> Parser<'a> {
             Add | Sub if l.ty.is_ptr() || r.ty.is_ptr() => {
                 if op == Sub && l.ty.is_ptr() && r.ty.is_ptr() {
                     let sz = l.ty.pointee().map(|t| t.size(&self.o.model)).unwrap_or(1);
-                    let d = self.mk(ExprKind::Bin(Sub, Box::new(l), Box::new(r)), Ty::int(), line);
+                    // (far pointers: a long difference (NOFPDIFF; gold rb_far pd2))
+                    let dt = if (l.ty.is_far_ptr(&self.o.model) || r.ty.is_far_ptr(&self.o.model)) && std::env::var("NOFPDIFF").is_err() { Ty::base(Base::Long) } else { Ty::int() };
+                    let d = self.mk(ExprKind::Bin(Sub, Box::new(l), Box::new(r)), dt.clone(), line);
                     if sz == 1 {
                         return d;
                     }
-                    let c = self.mk(ExprKind::Const(sz as i64), Ty::int(), line);
-                    return self.mk(ExprKind::Bin(Div, Box::new(d), Box::new(c)), Ty::int(), line);
+                    let c = self.mk(ExprKind::Const(sz as i64), dt.clone(), line);
+                    return self.mk(ExprKind::Bin(Div, Box::new(d), Box::new(c)), dt, line);
                 }
                 let (p, i, swapped) = if l.ty.is_ptr() { (l, r, false) } else { (r, l, true) };
                 let pty = p.ty.clone();

@@ -7650,6 +7650,21 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (-O 1, a long hoisted value: apart from what its own setting reads,
+    // which may take RW7 (NOLHUSEIG; probe sp s1/s3, lcd_draw_sw_beep))
+    let mut lhuse: std::collections::HashSet<VKey> = Default::default();
+    if std::env::var("NOLHUSEIG").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !KSIZE_ON.with(|c| c.get()) {
+        let lhs: Vec<VKey> = live.iter().filter(|v| &*v.borrow().name == ".lh" && v.borrow().ty.size(&Default::default()) == 4).map(|v| vkey(v)).collect();
+        for n in &fl.nodes {
+            for d in n.defs.iter().filter(|d| lhs.contains(d)) {
+                for u in n.uses.iter().filter(|u| *u != d) {
+                    lhuse.insert(*u);
+                    inter.insert((*d, *u));
+                    inter.insert((*u, *d));
+                }
+            }
+        }
+    }
     // (a hoisted value's copy for a loop inside: apart from what it copies,
     // its last read there too (NOLHCPINT))
     if std::env::var("NOLHCPINT").is_err() && (OPT_LEVEL.with(|l| l.get()) < 3 || KSIZE_ON.with(|c| c.get())) {
@@ -8409,9 +8424,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
         // (a kept value live across a call before a local that is not; not
         // a stand-in read only in conditional code outside loops, never
-        // live past a call)
+        // live past a call; a pointer's, or one read in a loop (NOPXNP;
+        // probe sp w1, i2c_write))
         let pxm = std::env::var("NOPACROSS").err();
-        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("PXNP").is_ok()) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
+        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
         let pxa = px(a.1, b.1);
         let pxb = px(b.1, a.1);
         // (a switch's held value before named locals; so too a parameter's
@@ -8531,7 +8547,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }).then(b.0.cmp(&a.0))
     });
     if std::env::var("DBGORD").is_ok() {
-        for (_, v) in &order { eprintln!("ORD {}@{} ptr={} w={} given={:?}", v.borrow().name, v.borrow().line, v.borrow().ty.is_ptr(), w.get(&vkey(v)).copied().unwrap_or(0), given.get(&vkey(v))); }
+        for (_, v) in &order { eprintln!("ORD {}@{} w={} given={:?}", v.borrow().name, v.borrow().line, w.get(&vkey(v)).copied().unwrap_or(0), given.get(&vkey(v))); }
     }
     // (a conditional's read-modify-write temporaries: after the rest; its
     // value, then the pointer, then the old value)
@@ -8832,6 +8848,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a pointer the model makes far (compact, large data): first, RL0
+    // before any word (NOFPFIRST; gold probe rb_far3))
+    if std::env::var("NOFPFIRST").is_err() && crate::ast::cur_model().far_data {
+        let m = crate::ast::cur_model();
+        let far = |v: &VarRef| { let b = v.borrow(); b.ty.is_ptr() && b.ty.size(&m) == 4 && b.ty.size(&Default::default()) == 2 };
+        let (mut a, b): (Vec<_>, Vec<_>) = order.drain(..).partition(|(_, v)| far(v));
+        a.extend(b);
+        order = a;
+    }
     let nlong67 = std::env::var("NOLONG67").is_err() && !fl.nodes.iter().any(|n| n.call) && live.iter().any(|x| { let b = x.borrow(); !b.name.starts_with('.') && b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() });
     ALLOC_ORDER.with(|m| *m.borrow_mut() = order.iter().map(|(_, v)| vkey(v)).collect());
     // (a far array of three dimensions indexed through two helper products:
@@ -8846,9 +8871,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             continue;
         }
         // (a far pointer: as a long (NOFPLONG; a word register made it RL1 or VLn))
-        let fptr = std::env::var("NOFPLONG").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&Default::default()) == 4;
+        // (sized in the model compiled: a far data pointer (compact, large)
+        // or a code pointer (medium, large) is four bytes (NOFPMODEL))
+        let psz = if std::env::var("NOFPMODEL").is_err() { v.borrow().ty.size(&crate::ast::cur_model()) } else { v.borrow().ty.size(&Default::default()) };
+        let fptr = std::env::var("NOFPLONG").is_err() && v.borrow().ty.is_ptr() && psz == 4;
         let is_long = std::env::var("NOLONGRV").is_err() && v.borrow().ty.size(&Default::default()) == 4 && (!v.borrow().ty.is_ptr() || fptr) && !v.borrow().ty.is_float() && (v.borrow().ty.as_base().is_some() || fptr);
+        let is_long = is_long || fptr && std::env::var("NOFPMODEL").is_err();
         if !is_long && v.borrow().ty.as_base().map_or(!v.borrow().ty.is_ptr(), |b| b.size() > 2) {
+            continue;
+        }
+        // (a pointer four bytes wide not made a long: no word register)
+        if !is_long && v.borrow().ty.is_ptr() && psz == 4 {
             continue;
         }
         // (a kept widened local (lrow_base): the frame)
@@ -9140,7 +9173,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             regs
         };
         for r in regs {
-            if l012 && *r > 2 && !csb_tc && !kd7 && !v.borrow().name.starts_with(".km") && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
+            if l012 && *r > 2 && !(*r == 7 && lhuse.contains(&k)) && !csb_tc && !kd7 && !v.borrow().name.starts_with(".km") && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
                 continue;
             }
             if far3 && *r >= 6 {
@@ -9155,7 +9188,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if *r >= 6 && nlong67 && !blt.contains(&k) && !v.borrow().name.starts_with('.') && !v.borrow().ty.is_ptr() {
                 continue;
             }
-            if *r == 7 && !blt.contains(&k) && std::env::var("NOBNO7").is_err() && !v.borrow().name.starts_with('.') && v.borrow().ty.size(&Default::default()) == 1 {
+            if *r == 7 && !blt.contains(&k) && !lhuse.contains(&k) && std::env::var("NOBNO7").is_err() && !v.borrow().name.starts_with('.') && v.borrow().ty.size(&Default::default()) == 1 {
                 continue;
             }
             if *r == 0 && sw0.contains(&k) {
