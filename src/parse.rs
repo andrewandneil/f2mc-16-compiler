@@ -1349,7 +1349,8 @@ impl<'a> Parser<'a> {
             return b;
         }
         if self.eat(";") {
-            return Stmt::Empty(line);
+            // (a written empty statement: flagged, its line kept in a block)
+            return Stmt::Empty(line | crate::ast::EMPTY_STMT);
         }
         let e = self.expr();
         self.expect(";");
