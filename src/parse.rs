@@ -1501,6 +1501,13 @@ impl<'a> Parser<'a> {
             };
             let a = if ty.is_arith() { self.convert(a, &ty) } else { a };
             let b = if ty.is_arith() || ty.is_ptr() { self.convert(b, &ty) } else { b };
+            // (a constant condition choosing between constants: the chosen
+            // one (NOCONDFOLD; rtl far-cond-add-crash))
+            if let (ExprKind::Const(k), ExprKind::Const(_), ExprKind::Const(_), true) = (&c.kind, &a.kind, &b.kind, std::env::var("NOCONDFOLD").is_err()) {
+                let mut r = if *k != 0 { a } else { b };
+                r.ty = ty;
+                return r;
+            }
             return self.mk(ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), ty, line);
         }
         c
