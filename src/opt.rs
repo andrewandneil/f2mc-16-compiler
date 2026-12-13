@@ -5280,15 +5280,51 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
 
 /// Reads of each local.
 fn count_uses(s: &Stmt, n: &mut std::collections::HashMap<VKey, usize>) {
-    let mut f = |e: &Expr| {
-        // (a statement x++ or x op= y alone does not read x for anyone)
-        match &e.kind {
-            ExprKind::IncDec(_, _, x) if matches!(strip_casts(x).kind, ExprKind::Var(_)) => {}
-            ExprKind::Assign(Some(_), l, r) if matches!(strip_casts(l).kind, ExprKind::Var(_)) => count_expr(r, n),
-            _ => count_expr(e, n),
-        }
+    // (a statement x++ or x op= y alone does not read x for anyone; as a
+    // condition or a returned value it does: `while (n--)` reads n)
+    let alone = |e: &Expr, n: &mut std::collections::HashMap<VKey, usize>| match &e.kind {
+        ExprKind::IncDec(_, _, x) if matches!(strip_casts(x).kind, ExprKind::Var(_)) => {}
+        ExprKind::Assign(Some(_), l, r) if matches!(strip_casts(l).kind, ExprKind::Var(_)) => count_expr(r, n),
+        _ => count_expr(e, n),
     };
-    each_stmt_expr(s, &mut f);
+    fn walk(s: &Stmt, n: &mut std::collections::HashMap<VKey, usize>, alone: &dyn Fn(&Expr, &mut std::collections::HashMap<VKey, usize>)) {
+        match s {
+            Stmt::Expr(e) => alone(e, n),
+            Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, n, alone)),
+            Stmt::If(c, a, b, _) => {
+                count_expr(c, n);
+                walk(a, n, alone);
+                if let Some(b) = b {
+                    walk(b, n, alone);
+                }
+            }
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) | Stmt::Switch(c, b, _) => {
+                count_expr(c, n);
+                walk(b, n, alone);
+            }
+            Stmt::For(i, c, st, b, ..) => {
+                for e in [i, st].into_iter().flatten() {
+                    alone(e, n);
+                }
+                if let Some(c) = c {
+                    count_expr(c, n);
+                }
+                walk(b, n, alone);
+            }
+            Stmt::Return(Some(e), _) => count_expr(e, n),
+            Stmt::Decl(v, _) => {
+                if let Some(Init::Expr(e)) = &v.borrow().init {
+                    count_expr(e, n);
+                }
+            }
+            _ => {}
+        }
+    }
+    if std::env::var("NOCNDUSE").is_ok() {
+        each_stmt_expr(s, &mut |e: &Expr| alone(e, n));
+        return;
+    }
+    walk(s, n, &alone);
 }
 
 /// Each statement's top expression (conditions and initializers whole).

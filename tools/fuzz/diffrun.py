@@ -1,7 +1,8 @@
 """Differential run: each function of a fuzz file, as compiled by the
 original and by ours, executed on the same random states.
 
-diffrun.py src.c orig.asm [ours.asm]   (ours compiled per function if not given)
+diffrun.py src.c orig.asm [ours.asm] [func...]
+(ours compiled per function if not given; FUZZOPT="-O 3" sets its flags)
 """
 import os, random, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,8 +22,9 @@ STUBS = {
     'fl': (lambda a: (((a(0) << 16) | (a(0) * 7 & 0xFFFF)) & 0xFFFFFFFF, 4)),
 }
 
-GLOBALS = ['gi', 'gu', 'gc', 'guc', 'gl', 'gul', 'ai', 'ac', 'al', 's', 'sp', 'sa', 'ip', 'lp', 'fp']
-SIZES = {'gi': 2, 'gu': 2, 'gc': 1, 'guc': 1, 'gl': 4, 'gul': 4, 'ai': 8, 'ac': 4, 'al': 8, 's': 8, 'sp': 2, 'sa': 16, 'ip': 2, 'lp': 2, 'fp': 4}
+GLOBALS = ['gi', 'gu', 'gc', 'guc', 'gl', 'gul', 'ai', 'ac', 'al', 's', 'sp', 'sa', 'ip', 'lp', 'fp', 'ab', 'aw', 'vc', 'n8', 'st']
+SIZES = {'gi': 2, 'gu': 2, 'gc': 1, 'guc': 1, 'gl': 4, 'gul': 4, 'ai': 8, 'ac': 4, 'al': 8, 's': 8, 'sp': 2, 'sa': 16, 'ip': 2, 'lp': 2, 'fp': 4,
+         'ab': 16, 'aw': 32, 'vc': 1, 'n8': 1, 'st': 4}
 
 
 def layout():
@@ -96,15 +98,20 @@ def compare(name, rtype, of, ol, uf, ul, rng):
 ofuncs, olabels, _ = parse(open(orig, encoding='latin1').read())
 rng = random.Random(7)
 bad = good = 0
-only = sys.argv[3:] if len(sys.argv) > 3 else None
+rest = sys.argv[3:]
+ours = rest.pop(0) if rest and rest[0].endswith('.asm') else None
+only = rest or None
+if ours:
+    ufuncs, ulabels, _ = parse(open(ours, encoding='latin1').read())
 for name, rtype, line in fns:
     if only and name not in only:
         continue
-    open('one.c', 'w').write('\n'.join(hdr + [line]) + '\n')
-    r = subprocess.run([BIN, '-cpu', 'MB90F549G', '-model', 'MEDIUM', '-S', 'one.c', '-o', 'one.asm'], env=env, capture_output=True, text=True)
-    if r.returncode != 0:
-        continue
-    ufuncs, ulabels, _ = parse(open('one.asm', encoding='latin1').read())
+    if not ours:
+        open('one.c', 'w').write('\n'.join(hdr + [line]) + '\n')
+        r = subprocess.run([BIN, '-cpu', 'MB90F549G', '-model', 'MEDIUM'] + os.environ.get('FUZZOPT', '').split() + ['-S', 'one.c', '-o', 'one.asm'], env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            continue
+        ufuncs, ulabels, _ = parse(open('one.asm', encoding='latin1').read())
     if '_' + name not in ofuncs or '_' + name not in ufuncs:
         print(name, 'missing')
         continue

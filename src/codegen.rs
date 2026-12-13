@@ -893,7 +893,7 @@ impl<'a> Gen<'a> {
             return out;
         }
         for k in 0..v.len() {
-            let Stmt::For(Some(_), fc, fst, body, ..) = &v[k] else { continue };
+            let Stmt::For(Some(finit), fc, fst, body, ..) = &v[k] else { continue };
             let mut j = k;
             while j > 0 {
                 // (a set dropped: passed over)
@@ -921,6 +921,19 @@ impl<'a> Gen<'a> {
                 j -= 1;
                 let vk = Rc::as_ptr(var);
                 let is_v = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk);
+                // (one the loop's test reads, the loop's setting not setting
+                // it: the guard reads it, kept before (NOSINKTEST))
+                if std::env::var("NOSINKTEST").is_err() {
+                    let mut in_test = false;
+                    if let Some(c) = fc {
+                        crate::ast::walk_expr(c, &mut |x| in_test |= is_v(x));
+                    }
+                    let mut set_init = false;
+                    crate::ast::walk_expr(finit, &mut |x| set_init |= matches!(&x.kind, ExprKind::Assign(None, l, _) if is_v(l)));
+                    if in_test && !set_init {
+                        continue;
+                    }
+                }
                 // (read in the loop; set there)
                 let (mut reads, mut sets) = (0usize, 0usize);
                 fn walk_s(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
@@ -1497,7 +1510,7 @@ impl<'a> Gen<'a> {
             crate::opt::FILE_UDEREF.with(|c| c.set(ud));
         }
         let late_on = self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOLATE").is_err();
-        let mut late: Vec<(usize, usize, &Func, u32, u32)> = vec![];
+        let mut late: Vec<(usize, usize, &Func, u32, u32, u32)> = vec![];
         self.late_ph = 0;
         for it in &unit.items {
             match it {
@@ -1559,9 +1572,9 @@ impl<'a> Gen<'a> {
                     }
                     code.push_str(&text);
                     if late_on && late_loop(&f.body) {
-                        late.push((at, code.len(), f, 0, ln0));
+                        late.push((at, code.len(), f, 0, ln0, self.local_n));
                     } else if self.late_ph > ph0 {
-                        late.push((at, code.len(), f, self.late_ph - ph0, ln0));
+                        late.push((at, code.len(), f, self.late_ph - ph0, ln0, self.local_n));
                     }
                 }
                 TopItem::Asm(s) => {
@@ -1576,11 +1589,18 @@ impl<'a> Gen<'a> {
             // numbered)
             let mut redo: Vec<(usize, usize, String)> = vec![];
             let mut ph = 0u32;
-            for (at, end, f, nph, ln0) in &late {
+            // (a late pass taking more local labels (L_5xxxx) than its
+            // first: the later functions' local labels moved up past them,
+            // not named twice (NOLSHIFT))
+            let mut lshift = 0u32;
+            let mut gaps: Vec<(usize, u32)> = vec![];
+            let lshift_on = std::env::var("NOLSHIFT").is_err();
+            for (at, end, f, nph, ln0, ln1) in &late {
                 let (at, end) = (*at, *end);
+                gaps.push((at, lshift));
                 if *nph > 0 {
                     // (only its late labels numbered)
-                    let mut t = code[at..end].to_string();
+                    let mut t = shift_locals(&code[at..end], lshift);
                     for _ in 0..*nph {
                         ph += 1;
                         let from = format!("L_{}", LATE_BASE + ph);
@@ -1596,12 +1616,14 @@ impl<'a> Gen<'a> {
                 // (its tables' labels the first pass's again)
                 let ln_save = self.local_n;
                 if std::env::var("NOLATETAB").is_err() {
-                    self.local_n = *ln0;
+                    self.local_n = *ln0 + lshift;
                 }
                 crate::opt::IN_LATE.with(|l| l.set(true));
                 self.func(f);
                 if std::env::var("NOLATETAB").is_err() {
-                    
+                    if lshift_on && self.local_n > *ln1 + lshift {
+                        lshift = self.local_n - *ln1;
+                    }
                     self.local_n = ln_save.max(self.local_n);
                 }
                 crate::opt::IN_LATE.with(|l| l.set(false));
@@ -1616,8 +1638,21 @@ impl<'a> Gen<'a> {
                 let lines = self.inf_resolve(lines);
                 redo.push((at, end, render(&lines)));
             }
-            for (a, b, t) in redo.into_iter().rev() {
-                code.replace_range(a..b, &t);
+            if lshift == 0 {
+                for (a, b, t) in redo.into_iter().rev() {
+                    code.replace_range(a..b, &t);
+                }
+            } else {
+                // (each piece between: moved by the shift so far)
+                let mut out = String::with_capacity(code.len());
+                let mut pos = 0usize;
+                for (k, (a, b, t)) in redo.into_iter().enumerate() {
+                    out.push_str(&shift_locals(&code[pos..a], gaps[k].1));
+                    out.push_str(&t);
+                    pos = b;
+                }
+                out.push_str(&shift_locals(&code[pos..], lshift));
+                code = out;
             }
         }
 
@@ -6357,6 +6392,13 @@ impl<'a> Gen<'a> {
             for e in std::mem::take(&mut self.pending_lh) {
                 self.effect(&e);
             }
+            // (constant sets sunk to the loop, entered at its test: made
+            // before the jump, not dead past it (NOSINKBRA))
+            if !skip_first && std::env::var("NOSINKBRA").is_err() {
+                for e in std::mem::take(&mut self.pre_sink) {
+                    self.effect(&e);
+                }
+            }
         }
         if !skip_first && std::env::var("NOENTRYKEEP").is_err() {
             self.out.push(Line::Dbg("\u{0}entry".into()));
@@ -6975,7 +7017,10 @@ impl<'a> Gen<'a> {
                     // (a register local's value copied into another register
                     // at once: the load kept (NOKEEPACP; af_sort_list))
                     let cp = std::env::var("NOKEEPACP").is_err() && matches!(&self.out[b], Line::Ins(_, a) if a.starts_with("A, VW")) && matches!(self.out[b + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A") && a.len() == 6);
-                    if body_first && !cp && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) {
+                    // (the body's load a branch tests: kept, the test's
+                    // compare left other flags (NOKEEPAFL))
+                    let tested = std::env::var("NOKEEPAFL").is_err() && matches!(self.out[b + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, p, _)) if o != "BRA" && o != "BRA16" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
+                    if body_first && !cp && !tested && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) {
                         // (-O 3: A holding the variable from its setting)
                         let set_from_a = o3_skip && {
                             let src = match &self.out[t] {
@@ -7244,7 +7289,9 @@ impl<'a> Gen<'a> {
             let live = step.map_or(false, |st| {
                 let mut live = false;
                 crate::ast::walk_expr(st, &mut |e| if let ExprKind::Var(v) = &e.kind {
-                    live |= self.var_lines.get(&crate::opt::vkey(v)).map_or(true, |(_, u)| *u > bend);
+                    // (a read on the loop's last line itself may be after
+                    // it: kept (NOREMLIVE))
+                    live |= self.var_lines.get(&crate::opt::vkey(v)).map_or(true, |(_, u)| *u > bend || *u == bend && std::env::var("NOREMLIVE").is_err());
                 });
                 live
             });
@@ -9037,7 +9084,9 @@ impl<'a> Gen<'a> {
             && n >= 2
             && after_call(self.out.get(n - 2));
         let stepped = std::env::var("NOINCFL").is_err() && matches!(last, Some(Line::Ins(op, a)) if matches!(op.as_str(), "INC" | "DEC" | "INCW" | "DECW") && a != "A");
-        if popped || after_call(last) || stepped {
+        // (a multiply or divide leaves Z as it was: tested (NOMULFL))
+        let mul = std::env::var("NOMULFL").is_err() && matches!(last, Some(Line::Ins(op, _)) if matches!(op.as_str(), "MULU" | "MULUW" | "MUL" | "MULW" | "DIVU" | "DIVUW" | "DIV" | "DIVW"));
+        if popped || after_call(last) || stepped || mul {
             {
                 if sz == 4 {
                     self.emit("ORW", "A");
@@ -22812,6 +22861,37 @@ const CASE_BASE: u32 = 70000;
 const EXIT_PH: u32 = 99000;
 
 /// `from` (a whole label name) replaced by `to`.
+/// Local labels L_50001..L_65999 (below the placeholders) moved up by `k`.
+fn shift_locals(t: &str, k: u32) -> String {
+    if k == 0 {
+        return t.to_string();
+    }
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len() + 64);
+    let mut i = 0;
+    let mut last = 0;
+    while i + 2 < b.len() {
+        if b[i] == b'L' && b[i + 1] == b'_' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let Ok(n) = t[i + 2..j].parse::<u32>() {
+                if n > 50000 && n < 66000 {
+                    out.push_str(&t[last..i]);
+                    out.push_str(&format!("L_{}", n + k));
+                    last = j;
+                }
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&t[last..]);
+    out
+}
+
 fn replace_label(t: &str, from: &str, to: &str) -> String {
     let mut out = String::new();
     let mut rest = t;

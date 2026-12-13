@@ -356,6 +356,9 @@ class Machine:
             pass
 
     def _step(self, op, a):
+        # (Bcc16: the assembler's long-branch form of Bcc, same meaning)
+        if op.endswith('16') and op[:-2] in ('BEQ', 'BZ', 'BNE', 'BNZ', 'BLT', 'BGE', 'BLE', 'BGT', 'BC', 'BLO', 'BNC', 'BHS', 'BHI', 'BLS', 'BN', 'BP'):
+            op = op[:-2]
         sz = 2 if op.endswith('W') and op not in ('SWAP',) else (4 if op.endswith('L') and op not in ('CALL',) else 1)
         if op in ('NCC',):
             self.ncc = True

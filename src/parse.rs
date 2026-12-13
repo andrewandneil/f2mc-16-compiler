@@ -1126,6 +1126,25 @@ impl<'a> Parser<'a> {
                             self.check_const_init(&v, &init);
                         }
                         self.fix_array_size(&v, &init);
+                        // (a scalar's initializer: an assignment after the
+                        // declaration, so the optimizer sees its store; the
+                        // corpus has none, and left as an initializer the
+                        // store went to a frame slot the register
+                        // allocation never gave it (NODECLASG))
+                        let scalar = matches!(&init, Init::Expr(_)) && (ty.is_integer() || ty.is_ptr() || ty.is_float());
+                        if scalar && std::env::var("NODECLASG").is_err() {
+                            let Init::Expr(e) = init else { unreachable!() };
+                            v.borrow_mut().has_init = true;
+                            stmts.push(Stmt::Decl(v.clone(), line));
+                            let lv = self.mk(ExprKind::Var(v.clone()), ty.clone(), line);
+                            let r = self.convert(e, &ty);
+                            let a = self.mk(ExprKind::Assign(None, Box::new(lv), Box::new(r)), ty.unqual(), line);
+                            stmts.push(Stmt::Expr(a));
+                            if !self.eat(",") {
+                                break;
+                            }
+                            continue;
+                        }
                         v.borrow_mut().init = Some(init);
                         v.borrow_mut().has_init = true;
                     }
