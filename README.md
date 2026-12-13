@@ -55,9 +55,9 @@ column.
 | `-INF LINENO`, `-INF SRCIN` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity |
 | **`-O 1`** (optimiser) | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
 | `-K SIZE` | 1659 / 1659 (100%) | 1659 / 1659 (100%) | parity (35/35 files) |
-| `-O 3` | 1596 / 1659 (96.2%) | 1630 / 1659 (98.3%) | in progress |
-| `-O 4` | 1599 / 1659 (96.4%) | 1635 / 1659 (98.6%) | in progress |
-| `-K SPEED` | 1599 / 1659 (96.4%) | 1635 / 1659 (98.6%) | in progress |
+| `-O 3` | 1613 / 1659 (97.2%) | 1641 / 1659 (98.9%) | in progress |
+| `-O 4` | 1616 / 1659 (97.4%) | 1645 / 1659 (99.2%) | in progress |
+| `-K SPEED` | 1616 / 1659 (97.4%) | 1645 / 1659 (99.2%) | in progress |
 
 Some "parity" rows have 34 of 35 files identical even though every function
 matches. The remaining file differs only outside the functions.
