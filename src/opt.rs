@@ -2980,6 +2980,12 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
             while let Some(Line::Label(_)) = body.get(j + 1) {
                 j += 1;
             }
+            if j > i && std::env::var("NOPHLAST").is_err() && matches!(&body[j], Line::Label(x) if x == "L_66998") && body[i..j].iter().any(|l| matches!(l, Line::Label(x) if x.starts_with("L_") && num(x) < 50000)) {
+                // (an end never numbered last in a run: the run merged into a real one)
+                let ph = body.remove(j);
+                body.insert(i, ph);
+            }
+            let Line::Label(a) = &body[i] else { unreachable!() };
             if j > i {
                 let Line::Label(last) = &body[j] else { unreachable!() };
                 if a.starts_with("L_") && last.starts_with("L_") {
@@ -16754,6 +16760,8 @@ thread_local! {
     pub static LEAD_END: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// the later arms of such a chain: their test's line twice
     pub static LEAD_DUP: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// ifs whose else a constant store was sunk into, substituted (SINKSUB)
+    pub static SINKSUB_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// ifs whose test's later part shares a value with the then arm: a
     /// label numbered for the split test
     /// the last allocation's order of trial
@@ -17285,7 +17293,9 @@ fn sink_to_else(s: &mut Stmt) {
                     }
                 }
                 if ok && set && (mentions(c, k) || stmt_mentions(a, k)) {
-                    cand = Some(Stmt::If(c2, Box::new(a2), None, match cand.as_ref() { Some(Stmt::If(_, _, _, l)) => *l, _ => 0 }));
+                    let ln = match cand.as_ref() { Some(Stmt::If(_, _, _, l)) => *l, _ => 0 };
+                    SINKSUB_LINES.with(|m| m.borrow_mut().insert(ln));
+                    cand = Some(Stmt::If(c2, Box::new(a2), None, ln));
                 }
             }
         }
