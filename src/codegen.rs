@@ -6658,11 +6658,14 @@ impl<'a> Gen<'a> {
                 crate::ast::walk_expr(c.unwrap(), &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)));
                 hit
             })));
+        let out_start = self.out.len();
+        let mut guard_a: Option<u32> = None;
         let [_ltrue, lend, ltop, lbody] = match self.loop_pre.pop_front() {
             Some(l) => l,
             None if guarded => {
                 self.guard_ph += 2;
                 let a = self.new_label();
+                guard_a = a[2..].parse().ok();
                 let b = self.new_label();
                 if self.kn1pre(body) {
                     self.label_n += 1;
@@ -7620,10 +7623,14 @@ impl<'a> Gen<'a> {
         if !o3_skip {
             self.line(x);
         }
+        let mut chain_c: Option<u32> = None;
+        let mut n0_bottom = 0u32;
+        let _ = n0_bottom;
         match c {
             Some(c) if !always => {
                 self.pd_loop = std::env::var("NOPDLOOP").is_err();
                 let n0 = self.label_n;
+                n0_bottom = n0;
                 self.cond_with(c, true, &lbody, &lend);
                 self.pd_loop = false;
                 // (-O 3, late: a guarded loop left by a break, a known-true lead
@@ -7639,13 +7646,19 @@ impl<'a> Gen<'a> {
                 }) && self.label_n == n0 + 1 && !self.out.iter().any(|l| matches!(l, Line::Label(x) | Line::Br(_, _, x) if *x == format!("L_{}", n0))) {
                     self.label_n = n0;
                 }
+                if self.label_n == n0 + 1 {
+                    chain_c = Some(n0);
+                }
             }
             _ => self.br("BRA", &lbody),
         }
         // (the body's last if joined right before the step: no markers; NOO3SJ)
         // (nor when the body ends in a loop made unrolled (NOUNRLAST))
         let unr_last = std::env::var("NOUNRLAST").is_err() && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::For(i, ..)) if unr_of(i.as_ref()).is_some());
-        if o3_skip && step.is_some() && !cont_used && !unr_last && !(step_join && std::env::var("NOO3SJ").is_err()) && !os_reuse {
+        // (-O 1 and up: a for with a step and an empty body: no markers, no
+        // closing line again (NOEMPTYST; gold probe ela))
+        let empty_step = std::env::var("NOEMPTYST").is_err() && step.is_some() && stmt_empty(body);
+        if o3_skip && step.is_some() && !cont_used && !unr_last && !(step_join && std::env::var("NOO3SJ").is_err()) && !os_reuse && !empty_step {
             self.line(bend);
             self.line(cline);
         }
@@ -7674,7 +7687,7 @@ impl<'a> Gen<'a> {
         }
         // (an empty body's closing line once more; so too a bare `;` body's
         // (NOEMPTYS; ext i2c_Func I2C_Stop))
-        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !(empty_w && o3_skip) && !aw_empty && (matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || std::env::var("NOEMPTYS").is_err() && matches!(body, Stmt::Empty(_))) {
+        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !(empty_w && o3_skip) && !aw_empty && !empty_step && (matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || std::env::var("NOEMPTYS").is_err() && matches!(body, Stmt::Empty(_))) {
             self.line(x);
         }
         // the value the test loaded still in A for the body's first use
@@ -7754,6 +7767,64 @@ impl<'a> Gen<'a> {
                             d.insert(p, '\u{7}');
                         }
                     }
+                }
+            }
+        }
+        // (-O 3, a guarded for with a step: an && test's own label numbered
+        // before the exit's, a known-true lead's dropped one just after the
+        // guard's first; with an empty body the step's label the top's
+        // (NOGLREN; gold probe ela))
+        if self.loops_late() && step.is_some() && std::env::var("NOGLREN").is_err() {
+            let mut map: std::collections::HashMap<String, String> = Default::default();
+            if let (Some((_, pe)), Some(c), Some(a)) = (&guard_names, chain_c, guard_a) {
+                let _ = pe;
+                let e: Option<u32> = lend.get(2..).and_then(|x| x.parse().ok());
+                if let Some(e) = e.filter(|&e| e + 1 == c && e > a) {
+                    let g = gk_owe;
+                    for x in a + 1..e {
+                        if x + g < e {
+                            map.insert(format!("L_{}", x), format!("L_{}", x + g));
+                        }
+                    }
+                    map.insert(format!("L_{}", e), format!("L_{}", c));
+                    map.insert(format!("L_{}", c), format!("L_{}", e));
+                }
+            }
+            let ren = |m: &std::collections::HashMap<String, String>, x: &str| m.get(x).cloned().unwrap_or_else(|| x.to_string());
+            let lb = ren(&map, &lbody);
+            let lc = ren(&map, &lcont);
+            if !map.is_empty() || empty_step && lb != lc {
+                if empty_step && std::env::var("NOEMPTYTOP").is_err() && lb != lc {
+                    // (lbody's references now lcont's)
+                    let keys: Vec<String> = map.iter().filter(|(_, v)| **v == lb).map(|(k, _)| k.clone()).collect();
+                    for k in keys { map.insert(k, lc.clone()); }
+                    if !map.contains_key(&lbody) { map.insert(lbody.clone(), lc.clone()); }
+                }
+                let st = out_start.min(self.out.len());
+                for l in self.out[st..].iter_mut() {
+                    match l {
+                        Line::Label(x) | Line::Br(_, _, x) => {
+                            if let Some(y) = map.get(x.as_str()) {
+                                *x = y.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // (one label of a name only)
+                let mut seen: std::collections::HashSet<String> = Default::default();
+                let mut i = out_start.min(self.out.len());
+                while i < self.out.len() {
+                    if let Line::Label(x) = &self.out[i] {
+                        if !seen.insert(x.clone()) {
+                            self.out.remove(i);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                if let Some((p, l)) = self.end_brk.take() {
+                    self.end_brk = Some((p, ren(&map, &l)));
                 }
             }
         }

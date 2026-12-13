@@ -7765,6 +7765,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let csblc = std::env::var("NOCSBUE").is_err() && std::env::var("NOCSBALLLC").is_err();
             let unread = |o: VKey| std::env::var("CSBUNREAD").is_ok() && !fl.nodes.iter().any(|n| n.uses.contains(&o));
             for k in &csb {
+                // (one kept across a break: as other temporaries, live only
+                // where it is (NOJBRKALL))
+                if std::env::var("NOJBRKALL").is_err() && IFL_T.with(|m| m.borrow().contains(k)) {
+                    continue;
+                }
                 for v in live.iter() {
                     let o = vkey(v);
                     if !csb.contains(&o) && !unread(o) && !(std::env::var("NOTSW4").is_err() && &*v.borrow().name == ".tsw") && !(csblc && &*v.borrow().name == ".lc") && &*v.borrow().name != ".xl" && &*v.borrow().name != ".stu" && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) {
@@ -14745,7 +14750,7 @@ thread_local! {
     pub static IFL_T: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 pub fn cse_ifgprod(body: &mut Stmt) -> Vec<VarRef> {
-    IFL_T.with(|m| m.borrow_mut().clear());
+    // (IFL_T cleared in cse_block, run first)
     let mut out = vec![];
     if std::env::var("NOIFGPROD").is_ok() {
         return out;
@@ -15074,6 +15079,7 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
 }
 
 pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
+    IFL_T.with(|m| m.borrow_mut().clear());
     CSB_GLOB.with(|m| m.borrow_mut().clear());
     CSEB_USES.with(|m| m.borrow_mut().clear());
     CSB_ELSE.with(|m| m.borrow_mut().clear());
@@ -15248,6 +15254,24 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     if n < 2 || last == a && n < 2 {
                         continue;
                     }
+                    // (kept across an `if (..) break;`: only a whole element's
+                    // offset, each use the element itself or a member of it,
+                    // none indexed further (NOJIFBRK; gold probe rsp p1/p2))
+                    let over_brk = (a..=last).any(|b| brk_if(&v[b]));
+                    if over_brk && !(a..=last).all(|b| sx_ref(&v[b]).map_or(true, |e| {
+                        let mut all = 0;
+                        crate::ast::walk_expr(e, &mut |y| all += (key3_off(y).map(|z| z.0) == Some(k)) as usize);
+                        let mut good = 0;
+                        let mut c = e.clone();
+                        walk_mut(&mut c, &mut |y| match &y.kind {
+                            ExprKind::Addr(x) => !matches!(x.kind, ExprKind::Var(_)),
+                            ExprKind::Deref(d) if matches!(&strip_casts(d).kind, ExprKind::Bin(BinOp::Add, p, q) if matches!(&strip_casts(p).kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_))) && key3_off(q).map(|z| z.0) == Some(k)) => { good += 1; true }
+                            _ => false,
+                        });
+                        all == good
+                    })) {
+                        continue;
+                    }
                     if CSB_SKIP.with(|m| m.borrow().contains(&x.line)) {
                         continue;
                     }
@@ -15273,6 +15297,11 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         implicit_read: 0,
                     };
                     let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+                    // (kept across a break: each use the element's address by
+                    // MOVEA, the member's offset the displacement (NOJBRKMV))
+                    if over_brk && std::env::var("NOJBRKMV").is_err() {
+                        IFL_T.with(|m| m.borrow_mut().insert(vkey(&tv)));
+                    }
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                     // (the row set from its first use, itself at an offset:
                     // the others relative to it (NOCSBOFF0; probe ip if_))
@@ -20828,10 +20857,23 @@ fn jump_if(s: &Stmt) -> bool {
         }
         s => Some(s),
     };
-    if std::env::var("NOJIFCONT").is_err() && matches!(one, Some(Stmt::Continue(_))) || std::env::var("JIFBRK").is_ok() && matches!(one, Some(Stmt::Break(_))) {
+    if std::env::var("NOJIFCONT").is_err() && matches!(one, Some(Stmt::Continue(_))) || std::env::var("NOJIFBRK").is_err() && matches!(one, Some(Stmt::Break(_))) {
         return true;
     }
     matches!(one, Some(Stmt::Return(None, _) | Stmt::Return(Some(_), _))) && !matches!(one, Some(Stmt::Return(Some(e), _)) if !matches!(strip_casts(e).kind, ExprKind::Const(_) | ExprKind::Var(_)))
+}
+
+/// An if leaving by a break only, its test one of a run.
+fn brk_if(s: &Stmt) -> bool {
+    let Stmt::If(_, a, None, _) = s else { return false };
+    let one = match &**a {
+        Stmt::Block(v, ..) => {
+            let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+            if w.len() == 1 { Some(w[0]) } else { None }
+        }
+        s => Some(s),
+    };
+    matches!(one, Some(Stmt::Break(_)))
 }
 
 fn sx_ref(s: &Stmt) -> Option<&Expr> {
