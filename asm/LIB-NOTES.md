@@ -113,6 +113,10 @@ the standard leaves open follows the original, found by emulator runs.
 
 Each block starts with a word holding its data size; data is rounded up
 to an even size, at least 2 bytes, so a block takes at least 4 bytes.
+With far data (compact, large) the header is 4 bytes and data is a
+multiple of 4, at least 4; a block is split only when a header and 8
+data bytes (two units, as the 4 bytes of the near heap) would remain
+(probes heap1 and heap2 in compact: same addresses as the original).
 `malloc(0)` and `realloc(p, 0)` give NULL (the latter frees `p`).
 Requests above 0xFFFC bytes, and `calloc` whose product overflows 16
 bits, give NULL. The largest block on a fresh 16 KB heap is 16,382 bytes.
@@ -222,8 +226,9 @@ program). Nothing is taken from Softune's sample headers or I/O files.
 | 266 registers: every one in the I/O map (table A-1) and the CAN controllers' registers and message buffers (table 21.3-1, chapter 21), at their addresses | manual (CM44-10108) |
 | Bit names as in each register's bit-configuration figure; reserved and unused bits are unnamed; `A/D` is `AD`, `TS2.2` `TS2_2`, `AMS3.1` `AMS3_1`. OCS2/OCS3 and ICS23–ICS67, documented only for channels 0/1, take the same names with their own channel numbers; ICR bits are named as written (ICS3–ICS0), with `ICRnn_S0`/`_S1` for the read view | manual (figures per chapter) |
 | `IO_<reg>` is a union of the byte or word (or byte array) and `bit`, one-bit fields from bit 0 up: both compilers allocate bit fields from the least significant bit, for `unsigned char` and `unsigned short` | probe (bf.c: SETB/CLRB bit numbers, identical code) |
-| Registers at 0000H–00FFH are `__io`; those above (PADR, PPG reload, capture/compare data, CAN at 3A00H–3DFFH) are plain `volatile` near objects, because I/O direct addressing reaches only 0000H–00FFH | manual (B.3, "I/O direct addressing") |
+| Registers at 0000H–00FFH are `__io`; those above (PADR, PPG reload, capture/compare data, CAN at 3A00H–3DFFH) are plain `volatile` objects (near with near data; with far data reached through ADB with their bank, as for any variable), because I/O direct addressing reaches only 0000H–00FFH | manual (B.3, "I/O direct addressing") |
 | A program using every register macro and one bit in seven compiles to identical assembly with fcc907 and FCC907S, with and without `-g` (8,855 `._SYMBOL`/`._TYPED` lines; only the `._FILE` paths differ); linked with either toolchain, all 266 symbols are at the table's addresses | probe (ioreg/use.c, both maps) |
+| The same holds in all four models: identical assembly in small, medium, compact and large, with and without `-g`; in compact and large the program linked with each toolchain gives the same bytes | probe (ioreg/use.c, `-model` each; c/, l/ links) |
 
 ## Interrupt vector table
 
@@ -241,10 +246,15 @@ is the mode data.
 Probe links (both toolchains, our `start907.asm`, bytes at FFFC00H–FFFFFFH
 compared): `none`, `one`, `edges` (vectors 0, 7, 9, 255), `reset8`,
 `twofiles`, `extern` (handler in another file), `allvec` (255 vectors),
-`beforedef` (pragma before the function) give the same bytes. Four
-differ, all in fcc907's handling of the pragma (not changed here):
+`beforedef` (pragma before the function) give the same bytes, and so,
+since fcc907 has `#pragma defvect` (master 4f3d8af), do `defvect`
+(defvect with one intvect), `defvect0` (defvect with no intvect:
+neither compiler writes a table, so only start907's reset vector is
+set), `defvectx` (the default handler in another file) and
+`defvect2` (defvect before intvect, a second file with its own intvect);
+only the linker's W1307L/W1308L warnings are missing on our side. Three
+still differ, all in fcc907's handling of the pragma (not changed here):
 
-- `#pragma defvect` is ignored without a message;
 - the third argument of `intvect` is ignored (`.DATA.L` is written);
 - two functions for one vector: FCC907S stops with E4224C, fcc907 takes
   the last;
@@ -256,7 +266,11 @@ differ, all in fcc907's handling of the pragma (not changed here):
 Our `start907.asm` sets the reset vector itself (RESVECT), which
 Softune's startup does not. A program therefore gets the vectors it
 names plus the reset vector, and the other vectors are left erased, as
-with the original toolchain.
+with the original toolchain. There is deliberately no default table in
+the startup: a program that wants every vector filled uses `#pragma
+defvect` (decided with the compiler's maintainer). With defvect the
+reset vector is the default handler too, as in the original, unless
+the program names vector 8 or the startup's RESVECT is linked after it.
 
 ## Tests
 
@@ -285,35 +299,111 @@ area itself is placed differently in the two links.
 
 ## Compiler issues found
 
-- `*--d = *--s;` with `d` and `s` pointer parameters stops fcc907 with
-  "internal error: unsupported construct (`MOVW RW0, A overwrites a held
-  register`)" at every `-O` level; fcc907s compiles it. `memmove` is
-  written around it.
-- At `-O 1` and above, in the medium and large models, fcc907 can write
-  `MOVL VL1, A` / `MOVL A, VL1`: an internal register that was never
-  given a place, which fasm907 then takes as an external symbol
-  (fcc907s compiles the same code). Case: a quicksort whose loop calls
-  through a function pointer. `qsort.c` is built at `-O 0` (`OPTIONS` in
-  `mklib.py`).
-- `-(unsigned long)x` and `(unsigned long)-(long)i` are computed as
-  `x - 0` (`MOVN A,#0 / ZEXTW / MOVL RL2,A / MOVL A,x / SUBL A,RL2`), at
-  every level; `-l` of a plain `long` is right. The library writes
-  `0UL - x`.
-- A frame of 255 bytes or more is set up with `LINK #n`; `LINK` takes 8
-  bits and the assemblers (ours and FASM907S alike) keep the low 8 bits
-  without a message, so the locals overlap the stack. fcc907s writes
-  `LINK #0` / `ADDSP #-n` from 255 bytes. The library keeps every frame
-  smaller (`_doscan` holds its scanset as a 32-byte bit map).
-- At `-O 4`, a large function can get a short branch (`BRA`, `CBNE`)
-  whose target is out of range; the assembler stops with E4541A. Seen in
-  `_doscan.c`, which is built at `-O 0`.
+Each was reported to the compiler's maintainer with a reduced case.
+Fixed on master by 0b3de3d (the library no longer works around them):
 
-- In the compact and large models (far data), at every `-O` level, the
-  difference of two pointers read through a pointer
-  (`f->cptr - f->bptr`) is written as `MOVL A, @RL3+4`, an addressing
-  form the F2MC-16LX does not have; fasm907 refuses it (E4535A). fcc907s
-  compiles it. Five library sources hit this (`fflush`, `fputc`,
-  `ftell`, `_heap`, `strtok`), so the far-data libraries wait for a fix.
+- `*--d = *--s;` with pointer parameters stopped fcc907 ("MOVW RW0, A
+  overwrites a held register").
+- At `-O 1` and above fcc907 could write `MOVL VL1, A`, an internal
+  register never given a place (a quicksort calling through a function
+  pointer); `qsort.c` was built at `-O 0`.
+- `-(unsigned long)x` was computed as `x - 0`; the library wrote
+  `0UL - x`.
+- A frame of 255 bytes or more was set up with `LINK #n`, whose operand
+  is 8 bits, so the locals overlapped the stack (fcc907s writes `LINK
+  #0` / `ADDSP #-n`). `_doscan` keeps its scanset as a 32-byte bit map.
+- At `-O 4` a large function could get a short branch out of range
+  (E4541A); `_doscan.c` was built at `-O 0`.
+- With far data, `f->cptr - f->bptr` was written as `MOVL A, @RL3+4`,
+  an addressing form the CPU does not have (E4535A); five library
+  sources could not be built for compact and large.
+
+State after merging master (to 0b3de3d, 2026-12-13): the negation, the
+large frame, the out-of-range branch, `VL1`, the far pointer difference
+and `*--d = *--s` are fixed, and the library's workarounds for them are
+gone (`-x` again in `_doprnt` and `fflush`, `qsort` built at the normal
+level, `memmove` with `*--d = *--s`). `_doscan` is built at the normal
+level in the small and medium models; in compact and large it stays at
+`-O 0` (`FAR_OPTIONS`) until a wrong-bank bug is fixed. The 32-byte
+scanset bit map stays: it is smaller anyway. `long3-crash.c` (`a * b +
+a / b + (a % b)`) now compiles in every model, with the long helpers
+called left to right as FCC907S does. Still open:
+
+- New: in the compact and large models, at `-O 0`, `buf + (n & 3)` with
+  `buf` a `static` array is written `MOVL A, #_buf` (the C name) instead
+  of the static's label (`#LI_1`), so the link fails with E4314L (`buf +
+  2` is right; medium and small are right; fcc907s compiles it). Found
+  by the `strings` probe; `buf[i] = D[OFF[c] + i]` (qsr probe) does the
+  same. No library source hits it; the probes are written in steps.
+- Returning a local struct (`div`, `ldiv`) in compact and large copies
+  through the wrong bank; the probes pass only because DTB equals the
+  stack's bank there (maintainer's note).
+
+Found while bringing up the compact and large models (each only with
+far data; FCC907S compiles every case; cases kept with the
+probes):
+
+- **Wrong code, every `-O` level:** `*p->m++` (load or store, `p` a
+  pointer to a struct, `m` a pointer member) neither reads `p->m` nor
+  increments it: `*o->s++ = c` becomes `MOVW RW4, A / MOVW A, @RW3+8 /
+  MOV @RW4, A` with A holding whatever was there, and `return *o->s++`
+  becomes `MOV A, @A`. `sprintf` wrote nothing. The six uses in the
+  library (`_doprnt`, `_doscan`, `fgetc` twice, `fputc`, `ungetc`) are
+  written in steps (read the member, use it, store it back).
+- **Wrong code, `-O 1` and above:** `_heap.c` (the heap) loops forever
+  in the heap1 probe; at `-O 0` it is right. Not reduced to one
+  function.
+- **Wrong code, `-O 1` and above:** after an `if` that stores through
+  `f`, `f->cptr = f->bptr` stores through a bank taken from a register
+  never set (RW6) at the loaded value's offset (`@RW4+10`). `_fsetup`
+  left a new stream's `cptr` NULL, so the first `fputc` wrote to the
+  emulator's test port.
+
+- **Wrong code, every level:** a far pointer difference (a long:
+  `ptrdiff_t` is `long`) compared with an `int` is compared with `CMPL`
+  straight from the `int`'s memory, reading the next word as well,
+  instead of widening the `int` (FCC907S: `EXTW`). `fputc` did not
+  flush a full buffer; it casts the difference to `int`.
+- **Wrong code, every level:** `f->c = f->b + (n - w)` loads `f->b`
+  into RL0, overwriting the RW0 that holds `f`'s address for the
+  store, so the value goes to `f->b`'s offset + 10. `fflush` (after a
+  short write) reads `f->bptr` into a local first.
+
+- **Wrong code, every level:** `b->next = up->next == up ? b :
+  up->next` sets RW0/ADB to `b` for the store, then reuses them to read
+  `up->next`, so the store goes to `up->next`. The heap joined free
+  blocks wrongly and corrupted memory (heap3 probe); `_hrelease`
+  computes the value into a local first.
+
+With two wrong-code bugs at `-O 1` and above, `mklib.py` builds the
+compact and large libraries at `-O 0` until they are fixed (`-O` on its
+command line still overrides; `FAR_OPTIONS` keeps `_heap` and `_doscan`
+at `-O 0` then).
+- **Crash, every level:** `p->size += (1 ? 4 : 2) + q->size;` (a
+  constant conditional expression in a compound assignment through far
+  pointers) stops fcc907 with "MOVL RL2, A overwrites a pending
+  RW4/RW5"; with a plain 4 it compiles. `_heap.h` uses `#ifdef
+  _FARDATA` (set by `mklib.py`) instead of `sizeof(char *) == 4 ? 4 :
+  2`.
+- **Crash, `-O 0`:** `*buf = fdata[fd][fpos[fd]];` (a two-dimensional
+  static array indexed by another array's element) stops fcc907 with
+  the same message. The library does not hit it; the probes' `ll.h` is
+  written in steps.
+- **Crash, every level:** `a[i] = (unsigned char)(rnd() % m);` (a
+  static array element given the remainder of a call's result) stops
+  fcc907 with "RW4/RW5 held across a call". Found by the qsort probe
+  (qs1); the library does not hit it.
+- **Crash, every level:** `f - tp->p` (the difference of struct
+  pointers, the second a member read through a pointer in a global, as
+  in `f - _ptr_file->StreamArea`) stops fcc907 with "MOVW RW4, A
+  overwrites a pending RW4/RW5". Found by the st2 probe; the library
+  does not hit it.
+- **Link failure:** `buf + (n & 3)` with a static array (above).
+
+Neither compiler predefines a macro for the memory model (FCC907S was
+probed with 18 likely names; only `__CPU_MB90F549G__` is defined, by
+both), so the library's sources learn of far data from `-D _FARDATA`,
+which `mklib.py` passes.
 
 ## Memory models
 
@@ -325,7 +415,12 @@ area itself is placed differently in the two links.
 | In the small model `setjmp` keeps no PCB (offset 14 is unused) and `longjmp` returns with `RET` | std; emu (sj1 in the small model) |
 | Softune's small library places its code in `CODE`, not `LIBCODE` | probe (FLNK907S map) |
 | Every probe gives the same result in the small model as in the medium model (71 programs: the ones that match Softune in medium match in small, the known deviations stay the same), except ex1_23 and ex1_24, which match only in the small model because what Softune's overflowing `atexit` table overwrites differs | emu (all probes, both models) |
-| Compact and large (far data): not built; see the far-pointer issue under "Compiler issues found". Compiling the library's C sources: 93 of 98 compile and assemble | — |
+| Compact (near code, far data) and large (far code, far data): `mklib.py -m compact` / `-m large` build `lib905c.lib`/`lib905l.lib`, their `if` libraries and `start907c.obj`/`start907l.obj`. The assembler sources are marked for far data too (`;@nd-begin`…`;@nd-end` near data only, `;@fd` far data only); rtl907's near `memcpy`/`memset`/`memcmp` are left out and the C versions used. `-D _FARDATA` tells the C sources (neither compiler names the model). Built at `-O 0` for now (compiler issues) | — |
+| Far data: each module's variables are in `DATA_<mod>`/`INIT_<mod>` with values in `DCONST_<mod>`, constants in `CONST_<mod>`, listed in the DCLEAR and DTRANS tables the start file walks; in compact the library's code is in `CODE`, in large in `CODE_<mod>` | probe (FCC907S -S, both models) |
+| `setjmp` with far data takes a far `jmp_buf` (the same layout), reached through RL2 | std; emu (sj1 in compact and large) |
+| `%p` with far data prints the far pointer, 8 digits (`0x00000408`), as `%lp` does | emu (pf1, compact) |
+| Softune's far-data `printf` loops for ever on `"%+0.0y % 012hd %0*.0s|"` (an unknown conversion with flags); ours gives what Softune's medium library gives. Not copied | emu (pf2, compact and large) |
+| Every probe gives the same result in compact and large as in medium, apart from: printf output that prints a buffer's address (the data layout differs: 0x408 against 0x414); pf3 in large (its case 13 passes 65535, a long, where `%d` and `%s` follow, so `%s` reads a wild pointer: undefined, both libraries fail); heap6 matches there though it differs in medium (the far heap's coarser rounding hides that case of the placement deviation); ex1_23/24/28 depend on what the overflowing `atexit` table overwrites | emu (all probes, four models) |
 
 ## Assembler differences
 

@@ -298,6 +298,16 @@ pub struct Model {
     pub far_data: bool,
 }
 
+thread_local! {
+    /// The memory model being compiled (set by the generator), for sizes
+    /// the optimizer takes.
+    pub static CUR_MODEL: std::cell::RefCell<Model> = Default::default();
+}
+
+pub fn cur_model() -> Model {
+    CUR_MODEL.with(|m| m.borrow().clone())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Storage {
     None,
@@ -450,7 +460,8 @@ pub struct Func {
 pub enum TopItem {
     Func(Func),
     Var(VarRef),
-    Asm(String),
+    /// `#pragma asm` at file level: its text and each line's (file, line)
+    Asm(String, Vec<(u32, u32)>),
     Pragma(Vec<String>),
 }
 
@@ -555,3 +566,8 @@ pub fn walk_expr_post(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
     f(e);
 }
+
+/// Stmt::Empty from a written `;` (the line in the low bits)
+pub const EMPTY_STMT: u32 = 0x2000_0000;
+/// an inlined body's closing line (written past its loop's jump back)
+pub const INLINE_END: u32 = 0x1000_0000;

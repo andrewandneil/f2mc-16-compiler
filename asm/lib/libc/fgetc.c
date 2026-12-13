@@ -3,6 +3,15 @@
  * SPDX-License-Identifier: MIT */
 #include "_stdio.h"
 
+/* *stream->cptr++, in steps: fcc907 miscompiles *p->m++ with far data (LIB-NOTES.md) */
+static int next(FILE *stream)
+{
+    unsigned char *p = (unsigned char *)stream->cptr;
+
+    stream->cptr = (char *)(p + 1);
+    return *p;
+}
+
 int fgetc(FILE *stream)
 {
     char ch;
@@ -20,13 +29,13 @@ int fgetc(FILE *stream)
     } else {
         if (stream->rs > 0) {
             stream->rs--;
-            return (unsigned char)*stream->cptr++;
+            return next(stream);
         }
         n = read(stream->no, stream->bptr, stream->bsize);
         if (n > 0) {
             stream->cptr = stream->bptr;
             stream->rs = n - 1;
-            return (unsigned char)*stream->cptr++;
+            return next(stream);
         }
     }
     stream->inf |= n < 0 ? _FERR : _FEOF;

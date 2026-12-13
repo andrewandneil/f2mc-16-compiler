@@ -6,5 +6,5 @@ void *malloc(size_t size)
 {
     if (size == 0 || size > 0xFFFCu)
         return NULL;
-    return _halloc((size + 1) & ~1u);
+    return _halloc((size + (_HUNIT - 1)) & ~(_HUNIT - 1u));
 }

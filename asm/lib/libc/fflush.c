@@ -19,8 +19,10 @@ int _fwflush(FILE *f)
     if (w < 0) {
         f->inf |= _FERR;
     } else {
-        memmove(f->bptr, f->bptr + w, n - w);
-        f->cptr = f->bptr + (n - w);
+        char *b = f->bptr;
+
+        memmove(b, b + w, n - w);
+        f->cptr = b + (n - w);  /* b: fcc907 miscompiles p->m = p->n + x with far data (LIB-NOTES.md) */
     }
     return EOF;
 }
@@ -41,7 +43,7 @@ int fflush(FILE *stream)
     if (stream->inf & _FDIRTY)
         return _fwflush(stream);
     if (stream->rs > 0) {
-        lseek(stream->no, 0L - stream->rs, SEEK_CUR);
+        lseek(stream->no, -(long)stream->rs, SEEK_CUR);
         stream->cptr = stream->bptr;
         stream->rs = 0;
     }

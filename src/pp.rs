@@ -321,6 +321,13 @@ impl Lexer {
         s.push(self.bump() as char);
         loop {
             let c = self.cur();
+            // (a raw new line in a string: dropped, the string going on, as
+            // the original does (ext https_callbacks.c))
+            if c == b'\n' && q == b'"' && self.pos + 1 < self.src.len() {
+                self.bump();
+                self.line += 1;
+                continue;
+            }
             if c == 0 || c == b'\n' {
                 break;
             }
@@ -880,7 +887,8 @@ impl Pp {
             cands.push((p, disp));
         }
         for d in &self.opts.include_dirs {
-            let disp = format!("{}\\{}", d.to_string_lossy().replace('/', "\\"), fname.replace('/', "\\"));
+            // (the name as written: the original keeps its `/`, "include\\IO/x.h")
+            let disp = format!("{}\\{}", d.to_string_lossy().replace('/', "\\"), fname);
             cands.push((d.join(&fname_n), disp));
         }
         for d in &self.opts.sys_dirs {
@@ -888,7 +896,7 @@ impl Pp {
                 Some(s) => s.clone(),
                 None => d.to_string_lossy().to_string(),
             };
-            let disp = format!("{}\\{}", base, fname.replace('/', "\\"));
+            let disp = format!("{}\\{}", base, fname);
             cands.push((d.join(&fname_n), disp));
         }
         for (p, disp) in cands {
@@ -1033,7 +1041,13 @@ impl Pp {
             }
             hs.insert(t.text.clone());
             let hs = Rc::new(hs);
-            let body = self.subst(&m, &args, &hs, &t);
+            // (a call over several lines: its expansion is on the line of
+            // its closing parenthesis; ext appLED.c)
+            let mut call = t.clone();
+            if rp.file == t.file && rp.line > t.line && std::env::var_os("NOPPRPLINE").is_none() {
+                call.line = rp.line;
+            }
+            let body = self.subst(&m, &args, &hs, &call);
             for b in body.into_iter().rev() {
                 input.push_front(b);
             }
@@ -1052,6 +1066,31 @@ impl Pp {
                 r.kind = TK::Str;
                 let n = &self.files[t.file as usize].name;
                 r.text = Rc::from(format!("\"{}\"", n.replace('\\', "\\\\")));
+            }
+            // (the translation's date and time: UTC, or SOURCE_DATE_EPOCH's;
+            // ext NDD21.c)
+            "__DATE__" | "__TIME__" => {
+                let secs: i64 = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|x| x.parse().ok()).unwrap_or_else(|| {
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+                });
+                let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+                // (civil from days)
+                let z = days + 719468;
+                let era = z.div_euclid(146097);
+                let doe = z - era * 146097;
+                let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let d = doy - (153 * mp + 2) / 5 + 1;
+                let m = if mp < 10 { mp + 3 } else { mp - 9 };
+                let y = yoe + era * 400 + (m <= 2) as i64;
+                const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                r.kind = TK::Str;
+                r.text = Rc::from(if &*t.text == "__DATE__" {
+                    format!("\"{} {:2} {}\"", MON[(m - 1) as usize], d, y)
+                } else {
+                    format!("\"{:02}:{:02}:{:02}\"", rem / 3600, rem / 60 % 60, rem % 60)
+                });
             }
             "__STDC__" => {
                 r.kind = TK::Number;
@@ -1175,11 +1214,12 @@ fn paste(mut lhs: Vec<Tok>, mut rhs: Vec<Tok>) -> Vec<Tok> {
 
 fn display_join(parent: &str, name: &str) -> String {
     // Names of quoted includes are relative to the including file's
-    // directory, printed the way the original does ("include\\io.h").
-    let name = name.replace('/', "\\");
+    // directory, printed the way the original does ("include\\io.h",
+    // ".\\io.h" next to a main file given without a directory), the name
+    // as written (a `/` in it kept)
     match parent.rfind('\\') {
         Some(p) => format!("{}\\{}", &parent[..p], name),
-        None => name,
+        None => format!(".\\{}", name),
     }
 }
 

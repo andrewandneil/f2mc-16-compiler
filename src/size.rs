@@ -211,6 +211,14 @@ fn sibling(sh: &str) -> Option<u32> {
             return Some(n);
         }
     }
+    // (a 16-bit displacement not measured: the 8-bit form's, one byte
+    // more; a two-byte short form (MOVW A, @RWn+d8) has none, its general
+    // form four bytes (a frame deeper than 128 bytes; NOSIZED16))
+    if sh.contains("+d16") && std::env::var("NOSIZED16").is_err() {
+        if let Some(n) = sibling(&sh.replacen("+d16", "+d8", 1)) {
+            return Some(if n == 2 { 4 } else { n + 1 });
+        }
+    }
     None
 }
 

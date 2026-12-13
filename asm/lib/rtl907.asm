@@ -1,6 +1,6 @@
-; rtl907: a runtime library for F2MC-16LX programs built with fcc907
-; (medium model: far code, near data; mklib.py derives the small model's
-; version, see the ;@near-calls line).
+; rtl907: a runtime library for F2MC-16LX programs built with fcc907.
+; Written for the medium model (far code, near data); mklib.py derives the
+; other models' versions from the markers (see variant() there).
 ;
 ; Written from specifications only: what each routine computes, where its
 ; arguments and results are, and what it must keep, as seen at the
@@ -24,7 +24,9 @@
 	.SECTION	LIBCODE, CODE, ALIGN=1
 
 	.GLOBAL	MULL, MULUL, DIVUL, MODUL, DIVL, MODL, DIVW, MODW
+;@nd-begin
 	.GLOBAL	_memcpy, _memset, _memcmp
+;@nd-end
 
 ; --- multiplication -----------------------------------------------------
 ; The low 32 bits of a product do not depend on the operands' signs:
@@ -237,7 +239,10 @@ udiv_next:
 ; the stack bank by default). Near pointers address the DTB bank.
 ; The compiler calls the helpers above with CALLP in every model; the C
 ; functions below are called near in the small model, where mklib.py
-; turns RETP into RET and moves the argument offsets down by 2.
+; turns RETP into RET and moves the argument offsets down by 2. With far
+; data (compact, large) they are left out: their pointers are far there,
+; and the library has them from the C sources instead.
+;@nd-begin
 ;@near-calls
 _memcpy:
 	LINK	#0
@@ -291,5 +296,7 @@ memcmp_out:
 	POPW	(RW0-RW2)
 	UNLINK
 	RETP
+
+;@nd-end
 
 	.END

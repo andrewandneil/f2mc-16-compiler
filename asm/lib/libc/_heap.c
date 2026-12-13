@@ -9,7 +9,7 @@ static char *brk;               /* end of the memory got from sbrk */
 
 #define END(b) ((char *)(b) + _HHDR + (b)->size)
 
-/* Gives size data bytes (even, at least 2), or NULL. */
+/* Gives size data bytes (a multiple of _HUNIT, at least _HUNIT), or NULL. */
 void *_halloc(unsigned int size)
 {
     struct _hblock *p, *prevp, *nb, *hi = NULL;
@@ -22,7 +22,7 @@ void *_halloc(unsigned int size)
         for (;;) {
             if (p->size >= size) {
                 rest = p->size - size;
-                if (rest >= 6) {
+                if (rest >= _HHDR + 2 * _HUNIT) {
                     nb = (struct _hblock *)((char *)p + _HHDR + size);
                     nb->size = rest - _HHDR;
                     if (p->next == p) {
@@ -75,6 +75,8 @@ void *_halloc(unsigned int size)
 void _hrelease(struct _hblock *b)
 {
     struct _hblock *q, *up;
+    /* nx: fcc907 miscompiles p->m = c ? x : y with far data (LIB-NOTES.md) */
+    struct _hblock *nx;
 
     if (_hrover == NULL) {
         if (END(b) == _htop) {
@@ -95,7 +97,8 @@ void _hrelease(struct _hblock *b)
     up = q->next;
     if (END(b) == (char *)up) {
         b->size += _HHDR + up->size;
-        b->next = up->next == up ? b : up->next;
+        nx = up->next == up ? b : up->next;
+        b->next = nx;
         if (q == up)
             q = b;
         if (_hrover == up)
@@ -105,7 +108,8 @@ void _hrelease(struct _hblock *b)
     }
     if (q != b && END(q) == (char *)b) {
         q->size += _HHDR + b->size;
-        q->next = b->next == b ? q : b->next;
+        nx = b->next == b ? q : b->next;
+        q->next = nx;
         if (_hrover == b)
             _hrover = q;
         b = q;

@@ -14,11 +14,8 @@ void P1 *NAME(void P1 *s1, const void P2 *s2, size_t n)
     if ((unsigned long)(void __far *)d > (unsigned long)(const void __far *)s) {
         d += n;
         s += n;
-        for (; n != 0; n--) {
-            d--;
-            s--;
-            *d = *s;
-        }
+        for (; n != 0; n--)
+            *--d = *--s;
     } else {
         for (; n != 0; n--)
             *d++ = *s++;

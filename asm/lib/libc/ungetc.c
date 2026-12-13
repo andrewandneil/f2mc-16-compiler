@@ -14,7 +14,8 @@ int ungetc(int c, FILE *stream)
     } else {
         if (stream->cptr == stream->bptr)
             return EOF;
-        *--stream->cptr = (char)c;
+        stream->cptr = stream->cptr - 1;    /* fcc907 miscompiles *p->m++ with far data (LIB-NOTES.md) */
+        *stream->cptr = (char)c;
         stream->rs++;
     }
     stream->inf &= ~_FEOF;

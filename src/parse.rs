@@ -12,6 +12,9 @@ pub struct Opts {
     pub uchar: bool,
     pub ubit: bool,
     pub model: Model,
+    /// -O 1 and up: a file-level const integer variable with a constant
+    /// initializer, not volatile, read as its value (NOCONSTG; probe pf_cint)
+    pub fold_const: bool,
 }
 
 #[derive(Clone)]
@@ -43,6 +46,8 @@ pub struct Unit {
     pub globals: Vec<VarRef>,
     pub errors: usize,
     pub intvects: Vec<(String, u32, u32)>,
+    /// `#pragma defvect f`: every vector no intvect sets
+    pub defvect: Option<String>,
     pub pragmas: Vec<(u32, Vec<String>)>,
     /// lines of the main file holding tokens (-INF)
     pub tok_lines: std::collections::BTreeSet<u32>,
@@ -60,6 +65,8 @@ pub struct Parser<'a> {
     scopes: Vec<Scope>,
     pub unit: Unit,
     files: Vec<String>,
+    /// parsing the operand of a unary `&`
+    in_addr: bool,
     // current function state
     locals: Vec<VarRef>,
     params: Vec<VarRef>,
@@ -110,10 +117,12 @@ impl<'a> Parser<'a> {
                 globals: vec![],
                 errors: 0,
                 intvects: vec![],
+                defvect: None,
                 pragmas: vec![],
                 tok_lines: Default::default(),
             },
             files,
+            in_addr: false,
             locals: vec![],
             params: vec![],
             cur_ret: None,
@@ -245,8 +254,10 @@ impl<'a> Parser<'a> {
         self.i += 1; // newline
         if words.first().map(|w| w == "asm").unwrap_or(false) {
             let mut body = String::new();
+            let mut lines = vec![];
             while self.is("#asmline") {
                 self.i += 1;
+                lines.push((self.peek().file, self.peek().line));
                 body.push_str(&self.peek().text);
                 body.push('\n');
                 self.i += 1;
@@ -260,15 +271,18 @@ impl<'a> Parser<'a> {
                 self.i += 1;
             }
             if top {
-                self.unit.items.push(TopItem::Asm(body));
+                self.unit.items.push(TopItem::Asm(body, lines));
             } else {
-                self.pending_items.push(TopItem::Asm(body));
+                self.pending_items.push(TopItem::Asm(body, lines));
             }
             return;
         }
         if words.first().map(|w| w == "intvect").unwrap_or(false) && words.len() >= 3 {
             let n = crate::pp::parse_int(&words[2]).unwrap_or(0) as u32;
             self.unit.intvects.push((words[1].clone(), n, line));
+        }
+        if words.first().map(|w| w == "defvect").unwrap_or(false) && words.len() >= 2 && std::env::var("NODEFVECT").is_err() {
+            self.unit.defvect = Some(words[1].clone());
         }
         self.unit.pragmas.push((line, words.clone()));
         if top {
@@ -966,6 +980,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(")");
+        // (a lone unnamed void through a typedef: no parameters, as (void)
+        // (NOTDVOID; ext MXenZen T_void))
+        if !variadic && v.len() == 1 && v[0].0.is_none() && matches!(v[0].1.as_base(), Some(Base::Void)) && std::env::var("NOTDVOID").is_err() {
+            v.clear();
+        }
         (v, variadic, true)
     }
 
@@ -1059,7 +1078,7 @@ impl<'a> Parser<'a> {
             if self.is("#pragma") {
                 let line = self.line();
                 self.pragma(false);
-                if let Some(TopItem::Asm(s)) = self.pending_items.last() {
+                if let Some(TopItem::Asm(s, _)) = self.pending_items.last() {
                     let s = s.clone();
                     self.pending_items.pop();
                     stmts.push(Stmt::Asm(s, line));
@@ -1168,6 +1187,14 @@ impl<'a> Parser<'a> {
     }
 
     fn initializer(&mut self, ty: &Ty) -> Init {
+        // (a byte array's string in braces: the string itself)
+        if self.is("{") && self.peek_at(1).map_or(false, |t| t.kind == TK::Str) && matches!(&ty.kind, TyKind::Array(e, _) if e.size(&self.o.model) == 1) {
+            self.i += 1;
+            let s = self.string_lit_bytes();
+            self.eat(",");
+            self.expect("}");
+            return Init::Str(s);
+        }
         if self.is("{") {
             self.i += 1;
             let mut list = vec![];
@@ -1209,7 +1236,7 @@ impl<'a> Parser<'a> {
         let line = self.line();
         if self.is("#pragma") {
             self.pragma(false);
-            if let Some(TopItem::Asm(s)) = self.pending_items.last() {
+            if let Some(TopItem::Asm(s, _)) = self.pending_items.last() {
                 let s = s.clone();
                 self.pending_items.pop();
                 return Stmt::Asm(s, line);
@@ -1336,7 +1363,8 @@ impl<'a> Parser<'a> {
             return b;
         }
         if self.eat(";") {
-            return Stmt::Empty(line);
+            // (a written empty statement: flagged, its line kept in a block)
+            return Stmt::Empty(line | crate::ast::EMPTY_STMT);
         }
         let e = self.expr();
         self.expect(";");
@@ -1405,7 +1433,15 @@ impl<'a> Parser<'a> {
             Some(BinOp::Shl) | Some(BinOp::Shr) => self.promote(r),
             Some(o) => {
                 if lt.is_ptr() && (o == BinOp::Add || o == BinOp::Sub) {
-                    let r = self.convert(r, &Ty::int());
+                    // (a far pointer: stepped as a long, the step widened as
+                    // in p + i (NOFPCOMP))
+                    let r = if lt.is_far_ptr(&self.o.model) && std::env::var("NOFPCOMP").is_err() {
+                        let r = self.promote(r);
+                        let it = if r.ty.is_signed() { Ty::base(Base::Long) } else { Ty::base(Base::ULong) };
+                        self.convert(r, &it)
+                    } else {
+                        self.convert(r, &Ty::int())
+                    };
                     self.scale(r, &lt)
                 } else {
                     // operand converted to the common type of l and r
@@ -1525,12 +1561,14 @@ impl<'a> Parser<'a> {
             Add | Sub if l.ty.is_ptr() || r.ty.is_ptr() => {
                 if op == Sub && l.ty.is_ptr() && r.ty.is_ptr() {
                     let sz = l.ty.pointee().map(|t| t.size(&self.o.model)).unwrap_or(1);
-                    let d = self.mk(ExprKind::Bin(Sub, Box::new(l), Box::new(r)), Ty::int(), line);
+                    // (far pointers: a long difference (NOFPDIFF; gold rb_far pd2))
+                    let dt = if (l.ty.is_far_ptr(&self.o.model) || r.ty.is_far_ptr(&self.o.model)) && std::env::var("NOFPDIFF").is_err() { Ty::base(Base::Long) } else { Ty::int() };
+                    let d = self.mk(ExprKind::Bin(Sub, Box::new(l), Box::new(r)), dt.clone(), line);
                     if sz == 1 {
                         return d;
                     }
-                    let c = self.mk(ExprKind::Const(sz as i64), Ty::int(), line);
-                    return self.mk(ExprKind::Bin(Div, Box::new(d), Box::new(c)), Ty::int(), line);
+                    let c = self.mk(ExprKind::Const(sz as i64), dt.clone(), line);
+                    return self.mk(ExprKind::Bin(Div, Box::new(d), Box::new(c)), dt, line);
                 }
                 let (p, i, swapped) = if l.ty.is_ptr() { (l, r, false) } else { (r, l, true) };
                 let pty = p.ty.clone();
@@ -1583,6 +1621,17 @@ impl<'a> Parser<'a> {
                                 return self.mk(ExprKind::Bin(Add, q.clone(), Box::new(sum)), pty, line);
                             }
                         }
+                        // (far pointer variable + e) + i -> p + (i + e): the
+                        // column first, the pointer added last (NOPROWSUM)
+                        if let ExprKind::Bin(Add, q, e1) = &p.kind {
+                            let pv = matches!(&q.kind, ExprKind::Var(_)) && q.ty.is_far_ptr(&self.o.model);
+                            if pv && const_of_expr(e1).is_none() && !e1.ty.is_ptr() && pty.pointee().map_or(false, |t| t.is_scalar()) && std::env::var_os("NOPROWSUM").is_none() {
+                                let mut ity = i.ty.clone();
+                                ity.q |= Q_ROWSUM;
+                                let sum = self.mk(ExprKind::Bin(Add, Box::new(i), e1.clone()), ity, line);
+                                return self.mk(ExprKind::Bin(Add, q.clone(), Box::new(sum)), pty, line);
+                            }
+                        }
                         if let ExprKind::Bin(Add, q, c) = &p.kind {
                             if let ExprKind::Const(_) = c.kind {
                                 let inner = self.mk(ExprKind::Bin(Add, q.clone(), Box::new(i)), pty.clone(), line);
@@ -1632,8 +1681,23 @@ impl<'a> Parser<'a> {
                 };
                 let l = self.convert(l, &ct);
                 let r = self.convert(r, &ct);
+                // (x / 1: x (NODIV1; ext global.c msDelay))
+                if op == Div && ct.is_integer() && const_of_expr(&r) == Some(1) && std::env::var_os("NODIV1").is_none() {
+                    return l;
+                }
                 // k + x: made as x + k (NOKADD)
-                let (l, r) = if op == Add && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
+                let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
+                // (x + k1) + k2: x + (k1 + k2), so for | & ^ (NOKREASSOC; ext
+                // tcp.c `blen + MIN_TCP_HLEN + 1`)
+                if let (ExprKind::Bin(op2, x, k1), Some(k2)) = (&l.kind, const_of_expr(&r)) {
+                    if *op2 == op && matches!(op, Add | And | Or | Xor) && ct.is_integer() && [&l.ty, &x.ty].iter().all(|t| t.is_integer() && t.size(&self.o.model) == ct.size(&self.o.model) && t.is_signed() == ct.is_signed()) && matches!(k1.kind, ExprKind::Const(_)) && std::env::var_os("NOKREASSOC").is_none() {
+                        let k = fold_expr(self.mk(ExprKind::Bin(op, k1.clone(), Box::new(r.clone())), ct.clone(), line));
+                        if const_of_expr(&k).is_some() {
+                            let _ = k2;
+                            return self.mk(ExprKind::Bin(op, x.clone(), Box::new(k)), ct, line);
+                        }
+                    }
+                }
                 let e = self.mk(ExprKind::Bin(op, Box::new(l), Box::new(r)), ct, line);
                 fold_expr(e)
             }
@@ -1657,7 +1721,9 @@ impl<'a> Parser<'a> {
                 }
                 "&" => {
                     self.i += 1;
+                    self.in_addr = true;
                     let e = self.cast_expr();
+                    self.in_addr = false;
                     return self.addr_of(e, line);
                 }
                 "*" => {
@@ -1880,6 +1946,19 @@ impl<'a> Parser<'a> {
                         v.borrow_mut().referenced = true;
                         REF_COUNT.with(|m| *m.borrow_mut().entry(Rc::as_ptr(&v) as usize).or_insert(0) += 1);
                         let ty = v.borrow().ty.clone();
+                        // (not as the operand of `&`)
+                        let in_addr = std::mem::take(&mut self.in_addr);
+                        if self.o.fold_const && !in_addr && (v.borrow().global || v.borrow().storage == Storage::Static) && !ty.is_func() && ty.is_integer() && ty.q & crate::ast::Q_CONST != 0 && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                            if let Some(Init::Expr(e)) = &v.borrow().init {
+                                if let Some(k) = const_of_expr(e) {
+                                    let bits = 8 * ty.size(&self.o.model) as u32;
+                                    let k = if bits >= 64 { k } else if ty.is_signed() { (k << (64 - bits)) >> (64 - bits) } else { k & ((1i64 << bits) - 1) };
+                                    let mut cty = ty.clone();
+                                    cty.q &= !crate::ast::Q_CONST;
+                                    return self.mk(ExprKind::Const(k), cty, line);
+                                }
+                            }
+                        }
                         return self.mk(ExprKind::Var(v), ty, line);
                     }
                     Some(Sym::EnumConst(val, ty)) => {
@@ -1894,6 +1973,14 @@ impl<'a> Parser<'a> {
                         if t.text.starts_with("__") && self.is("(") {
                             let name = t.text.to_string();
                             self.i += 1;
+                            // __asm("text"): the text as it is (NOASMSTR; ext
+                            // bootloader.c)
+                            if name == "__asm" && !self.at_end() && self.peek().kind == TK::Str && std::env::var_os("NOASMSTR").is_none() {
+                                let b = self.string_lit_bytes();
+                                self.expect(")");
+                                let txt: String = b.iter().map(|&c| c as char).collect();
+                                return self.mk(ExprKind::Builtin(format!("__asm\u{0}{}", txt), vec![]), Ty::base(Base::Void), line);
+                            }
                             let mut args = vec![];
                             if !self.is(")") {
                                 loop {
@@ -2177,7 +2264,7 @@ impl<'a> Parser<'a> {
         let mut e = self.decay(e);
         // a far row's address taken as a value, `&sym + e1 + e2`: the
         // subscripts summed, the symbol added last (NOFARROWSUM)
-        if e.ty.is_far_ptr(&self.o.model) && std::env::var_os("NOFARROWSUM").is_none() {
+        if e.ty.is_ptr() && std::env::var_os("NOFARROWSUM").is_none() {
             if let ExprKind::Bin(BinOp::Add, q0, e2) = &e.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
                     let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));

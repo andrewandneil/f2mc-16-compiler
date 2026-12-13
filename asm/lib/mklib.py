@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Builds the runtime libraries with our own tools.
 
-  mklib.py [-o DIR] [-m medium|small] [-O "COMPILER OPTIONS"] [-v]
+  mklib.py [-o DIR] [-m small|medium|compact|large] [-O "COMPILER OPTIONS"] [-v]
 
 Writes DIR/lib905m.lib (the C library and the compiler's helpers) and
 DIR/lib905mif.lib (low-level I/O for the emulator/simulator: see
 LIB-NOTES.md), plus DIR/start907.obj and DIR/mb90540.obj; with -m small,
-lib905s.lib, lib905sif.lib and start907s.obj. DIR defaults to target/lib
+compact or large, lib905s.lib, lib905sif.lib and start907s.obj (c, l). DIR defaults to target/lib
 in the repository. Each C source is compiled by fcc907 with our headers
 (include/), assembled by fasm907, and added to the library by flib907.
 """
@@ -31,10 +31,12 @@ VARIANTS = {
 IN_RTL = {'memcpy', 'memset', 'memcmp'}
 KIND = {'N': '__near', 'F': '__far'}
 # sources compiled with other options, to avoid compiler faults
-# (asm/LIB-NOTES.md, "Compiler issues found"): at -O 1 and above fcc907
-# writes an unallocated register (VL1) for qsort.c, and at -O 4 it gives
-# _doscan.c branches that are out of range
-OPTIONS = {'qsort': ['-O', '0'], '_doscan': ['-O', '0']}
+# (asm/LIB-NOTES.md, "Compiler issues found")
+OPTIONS = {}
+# far data only (compact, large), for when -O asks for more than the
+# far-data default of -O 0: fcc907 miscompiles _heap.c at -O 1 and above
+# there, and _doscan.c reads through the wrong bank
+FAR_OPTIONS = {'_heap': ['-O', '0'], '_doscan': ['-O', '0']}
 
 
 def run(cmd, cwd=None, verbose=False):
@@ -47,7 +49,7 @@ def run(cmd, cwd=None, verbose=False):
     return r.stdout + r.stderr
 
 
-def units():
+def units(far_data):
     """(module name, source to compile, extra #defines)"""
     out = []
     for f in sorted(os.listdir(LIBC)):
@@ -60,7 +62,7 @@ def units():
             if n is None:
                 out.append((base, src, None))
                 continue
-            if base not in IN_RTL:
+            if base not in IN_RTL or far_data:
                 out.append((base, src, None))
             if n == 1:
                 for k in 'NF':
@@ -73,20 +75,46 @@ def units():
     return out
 
 
-def near(text):
-    """The small-model (near code) version of an assembler source written
-    for the medium model: lines ending in ;@far go, lines starting ;@near
-    are used, and after a ;@near-calls line RETP becomes RET, CALLP to a C
-    function CALL, and stack arguments (@RW3+4 and up) move down by 2, as
-    the return address is a word shorter."""
-    out, calls = [], False
+MODELS = {'small': (True, False), 'medium': (False, False),
+          'compact': (True, True), 'large': (False, True)}   # near code, far data
+
+
+def variant(text, near_code, far_data):
+    """One model's version of an assembler source. The sources are written
+    for far code; markers choose the rest:
+      a line ending ;@far          far code only
+      a line starting ;@near       near code only (the marker removed)
+      ;@nd-begin ... ;@nd-end      near data only
+      a line starting ;@fd         far data only (the marker removed)
+    so the source itself, assembled as it is, is the medium model's.
+      ;@near-calls                 from here, for near code: RETP becomes
+                                   RET, CALLP to a C function CALL, and
+                                   stack arguments (@RW3+4 and up) move
+                                   down by 2, the return address being a
+                                   word shorter"""
+    out, calls, skip = [], False, False
     for line in text.split('\n'):
-        if line.rstrip().endswith(';@far'):
+        t = line.strip()
+        if t == ';@nd-begin':
+            skip = far_data
+            continue
+        if t == ';@nd-end':
+            skip = False
+            continue
+        if skip:
+            continue
+        if line.startswith(';@fd'):
+            if not far_data:
+                continue
+            line = line[len(';@fd'):]
+        if t.endswith(';@far') and near_code:
             continue
         if line.startswith(';@near-calls'):
-            calls = True
+            calls = near_code
             continue
         if line.startswith(';@near'):
+            if not near_code:
+                continue
             line = line[len(';@near'):]
         if calls:
             line = re.sub(r'\bRETP\b', 'RET', line)
@@ -99,7 +127,7 @@ def near(text):
 def main():
     a = sys.argv[1:]
     out = os.path.join(ROOT, 'target', 'lib')
-    copts = ['-O', '4', '-K', 'SIZE']
+    copts = None
     verbose = False
     model = 'medium'
     while a:
@@ -112,25 +140,33 @@ def main():
             verbose = True
         elif x == '-m':
             model = a.pop(0).lower()
-    if model not in ('medium', 'small'):
-        sys.exit('mklib.py: model medium or small')
+    if model not in MODELS:
+        sys.exit('mklib.py: model small, medium, compact or large')
+    near_code, far_data = MODELS[model]
+    if copts is None:
+        # far data: -O 0 until fcc907's far-data optimiser bugs are fixed
+        # (LIB-NOTES.md, compiler issues: wrong code at -O 1 and above)
+        copts = ['-O', '0'] if far_data else ['-O', '4', '-K', 'SIZE']
     m = model[0]
     sfx = '' if m == 'm' else '_' + m
     obj = os.path.join(out, 'obj' + sfx)
     shutil.rmtree(obj, ignore_errors=True)
     os.makedirs(obj)
-    env_flags = ['-cpu', 'MB90F549G', '-model', model.upper(), *copts, '-s', 'CODE=LIBCODE']
+    # neither compiler predefines a macro for the model: the library's own
+    # sources learn of far data from _FARDATA (_heap.h)
+    env_flags = ['-cpu', 'MB90F549G', '-model', model.upper(), *copts, '-s', 'CODE=LIBCODE',
+                 *(['-D', '_FARDATA'] if far_data else [])]
     os.environ['INC907'] = INC
 
     def build(name, src, defs, where):
         o = os.path.join(where, name + '.obj')
         orig = src
         if src.endswith('.asm'):
-            if m == 's':
-                a = os.path.join(where, name + '.asm')
-                with open(a, 'w') as f:
-                    f.write(near(open(src).read()))
-                src = a
+            a = os.path.join(where, name + '.asm')
+            text = variant(open(src).read(), near_code, far_data)
+            with open(a, 'w') as f:
+                f.write(text)
+            src = a
             run([os.path.join(BIN, 'fasm907'), '-o', o, src], verbose=verbose)
             return o
         if defs:
@@ -145,12 +181,13 @@ def main():
             shutil.copy(src, c)
             src = c
         s = os.path.join(where, name + '.asm')
-        flags = env_flags + OPTIONS.get(os.path.splitext(os.path.basename(orig))[0], [])
+        mod = os.path.splitext(os.path.basename(orig))[0]
+        flags = env_flags + OPTIONS.get(mod, []) + (FAR_OPTIONS.get(mod, []) if far_data else [])
         run([os.path.join(BIN, 'fcc907'), *flags, '-I', os.path.dirname(orig), '-S', os.path.basename(src), '-o', s], cwd=where, verbose=verbose)
         run([os.path.join(BIN, 'fasm907'), '-o', o, s], verbose=verbose)
         return o
 
-    objs = [build(n, s, d, obj) for n, s, d in units()]
+    objs = [build(n, s, d, obj) for n, s, d in units(far_data)]
     objs.append(build('rtl907', os.path.join(HERE, 'rtl907.asm'), None, obj))
     lib = os.path.join(out, f'lib905{m}.lib')
     if os.path.exists(lib):

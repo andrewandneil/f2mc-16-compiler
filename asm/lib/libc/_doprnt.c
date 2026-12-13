@@ -28,8 +28,10 @@ static void put(struct out *o, int c)
 {
     if (o->f != NULL)
         fputc(c, o->f);
-    else
-        *o->s++ = (char)c;
+    else {
+        *o->s = (char)c;
+        o->s = o->s + 1;    /* fcc907 miscompiles *p->m++ with far data (LIB-NOTES.md) */
+    }
     o->n++;
 }
 
@@ -160,14 +162,13 @@ int _doprnt(FILE *stream, char **sp, const char *fmt, va_list ap)
         case 'i':
             if (len == 'l') {
                 long l = va_arg(ap, long);
-                /* 0UL - x: fcc907 gets -(unsigned long)x wrong (LIB-NOTES.md) */
-                v = l < 0 ? 0UL - (unsigned long)l : (unsigned long)l;
+                v = l < 0 ? -(unsigned long)l : (unsigned long)l;
                 number(&o, v, l < 0, 10, 0, width, prec, flags, c);
             } else {
                 int i = va_arg(ap, int);
                 if (len == 'h')
                     i = (short)i;
-                v = i < 0 ? 0UL - (unsigned long)(long)i : (unsigned long)i;
+                v = i < 0 ? -(unsigned long)(long)i : (unsigned long)i;
                 number(&o, v, i < 0, 10, 0, width, prec, flags, c);
             }
             break;
@@ -184,8 +185,13 @@ int _doprnt(FILE *stream, char **sp, const char *fmt, va_list ap)
             number(&o, v, 0, c == 'o' ? 8 : c == 'u' ? 10 : 16, c == 'X', width, prec, flags, c);
             break;
         case 'p':
-            /* %lp: a far pointer, 8 digits (as the original) */
+            /* %lp, and %p with far data (compact, large: _FARDATA from
+               mklib.py): a far pointer, 8 digits (as the original) */
+#ifdef _FARDATA
+            if (1) {
+#else
             if (len == 'l') {
+#endif
                 v = va_arg(ap, unsigned long);
                 c = 8;
             } else {
