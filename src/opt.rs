@@ -4269,8 +4269,13 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
         if let Line::Label(n) = &body[i] {
             if n.starts_with("L_") && !used.contains(n) {
                 let mut j = i + 1;
-                while matches!(body.get(j), Some(Line::Dbg(d)) if is_line(&Line::Dbg(d.clone())) || d.starts_with("\u{0}elb")) {
+                while matches!(body.get(j), Some(Line::Dbg(d)) if is_line(&Line::Dbg(d.clone())) || d.starts_with("\u{0}elb") || d == "\u{0}keepln") {
                     j += 1;
+                }
+                // (a loop's own line marked kept: only the label goes)
+                if j > i + 1 && matches!(body.get(j), Some(Line::Label(_))) && body[i + 1..j].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}keepln")) {
+                    i += 1;
+                    continue;
                 }
                 if j > i + 1 && matches!(body.get(j), Some(Line::Label(_))) {
                     // (a line marked as a block's close: kept, after the label)
@@ -8112,7 +8117,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (a named far pointer before a temporary long (NOFPFIRST; seg_digit))
     let fpn = |v: &VarRef| std::env::var("NOFPFIRST").is_err() && { let b = v.borrow(); !b.name.starts_with('.') && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 };
     let tl = |v: &VarRef| { let b = v.borrow(); (b.name.starts_with('.') || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr()) && b.ty.size(&Default::default()) == 4 || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr() && b.ty.size(&Default::default()) <= 2 };
+    // (a bitfield store's conditional value: first (NOLVBFIRST; i2c_start))
+    // (in a loop of a function with calls, no kept global's address about:
+    // before those of less than twice its weight)
+    let lvb = |v: &VarRef| std::env::var("NOLVBFIRST").is_err() && LVB.with(|m| m.borrow().contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
+    let anyg = live.iter().any(|x| &*x.borrow().name == ".g") || !fl.nodes.iter().any(|n| n.call);
+    let lvbo = |v: &VarRef, o: &VarRef| lvb(v) && !lvb(o) && !anyg && w.get(&vkey(o)).copied().unwrap_or(0) < 2 * w.get(&vkey(v)).copied().unwrap_or(0);
     order.sort_by(|a, b| {
+        if lvbo(a.1, b.1) { return std::cmp::Ordering::Less; }
+        if lvbo(b.1, a.1) { return std::cmp::Ordering::Greater; }
         if fpn(a.1) && tl(b.1) { return std::cmp::Ordering::Less; }
         if fpn(b.1) && tl(a.1) { return std::cmp::Ordering::Greater; }
         if psl(a.1) && nlv(b.1) { return std::cmp::Ordering::Greater; }
@@ -8970,6 +8983,40 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a named local set in one node and read only by the next, a call's
         // argument, set other than by a call: RW4/RW5 first)
         let regs: &[u8] = if std::env::var("NOSHORT1C").is_err() && !v.borrow().name.starts_with('.') && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 && fl.nodes[p[0]].defs.contains(&k) && !fl.nodes[p[0]].uses.contains(&k) && !fl.nodes[p[1]].defs.contains(&k) && fl.nodes[p[1]].call && !fl.nodes[p[0]].call } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        // (in a function with calls, a named local whose extent holds none:
+        // RW4/RW5 first (NONC45; gold probe tn t2, t3))
+        let nc_owned: Vec<u8>;
+        let regs: &[u8] = if std::env::var("NONC45").is_err() && !v.borrow().name.starts_with('.') && fl.nodes.iter().any(|n| n.call) && !across_call.contains(&k) && fl.nodes.iter().any(|n| n.depth >= 1 && (n.defs.contains(&k) || n.uses.contains(&k))) && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); !p.is_empty() && !fl.nodes[p[0]..=p[p.len() - 1]].iter().any(|n| n.call) && {
+            // (its loop holding a call: from its last read on, round the loop
+            // back to where it is first set)
+            let (f0, l0) = (p[0], p[p.len() - 1]);
+            let d = fl.nodes[l0].depth;
+            let mut seen = vec![false; fl.nodes.len()];
+            let mut st = vec![l0];
+            let mut hit = false;
+            while let Some(i) = st.pop() {
+                if seen[i] { continue; }
+                seen[i] = true;
+                if fl.nodes[i].call { hit = true; break; }
+                for &j in &fl.nodes[i].succ {
+                    if j != f0 && fl.nodes[j].depth >= d && d >= 1 { st.push(j); }
+                }
+            }
+            hit
+        } } && regs == &[0, 1, 2, 6, 7] {
+            // (the low ones another already holds first, then RW4/RW5; not
+            // one a bit-field store's conditional value set where it is last
+            // read holds)
+            let held = |r: u8| out.values().any(|x| *x == r);
+            let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect();
+            let (f0, l0) = (p[0], p[p.len() - 1]);
+            let lvbr = |r: u8| out.iter().any(|(o, x)| *x == r && LVB.with(|m| m.borrow().contains(o)) && fl.nodes.iter().position(|n| n.defs.contains(o)).map_or(false, |d| d >= f0 && d <= l0));
+            // (or as many as there are values kept over calls)
+            let nac = live.iter().filter(|x| vkey(x) != k && across_call.contains(&vkey(x))).count() as u8;
+            let okl = |r: u8| r <= 2 && (held(r) || r < nac);
+            nc_owned = regs.iter().copied().filter(|r| okl(*r) && !lvbr(*r)).chain([4, 5]).chain(regs.iter().copied().filter(|r| !okl(*r) && !lvbr(*r))).collect();
+            &nc_owned
+        } else { regs };
         // (the scaled indexes made with a row's member temporaries:
         // RW4/RW5 first)
         let regs: &[u8] = if std::env::var("NOFLDREGS").is_err() && FLD_S.with(|m| m.borrow().contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
