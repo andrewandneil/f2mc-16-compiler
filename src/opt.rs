@@ -164,6 +164,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         sink_store(&mut body);
     }
     if std::env::var("NOCONDTST").is_err() {
+        CTN.with(|m| m.borrow_mut().clear());
         cond_in_test(&mut body);
     }
     if std::env::var("NOCVT").is_err() && (OPT_LEVEL.with(|l| l.get()) < 3 || std::env::var("NOCVTKS").is_err() && KSIZE_ON.with(|c| c.get()) || std::env::var("NOCVT4").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3) {
@@ -2162,8 +2163,18 @@ fn cond_in_test(s: &mut Stmt) {
     }
     match s {
         Stmt::If(c, a, b, _) => {
+            // (so too a negated conditional's value (NOCTLNOT; tuner_fm_select))
             if matches!(c.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) {
                 leaf(c);
+            } else if std::env::var("NOCTLNOT").is_err() && matches!(&c.kind, ExprKind::Un(UnOp::LNot, x) if matches!(x.kind, ExprKind::Cond(..))) {
+                leaf(c);
+                if let ExprKind::Un(_, x) = &c.kind {
+                    if let ExprKind::Assign(_, t, _) = &x.kind {
+                        if let ExprKind::Var(v) = &t.kind {
+                            CTN.with(|m| m.borrow_mut().insert(vkey(v)));
+                        }
+                    }
+                }
             }
             cond_in_test(a);
             if let Some(b) = b {
@@ -6034,6 +6045,8 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLVAR").is_err() && matches!(&strip_casts(b).kind, ExprKind::Var(v) if { let vb = v.borrow(); !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && vb.ty.q & Q_VOLATILE == 0 && !vb.addr_taken }) => first_leaf(a),
         // (a shift by a constant)
         ExprKind::Bin(BinOp::Shr | BinOp::Shl, a, b) if std::env::var("NOFLSH").is_err() && const_val(b).is_some() => first_leaf(a),
+        // (a local pointer's element by a word product: the index first (NOFLPIX; mr6 f3))
+        ExprKind::Deref(p) if std::env::var("NOFLPIX").is_err() && pix_index(p).is_some() => first_leaf(pix_index(p).unwrap()),
         // (a far table's element by a long product: the index first)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLMUL").is_err() && matches!(&strip_casts(l).kind, ExprKind::Member(x, _, _, Some(_)) if matches!(&strip_casts(x).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))) => first_leaf(r),
         ExprKind::Deref(p) if std::env::var("NOFLMUL").is_err() && p.ty.q & 0 == 0 && matches!(&p.ty.kind, crate::ast::TyKind::Ptr(..)) => {
@@ -6056,6 +6069,20 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         ExprKind::Member(x, _, _, None) if std::env::var("NOFLMUL2").is_err() && matches!(x.kind, ExprKind::Deref(_)) => first_leaf(x),
         _ => None,
     }
+}
+
+/// `local_ptr + x * 2^n` (word): x.
+fn pix_index(p: &Expr) -> Option<&Expr> {
+    if let ExprKind::Bin(BinOp::Add, a, b) = &strip_casts(p).kind {
+        if matches!(&strip_casts(a).kind, ExprKind::Var(v) if { let vb = v.borrow(); !vb.global && !matches!(vb.storage, Storage::Extern | Storage::Static) && vb.ty.q & Q_VOLATILE == 0 && !vb.addr_taken && vb.ty.size(&Default::default()) == 2 }) && strip_casts(b).ty.size(&Default::default()) == 2 {
+            if let ExprKind::Bin(BinOp::Mul, x, k) = &strip_casts(b).kind {
+                if matches!(const_val(k), Some(c) if c > 1 && c & (c - 1) == 0) {
+                    return Some(x);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A non-volatile global's element at a constant place.
@@ -8111,7 +8138,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (NOPSLAST); a named local held to a branch's farther target first
     // (NOBRFIRST))
     let leafnl = !fl.nodes.iter().any(|n| n.call || n.depth >= 1);
-    let psl = |v: &VarRef| std::env::var("NOPSLAST").is_err() && leafnl && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !v.borrow().ty.is_ptr() && !indexing.contains(&vkey(v)) && !deref0.contains(&vkey(v));
+    // (so too, with calls, one live across a call and not switched on,
+    // against a named local across a call whose references, those through
+    // a kept product of it included, are as many as its reads (NOPSXCALL;
+    // tuner_fm_preset_recall, probe mr6 f4))
+    let psx = std::env::var("NOPSXCALL").is_err();
+    let psl = |v: &VarRef| std::env::var("NOPSLAST").is_err() && (leafnl || psx && across_call.contains(&vkey(v)) && switch_reads_of(body, vkey(v)) == 0) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !v.borrow().ty.is_ptr() && !indexing.contains(&vkey(v)) && !deref0.contains(&vkey(v));
     let nlv = |v: &VarRef| !v.borrow().name.starts_with('.');
     let brf = |v: &VarRef| std::env::var("NOBRFIRST").is_err() && leafnl && BRL.with(|m| m.borrow().contains(&vkey(v)));
     // (a named far pointer before a temporary long (NOFPFIRST; seg_digit))
@@ -8123,13 +8155,32 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let lvb = |v: &VarRef| std::env::var("NOLVBFIRST").is_err() && LVB.with(|m| m.borrow().contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
     let anyg = live.iter().any(|x| &*x.borrow().name == ".g") || !fl.nodes.iter().any(|n| n.call);
     let lvbo = |v: &VarRef, o: &VarRef| lvb(v) && !lvb(o) && !anyg && w.get(&vkey(o)).copied().unwrap_or(0) < 2 * w.get(&vkey(v)).copied().unwrap_or(0);
+    // (a negated conditional's test value: first (NOCTNFIRST; tuner_fm_select))
+    let ctf = |v: &VarRef| std::env::var("NOCTNFIRST").is_err() && CTN.with(|m| m.borrow().contains(&vkey(v)));
     order.sort_by(|a, b| {
+        if ctf(a.1) && !ctf(b.1) { return std::cmp::Ordering::Less; }
+        if ctf(b.1) && !ctf(a.1) { return std::cmp::Ordering::Greater; }
         if lvbo(a.1, b.1) { return std::cmp::Ordering::Less; }
         if lvbo(b.1, a.1) { return std::cmp::Ordering::Greater; }
         if fpn(a.1) && tl(b.1) { return std::cmp::Ordering::Less; }
         if fpn(b.1) && tl(a.1) { return std::cmp::Ordering::Greater; }
-        if psl(a.1) && nlv(b.1) { return std::cmp::Ordering::Greater; }
-        if psl(b.1) && nlv(a.1) { return std::cmp::Ordering::Less; }
+        // (a named local's reads through a kept product of it: counted)
+        let csbx = |v: &VarRef| -> u64 {
+            let k = vkey(v);
+            let mut x = 0u64;
+            for t in live.iter().filter(|t| &*t.borrow().name == ".csb") {
+                let tk = vkey(t);
+                let src = fl.nodes.iter().any(|n| n.defs.contains(&tk) && n.uses.contains(&k));
+                if src {
+                    let nu = fl.nodes.iter().filter(|n| n.uses.contains(&tk)).count() as u64;
+                    x += nu.saturating_sub(1);
+                }
+            }
+            x
+        };
+        let nlx = |v: &VarRef, o: &VarRef| nlv(v) && (leafnl || across_call.contains(&vkey(v)) && w.get(&vkey(v)).copied().unwrap_or(0) + csbx(v) + 1 >= w.get(&vkey(o)).copied().unwrap_or(0));
+        if psl(a.1) && nlx(b.1, a.1) { return std::cmp::Ordering::Greater; }
+        if psl(b.1) && nlx(a.1, b.1) { return std::cmp::Ordering::Less; }
         if brf(a.1) && nlv(b.1) && !brf(b.1) { return std::cmp::Ordering::Less; }
         if brf(b.1) && nlv(a.1) && !brf(a.1) { return std::cmp::Ordering::Greater; }
         // (a parameter stand-in switched on, across calls: before a kept
@@ -8203,7 +8254,26 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
         // (not a named pointer referenced in a loop within a loop (NOPMULD2))
         let mul = std::env::var("CSEMUL").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(3);
-        let fa = |v: &VarRef| topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
+        // (a pointer only stored through: not weighted up (NOPSTONLY;
+        // tuner_fm_preset_store))
+        let st_only = |v: &VarRef| std::env::var("NOPSTONLY").is_err() && {
+            let k = vkey(v);
+            let (mut tot, mut st) = (0usize, 0usize);
+            each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                match &x.kind {
+                    ExprKind::Var(y) if vkey(y) == k => tot += 1,
+                    ExprKind::Assign(_, l, _) => {
+                        if matches!(&strip_casts(l).kind, ExprKind::Var(y) if vkey(y) == k) { tot = tot.wrapping_sub(1); }
+                        if let ExprKind::Deref(q) = &strip_casts(l).kind {
+                            crate::ast::walk_expr(q, &mut |z| st += matches!(&z.kind, ExprKind::Var(y) if vkey(y) == k) as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }));
+            st > 0 && st == tot
+        };
+        let fa = |v: &VarRef| !st_only(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v))));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
         // (a parameter's stand-in live across a call, or in a function with
@@ -12723,6 +12793,8 @@ thread_local! {
     pub static CSB_ELSE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a conditional's word temporary for a bit field
     pub static LVB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// a negated conditional's test value
+    pub static CTN: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a nested loop's copy of a hoisted value: (copy, source)
     pub static LH_NEST: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
     /// (those made by a read after an earlier loop (NOLHAFT))
@@ -15621,6 +15693,8 @@ pub fn cse_source(body: &Stmt, t: &VarRef) -> Option<VKey> {
 thread_local! {
     /// parameters' stand-ins
     pub static PSTAND: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// parameters' stand-ins never written (zero-extended from the frame)
+    pub static PSTAND_RO: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 /// A parameter read three times or more (never written): kept in a new
 /// local, loaded on entry; read each time through the same narrowing
@@ -15769,6 +15843,9 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let src = if narrow { Expr { kind: ExprKind::Cast(Box::new(pe), true), ty: ty.clone(), line: 0 } } else { pe };
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
         PSTAND.with(|m| m.borrow_mut().insert(vkey(&tv)));
+        if !written && !narrow {
+            PSTAND_RO.with(|m| m.borrow_mut().insert(vkey(&tv)));
+        }
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: 0 };
         let mut b2 = body.clone();
         stmt_exprs_mut(&mut b2, &mut |e| {

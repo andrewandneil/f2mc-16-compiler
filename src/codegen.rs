@@ -2646,6 +2646,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lsplit(&mut b2));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
+                crate::opt::PSTAND_RO.with(|m| m.borrow_mut().clear());
                 let pparams: Vec<_> = f.params.iter().filter(|p| !pskip.contains(&crate::opt::vkey(p))).cloned().collect();
                 let (pt, promoted) = crate::opt::cse_params(&mut b2, &pparams);
                 tmps.extend(pt);
@@ -15795,6 +15796,79 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return;
             }
         }
+        if op.is_none() && !want && !self.m.far_data && self.level() == 0 && cond_dist_long(l, r).is_some() {
+            // (O0, a long ?: stored to a computed element: the address's
+            // parts spilled, then in each arm the address, the value and
+            // the store (NOCDL; probe mr3 p4))
+            let shape = cond_dist_long(l, r).unwrap();
+            let ExprKind::Deref(p) = &l.kind else { unreachable!() };
+            let (parts, disp): (Vec<&Expr>, i64) = match (shape, &p.kind) {
+                (1, ExprKind::Bin(BinOp::Add, b, i)) => (vec![&**b, &**i], 0),
+                (2, ExprKind::Bin(BinOp::Add, x, k)) => match &x.kind {
+                    ExprKind::Bin(BinOp::Add, b, i) => (vec![&**b, &**i], const_of(k).unwrap()),
+                    _ => unreachable!(),
+                },
+                _ => (vec![&**p], 0),
+            };
+            let n0 = self.f.as_ref().unwrap().temp_next;
+            let slots: Vec<Mem> = (0..parts.len()).map(|j| {
+                let f = self.f.as_ref().unwrap();
+                let k = n0 + j;
+                let off: u32 = f.temp_sizes.get(k..).map(|x| x.iter().sum()).unwrap_or(3);
+                Mem::Frame(-(off.max(2) as i32))
+            }).collect();
+            self.f.as_mut().unwrap().temp_next += parts.len();
+            // (shape 1: only the index spilled; the base formed in each arm)
+            let spilled: Vec<usize> = if shape == 1 { vec![1] } else { (0..parts.len()).collect() };
+            let mut si = 0;
+            for j in &spilled {
+                self.ev(parts[*j]);
+                let sl = slots[si].clone();
+                self.store_mem(&sl, &Ty::int());
+                si += 1;
+            }
+            let ExprKind::Cond(c, a, b) = &strip_casts(r).kind else { unreachable!() };
+            let skip1 = self.tskip1();
+            if skip1 {
+                self.label_n += 1;
+            }
+            let lelse = self.new_label();
+            let lend = self.new_label();
+            if !skip1 {
+                self.label_n += 1;
+            }
+            self.cond(c, false, &lelse);
+            for (arm, last) in [(a, false), (b, true)] {
+                match shape {
+                    1 => {
+                        self.ev(parts[0]);
+                        self.emit("ADDW", &format!("A, {}", slots[0].fmt()));
+                        self.use_reg(0);
+                        self.emit("MOVW", "RW0, A");
+                    }
+                    2 => {
+                        self.load_mem(&slots[0], &Ty::int());
+                        self.emit("ADDW", &format!("A, {}", slots[1].fmt()));
+                        self.use_reg(0);
+                        self.emit("MOVW", "RW0, A");
+                    }
+                    _ => {
+                        self.use_reg(0);
+                        self.emit("MOVW", &format!("RW0, {}", slots[0].fmt()));
+                    }
+                }
+                self.rt = 1;
+                self.ev(arm);
+                self.rt = 0;
+                self.store_mem(&Mem::Reg(0, disp as i32), &ty);
+                if !last {
+                    self.br("BRA", &lend);
+                    self.label(&lelse);
+                }
+            }
+            self.label(&lend);
+            return;
+        }
         if op.is_none() && cond_spill_index(l, r).is_some() && sz <= 2 {
             // the index spilled, the ?: into its temporary, then the store
             let ExprKind::Deref(p) = &l.kind else { unreachable!() };
@@ -19151,7 +19225,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 match self.mem_operand(sr).filter(|_| sr.ty.size(&self.m) == 1 && l.ty.size(&self.m) == 1 && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_)))) {
                     Some(m) => {
                         self.load_mem(&m, &Ty::base(Base::UChar));
-                        if matches!(m, Mem::Rv(_)) && std::env::var("NOCQBF").is_err() {
+                        // (not a parameter's stand-in, loaded widened (NOPSZX; tuner_fm_select))
+                        if matches!(m, Mem::Rv(_)) && std::env::var("NOCQBF").is_err() && !(std::env::var("NOPSZX").is_err() && matches!(&sr.kind, ExprKind::Var(v) if crate::opt::PSTAND_RO.with(|p| p.borrow().contains(&std::rc::Rc::as_ptr(v))))) {
                             self.emit0("ZEXT");
                         }
                     }
@@ -22122,6 +22197,42 @@ fn cond_spill_index(l: &Expr, r: &Expr) -> Option<(&'static str, u32)> {
     Some(("index", 2))
 }
 
+/// O0: a long ?: stored to a computed element (NOCDL): 1 `&g + idx`, 2
+/// `(cast)&g + idx + k`, 3 `(cast)&g + idx` (its address spilled whole).
+fn cond_dist_long(l: &Expr, r: &Expr) -> Option<u8> {
+    if std::env::var("NOCDL").is_ok() || crate::opt::OPT_LEVEL.with(|o| o.get()) != 0 {
+        return None;
+    }
+    let ExprKind::Cond(_, a, b) = &strip_casts(r).kind else { return None };
+    if l.ty.size(&Model::default()) != 4 || !l.ty.is_integer() || l.ty.q & Q_VOLATILE != 0 {
+        return None;
+    }
+    let mut nested = false;
+    for x in [a, b] {
+        crate::ast::walk_expr(x, &mut |y| nested |= matches!(y.kind, ExprKind::Cond(..) | ExprKind::Call(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)));
+    }
+    if nested {
+        return None;
+    }
+    let ExprKind::Deref(p) = &l.kind else { return None };
+    let ExprKind::Bin(BinOp::Add, base, idx) = &p.kind else { return None };
+    let gaddr = |e: &Expr| matches!(&e.kind, ExprKind::Addr(x) if matches!(&x.kind, ExprKind::Var(v) if { let b = v.borrow(); b.global || matches!(b.storage, Storage::Extern | Storage::Static) }));
+    let cast_gaddr = |e: &Expr| matches!(&e.kind, ExprKind::Cast(x, _) if gaddr(x));
+    let comp = |e: &Expr| const_of(e).is_none() && !matches!(e.kind, ExprKind::Var(_));
+    if gaddr(base) && comp(idx) {
+        return Some(1);
+    }
+    if cast_gaddr(base) && comp(idx) {
+        return Some(3);
+    }
+    if let (ExprKind::Bin(BinOp::Add, b2, i2), Some(_)) = (&base.kind, const_of(idx)) {
+        if cast_gaddr(b2) && comp(i2) {
+            return Some(2);
+        }
+    }
+    None
+}
+
 /// True if evaluating `e` calls a library helper or a function (which
 /// clobbers RL2).
 /// The value of a constant float initializer.
@@ -22433,6 +22544,13 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             if let ExprKind::Cond(..) = &strip_casts(r).kind {
                 skip.push(strip_casts(r) as *const Expr);
             }
+        }
+        ExprKind::Assign(None, l, r) if !m.far_data && cond_dist_long(l, r).is_some() => {
+            v.push(2);
+            if cond_dist_long(l, r) == Some(2) {
+                v.push(2);
+            }
+            skip.push(strip_casts(r) as *const Expr);
         }
         ExprKind::Assign(None, l, r) if cond_spill_index(l, r).is_some() => {
             // (far data: a long index)
