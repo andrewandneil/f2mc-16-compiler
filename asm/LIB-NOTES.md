@@ -209,6 +209,54 @@ a program that defines one of them replaces just that one. Our
 | `_stream_init()` sets up the stream table; the startup routine calls it before `main` | doc (FCC 8.2) |
 | The original V30L10 `lib905mif.lib` has no `_exit` or `_abort` (its `.stk` list names them, but linking a program that calls `exit` fails with E4305L), so test programs supply their own; ours does the same | probe (ex5, ex6: FLNK907S) |
 
+## MCU registers (`include/mb90540.h`)
+
+`asm/lib/io/mkio.py` holds the register table and writes the header and
+`asm/lib/io/mb90540.asm`, which defines each register object in its own
+absolute section (built to `target/lib/mb90540.obj`; link it with the
+program). Nothing is taken from Softune's sample headers or I/O files.
+
+| Rule | Source |
+|---|---|
+| 266 registers: every one in the I/O map (table A-1) and the CAN controllers' registers and message buffers (table 21.3-1, chapter 21), at their addresses | manual (CM44-10108) |
+| Bit names as in each register's bit-configuration figure; reserved and unused bits are unnamed; `A/D` is `AD`, `TS2.2` `TS2_2`, `AMS3.1` `AMS3_1`. OCS2/OCS3 and ICS23–ICS67, documented only for channels 0/1, take the same names with their own channel numbers; ICR bits are named as written (ICS3–ICS0), with `ICRnn_S0`/`_S1` for the read view | manual (figures per chapter) |
+| `IO_<reg>` is a union of the byte or word (or byte array) and `bit`, one-bit fields from bit 0 up: both compilers allocate bit fields from the least significant bit, for `unsigned char` and `unsigned short` | probe (bf.c: SETB/CLRB bit numbers, identical code) |
+| Registers at 0000H–00FFH are `__io`; those above (PADR, PPG reload, capture/compare data, CAN at 3A00H–3DFFH) are plain `volatile` near objects, because I/O direct addressing reaches only 0000H–00FFH | manual (B.3, "I/O direct addressing") |
+| A program using every register macro and one bit in seven compiles to identical assembly with fcc907 and FCC907S, with and without `-g` (8,855 `._SYMBOL`/`._TYPED` lines; only the `._FILE` paths differ); linked with either toolchain, all 266 symbols are at the table's addresses | probe (ioreg/use.c, both maps) |
+
+## Interrupt vector table
+
+The table is at FFFC00H–FFFFFFH, four bytes a vector, vector n at
+FFFFFCH − 4n; vector 8 (FFFFDCH) is the reset vector, whose fourth byte
+is the mode data.
+
+| Rule | Source |
+|---|---|
+| The original writes only the vectors a program names with `#pragma intvect f n`: one `INTVECT` section (absolute, from the lowest vector named) with `.ORG` gaps; unnamed vectors are not in the output at all (left erased). Neither the compiler, the library (`lib905m.lib` adds no vector section) nor Softune's own prebuilt startup object (`start905m.obj`, linked as a black box: it writes no vector, not even the reset vector) fills them | probes (`none`, `one`; startup object linked with programs `v1`, `v3`) |
+| Only `#pragma defvect f` fills the rest: FCC907S then writes all 256 vectors, f in every one not named, vector 8 included. Linked with a startup file that sets the reset vector, FLNK907S warns W1308L (overlap) and the later section wins in the output, so the reset vector becomes f | probe (`v2`) |
+| Where sections overlap, both toolchains give the later object's bytes; FLNK907S warns (W1308L, W1307L for two `INTVECT` sections), flnk907 does not | probes (`edges`, `reset8`, `twofiles`, `allvec`) |
+| `#pragma intvect f n m`: the original writes `.DATA.E _f` and `.DATA.B m` (m is the vector's fourth byte) | probe (`bank`) |
+
+Probe links (both toolchains, our `start907.asm`, bytes at FFFC00H–FFFFFFH
+compared): `none`, `one`, `edges` (vectors 0, 7, 9, 255), `reset8`,
+`twofiles`, `extern` (handler in another file), `allvec` (255 vectors),
+`beforedef` (pragma before the function) give the same bytes. Four
+differ, all in fcc907's handling of the pragma (not changed here):
+
+- `#pragma defvect` is ignored without a message;
+- the third argument of `intvect` is ignored (`.DATA.L` is written);
+- two functions for one vector: FCC907S stops with E4224C, fcc907 takes
+  the last;
+- a function that is not `__interrupt`: FCC907S warns W1338C and drops
+  the vector, fcc907 writes it; and a vector number written `H'0C`:
+  FCC907S warns (W1376C) and drops it, fcc907 accepts it (`0x0B` is
+  accepted by both).
+
+Our `start907.asm` sets the reset vector itself (RESVECT), which
+Softune's startup does not. A program therefore gets the vectors it
+names plus the reset vector, and the other vectors are left erased, as
+with the original toolchain.
+
 ## Tests
 
 The tests live outside the repository (they use Softune's tools as the
@@ -264,3 +312,7 @@ area itself is placed differently in the two links.
 - FASM907S warns (W1527A) about a symbol that is used but neither defined
   nor declared, and makes it external; fasm907 makes it external without
   the warning.
+- In `.SECTION ..., LOCATE=H'0020'` (a closing quote after an `H'`
+  number), FASM907S warns W1511A/W1535A and uses the value; fasm907
+  reports an unterminated character constant and drops the line, so the
+  section is not opened. The register file uses `0x` numbers.

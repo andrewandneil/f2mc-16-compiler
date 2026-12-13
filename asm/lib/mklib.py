@@ -132,6 +132,8 @@ def main():
             os.remove(iolib)
         run([os.path.join(BIN, 'flib907'), iolib, '-a', ','.join(ios)], verbose=verbose)
     build('start907', os.path.join(HERE, 'start907.asm'), None, out)
+    # the MCU's I/O registers (include/mb90540.h), each at its address
+    build('mb90540', os.path.join(HERE, 'io', 'mb90540.asm'), None, out)
     print(f'{len(objs)} modules in {lib}')
 
 
