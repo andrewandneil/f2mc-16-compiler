@@ -18,6 +18,9 @@ pub struct Opts {
     /// -O 0: a global's member array decays to its constant address, the
     /// member offset folded into the symbol (NOO0MEMARR; ext probe fc2)
     pub o0_memarr: bool,
+    /// -O 0: a pointer compared with an explicit null pointer constant
+    /// (`(void *)0`) keeps the null as a value of its own (NONULLCMP)
+    pub o0_null: bool,
 }
 
 #[derive(Clone)]
@@ -1683,6 +1686,20 @@ impl<'a> Parser<'a> {
                         let t = r.ty.clone();
                         (self.convert(l, &t), r)
                     }
+                } else if self.o.o0_null && l.ty.is_ptr() && r.ty.is_ptr() {
+                    // (-O 0: `p == (void *)0`: the null loaded, then compared
+                    // with the pointer (NONULLCMP; gold probe nullc, rtl
+                    // fputc); `p == 0` is a test of p)
+                    let wrap = |g: &mut Self, x: Expr| -> Expr {
+                        if matches!(x.kind, ExprKind::Const(0)) {
+                            let (t, ln) = (x.ty.unqual(), x.line);
+                            g.mk(ExprKind::Cast(Box::new(x), true), t, ln)
+                        } else {
+                            x
+                        }
+                    };
+                    let l = wrap(self, l);
+                    (l, wrap(self, r))
                 } else {
                     (l, r)
                 };
@@ -1705,6 +1722,15 @@ impl<'a> Parser<'a> {
                 if op == Div && ct.is_integer() && const_of_expr(&r) == Some(1) && std::env::var_os("NODIV1").is_none() {
                     return l;
                 }
+                // (unsigned x / 2^k: x >> k; x % 2^k: x & (2^k - 1)
+                // (NOUDIV2; gold probe misc1, rtl bsearch))
+                if matches!(op, Div | Mod) && ct.is_integer() && !ct.is_signed() && std::env::var_os("NOUDIV2").is_none() {
+                    if let Some(k) = const_of_expr(&r).filter(|&k| k > 1 && k & (k - 1) == 0) {
+                        let (nop, nk) = if op == Div { (Shr, k.trailing_zeros() as i64) } else { (And, k - 1) };
+                        let rk = self.mk(ExprKind::Const(nk), if op == Div { Ty::int() } else { ct.clone() }, line);
+                        return fold_expr(self.mk(ExprKind::Bin(nop, Box::new(l), Box::new(rk)), ct, line));
+                    }
+                }
                 // k + x: made as x + k (NOKADD)
                 let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
                 // (x + k1) + k2: x + (k1 + k2), so for | & ^ (NOKREASSOC; ext
@@ -1715,6 +1741,17 @@ impl<'a> Parser<'a> {
                         if const_of_expr(&k).is_some() {
                             let _ = k2;
                             return self.mk(ExprKind::Bin(op, x.clone(), Box::new(k)), ct, line);
+                        }
+                    }
+                }
+                // (x +- k1) +- k2: x +- (k1 -+ k2), the first operator kept
+                // (NOKADDSUB; rtl tolower `c - 'A' + 'a'`, gold probe misc0)
+                if let (ExprKind::Bin(op2, x, k1), Some(_)) = (&l.kind, const_of_expr(&r)) {
+                    if matches!(op, Add | Sub) && matches!(op2, Add | Sub) && (op == Sub || *op2 == Sub) && ct.is_integer() && [&l.ty, &x.ty].iter().all(|t| t.is_integer() && t.size(&self.o.model) == ct.size(&self.o.model) && t.is_signed() == ct.is_signed()) && matches!(k1.kind, ExprKind::Const(_)) && std::env::var_os("NOKADDSUB").is_none() {
+                        let kop = if op == *op2 { Add } else { Sub };
+                        let k = fold_expr(self.mk(ExprKind::Bin(kop, k1.clone(), Box::new(r.clone())), ct.clone(), line));
+                        if const_of_expr(&k).is_some() {
+                            return self.mk(ExprKind::Bin(*op2, x.clone(), Box::new(k)), ct, line);
                         }
                     }
                 }
