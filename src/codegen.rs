@@ -18181,6 +18181,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if dirg { NO_IXMEMB.with(|c| c.set(true)); }
                 // (a value loaded after the address, not an immediate)
                 self.st_fold = const_of(r).is_none();
+                let n_addr = self.out.len();
                 let m = self.address_operand(l);
                 self.st_fold = false;
                 if dirg { NO_IXMEMB.with(|c| c.set(false)); }
@@ -18204,13 +18205,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if let Mem::Adb(0, d) = m {
                     let n = self.out.len();
                     let sr = strip_casts(r);
-                    if self.rt == 0 && sz == 4 && !want && n >= 3 && std::env::var("NOFARLPTR").is_err()
+                    // (a call on the right: the same, as the call may
+                    // change ADB (was ADB set before the call: wrong code;
+                    // rtl _fsetup `f->bptr = malloc(BUFSIZ)`))
+                    let call = sz == 4 && matches!(&sr.kind, ExprKind::Call(_, args) if args.iter().all(|a| matches!(strip_casts(a).kind, ExprKind::Const(_) | ExprKind::Var(_))));
+                    if self.rt == 0 && sz == 4 && (!want || call) && n >= 3 && (call || std::env::var("NOFARLPTR").is_err())
                         && matches!(&self.out[n - 3], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A")
                         && matches!(&self.out[n - 2], Line::Ins(o, _) if o == "SWAPW")
                         && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A")
-                        && sr.ty.size(&self.m) == 4 && !calls_helper(sr) && !has_call(sr)
-                        && matches!(ptr_disp(sr), Some((p, _)) if p.ty.is_far_ptr(&self.m))
-                        && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_)))
+                        && (call || sr.ty.size(&self.m) == 4 && !calls_helper(sr) && !has_call(sr)
+                            && matches!(ptr_disp(sr), Some((p, _)) if p.ty.is_far_ptr(&self.m))
+                            && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_))))
                     {
                         self.out.truncate(n - 3);
                         self.use_reg(0);
@@ -18229,6 +18234,34 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.emit("MOV", "ADB, A");
                         self.emit("MOVL", "A, RL2");
                         self.store_mem(&Mem::Adb(0, d), &ty);
+                        return;
+                    }
+                }
+                // (any other call on the right of a far store through ADB:
+                // the value made first, kept in RL2, then the address (was
+                // ADB set before the call: wrong code))
+                if let Mem::Adb(..) = m {
+                    if has_call(r) && self.rt == 0 {
+                        let addr: Vec<Line> = self.out[n_addr..].to_vec();
+                        let clean = addr.iter().all(|x| match x {
+                            Line::Ins(o, a) => !o.starts_with("CALL") && !a.contains("RL2") && !a.contains("RW4") && !a.contains("RW5") && !(o.starts_with("PUSH") || o.starts_with("POP")),
+                            Line::Label(..) | Line::Br(..) => false,
+                            _ => true,
+                        });
+                        if !clean || sz > 4 || ty.is_struct() {
+                            self.emit("???", "far store with a call on the right");
+                            return;
+                        }
+                        self.out.truncate(n_addr);
+                        self.ev(r);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        let keep = if sz == 4 { "MOVL RL2" } else { "MOVW RW4" };
+                        let (o, a) = keep.split_once(' ').unwrap();
+                        self.emit(o, &format!("{}, A", a));
+                        self.out.extend(addr);
+                        self.emit(o, &format!("A, {}", a));
+                        self.store_mem(&m, &ty);
                         return;
                     }
                 }
@@ -18599,6 +18632,53 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.emit(&ins, &format!("A, {}", m2.fmt()));
                         self.store_mem(&m, &ty);
                         return;
+                    }
+                    // (a far long with a call on the right: the address in
+                    // RL0, the old value in RL3, the bank set again after
+                    // the call (was ADB set before the call and used after
+                    // it: wrong code))
+                    if let Mem::Adb(0, d) = m {
+                        let n = self.out.len();
+                        let simple_call = matches!(&strip_casts(r).kind, ExprKind::Call(_, args) if args.iter().all(|a| matches!(strip_casts(a).kind, ExprKind::Const(_) | ExprKind::Var(_))));
+                        if simple_call && self.rt == 0 && matches!(bop, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && n >= 3
+                            && matches!(&self.out[n - 3], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A")
+                            && matches!(&self.out[n - 2], Line::Ins(o, _) if o == "SWAPW")
+                            && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A")
+                        {
+                            let ins = format!("{}L", rmw_ins(bop, 2).trim_end_matches('W'));
+                            self.out.truncate(n - 3);
+                            for k in [0, 1, 6, 7] {
+                                self.use_reg(k);
+                            }
+                            self.emit("MOVL", "RL0, A");
+                            self.emit("MOVW", "A, RW1");
+                            self.emit("MOV", "ADB, A");
+                            self.load_mem(&m, &ty);
+                            self.emit("MOVL", "RL3, A");
+                            let tm = self.taken_mask;
+                            self.taken_mask |= 0xc3;
+                            self.rt = 4;
+                            self.ev(r);
+                            self.rt = 0;
+                            self.taken_mask = tm;
+                            if bop == BinOp::Sub {
+                                self.use_reg(4);
+                                self.use_reg(5);
+                                self.emit("MOVL", "RL2, A");
+                                self.emit("MOVL", "A, RL3");
+                                self.emit(&ins, "A, RL2");
+                            } else {
+                                self.emit(&ins, "A, RL3");
+                            }
+                            self.use_reg(4);
+                            self.use_reg(5);
+                            self.emit("MOVL", "RL2, A");
+                            self.emit("MOVW", "A, RW1");
+                            self.emit("MOV", "ADB, A");
+                            self.emit("MOVL", "A, RL2");
+                            self.store_mem(&Mem::Adb(0, d), &ty);
+                            return;
+                        }
                     }
                     if matches!(bop, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) {
                         let ins = format!("{}L", rmw_ins(bop, 2).trim_end_matches('W'));
