@@ -413,6 +413,8 @@ pub struct Gen<'a> {
     bab_defer: u32,
     ct_defer: u32,
     pd_defer: u32,
+    /// stepped compares whose deferred label was taken (long code after)
+    pd_far_n: u32,
     ne_none: std::collections::HashSet<*const Stmt>,
     /// the last statement of each loop body
     loop_last: std::collections::HashSet<*const Stmt>,
@@ -624,6 +626,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             bab_defer: 0,
             ct_defer: 0,
             pd_defer: 0,
+            pd_far_n: 0,
             ne_none: Default::default(),
             loop_last: Default::default(),
             sw_brk_len: vec![],
@@ -1736,7 +1739,12 @@ impl<'a> Gen<'a> {
                     if first {
                         self.level_over = None;
                         if std::env::var("KNOWNONLY").is_err() {
-                            self.label_n -= count_loops(&f.body);
+                            // (a stepped compare's loop: its first-pass label
+                            // kept only when that label was taken, the code
+                            // after it long (NOSECFAR: always kept))
+                            let secmp = count_loops_x(&f.body, false) - count_loops(&f.body);
+                            let keep = if std::env::var("NOSECFAR").is_ok() { secmp } else { secmp.min(self.pd_far_n) };
+                            self.label_n -= count_loops(&f.body) + secmp - keep;
                         } else {
                             // (a label fewer for each loop whose first test
                             // is known to pass)
@@ -2644,6 +2652,7 @@ impl<'a> Gen<'a> {
         self.bab_defer = 0;
         self.ct_defer = 0;
         self.pd_defer = 0;
+        self.pd_far_n = 0;
         self.nest_lend.clear();
         self.nest_ifs.clear();
         self.loop_ifn.clear();
@@ -3801,6 +3810,28 @@ impl<'a> Gen<'a> {
             }
         }
         self.label_n += std::mem::take(&mut self.pd_defer);
+        // (a stepped compare in a loop's test, unsigned: its label taken only
+        // when what follows the loop is long, over 129 statements, one more
+        // for each further 129; the loop's closing line counts, a closing
+        // return's not (probes pd8, pd9, pd11). Statements, not bytes or
+        // lines: a 3-byte bit op, a 2-instruction store and a NOP count one
+        // each, and so do several statements on one line. The hypothesis:
+        // the original estimates the reach of a branch past the loop before
+        // generating code, per statement, and takes a label for the long
+        // form it might need (NOPDFAR: always one))
+        let ret_tail = matches!(&f.body, Stmt::Block(v, ..) if matches!(v.last(), Some(Stmt::Return(Some(_), _))));
+        while let Some(i) = self.out.iter().position(|l| matches!(l, Line::Dbg(d) if d == "\u{0}pdmark")) {
+            self.out.remove(i);
+            let from = self.out[i..].iter().position(|l| matches!(l, Line::Br(..))).map_or(self.out.len(), |k| i + k + 1);
+            let nl = self.out[from..].iter().filter(|l| matches!(l, Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE"))).count().saturating_sub(ret_tail as usize);
+            if std::env::var("DBGPD").is_ok() {
+                eprintln!("PD statements {} {}", nl, f.var.borrow().name);
+            }
+            // (one more for each further 129: probe pd11)
+            let far = nl.saturating_sub(1) as u32 / PD_FAR as u32;
+            self.label_n += far;
+            self.pd_far_n += far.min(1);
+        }
         if exit == format!("L_{}", EXIT_PH) {
             let l = match if std::env::var("NOLTHRX").is_err() { self.thread_ph(&exit.clone(), body_start) } else { None } { Some(l) => l, None => self.new_label() };
             for x in self.out[body_start..].iter_mut() {
@@ -9705,10 +9736,18 @@ impl<'a> Gen<'a> {
         // function's end (i2c_read; NOPDDEFER), signed, none (probe pb17 f4;
         // NOLATENOPD: one there and then))
         if std::env::var("NOPDDEFER").is_err() && std::env::var("NOLATENOPD").is_err() && self.in_late && self.pd_loop && std::env::var("NOPDCMP").is_err() && !matches!(op, BinOp::Eq | BinOp::Ne) && const_of(strip_casts(b)) == Some(0) && [a, b].iter().any(|x| matches!(strip_casts(x).kind, ExprKind::IncDec(_, false, _))) && !a.ty.is_signed() {
-            self.pd_defer += 1;
+            if std::env::var("NOPDFAR").is_ok() {
+                self.pd_defer += 1;
+            } else {
+                self.out.push(Line::Dbg("\u{0}pdmark".into()));
+            }
         }
         if std::env::var("NOPDCMP").is_err() && self.level() >= 1 && (!self.in_late || std::env::var("NOLATENOPD").is_ok() && std::env::var("NOLATEPD").is_err() && self.pd_loop) && !(self.pd_loop && a.ty.is_signed() && !self.in_late) && !matches!(op, BinOp::Eq | BinOp::Ne) && const_of(strip_casts(b)) == Some(0) && [a, b].iter().any(|x| matches!(strip_casts(x).kind, ExprKind::IncDec(_, false, _))) {
-            self.label_n += 1;
+            if std::env::var("NOPDFAR").is_err() && !self.in_late && self.pd_loop && !a.ty.is_signed() {
+                self.out.push(Line::Dbg("\u{0}pdmark".into()));
+            } else {
+                self.label_n += 1;
+            }
         }
         let ty = &a.ty;
         let sz = ty.size(&self.m);
@@ -24031,6 +24070,8 @@ fn drop_jumps_to_next(lines: Vec<Line>, ends: &std::collections::HashSet<String>
     out
 }
 
+const PD_FAR: usize = 129;
+
 fn relax(lines: Vec<Line>, opt: bool) -> Vec<Line> {
     let out = relax0(lines, opt);
     if !out.iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with("\u{0}rlcw\t"))) {
@@ -24487,16 +24528,21 @@ fn stmt_has_loop(s: &Stmt) -> bool {
 
 /// The loops in the statement.
 fn count_loops(s: &Stmt) -> u32 {
+    count_loops_x(s, true)
+}
+
+/// (secmp: a while whose test compares a variable it steps not counted)
+fn count_loops_x(s: &Stmt, secmp: bool) -> u32 {
     match s {
-        Stmt::While(c, b, ..) | Stmt::For(_, Some(c), _, b, ..) if std::env::var("CHAINCOUNT").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => count_loops(b),
+        Stmt::While(c, b, ..) | Stmt::For(_, Some(c), _, b, ..) if std::env::var("CHAINCOUNT").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => count_loops_x(b, secmp),
         // (a test comparing a variable it steps: no label fewer (NOSECMP))
-        Stmt::While(c, b, ..) if std::env::var("NOSECMP").is_err() && matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, x, _) if matches!(strip_casts(x).kind, ExprKind::IncDec(_, false, _))) => count_loops(b),
-        Stmt::While(c, b, ..) if std::env::var("SECOUNT").is_ok() && { let mut x = false; crate::ast::walk_expr(c, &mut |e| x |= matches!(e.kind, ExprKind::IncDec(..) | ExprKind::Assign(..))); x } => count_loops(b),
-        Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) => 1 + count_loops(b),
-        Stmt::DoWhile(b, ..) => (std::env::var("DOCOUNT").is_ok() as u32) + count_loops(b),
-        Stmt::Block(v, ..) => v.iter().map(count_loops).sum(),
-        Stmt::If(_, a, b, _) => count_loops(a) + b.as_ref().map_or(0, |b| count_loops(b)),
-        Stmt::Switch(_, b, _) => count_loops(b),
+        Stmt::While(c, b, ..) if secmp && std::env::var("NOSECMP").is_err() && matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, x, _) if matches!(strip_casts(x).kind, ExprKind::IncDec(_, false, _))) => count_loops_x(b, secmp),
+        Stmt::While(c, b, ..) if std::env::var("SECOUNT").is_ok() && { let mut x = false; crate::ast::walk_expr(c, &mut |e| x |= matches!(e.kind, ExprKind::IncDec(..) | ExprKind::Assign(..))); x } => count_loops_x(b, secmp),
+        Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) => 1 + count_loops_x(b, secmp),
+        Stmt::DoWhile(b, ..) => (std::env::var("DOCOUNT").is_ok() as u32) + count_loops_x(b, secmp),
+        Stmt::Block(v, ..) => v.iter().map(|x| count_loops_x(x, secmp)).sum(),
+        Stmt::If(_, a, b, _) => count_loops_x(a, secmp) + b.as_ref().map_or(0, |b| count_loops_x(b, secmp)),
+        Stmt::Switch(_, b, _) => count_loops_x(b, secmp),
         _ => 0,
     }
 }
