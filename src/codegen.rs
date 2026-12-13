@@ -221,6 +221,8 @@ pub struct Gen<'a> {
     adb_long: bool,
     /// far data: an indexed operation done as near, to be made far
     far_ix: bool,
+    /// far element indices made beforehand: (index, its long register)
+    pre_ix: Vec<(*const Expr, usize)>,
     /// calls returning a struct already made (their temporaries filled)
     ctemp_made: Vec<*const Expr>,
     /// the INIT section's lines (initialized variables)
@@ -538,6 +540,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             value_cmp: false,
             adb_long: false,
             far_ix: false,
+            pre_ix: vec![],
             ctemp_made: vec![],
             incdec_prefix: false,
             init_res: vec![],
@@ -12282,6 +12285,11 @@ impl<'a> Gen<'a> {
             if !std::ptr::eq(y, x) && y.ty.is_signed() != from.is_signed() {
                 match self.mem_operand(y) {
                     Some(m) => self.load_mem(&m, from),
+                    // (an element or member: read at its address as the cast type)
+                    None if matches!(y.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && self.rt == 0 && std::env::var("NOCASTLD").is_err() => {
+                        let m = self.address_operand(y);
+                        self.load_mem(&m, from);
+                    }
                     None => {
                         self.ev(y);
                         self.emit0(if from.is_signed() { "EXT" } else { "ZEXT" });
@@ -12388,6 +12396,70 @@ impl<'a> Gen<'a> {
     }
 
     fn binop(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
+        let sz = ty.size(&self.m);
+        // a far element's index made beforehand: the symbol, then its register
+        if op == BinOp::Add && !self.pre_ix.is_empty() {
+            if let Some(k) = self.pre_ix.iter().position(|(p, _)| std::ptr::eq(*p, b)) {
+                if let Some(sym) = self.sym_address(a) {
+                    let r = self.pre_ix.remove(k).1;
+                    self.emit("MOVL", &format!("A, #{}", sym));
+                    self.emit("ADDL", &format!("A, RL{}", r));
+                    return;
+                }
+            }
+        }
+        // a far symbol's address plus a constant: one immediate (NOFSYMK)
+        if op == BinOp::Add && sz == 4 && ty.is_ptr() && const_of(b).is_some() && matches!(a.kind, ExprKind::Addr(_)) && std::env::var("NOFSYMK").is_err() {
+            if let Some(s) = self.sym_address(whole) {
+                self.emit("MOVL", &format!("A, #{}", s));
+                return;
+            }
+        }
+        // two far elements whose indices call a helper: both indices first,
+        // in RL0 and RL2 (NOPREIX2)
+        if self.level() == 0 && sz <= 2 && self.rt == 0 && self.pre_ix.is_empty() && self.m.far_data == false && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && std::env::var("NOPREIX2").is_err() {
+            let m = self.m.clone();
+            let one = |x: &Expr| -> Option<*const Expr> {
+                let mut v: Vec<*const Expr> = vec![];
+                let mut bad = false;
+                crate::ast::walk_expr(x, &mut |y| {
+                    if let Some((_, i, _)) = far_indexed(y, &m) {
+                        if calls_helper(i) && !has_call(i) && !v.contains(&(i as *const Expr)) { v.push(i as *const Expr); }
+                    }
+                    bad |= matches!(y.kind, ExprKind::Call(..));
+                });
+                if bad || v.len() != 1 || calls_helper_outside(x, v[0]) { None } else { Some(v[0]) }
+            };
+            if let (Some(ia), Some(ib)) = (one(a), one(b)) {
+                let n0 = self.out.len();
+                let tm = self.taken_mask;
+                let ia_e = unsafe { &*ia };
+                let ib_e = unsafe { &*ib };
+                self.ev(ia_e);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.rt = 4;
+                self.ev(ib_e);
+                self.rt = 0;
+                self.use_reg(4);
+                self.use_reg(5);
+                self.emit("MOVL", "RL2, A");
+                self.pre_ix = vec![(ia, 0), (ib, 2)];
+                self.binop_rest(op, a, b, ty, whole);
+                let left = !self.pre_ix.is_empty();
+                self.pre_ix.clear();
+                self.taken_mask = tm;
+                if !left {
+                    return;
+                }
+                self.out.truncate(n0);
+            }
+        }
+        self.binop_rest(op, a, b, ty, whole);
+    }
+
+    fn binop_rest(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
         let sz = ty.size(&self.m);
         // optimized: a computed value and a local in a register (a byte one
         // held as a word): the value, then the register added
@@ -13026,8 +13098,10 @@ impl<'a> Gen<'a> {
                         }
                     }
                     self.ev(a);
-                } else if am && (strip_casts(a).ty.size(&self.m) == 2 || bm.is_none()) {
-                    // the count first, in a register
+                } else if am && (strip_casts(a).ty.size(&self.m) == 2 || bm.is_none())
+                    || const_of(a).is_some() && bm.is_none() && self.level() == 0 && std::env::var("NOSHKC").is_err()
+                {
+                    // the count first, in a register (or a constant shifted)
                     self.use_reg(r);
                     match bm {
                         Some(m) => self.emit("MOVW", &format!("RW{}, {}", r, m.fmt())),
@@ -16291,6 +16365,35 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             }
                         }
                     }
+                    // (the row calling a helper: the row (RL0), the column
+                    // (RL2), the target's address (RW7), then the sum (NOFRCST))
+                    let helper = |x: &Expr| matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::Mul, _, ref q) if !matches!(const_of(q), Some(c) if c > 0 && c & (c - 1) == 0));
+                    let rc = match &strip_casts(idx).kind {
+                        ExprKind::Bin(BinOp::Add, e1, i2) if sz <= 2 && !plain && self.level() == 0 && idx.ty.size(&self.m) == 4 && helper(e1) && !calls_helper(i2) && !has_call(idx) && const_of(i2).is_none() && std::env::var("NOFRCST").is_err() => Some((e1.as_ref(), i2.as_ref())),
+                        _ => None,
+                    };
+                    if let Some((e1, i2)) = rc {
+                        self.ev(e1);
+                        self.use_reg(0);
+                        self.use_reg(1);
+                        self.emit("MOVL", "RL0, A");
+                        let saved = self.rt;
+                        self.rt = 4;
+                        self.ev(i2);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.rt = 7;
+                        let m = self.rmw_address(l);
+                        self.rt = saved;
+                        self.emit("MOVL", "A, RL0");
+                        self.emit("ADDL", "A, RL2");
+                        self.emit("ADDL", &format!("A, #{}", sym));
+                        let rty = strip_casts(r).ty.clone();
+                        self.far_read(d, &rty);
+                        self.store_mem(&m, &ty);
+                        return;
+                    }
                     if sz <= 2 && !plain {
                         self.ev(idx);
                         self.use_reg(0);
@@ -16601,6 +16704,49 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     }
                     self.emit("???", "KCALLST address");
                     return;
+                }
+                // (an element read through a far pointer variable at a
+                // computed long index, stored at a computed address: the
+                // index first (RL0), the target's address (RW4), then the
+                // pointer added (NOFPIXST))
+                if !want && self.rt == 0 && sz <= 2 && self.level() == 0 && !l.ty.is_struct() && std::env::var("NOFPIXST").is_err() && self.mem_operand(l).is_none()
+                    && matches!(&l.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && !matches!(&l.kind, ExprKind::Deref(p) if matches!(strip_casts(p).kind, ExprKind::Var(_)))
+                {
+                    let sr = strip_casts(r);
+                    if let ExprKind::Deref(pp) = &sr.kind {
+                        let (pb, d) = split_disp(pp);
+                        if let ExprKind::Bin(BinOp::Add, q, i) = &pb.kind {
+                            let qm = if matches!(q.kind, ExprKind::Var(_)) && q.ty.is_far_ptr(&self.m) { self.mem_operand(q) } else { None };
+                            if let Some(qm) = qm.filter(|_| sr.ty.size(&self.m) <= 2 && !sr.ty.is_struct() && const_of(i).is_none() && !matches!(strip_casts(i).kind, ExprKind::Var(_)) && !has_call(i) && !calls_helper(i) && !has_call(l) && !calls_helper(l)) {
+                                self.ev(i);
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                let tm = self.taken_mask;
+                                self.taken_mask |= 0x03;
+                                self.rt = 4;
+                                let m = match self.address_operand(l) {
+                                    Mem::AtA => {
+                                        let r = self.to_reg();
+                                        Mem::Reg(r as u8, 0)
+                                    }
+                                    m => m,
+                                };
+                                self.rt = 0;
+                                self.taken_mask = tm;
+                                if let Mem::Reg(4, _) = m {
+                                    self.emit("MOVL", &format!("A, {}", qm.fmt()));
+                                    self.emit("ADDL", "A, RL0");
+                                    self.emit("MOVL", "RL0, A");
+                                    self.load_mem(&Mem::RegL(0, d), &sr.ty);
+                                    self.store_mem(&m, &ty);
+                                    return;
+                                }
+                                self.emit("???", &format!("FPIXST address {:?}", m));
+                                return;
+                            }
+                        }
+                    }
                 }
                 if dirg { NO_IXMEMB.with(|c| c.set(true)); }
                 // (a value loaded after the address, not an immediate)
@@ -21173,8 +21319,34 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     pre_idx = Some((ap, sym, r, d, val));
                 }
             }
+            // a ?: argument before the last, the others constants: the ?:
+            // made first, into its temporary (NOCARGPRE)
+            let mut cond_pre: Option<(*const Expr, Mem)> = None;
+            if saved == 0 && pre_idx.is_none() && !target_first && self.rt == 0 && std::env::var("NOCARGPRE").is_err() {
+                let ci: Vec<usize> = (0..n).filter(|&i| matches!(strip_casts(&args[i]).kind, ExprKind::Cond(..))).collect();
+                if ci.len() == 1 && ci[0] + 1 < n && (0..n).all(|i| i == ci[0] || const_of(&args[i]).is_some()) {
+                    let a = &args[ci[0]];
+                    let sa = strip_casts(a);
+                    if a.ty.is_integer() && sa.ty.is_integer() && a.ty.size(&self.m) <= sa.ty.size(&self.m) && !has_call(sa) && !calls_helper(sa) {
+                        let t = self.cond_to_temp(sa);
+                        cond_pre = Some((a as *const Expr, t));
+                    }
+                }
+            }
             for a in args[saved..].iter().rev() {
                 let sz = a.ty.size(&self.m);
+                if let Some((_, t)) = cond_pre.clone().filter(|c| std::ptr::eq(c.0, a)) {
+                    self.load_mem(&t, &a.ty);
+                    if sz == 4 {
+                        self.emit("PUSHW", "AH");
+                        self.emit("PUSHW", "A");
+                        bytes += 4;
+                    } else {
+                        self.emit("PUSHW", "A");
+                        bytes += 2;
+                    }
+                    continue;
+                }
                 if let Some((ap, sym, r, d, val)) = pre_idx.clone().filter(|p| std::ptr::eq(p.0, a)) {
                     let _ = ap;
                     self.taken_mask &= !(3 << r);
@@ -21764,6 +21936,41 @@ fn copies_struct(e: &Expr) -> bool {
         _ => {}
     });
     c
+}
+
+/// True if `e` calls a helper other than inside `skip`.
+fn calls_helper_outside(e: &Expr, skip: *const Expr) -> bool {
+    if std::ptr::eq(e, skip) {
+        return false;
+    }
+    let own = match &e.kind {
+        ExprKind::Bin(BinOp::Mul, p, q) if e.ty.size(&Model::default()) == 4 => {
+            let k = const_of(q).or_else(|| const_of(p));
+            !matches!(k, Some(c) if c > 0 && c & (c - 1) == 0)
+        }
+        ExprKind::Bin(BinOp::Div | BinOp::Mod, _, _) => e.ty.size(&Model::default()) == 4 || e.ty.is_signed() && !F16.load(std::sync::atomic::Ordering::Relaxed),
+        ExprKind::Call(..) => true,
+        _ => false,
+    };
+    let _ = own;
+    let mut inside: Vec<*const Expr> = vec![];
+    crate::ast::walk_expr(unsafe { &*skip }, &mut |y| inside.push(y as *const Expr));
+    let mut r = false;
+    crate::ast::walk_expr(e, &mut |y| {
+        if inside.contains(&(y as *const Expr)) {
+            return;
+        }
+        r |= match &y.kind {
+            ExprKind::Bin(BinOp::Mul, p, q) if y.ty.size(&Model::default()) == 4 => {
+                let k = const_of(q).or_else(|| const_of(p));
+                !matches!(k, Some(c) if c > 0 && c & (c - 1) == 0)
+            }
+            ExprKind::Bin(BinOp::Div | BinOp::Mod, _, _) => y.ty.size(&Model::default()) == 4 || y.ty.is_signed() && !F16.load(std::sync::atomic::Ordering::Relaxed),
+            ExprKind::Call(..) => true,
+            _ => false,
+        };
+    });
+    r || float_helper(e)
 }
 
 fn calls_helper(e: &Expr) -> bool {
