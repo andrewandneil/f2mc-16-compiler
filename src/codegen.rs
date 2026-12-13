@@ -9205,7 +9205,12 @@ impl<'a> Gen<'a> {
         // file-level word: the local in A, against the word
         if self.level() >= 1 && sz == 2 && std::env::var("NOCMPAV").is_err() && strip_casts(b).ty.size(&self.m) == 2 && strip_casts(a).ty.size(&self.m) == 2 {
             for (x, y, o) in [(a, b, op)] {
-                let Some(ym @ Mem::Sym(..)) = self.mem_operand(strip_casts(y)) else { continue };
+                // (a word in the frame too (NOCMPAVF; gold probe unr uw2:
+                // MOVW A,RW0; CMPW A,@RW3+6))
+                let Some(ym @ (Mem::Sym(..) | Mem::Frame(_))) = self.mem_operand(strip_casts(y)) else { continue };
+                if matches!(ym, Mem::Frame(_)) && std::env::var("NOCMPAVF").is_ok() {
+                    continue;
+                }
                 if !matches!(strip_casts(y).kind, ExprKind::Var(_)) {
                     continue;
                 }

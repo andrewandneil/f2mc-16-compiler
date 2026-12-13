@@ -4684,8 +4684,12 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let reg = (r.starts_with("VW") || r.starts_with("RW")) && r[2..].parse::<u32>().is_ok();
                     // (a label passed too, as above; NOPDLAB2)
                     let lab2 = std::env::var("NOPDLAB2").is_err();
-                    let next = body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_)) && !(lab2 && matches!(x, Line::Label(_))));
-                    let a_dead = match next {
+                    let mut ins2 = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)) && !(lab2 && matches!(x, Line::Label(_))));
+                    let next = ins2.next();
+                    // (a load into A then an operation on both: the old A,
+                    // the parameter, read (NOPDBOTH2; probe brk n2))
+                    let then_both = std::env::var("NOPDBOTH2").is_err() && matches!(ins2.next(), Some(Line::Ins(o, a)) if a == "A" && matches!(o.as_str(), "CMPW" | "CMP" | "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "MULUW" | "MULU" | "MULW" | "MUL" | "DIVU" | "DIVUW" | "DIVW" | "DIV"));
+                    let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
                                 || o.starts_with("MOV") && !a.contains('A') && !a.contains("RW")
@@ -4699,6 +4703,16 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     // (a local's slot too (NOPDNEG))
                     if reg && a_dead && (src.parse::<u32>().is_ok() || std::env::var("NOPDNEG").is_err() && src.parse::<i32>().is_ok()) {
                         out.push(Line::Ins("MOVW".into(), format!("{}, @RW3+{}", r, src)));
+                        i += 2;
+                        continue;
+                    }
+                    // (A read again: copied direct, A loaded from the copy
+                    // (NOPDBOTHR; gold probe brk n2, n3); A read at all
+                    // (NOPDRELOAD; gold probe brk n1; the corpus' gold never
+                    // copies a parameter through A))
+                    if reg && (then_both && std::env::var("NOPDBOTHR").is_err() || !a_dead && std::env::var("NOPDRELOAD").is_err()) && src.parse::<u32>().is_ok() {
+                        out.push(Line::Ins("MOVW".into(), format!("{}, @RW3+{}", r, src)));
+                        out.push(Line::Ins("MOVW".into(), format!("A, {}", r)));
                         i += 2;
                         continue;
                     }
@@ -9644,6 +9658,9 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     }
                 }
                 bltkeep.extend(bregs.iter().copied());
+                // (a moved register no longer in the code: no temporary)
+                let left = |r: &Reg| (0..body.len()).any(|i| !fixed[i] && toks(&body[i]).contains(r));
+                temps.retain(|r| left(r));
             }
         }
     }
@@ -14763,6 +14780,9 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     };
                     let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
+                    // (the row set from its first use, itself at an offset:
+                    // the others relative to it (NOCSBOFF0; probe ip if_))
+                    let off0 = if std::env::var("NOCSBOFF0").is_ok() { 0 } else { key3_off(&x).map_or(0, |z| z.1) };
                     for b in a..=last {
                         if let Some(e) = sx_mut(&mut v[b]) {
                             walk_mut(e, &mut |y| {
@@ -14772,6 +14792,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                         let ty = y.ty.clone();
                                         *y = tvar.clone();
                                         y.line = line;
+                                        let off = off - off0;
                                         if off != 0 {
                                             *y = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(y.clone()), Box::new(konst(off, &ty))), ty, line };
                                         }
@@ -14790,6 +14811,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                     let ty = y.ty.clone();
                                     *y = tvar.clone();
                                     y.line = line;
+                                    let off = off - off0;
                                     if off != 0 {
                                         *y = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(y.clone()), Box::new(konst(off, &ty))), ty, line };
                                     }
@@ -14845,7 +14867,11 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                 let line = e.line;
                                 let ty = e.ty.clone();
                                 let old = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
-                                let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(tvar.clone()), Box::new(konst(kv, &x.ty))), ty: x.ty.clone(), line };
+                                // (the row read here, on this line: no read before it
+                                // its last, changing it in place (NOCSBORLINE; probe ip id))
+                                let mut tl = tvar.clone();
+                                if std::env::var("NOCSBORLINE").is_err() { tl.line = line; }
+                                let sum = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(tl), Box::new(konst(kv, &x.ty))), ty: x.ty.clone(), line };
                                 let set = Expr { kind: ExprKind::Assign(None, Box::new(t2e.clone()), Box::new(sum)), ty: x.ty.clone(), line };
                                 *e = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(old)), ty, line };
                             }

@@ -221,6 +221,23 @@ python3 tools/compare.py foo              # first differing function in foo.c
 `golden/` holds output derived from the reference sources. It is gitignored
 and never committed.
 
+## Acknowledgements
+
+Besides its main corpus, the compiler is tested against F2MC-16 C code
+that its authors have published on GitHub. Each file is compiled by the
+original compiler and by this one, and the output is compared. Thanks to
+the authors of:
+
+- [alex262/MB90F591](https://github.com/alex262/MB90F591)
+- [alex262/MB96F330](https://github.com/alex262/MB96F330)
+- [MXenZen-zz/MB90F387S](https://github.com/MXenZen-zz/MB90F387S)
+- [poolborges/opentcp](https://github.com/poolborges/opentcp)
+- [Echtzeitsysteme/tud-cpp-16FXlib](https://github.com/Echtzeitsysteme/tud-cpp-16FXlib)
+- [keizerjohnd/MB90F387S-4-bit-LED-increment-counter](https://github.com/keizerjohnd/MB90F387S-4-bit-LED-increment-counter)
+
+Their code is used only as test input. It is not part of this repository
+and is not redistributed here. It stays under its authors' own terms.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE). The licence covers this repository's code only:

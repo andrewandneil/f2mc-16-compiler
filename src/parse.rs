@@ -852,6 +852,14 @@ impl<'a> Parser<'a> {
             // order: inner first (outermost binding), then suffixes, then pointers
             out.extend(inner);
             out.extend(suf);
+            if pending_q != 0 && !ptrs.is_empty() && std::env::var_os("NOPTRFARQ").is_none() {
+                // a memory qualifier after the last '*' qualifies that pointer
+                // object itself (`T *const __far a[]`: a far array of pointers)
+                if let Some(q) = ptrs.last_mut() {
+                    *q |= pending_q | 0x40;
+                }
+                pending_q = 0;
+            }
             for q in ptrs.into_iter().rev() {
                 out.push(D::Ptr(q));
             }
@@ -878,7 +886,8 @@ impl<'a> Parser<'a> {
                     pointee.q |= obj_q;
                     obj_q = 0;
                     let _ = q;
-                    ty = Ty { kind: TyKind::Ptr(Box::new(pointee)), q: q & (Q_CONST | Q_VOLATILE), tdef: None };
+                    let own = if q & 0x40 != 0 { q & (Q_CONST | Q_VOLATILE | Q_FAR | Q_NEAR | Q_IO | Q_DIRECT) } else { q & (Q_CONST | Q_VOLATILE) };
+                    ty = Ty { kind: TyKind::Ptr(Box::new(pointee)), q: own, tdef: None };
                     // Fujitsu: a memory qualifier after '*' qualifies the pointer object
                 }
                 D::Arr(n) => {
