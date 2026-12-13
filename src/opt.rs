@@ -51,6 +51,39 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOSINKELSE").is_err() {
         stmts(&mut body, &mut sink_to_else);
     }
+    // (-O 4, -K SIZE/SPEED: a constant in a chain of two + or - put with
+    // the operand next to it: `a - b op k` as `(a op k) - b`, `a + b op k`
+    // as `(b op k) + a`, `k + a op b` as `(k op b) + a` (NOSUBK; gold probe
+    // subk; lcd_draw_level))
+    if OPT_LEVEL.with(|l| l.get()) >= 4 && std::env::var("NOSUBK").is_err() {
+        stmts(&mut body, &mut |s| {
+            if let Stmt::Expr(e) = s {
+                walk_mut(e, &mut |x| {
+                    let w2 = |e: &Expr| e.ty.is_integer() && e.ty.size(&Default::default()) == 2;
+                    if !w2(x) { return false; }
+                    let ExprKind::Bin(op2 @ (BinOp::Add | BinOp::Sub), l, r) = &x.kind else { return false };
+                    if !w2(l) { return false; }
+                    let ExprKind::Bin(op1 @ (BinOp::Add | BinOp::Sub), a, b) = &l.kind else { return false };
+                    if a.ty.is_ptr() || b.ty.is_ptr() || r.ty.is_ptr() { return false; }
+                    let (op1, op2) = (*op1, *op2);
+                    let (ka, kb, kr) = (const_val(a).is_some(), const_val(b).is_some(), const_val(r).is_some());
+                    let ty = x.ty.clone();
+                    let line = x.line;
+                    let bin = |o: BinOp, p: Expr, q: Expr| Expr { kind: ExprKind::Bin(o, Box::new(p), Box::new(q)), ty: ty.clone(), line };
+                    let (a, b, r) = ((**a).clone(), (**b).clone(), (**r).clone());
+                    let n = if kr && !ka && !kb {
+                        if op1 == BinOp::Sub { bin(BinOp::Sub, bin(op2, a, r), b) } else { bin(BinOp::Add, bin(op2, b, r), a) }
+                    } else if ka && !kb && !kr && op1 == BinOp::Add && std::env::var("NOSUBKL").is_err() {
+                        bin(BinOp::Add, bin(op2, a, r), b)
+                    } else {
+                        return false;
+                    };
+                    *x = n;
+                    true
+                });
+            }
+        });
+    }
     stmts(&mut body, &mut |s| {
         if let Stmt::Expr(e) = s {
             chain_const(e);
@@ -1942,6 +1975,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     }
                 });
                 let Some((w, vk, cast)) = hit else { continue };
+                let mut used = false;
                 for j in i + 1..v.len() {
                     if has_label_stmt(&v[j]) || stmt_clobbers_any(&v[j], vk) { break; }
                     stmt_exprs_mut(&mut v[j], &mut |e| walk_mut(e, &mut |x| {
@@ -1949,10 +1983,37 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                             let line = x.line;
                             *x = w.clone();
                             x.line = line;
+                            used = true;
                             return true;
                         }
                         false
                     }));
+                }
+                // (not read after the loop: not kept, the product made from
+                // the local itself (NOLWUNUSED; lcd_draw_sw_beep))
+                if !used && std::env::var("NOLWUNUSED").is_err() {
+                    let ExprKind::Var(wv) = &w.kind else { continue };
+                    let wk = vkey(wv);
+                    let Stmt::For(Some(init), ..) = &mut v[i] else { continue };
+                    let is_set = |e: &Expr| matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(y) if vkey(y) == wk));
+                    if is_set(init) { continue; }
+                    walk_mut(init, &mut |x| {
+                        let ExprKind::Comma(a, b) = &x.kind else { return false };
+                        let keep = if is_set(b) { Some((**a).clone()) } else if is_set(a) { Some((**b).clone()) } else { None };
+                        match keep {
+                            Some(k) => { *x = k; true }
+                            None => false,
+                        }
+                    });
+                    walk_mut(init, &mut |x| {
+                        if matches!(&x.kind, ExprKind::Var(y) if vkey(y) == wk) {
+                            let line = x.line;
+                            *x = cast.clone();
+                            x.line = line;
+                            return true;
+                        }
+                        false
+                    });
                 }
             }
         }
@@ -15394,9 +15455,13 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let mut written = false;
         let mut plain = 0;
         let mut casts: Vec<Ty> = vec![];
+        let mut pre_n = 0;
         let mut b0 = body.clone();
         stmt_exprs_mut(&mut b0, &mut |e| {
             walk_mut(e, &mut |x| {
+                if matches!(&x.kind, ExprKind::IncDec(_, true, l) if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == k)) {
+                    pre_n += 1;
+                }
                 match &x.kind {
                     ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k) => written = true,
                     ExprKind::Cast(y, _) if matches!(&y.kind, ExprKind::Var(v) if vkey(v) == k) && x.ty.size(&Default::default()) < psz => {
@@ -15467,6 +15532,17 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         }
         if std::env::var("DBGP").is_ok() {
             eprintln!("PARAM {} written={} plain={} casts={}", p.borrow().name, written, plain, casts.len());
+        }
+        // (a byte read only by ++/-- before it: left in the frame
+        // (NOPREPAR; gold probe pw, i2c_wait))
+        // (-O 3: not one in a while's test, tested twice)
+        let wtest = OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && {
+            let mut hit = false;
+            stmts_ref(body, &mut |y| if let Stmt::While(c, ..) | Stmt::For(_, Some(c), ..) = y { hit |= mentions(c, k); });
+            hit
+        };
+        if std::env::var("NOPREPAR").is_err() && psz == 1 && pre_n > 0 && plain == pre_n && casts.is_empty() && !wtest {
+            continue;
         }
         let narrow = plain == 0 && casts.len() >= 3 && casts.iter().all(|t| t.size(&Default::default()) == casts[0].size(&Default::default()) && t.is_signed() == casts[0].is_signed());
         let wmin = std::env::var("PWMIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1);

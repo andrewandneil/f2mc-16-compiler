@@ -358,6 +358,9 @@ pub struct Gen<'a> {
     fn_leaf: bool,
     /// optimized: locals kept in registers
     reg_vars: HashMap<*const std::cell::RefCell<crate::ast::Var>, u8>,
+    /// the variables reg_vars was made from, kept alive while its keys
+    /// are read (a temporary no longer in the body otherwise freed)
+    var_keep: Vec<VarRef>,
     /// optimized: kept rows copied into RW4 for stores
     csb_copy: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     /// optimized: locals with no place (every use replaced)
@@ -676,6 +679,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             far_base: None,
             fn_leaf: false,
             reg_vars: Default::default(),
+            var_keep: vec![],
             csb_copy: Default::default(),
         f16: crate::cpu_family(cfg).as_deref() == Some("FMC16F"),
         r0_k: None,
@@ -2963,6 +2967,8 @@ impl<'a> Gen<'a> {
                         }
                     }
                     self.frame_tmps.extend(rf);
+                    self.var_keep = all.clone();
+                    self.var_keep.extend(tmps.iter().cloned());
                     self.reg_vars = rv;
                     break;
                 }
@@ -3001,6 +3007,7 @@ impl<'a> Gen<'a> {
                 }
                 if skip.len() == before {
                     self.promoted.clear();
+                    self.var_keep = flocals.clone();
                     self.reg_vars = crate::opt::allocate(&body, &flocals, &self.dead_locals);
                     break;
                 }
@@ -3020,6 +3027,7 @@ impl<'a> Gen<'a> {
             self.dead_locals.clear();
             self.promoted.clear();
             self.reg_vars.clear();
+            self.var_keep.clear();
             self.func_inner(f)
         }
     }
@@ -3124,6 +3132,17 @@ impl<'a> Gen<'a> {
         // a ?: temporary takes a label number
         for _ in &temps {
             self.alloc_ls();
+        }
+        // (optimized: a ?: set to a register temporary for a narrower
+        // variable: a label number still taken (NOLVLS; lcd_draw_sw_beep))
+        if std::env::var("NOLVLS").is_err() {
+            let mut n = 0;
+            crate::ast::walk_stmt(&f.body, &mut |e| if let ExprKind::Assign(None, l, r) = &e.kind {
+                if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv") && matches!(r.kind, ExprKind::Cond(..)) {
+                    n += 1;
+                }
+            });
+            for _ in 0..n { self.alloc_ls(); }
         }
 
         let mut frame: i32 = temps.iter().sum::<u32>() as i32;
@@ -7041,7 +7060,20 @@ impl<'a> Gen<'a> {
             self.out.push(ln);
         }
         // (no test at all: nothing after the jump back)
-        if !(c.is_none() && std::env::var("NOFORNOLN").is_err()) {
+        // (unless the body falls through to the jump back and is left only
+        // by a return: its closing line after it too (NOFORRETLN; msg_idle))
+        let ret_only = std::env::var("NOFORRETLN").is_err() && !self.loops_late() && c.is_none() && stmt_falls(body) && brk.is_none() && !cont_used && {
+            fn ret(s: &Stmt) -> bool {
+                match s {
+                    Stmt::Return(..) => true,
+                    Stmt::Block(v, ..) => v.iter().any(ret),
+                    Stmt::If(_, a, b, _) => ret(a) || b.as_ref().map_or(false, |b| ret(b)),
+                    _ => false,
+                }
+            }
+            ret(body)
+        };
+        if !(c.is_none() && std::env::var("NOFORNOLN").is_err()) || ret_only {
             self.line(x);
         }
         // (an empty body's closing line once more)
@@ -7902,6 +7934,13 @@ impl<'a> Gen<'a> {
             self.emit("NEGW", "A");
             let nz = (o == BinOp::Ne) == when;
             self.br(if nz { "BNE" } else { "BEQ" }, target);
+        } else if let Some((o, z)) = self.pre_byte_test(e) {
+            // (optimized: ++x/--x of a byte register variable tested:
+            // stepped and stored, negated to test (NOPREBYTE; gold probe pw))
+            self.ev(&z);
+            self.emit("NEGW", "A");
+            let nz = (o == BinOp::Ne) == when;
+            self.br(if nz { "BNE" } else { "BEQ" }, target);
         } else {
         self.cond_inner(e, when, target);
         }
@@ -7915,6 +7954,18 @@ impl<'a> Gen<'a> {
             self.roots.pop();
         }
         self.cond_depth -= 1;
+    }
+
+    fn pre_byte_test(&mut self, e: &Expr) -> Option<(BinOp, Expr)> {
+        if self.level() < 1 || std::env::var("NOPREBYTE").is_ok() {
+            return None;
+        }
+        let (o, z) = match &e.kind {
+            ExprKind::Bin(o @ (BinOp::Ne | BinOp::Eq), a, b) if const_of(b) == Some(0) => (*o, &**a),
+            _ => (BinOp::Ne, e),
+        };
+        let ExprKind::IncDec(_, true, x) = &strip_casts(z).kind else { return None };
+        (x.ty.size(&self.m) == 1 && x.ty.is_integer() && matches!(self.mem_operand(x), Some(Mem::Rv(_)))).then(|| (o, strip_casts(z).clone()))
     }
 
     /// Labels the original reserves for a chain of && / || it starts:
@@ -14105,6 +14156,17 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                // (computed less a register local: the register the operand
+                // (NOSUBRV; lcd_draw_level))
+                if op == BinOp::Sub && sz == 2 && std::env::var("NOSUBRV").is_err() && self.level() >= 1 && !(strip_casts(b).ty.size(&self.m) == 1 && strip_casts(b).ty.is_signed())
+                    && (std::env::var("SUBRVALL").is_ok() || matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::Add, _, k) if const_of(k).is_some()))
+                {
+                    if let Some(mb @ Mem::Rv(_)) = self.mem_operand(strip_casts(b)) {
+                        self.ev(a);
+                        self.emit("SUBW", &format!("A, {}", mb.fmt()));
+                        return;
+                    }
+                }
                 self.ev(a);
                 self.ev(b);
                 self.emit(&format!("{}W", ins), "A");
@@ -16157,6 +16219,76 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 if let Some(Line::Ins(_, x)) = self.out.last_mut() { if !x.contains("DTB:") { *x = x.replace("@RW2", "DTB:@RW2"); } }
                             }
                             return;
+                        }
+                    }
+                    // (optimized: the index a sum of a long row (kept in a
+                    // register, or a helper's product) and a widened column:
+                    // the parts into RL2 and RL3, the address, then the sum
+                    // with the symbol last (NOSUMIX; lcd_draw_sw_beep))
+                    if sz <= 2 && !plain && !self.f16 && self.rt == 0 && self.level() >= 1 && std::env::var("NOSUMIX").is_err() {
+                        if let ExprKind::Bin(BinOp::Add, x, y) = &strip_casts(idx).kind {
+                            let xm = self.mem_operand(strip_casts(x)).filter(|m| matches!(m, Mem::Rv(_)) && strip_casts(x).ty.size(&self.m) == 4);
+                            let x_ok = xm.is_some() || matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::Mul, _, k) if const_of(k).is_some()) && calls_helper(x) && !has_call(x);
+                            let y_ok = matches!(&y.kind, ExprKind::Cast(..)) && matches!(&strip_casts(y).kind, ExprKind::Var(_)) && y.ty.size(&self.m) == 4 && self.is_simple(strip_casts(y));
+                            if idx.ty.size(&self.m) == 4 && x_ok && y_ok && matches!(&l.kind, ExprKind::Deref(..)) {
+                                let at_start = self.out.len();
+                                let used0 = self.f.as_ref().map(|f| f.used);
+                                let (xs, ys, rl3) = match &xm {
+                                    Some(m) => {
+                                        self.ev(y);
+                                        self.use_reg(4);
+                                        self.use_reg(5);
+                                        self.emit("MOVL", "RL2, A");
+                                        (m.fmt(), "RL2".to_string(), false)
+                                    }
+                                    None => {
+                                        self.ev(x);
+                                        self.use_reg(4);
+                                        self.use_reg(5);
+                                        self.emit("MOVL", "RL2, A");
+                                        self.rt = 6;
+                                        self.ev(y);
+                                        self.rt = 0;
+                                        self.use_reg(6);
+                                        self.use_reg(7);
+                                        self.emit("MOVL", "RL3, A");
+                                        ("RL2".to_string(), "RL3".to_string(), true)
+                                    }
+                                };
+                                let free67 = !rl3 && !self.reg_vars.values().any(|r| *r >= 6);
+                                let t: usize = if free67 { 7 } else { 2 };
+                                let saved = self.rt;
+                                self.rt = 4;
+                                let at0 = self.out.len();
+                                let m = self.rmw_address(l);
+                                self.rt = saved;
+                                // (only an address made in A and put in RW4)
+                                let busy = |a: &str| ["RW4", "RW5", "RL2", "R4", "R5"].iter().chain(if rl3 { ["RW6", "RW7", "RL3", "R6", "R7"].iter() } else { [].iter() }).any(|r| a.contains(r));
+                                let n = self.out.len();
+                                let ok = matches!(m, Mem::Reg(4, _)) && n > at0 && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOVW" && a == "RW4, A")
+                                    && self.out[at0..n - 1].iter().all(|z| match z { Line::Ins(o, a) => !o.starts_with("CALL") && !busy(a), Line::Dbg(_) => true, _ => false })
+                                    && !self.reg_vars.values().any(|r| *r as usize == t);
+                                if ok {
+                                    let Mem::Reg(_, d0) = m else { unreachable!() };
+                                    self.out[n - 1] = Line::Ins("MOVW".into(), format!("RW{}, A", t));
+                                    self.pend &= !0x30;
+                                    self.use_reg(t);
+                                    self.emit("MOVL", &format!("A, {}", xs));
+                                    self.emit("ADDL", &format!("A, {}", ys));
+                                    self.emit("ADDL", &format!("A, #{}", sym));
+                                    let rty = strip_casts(r).ty.clone();
+                                    self.emit("MOVL", "RL2, A");
+                                    self.load_mem(&Mem::RegL(2, d), &rty);
+                                    let m2 = Mem::Reg(t as u8, d0);
+                                    self.store_mem(&m2, &ty);
+                                    if t == 2 {
+                                        if let Some(Line::Ins(_, z)) = self.out.last_mut() { if !z.contains("DTB:") { *z = z.replace("@RW2", "DTB:@RW2"); } }
+                                    }
+                                    return;
+                                }
+                                self.out.truncate(at_start);
+                                if let (Some(f), Some(u)) = (self.f.as_mut(), used0) { f.used = u; }
+                            }
                         }
                     }
                     if sz <= 2 && !plain {
@@ -20766,6 +20898,27 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.emit("MOVW", &format!("A, RW{}", r));
             return;
         }
+        // (optimized, ++x/--x on a byte: stepped in A and stored; from
+        // memory, the value kept in a register (NOPREBYTE; gold probe pw))
+        if let Some(m) = self.mem_operand(x).filter(|_| pre && sz == 1 && step == 1 && self.level() >= 1 && std::env::var("NOPREBYTE").is_err()) {
+            self.load_mem(&m, &x.ty);
+            self.emit(if inc { "ADD" } else { "SUB" }, "A, #1");
+            if matches!(m, Mem::Rv(_)) {
+                self.store_mem(&m, &x.ty);
+            } else {
+                // (a leaf: RW4)
+                let r = if self.fn_leaf && self.rt == 0 && !self.reg_vars.values().any(|r| *r == 4 || *r == 5) {
+                    self.use_reg(4);
+                    self.emit("MOVW", "RW4, A");
+                    4
+                } else {
+                    self.to_reg()
+                };
+                self.store_mem(&m, &x.ty);
+                self.emit("MOVW", &format!("A, RW{}", r));
+            }
+            return;
+        }
         if let Some(m) = self.mem_operand(x) {
             self.load_mem(&m, &x.ty);
             if sz == 1 {
@@ -22829,15 +22982,26 @@ fn defs_before(v: &[Stmt], k: usize) -> Vec<*const std::cell::RefCell<crate::ast
                         if op.is_some() && std::env::var("NOOPDEF").is_err() {
                             continue;
                         }
+                        // (a call's result: not counted (NODEFCALL; lcd_draw_beep_level))
+                        if std::env::var("NODEFCALL").is_err() && matches!(strip_casts(e_rhs(e)).kind, ExprKind::Call(..)) {
+                            continue;
+                        }
                         out.push(std::rc::Rc::as_ptr(x));
                     }
                 }
             }
             Stmt::Empty(_) => {}
+            // (a ?:'s value set in a block of its own: its sets counted (NODEFBLK; lcd_draw_sw_beep))
+            Stmt::Block(w, ..) if std::env::var("NODEFBLK").is_err() && !w.is_empty() && w.iter().all(|y| matches!(y, Stmt::Expr(_) | Stmt::Empty(_))) => {
+                out.extend(defs_before(w, w.len()));
+            }
             _ => break,
         }
     }
     out
+}
+fn e_rhs(e: &Expr) -> &Expr {
+    match &e.kind { ExprKind::Assign(_, _, r) => r, _ => e }
 }
 
 /// The optimizer's stand-in for the value an arm leaves in A.
