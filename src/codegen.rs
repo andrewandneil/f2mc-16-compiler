@@ -2483,6 +2483,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ifrow(&mut b2));
                     tmps.extend(crate::opt::cse_fe(&mut b2));
                     tmps.extend(crate::opt::cse_rowskip(&mut b2));
+                    tmps.extend(crate::opt::cse_ikrow(&mut b2));
                     crate::opt::lh_cse_split(&mut b2);
                     for k in crate::opt::FE_GONE.with(|m| m.borrow().clone()) {
                         self.dead_locals.insert(k);
@@ -5215,10 +5216,20 @@ impl<'a> Gen<'a> {
                     && matches!(&self.out[at0 - 1], Line::Dbg(d) if d == "\u{0}blk") && crate::opt::is_line(&self.out[at0 - 2]) {
                     self.ifk_move = Some(at0 - 2);
                 }
-                self.line(*line);
+                // (-O 3, entered at its body past an if whose test implies
+                // its own: no line of its own ahead (NOIKLINE; gold probe kx f1))
+                let ikl = std::env::var("IMPKN").is_ok() && std::env::var("NOIKLINE").is_err() && self.loops_late() && std::env::var("NOO3LOOP").is_err()
+                    && init.as_ref().map_or(true, only_lh) && c.as_ref().map_or(false, |c| const_of(strip_casts(c)).is_none() && self.then_first.get(&(s as *const Stmt)).map_or(false, |ic| cond_implies(ic, c)));
+                if !ikl {
+                    self.line(*line);
+                }
                 self.init_at = Some(self.out.len());
                 self.lh_at = None;
-                if let Some(i) = init.as_ref().filter(|i| !self.lh_after_guard(Some(i), c.as_ref(), step.as_ref())) {
+                // (asked as the loop itself: its if's test looked at)
+                let tl = std::mem::replace(&mut self.this_loop, Some(s as *const Stmt));
+                let lag = self.lh_after_guard(init.as_ref(), c.as_ref(), step.as_ref());
+                self.this_loop = tl;
+                if let Some(i) = init.as_ref().filter(|_| !lag) {
                     if std::env::var("NOLHLATE").is_err() && self.loops_late() {
                         let mut lh = Vec::new();
                         let mut x: &Expr = i;
@@ -6081,7 +6092,8 @@ impl<'a> Gen<'a> {
         let known = !always && ginit.map_or(false, |i| (first_test_passes(i, c.unwrap()) || self.loops_late() && first_test_uns(i, c.unwrap())));
         // (-O 3, no init of its own, entered first thing past an if whose
         // test implies its own: known to pass (NOIMPKN))
-        let known = known || !always && o3 && std::env::var("IMPKN").is_ok() && init.map_or(true, only_lh) && self.this_loop.and_then(|p| self.then_first.get(&p)).map_or(false, |ic| cond_implies(ic, c.unwrap()));
+        let impk = !always && o3 && std::env::var("IMPKN").is_ok() && init.map_or(true, only_lh) && self.this_loop.and_then(|p| self.then_first.get(&p)).map_or(false, |ic| cond_implies(ic, c.unwrap()));
+        let known = known || impk;
         if known || always && std::env::var("KNOWNALWAYS").is_ok() {
             self.known_loops += 1;
         }
@@ -6387,7 +6399,11 @@ impl<'a> Gen<'a> {
         }
         if o3_skip {
             let k = self.out.len();
-            self.line(cline);
+            // (entered so with nothing to set first: no line of its test
+            // (NOIKLINE; gold probe kx f1 at -O 4))
+            if !(impk && init.is_none() && std::env::var("NOIKLINE").is_err()) {
+                self.line(cline);
+            }
             for e in std::mem::take(&mut self.pre_sink) {
                 self.effect(&e);
             }
@@ -21992,7 +22008,7 @@ fn fold_sym(s: &str) -> String {
 
 /// `a` true makes `b` true: the same variable against constants (or the
 /// same test).
-fn cond_implies(a: &Expr, b: &Expr) -> bool {
+pub(crate) fn cond_implies(a: &Expr, b: &Expr) -> bool {
     let lower = |e: &Expr| -> Option<(*const std::cell::RefCell<crate::ast::Var>, i64)> {
         let ExprKind::Bin(op, x, k) = &strip_casts(e).kind else { return None };
         let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
@@ -23523,7 +23539,7 @@ fn rsum_t(v: &crate::ast::VarRef) -> bool {
 }
 
 fn csb_lh(v: &crate::ast::VarRef) -> bool {
-    std::env::var("NOCSBLH").is_err() && &*v.borrow().name == ".csb"
+    std::env::var("NOCSBLH").is_err() && (&*v.borrow().name == ".csb" || crate::opt::IKROW_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))))
 }
 
 // ---------------------------------------------------------------- unrolling

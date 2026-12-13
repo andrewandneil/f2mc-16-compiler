@@ -21492,6 +21492,105 @@ pub fn cse_stepinc(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// (-O 4 / -K SPEED) An if's arm led by a loop with no start of its own
+/// whose test the if's implies (entered at its body), the loop's one
+/// statement keeping a local's scaled row (.csb), plain statements after
+/// the loop in the arm reading the same row: the loop's kept row in a
+/// register of its own, read again by them (NOIKROW; gold probes kx f1,
+/// sf h1, h3; not a loop starting at a constant, kx f2, sf h2).
+thread_local! {
+    /// (cse_ikrow's kept rows: addressed as a statement's kept row)
+    pub static IKROW_T: std::cell::RefCell<std::collections::HashSet<*const std::cell::RefCell<Var>>> = Default::default();
+}
+pub fn cse_ikrow(body: &mut Stmt) -> Vec<VarRef> {
+    IKROW_T.with(|m| m.borrow_mut().clear());
+    let mut out = vec![];
+    if std::env::var("NOIKROW").is_ok() || OPT_LEVEL.with(|l| l.get()) < 4 || KSIZE_ON.with(|c| c.get()) {
+        return out;
+    }
+    fn row_key(x: &Expr) -> Option<(VKey, i64)> {
+        let ExprKind::Bin(BinOp::Mul, a, c) = &x.kind else { return None };
+        let ExprKind::Const(k) = c.kind else { return None };
+        let ExprKind::Var(v) = &strip_casts(a).kind else { return None };
+        if v.borrow().name.starts_with('.') || v.borrow().addr_taken || v.borrow().global { return None; }
+        Some((vkey(v), k))
+    }
+    fn writes(e: &Expr, k: VKey) -> bool {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) = &x.kind {
+            w |= matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k);
+        });
+        w
+    }
+    fn arm(ic: &Expr, a: &mut Stmt, out: &mut Vec<VarRef>) {
+        let Stmt::Block(v, ..) = a else { return };
+        let Some(fi) = v.iter().position(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))) else { return };
+        // (the loop: no start, its test implied by the if's)
+        let (csb, key) = {
+            let Stmt::For(None, Some(c), Some(_), b, ..) = &v[fi] else { return };
+            if !crate::codegen::cond_implies(ic, c) { return; }
+            let one: Vec<&Stmt> = match &**b { Stmt::Block(w, ..) => w.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(), s => vec![s] };
+            let [Stmt::Expr(e)] = one[..] else { return };
+            let ExprKind::Comma(set, _) = &e.kind else { return };
+            let ExprKind::Assign(None, l, r) = &set.kind else { return };
+            let ExprKind::Var(t) = &l.kind else { return };
+            if &*t.borrow().name != ".csb" { return; }
+            let Some(key) = row_key(strip_casts(r)) else { return };
+            if writes(e, key.0) || mentions(c, key.0) && writes(c, key.0) { return; }
+            (t.clone(), key)
+        };
+        // (plain statements after it reading the row)
+        let mut uses = vec![];
+        for j in fi + 1..v.len() {
+            match &v[j] {
+                Stmt::Empty(_) => {}
+                Stmt::Expr(e) => {
+                    let mut n = 0;
+                    crate::ast::walk_expr(e, &mut |x| n += (row_key(x) == Some(key)) as usize);
+                    if n > 0 { uses.push(j); }
+                    if writes(e, key.0) { break; }
+                }
+                _ => break,
+            }
+        }
+        if uses.is_empty() { return; }
+        let ty = csb.borrow().ty.clone();
+        let t = atemp(&ty);
+        let ExprKind::Var(tv) = &t.kind else { unreachable!() };
+        tv.borrow_mut().name = ".cset".into();
+        let tv = tv.clone();
+        let ck = vkey(&csb);
+        if let Stmt::For(_, _, _, b, ..) = &mut v[fi] {
+            fn each(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+                match s { Stmt::Block(w, ..) => w.iter_mut().for_each(|x| each(x, f)), Stmt::Expr(e) => f(e), _ => {} }
+            }
+            each(b, &mut |e| walk_mut(e, &mut |y| { if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == ck) { y.kind = ExprKind::Var(tv.clone()); return true; } false }));
+        }
+        for j in uses {
+            if let Stmt::Expr(e) = &mut v[j] {
+                walk_mut(e, &mut |y| { if row_key(y) == Some(key) { let l = y.line; *y = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: l }; return true; } false });
+            }
+        }
+        IKROW_T.with(|m| m.borrow_mut().insert(Rc::as_ptr(&tv)));
+        out.push(tv);
+    }
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| walk(x, out)),
+            Stmt::If(c, a, b, _) => {
+                let c2 = c.clone();
+                arm(&c2, a, out);
+                walk(a, out);
+                if let Some(b) = b { walk(b, out); }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk(b, out),
+            _ => {}
+        }
+    }
+    walk(body, &mut out);
+    out
+}
+
 /// (-O 3) A loop's hoisted row set from a common value's first setting
 /// (`.lh = (.cse = x)`), the common value read only after the loop: the
 /// row set alone, the common value copied from it where first read, at
