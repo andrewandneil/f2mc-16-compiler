@@ -2835,6 +2835,7 @@ impl<'a> Gen<'a> {
             self.in_a = in_a;
             // (-O 3 and up, late: loops the original unrolls given counters)
             UNR_PLAN.with(|m| m.borrow_mut().clear());
+            UNR_SUM.with(|m| m.borrow_mut().clear());
             UNR_SETS.with(|m| m.borrow_mut().clear());
             self.unr_defer.clear();
             if self.in_late && self.loops_late() && !self.no_unroll && std::env::var("NOUNROLL").is_err() && !self.cfg.kopts.iter().any(|k| k == "NOUNROLL") {
@@ -7055,6 +7056,8 @@ impl<'a> Gen<'a> {
                         crate::ast::walk_expr(c.unwrap(), &mut |x| w |= matches!(&x.kind, ExprKind::IncDec(_, _, y) | ExprKind::Assign(_, y, _) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if Rc::ptr_eq(v, z))));
                         w
                     } => None,
+                    // (a volatile variable: read again (NOVOLFTP; ext vectors.c))
+                    ExprKind::Var(v) if v.borrow().ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLFTP").is_err() => Some(c.unwrap().clone()),
                     ExprKind::Var(v) => {
                         let mut g = c.unwrap().clone();
                         let mut hit = false;
@@ -7353,6 +7356,10 @@ impl<'a> Gen<'a> {
             // second operand, as the original reaches it (NOGANDKLN; af_merge_heard))
             if gk_owe > 0 && std::env::var("NOGANDKLN").is_err() {
                 self.line(cline);
+            }
+            // (a volatile variable's test: its reload kept (NOVOLFTP))
+            if std::env::var("NOVOLFTP").is_err() && { let mut v = false; crate::ast::walk_expr(g, &mut |x| v |= matches!(&x.kind, ExprKind::Var(w) if w.borrow().ty.q & Q_VOLATILE != 0)); v } {
+                self.out.push(Line::Dbg("\u{0}volrd".into()));
             }
             self.cond_with(g, false, &lend, &lbody);
         }
@@ -8285,6 +8292,22 @@ impl<'a> Gen<'a> {
             }
             b
         };
+        let sum = UNR_SUM.with(|m| m.borrow().get(&(Rc::as_ptr(uc) as usize)).cloned());
+        // (a split sum: copy j sums into its own word)
+        let copy_j = |j: i64| -> Stmt {
+            let mut b = copy_j(j);
+            if let (Some((t, ts)), true) = (sum.as_ref(), j > 0) {
+                crate::opt::stmt_exprs_mut(&mut b, &mut |e| {
+                    if let ExprKind::Assign(Some(BinOp::Add), l, _) = &mut e.kind {
+                        if matches!(&strip_casts(l).kind, ExprKind::Var(w) if Rc::ptr_eq(w, t)) {
+                            let (lt, ll) = (l.ty.clone(), l.line);
+                            **l = Expr { kind: ExprKind::Var(ts[j as usize - 1].clone()), ty: lt, line: ll };
+                        }
+                    }
+                });
+            }
+            b
+        };
         let cstep = if reads_v { None } else { step };
         let _ = self.new_label();
         let ltop = self.new_label();
@@ -8298,6 +8321,13 @@ impl<'a> Gen<'a> {
         }
         self.cond_with(&bin(BinOp::Lt, 2 * k), true, &lrem_ph, &ltop);
         self.line(cline);
+        if let Some((_, ts)) = sum.as_ref() {
+            for w in ts {
+                let wty = w.borrow().ty.clone();
+                let z = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(w.clone()), ty: wty.clone(), line: cline }), Box::new(Expr { kind: ExprKind::Const(0), ty: wty.clone(), line: cline })), ty: wty, line: cline };
+                self.effect(&z);
+            }
+        }
         self.label(&ltop);
         // (stepped once: each copy's closing line owed but the last's)
         self.unr_defer_bend = reads_v;
@@ -8327,6 +8357,14 @@ impl<'a> Gen<'a> {
         self.unr_flush_marks();
         if nb {
             self.line(x);
+        }
+        // (a split sum: the partial sums added in, the last first)
+        if let Some((t, ts)) = sum.as_ref() {
+            let tty = t.borrow().ty.clone();
+            for w in ts.iter().rev() {
+                let a = Expr { kind: ExprKind::Assign(Some(BinOp::Add), Box::new(Expr { kind: ExprKind::Var(t.clone()), ty: tty.clone(), line: cline }), Box::new(Expr { kind: ExprKind::Var(w.clone()), ty: tty.clone(), line: cline })), ty: tty.clone(), line: cline };
+                self.effect(&a);
+            }
         }
         let lend2 = lend.clone();
         let lrem_ph2 = lrem_ph.clone();
@@ -15017,7 +15055,8 @@ impl<'a> Gen<'a> {
                             // value, cleared above its low byte first (NOSHL8Z))
                             let z = self.level() == 0 && std::env::var("NOSHL8Z").is_err();
                             match self.mem_operand(a) {
-                                Some(m) if z && a.ty.size(&self.m) == 2 && strip_casts(a).ty.size(&self.m) == 2 && strip_casts(a).ty.q & Q_VOLATILE != 0 => {
+                                // (optimized too: a volatile word read whole (NOVOLSHL8; ext vectors.c))
+                                Some(m) if (z || std::env::var("NOVOLSHL8").is_err()) && a.ty.size(&self.m) == 2 && strip_casts(a).ty.size(&self.m) == 2 && strip_casts(a).ty.q & Q_VOLATILE != 0 => {
                                     self.load_mem(&m, &a.ty);
                                     self.emit0("ZEXT");
                                 }
@@ -26491,6 +26530,10 @@ fn first_test_passes(init: &Expr, c: &Expr) -> bool {
         strip_casts(e)
     }
     let (ExprKind::Var(v), Some(k)) = (&gvar(l).kind, const_of(strip_casts(r))) else { return false };
+    // (a volatile variable: tested again (NOVOLFTP; ext vectors.c))
+    if v.borrow().ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLFTP").is_err() {
+        return false;
+    }
     // (`!x` and `x`: against zero)
     if std::env::var("NOFTPNOT").is_err() {
         let (x, want_zero) = match &strip_casts(c).kind {
@@ -27525,7 +27568,8 @@ fn unroll_factor(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>) -> 
     let ExprKind::Var(v) = &strip_casts(v).kind else { return None };
     {
         let b = v.borrow();
-        if b.global || b.addr_taken || b.ty.size(&Model::default()) != 2 || !b.ty.is_integer() {
+        // (a volatile counter: not unrolled (NOVOLUNR; ext vectors.c))
+        if b.global || b.addr_taken || b.ty.size(&Model::default()) != 2 || !b.ty.is_integer() || b.ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLUNR").is_err() {
             return None;
         }
     }
@@ -28265,6 +28309,8 @@ pub struct UnrPlan {
 thread_local! {
     /// (the counters of loops unrolled, by variable)
     static UNR_PLAN: std::cell::RefCell<std::collections::HashMap<usize, UnrPlan>> = Default::default();
+    /// (an unrolled loop summing into a local: the local and the copies' partial sums)
+    static UNR_SUM: std::cell::RefCell<std::collections::HashMap<usize, (VarRef, Vec<VarRef>)>> = Default::default();
     /// (an unrolled body's kept products: their sets, made in the first copy)
     static UNR_SETS: std::cell::RefCell<std::collections::HashMap<usize, Vec<Expr>>> = Default::default();
 }
@@ -28291,7 +28337,7 @@ fn unr_plan_for(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body
     let ExprKind::Var(v) = &strip_casts(v).kind else { return None };
     {
         let b = v.borrow();
-        if b.global || b.addr_taken || b.ty.size(&Model::default()) != 2 || !b.ty.is_integer() || b.name.starts_with('.') {
+        if b.global || b.addr_taken || b.ty.size(&Model::default()) != 2 || !b.ty.is_integer() || b.name.starts_with('.') || b.ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLUNR").is_err() {
             return None;
         }
     }
@@ -28379,15 +28425,40 @@ fn unr_plan_forvar(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, b
         return None;
     }
     // (v read: its copies at v + j, stepped once (NOUNRFVREAD); a local
-    // summed in the body: not (the original splits the sum))
+    // summed in the body: not (the original splits the sum), but for a
+    // body of the sum alone (NOUNRSUM))
+    let sum = unr_sum_of(body, v, nv);
     let mut ok = true;
     crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
         ExprKind::Var(w) if Rc::ptr_eq(w, v) && std::env::var("NOUNRFVREAD").is_ok() => ok = false,
         ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if Rc::ptr_eq(w, nv) || Rc::ptr_eq(w, v)) => ok = false,
-        ExprKind::Assign(Some(_), l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if !w.borrow().global && !matches!(w.borrow().storage, Storage::Extern | Storage::Static)) => ok = false,
+        ExprKind::Assign(Some(_), l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if !w.borrow().global && !matches!(w.borrow().storage, Storage::Extern | Storage::Static) && !sum.as_ref().map_or(false, |t| Rc::ptr_eq(t, w))) => ok = false,
         _ => {}
     }));
     ok.then(|| (v.clone(), n.clone(), a))
+}
+
+/// A loop body of `t += e` alone, t a word local other than v and n, e not
+/// reading t: the local summed (the original splits the sum in its unrolled
+/// copies (NOUNRSUM; ext util.c CRC, gold probe o34/uf f5)).
+fn unr_sum_of(body: &Stmt, v: &VarRef, nv: &VarRef) -> Option<VarRef> {
+    if std::env::var("NOUNRSUM").is_ok() {
+        return None;
+    }
+    let s = match body {
+        Stmt::Block(b, ..) if b.len() == 1 => &b[0],
+        s => s,
+    };
+    let Stmt::Expr(e) = s else { return None };
+    let ExprKind::Assign(Some(BinOp::Add), l, r) = &e.kind else { return None };
+    let ExprKind::Var(t) = &strip_casts(l).kind else { return None };
+    let b = t.borrow();
+    if Rc::ptr_eq(t, v) || Rc::ptr_eq(t, nv) || b.global || !matches!(b.storage, Storage::Auto | Storage::Register) || b.addr_taken || b.ty.size(&Model::default()) != 2 || !b.ty.is_integer() || b.ty.q & Q_VOLATILE != 0 || b.name.starts_with('.') {
+        return None;
+    }
+    let mut hit = false;
+    crate::ast::walk_expr(r, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(w, t)) || matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)));
+    (!hit).then(|| t.clone())
 }
 
 /// -O 3 and up: the loops the original unrolls given a counter of their
@@ -28451,6 +28522,19 @@ fn unroll_prep(s: &mut Stmt, out: &mut Vec<VarRef>) {
                     let p = UnrPlan { k: 8, n: -2, sub: true, rem: 2, start: a };
                     UNR_PLAN.with(|m| m.borrow_mut().insert(Rc::as_ptr(&uc) as usize, p));
                     if std::env::var("DBGUNR").is_ok() { eprintln!("UNR forvar line {} {}", line, v.borrow().name); }
+                    let ExprKind::Var(nv) = &strip_casts(c.as_ref().map(|c| match &strip_casts(c).kind { ExprKind::Bin(_, _, n) => &**n, _ => c }).unwrap()).kind else { unreachable!() };
+                    if let Some(t) = unr_sum_of(body, &v, nv) {
+                        // (the copies' partial sums: frame words of their own)
+                        let tty = t.borrow().ty.clone();
+                        let ts: Vec<VarRef> = (1..8).map(|_| {
+                            let mut x = crate::opt::atemp(&tty);
+                            let ExprKind::Var(w) = &mut x.kind else { unreachable!() };
+                            { let mut b = w.borrow_mut(); b.name = ".us".into(); b.addr_taken = true; }
+                            w.clone()
+                        }).collect();
+                        out.extend(ts.iter().cloned());
+                        UNR_SUM.with(|m| m.borrow_mut().insert(Rc::as_ptr(&uc) as usize, (t, ts)));
+                    }
                     out.push(uc);
                     return;
                 }

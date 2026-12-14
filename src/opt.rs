@@ -3491,7 +3491,8 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
             if op == "MOVW" && (a.starts_with("A, @") || a.starts_with("A, _") || a.starts_with("A, S:_")) && !a.contains("+_") && std::env::var("NORLMEM").is_err() {
                 let src = &a[3..];
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
-                if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) {
+                let vol = out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}volrd"));
+                if !vol && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) {
                     continue;
                 }
             }
