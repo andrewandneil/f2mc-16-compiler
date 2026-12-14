@@ -28,6 +28,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOSWCONST").is_err() {
         stmts(&mut body, &mut switch_default_only);
     }
+    if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOSWEMPTY").is_err() {
+        stmts(&mut body, &mut empty_switch);
+    }
     // (a struct read through a pointer, its value unused: only the
     // pointer's step)
     if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NODISCST").is_err() {
@@ -3466,6 +3469,17 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     }
                     && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)));
                 let prev = if ptest { None } else { prev };
+                // (a parameter's prologue copy: loaded straight into its
+                // register, so A does not hold it (NOPROREL; ext Timer.c
+                // setTime16))
+                let pro_copy = std::env::var("NOPROREL").is_err()
+                    && {
+                        let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                        matches!(it.next(), Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r))
+                            && matches!(it.next(), Some(Line::Ins(o, q)) if o == "MOVW" && q.starts_with("A, @RW3+") && !q.starts_with("A, @RW3+-"))
+                    }
+                    && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)));
+                let prev = if pro_copy && matches!(prev, Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r)) { None } else { prev };
                 // (a switch's value stored, then compared: read again for
                 // the next compare)
                 let prev = if std::env::var("NOSWSTCMP").is_err() && swk && cmp_between && !in_prologue && matches!(prev, Some(Line::Ins(o, q)) if o == "MOVW" && *q == format!("{}, A", r)) { None } else { prev };
@@ -4308,6 +4322,10 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
 }
 
 fn ptrace(k: usize, body: &[Line]) {
+    if let Ok(w) = std::env::var("PTHEAD") {
+        let w: usize = w.parse().unwrap_or(12);
+        eprintln!("PH {} {:?}", k, &body[..w.min(body.len())]);
+    }
     if let Ok(n) = std::env::var("PTDUMP") {
         if let Some(i) = body.iter().position(|l| matches!(l, Line::Label(x) if *x == n)) {
             let w: usize = std::env::var("PTW").ok().and_then(|x| x.parse().ok()).unwrap_or(5); eprintln!("PD {} {:?}", k, &body[i.saturating_sub(4)..(i + w).min(body.len())]);
@@ -22910,5 +22928,109 @@ fn tern_chain(mut body: Vec<Line>) -> Vec<Line> {
             break 'outer;
         }
         if !done { return body; }
+    }
+}
+
+/// `*p++` of a register pointer made through a copy: `MOVW A,p; MOVW t,A;
+/// MOVN A,#1; ADDW A; MOVW p,A; MOV A,@t`. Gold reads through p and steps
+/// it after (`MOV A,@p; INCW p`), or, the read tested at once, copies p
+/// first (`MOVW t,p; INCW p; MOV A,@t`) (NOPPINC; ext opentcp, bootloader).
+pub fn post_step_read(body: &mut Vec<Line>) {
+    let reg = |x: &str| x.len() == 3 && (x.starts_with("RW") || x.starts_with("VW")) && x.as_bytes()[2].is_ascii_digit();
+    let mut i = 0;
+    while i + 6 <= body.len() {
+        let m = (|| {
+            let Line::Ins(o0, a0) = &body[i] else { return None };
+            let p = a0.strip_prefix("A, ").filter(|x| o0 == "MOVW" && reg(x))?;
+            let Line::Ins(o1, a1) = &body[i + 1] else { return None };
+            let t = a1.strip_suffix(", A").filter(|x| o1 == "MOVW" && reg(x) && *x != p)?;
+            if !matches!(&body[i + 2], Line::Ins(o, a) if o == "MOVN" && a == "A, #1") {
+                return None;
+            }
+            let step = match &body[i + 3] {
+                Line::Ins(o, a) if o == "ADDW" && a == "A" => "INCW",
+                Line::Ins(o, a) if o == "SUBW" && a == "A" => "DECW",
+                _ => return None,
+            };
+            if !matches!(&body[i + 4], Line::Ins(o, a) if o == "MOVW" && *a == format!("{}, A", p)) {
+                return None;
+            }
+            let Line::Ins(o5, a5) = &body[i + 5] else { return None };
+            if !(matches!(o5.as_str(), "MOV" | "MOVW" | "MOVX") && *a5 == format!("A, @{}", t)) {
+                return None;
+            }
+            Some((p.to_string(), t.to_string(), step, o5.clone()))
+        })();
+        let Some((p, t, step, ld)) = m else {
+            i += 1;
+            continue;
+        };
+        let tested = matches!(body[i + 6..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, a, _)) if a.is_empty() && matches!(o.as_str(), "BNE" | "BEQ"));
+        if tested {
+            body.splice(i..i + 5, [Line::Ins("MOVW".into(), format!("{}, {}", t, p)), Line::Ins(step.into(), p.clone())]);
+            i += 3;
+            continue;
+        }
+        // (the copy read nowhere after)
+        let mut dead = true;
+        for x in &body[i + 6..] {
+            match x {
+                Line::Label(_) | Line::Br(..) => break,
+                Line::Ins(_, a) if a.starts_with(&format!("{}, ", t)) && !a[t.len()..].contains(&t) => break,
+                Line::Ins(_, a) if a.contains(&t) => {
+                    dead = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !dead {
+            i += 1;
+            continue;
+        }
+        body.splice(i..i + 6, [Line::Ins(ld, format!("A, @{}", p)), Line::Ins(step.into(), p.clone())]);
+        i += 2;
+    }
+}
+
+/// A switch on a value read without side effects, its arms all empty but
+/// for breaks: gone, only its first break's line left; the empty
+/// statements just before it go too (NOSWEMPTY; gold probe o6/sw, ext
+/// objacces.c accessDictionaryError).
+fn empty_switch(s: &mut Stmt) {
+    let Stmt::Block(v, ..) = s else { return };
+    for i in 0..v.len() {
+        let Stmt::Switch(e, b, _) = &v[i] else { continue };
+        if side_effects(e) {
+            continue;
+        }
+        fn hollow(s: &Stmt, first: &mut Option<u32>) -> bool {
+            match s {
+                Stmt::Block(v, ..) => v.iter().all(|x| hollow(x, first)),
+                Stmt::Empty(_) | Stmt::Case(..) | Stmt::Default(_) => true,
+                Stmt::Break(l) => {
+                    first.get_or_insert(*l);
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut first = None;
+        if !hollow(b, &mut first) {
+            continue;
+        }
+        let Some(l) = first else { continue };
+        // (made all the same for its labels' numbers, then dropped: SWDROPL)
+        if std::env::var("SWDROPL").is_ok() {
+            let sw = std::mem::replace(&mut v[i], Stmt::Empty(0));
+            v[i] = Stmt::Block(vec![Stmt::Label("\u{0}swdrop".into(), l), sw, Stmt::Label("\u{0}swdropend".into(), l)], u32::MAX, u32::MAX);
+        } else {
+            v[i] = Stmt::Empty(l | EMPTY_STMT);
+        }
+        let mut j = i;
+        while j > 0 && matches!(v[j - 1], Stmt::Empty(x) if x != u32::MAX && x & EMPTY_STMT != 0 && x & 0x4000_0000 == 0) {
+            v[j - 1] = Stmt::Empty(u32::MAX);
+            j -= 1;
+        }
     }
 }

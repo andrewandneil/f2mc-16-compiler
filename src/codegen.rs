@@ -473,6 +473,11 @@ pub struct Gen<'a> {
     in_awr: bool,
     /// a function made again without unrolling (its temporaries had no register)
     no_unroll: bool,
+    /// (a function made a loop of its tail call)
+    tail_loop: bool,
+    swdrop_at: Option<usize>,
+    /// (the statement just made ended in an inlined body: its closing line)
+    prev_ie: Option<u32>,
     /// the function unrolled a loop
     unrolled_any: bool,
     /// (-O 3: unrolled copies numbered at the function's end: placeholder
@@ -664,6 +669,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             vol_owe: 0,
             in_awr: false,
             no_unroll: false,
+            tail_loop: false,
+            swdrop_at: None,
+            prev_ie: None,
             unrolled_any: false,
             unr_defer: Vec::new(),
             unr_n: 0,
@@ -1733,7 +1741,7 @@ impl<'a> Gen<'a> {
                     let ln0 = self.local_n;
                     // (a function generated again later: its first pass as
                     // -O 1's, a label fewer for each loop)
-                    let first = late_on && late_loop(&f.body) && std::env::var("NOLATE1").is_err();
+                    let first = late_on && (late_loop(&f.body) || std::env::var("NOTAILREC").is_err() && tail_self_loop(f).is_some()) && std::env::var("NOLATE1").is_err();
                     if first {
                         self.level_over = Some(1);
                     }
@@ -1748,6 +1756,10 @@ impl<'a> Gen<'a> {
                             let secmp = count_loops_x(&f.body, false) - count_loops(&f.body);
                             let keep = if std::env::var("NOSECFAR").is_ok() { secmp } else { secmp.min(self.pd_far_n) };
                             self.label_n -= count_loops(&f.body) + secmp - keep;
+                            // (a tail call made a loop: a label more (NOTAILN))
+                            if std::env::var("NOTAILREC").is_err() && std::env::var("NOTAILN").is_err() && tail_self_loop(f).is_some() {
+                                self.label_n += 1;
+                            }
                         } else {
                             // (a label fewer for each loop whose first test
                             // is known to pass)
@@ -1782,7 +1794,7 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     code.push_str(&text);
-                    if late_on && late_loop(&f.body) {
+                    if late_on && (late_loop(&f.body) || std::env::var("NOTAILREC").is_err() && tail_self_loop(f).is_some()) {
                         late.push((at, code.len(), f, 0, ln0, self.local_n));
                     } else if self.late_ph > ph0 {
                         late.push((at, code.len(), f, self.late_ph - ph0, ln0, self.local_n));
@@ -2575,6 +2587,27 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &Func) {
+        // (-O 3 and -K: a void function ending in `if (c) f(its own
+        // parameters);` made a loop back to its start (NOTAILREC; ext
+        // Timer.c setTime16))
+        if self.level() >= 2 && std::env::var("NOTAILREC").is_err() {
+            if let Some((body, temps)) = tail_self_loop(f) {
+                let mut locals = f.locals.clone();
+                locals.extend(temps);
+                let g = Func { var: f.var.clone(), params: f.params.clone(), locals, body, line: f.line, open_line: f.open_line, close_line: f.close_line, file: f.file };
+                self.tail_loop = true;
+                let n0 = self.label_n;
+                self.func(&g);
+                self.tail_loop = false;
+                // (its labels: four in all, the loop's the third; late,
+                // five in all, the loop's the fifth (NOTAILLAB; gold ext
+                // Timer.c))
+                if std::env::var("NOTAILLAB").is_err() {
+                    self.label_n = n0 + if self.in_late { 5 } else { 4 };
+                }
+                return;
+            }
+        }
         // (far code: a __near function made as near code (NONEARFN; ext
         // bootloader.c))
         let near = self.far_code0 && fn_is_near(&f.var.borrow().ty) && std::env::var("NONEARFN").is_err();
@@ -3552,6 +3585,10 @@ impl<'a> Gen<'a> {
             if self.in_late && std::env::var("NODCASEL").is_err() && matches!(unsafe { &*c }, Stmt::Label(n, _) if n.starts_with("\u{0}case")) {
                 continue;
             }
+            // (a tail call's loop: numbered where it is (NOTAILLAB))
+            if std::env::var("NOTAILLAB").is_err() && matches!(unsafe { &*c }, Stmt::Label(n, _) if n.starts_with('\u{1}')) {
+                continue;
+            }
             let l = self.new_label();
             if let Stmt::Label(n, _) = unsafe { &*c } {
                 user_labels.entry(n.clone()).or_insert(l);
@@ -3583,21 +3620,24 @@ impl<'a> Gen<'a> {
                     x => mark(x) == Some(0),
                 }
             }
-            fn inl(s: &Stmt, lp: bool) -> i64 {
+            // (-O 3, late: two more for a body, eleven for an empty one
+            // (NOINLLATE; ext MXenZen mains))
+            let (kb, ke) = if self.in_late && std::env::var("NOINLLATE").is_err() { (2, 11) } else { (7, -1) };
+            fn inl(s: &Stmt, lp: bool, kb: i64, ke: i64) -> i64 {
                 match s {
                     Stmt::Block(v, ..) => {
                         let me = lp && matches!(v.last().and_then(mark), Some(l) if l != 0);
-                        me as i64 * 7 + v.iter().map(|x| inl(x, lp)).sum::<i64>()
+                        me as i64 * kb + v.iter().map(|x| inl(x, lp, kb, ke)).sum::<i64>()
                     }
-                    Stmt::If(_, a, b, _) => inl(a, lp) + b.as_deref().map_or(0, |b| inl(b, lp)),
+                    Stmt::If(_, a, b, _) => inl(a, lp, kb, ke) + b.as_deref().map_or(0, |b| inl(b, lp, kb, ke)),
                     // (an infinite loop left empty by one: a label fewer)
-                    Stmt::For(_, None, None, b, ..) if hollow(b) && has0(b) => -1,
-                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => inl(b, true),
-                    Stmt::Switch(_, b, _) => inl(b, lp),
+                    Stmt::For(_, None, None, b, ..) if hollow(b) && has0(b) => ke,
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => inl(b, true, kb, ke),
+                    Stmt::Switch(_, b, _) => inl(b, lp, kb, ke),
                     _ => 0,
                 }
             }
-            self.label_n = (self.label_n as i64 + inl(&f.body, false)) as _;
+            self.label_n = (self.label_n as i64 + inl(&f.body, false, kb, ke)) as _;
         }
         // (-O 3, late: an if whose test stored a value, the store moved
         // into an else: a label numbered at the function's start (LELXF; probe lc3 v5))
@@ -4056,6 +4096,9 @@ impl<'a> Gen<'a> {
         }
         if std::env::var("DBGPH").map_or(false, |g| *f.var.borrow().name == *g) { for l in &body { eprintln!("PH {:?}", l); } }
         let mut body = if self.level() >= 1 { crate::opt::peephole(body) } else { body };
+        if self.level() >= 1 && std::env::var("NOPPINC").is_err() {
+            crate::opt::post_step_read(&mut body);
+        }
         if !self.reg_vars.is_empty() || fb_done {
             let mut vars: std::collections::HashSet<u8> = self.reg_vars.values().copied().collect();
             // (a long local's pair: both words)
@@ -4686,7 +4729,24 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         if std::env::var("DBGIE").is_ok() { if let Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) = s { eprintln!("LOOP {:?}", b); } }
+        // (-O 3, late: a `for (;;)` right after an inlined body: that
+        // body's closing line for its own (NOIEFOR; ext MXenZen main))
+        let prev_ie = std::mem::take(&mut self.prev_ie);
+        let at0 = self.out.len();
         self.stmt_t0(s, tail);
+        if let (Some(l), Stmt::For(None, None, None, _, fl, ..)) = (prev_ie, s) {
+            if self.in_late && self.dbg_on && std::env::var("NOIEFOR").is_err() {
+                let want = format!("._LINE\t0, {}", fl);
+                if let Some(i) = (at0..self.out.len()).find(|&i| matches!(&self.out[i], Line::Dbg(d) if d.starts_with("._LINE"))) {
+                    if matches!(&self.out[i], Line::Dbg(d) if *d == want) {
+                        self.out[i] = Line::Dbg(format!("._LINE\t0, {}", l));
+                    }
+                }
+            }
+        }
+        if !matches!(s, Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..)) {
+            self.prev_ie = last_ie(s).filter(|l| *l != 0);
+        }
         if let Some(l) = ie {
             if self.dbg_on {
                 let at = match self.out.last() {
@@ -6483,7 +6543,10 @@ impl<'a> Gen<'a> {
                 self.br("BRA", &l);
             }
             Stmt::Goto(n, line) => {
-                self.line(*line);
+                // (a tail call's jump after its parameters' new values: their line only)
+                if !(*line == 0 && n.starts_with('\u{1}')) {
+                    self.line(*line);
+                }
                 let l = self.user_label(n);
                 self.br("BRA", &l);
             }
@@ -6501,7 +6564,29 @@ impl<'a> Gen<'a> {
             Stmt::Label(n, _) if n.starts_with("\u{0}case") && std::env::var("NODCASEL").is_err() && (self.in_late || std::env::var("DCASEL").as_deref() == Ok("2")) => {
                 self.new_label();
             }
+            // (a switch with nothing in its arms: made for its labels,
+            // then dropped, its first break's line left)
+            Stmt::Label(n, _) if &**n == "\u{0}swdrop" => {
+                self.swdrop_at = Some(self.out.len());
+            }
+            Stmt::Label(n, l) if &**n == "\u{0}swdropend" => {
+                if let Some(at) = self.swdrop_at.take() {
+                    self.out.truncate(at);
+                    self.line(*l);
+                }
+            }
             Stmt::Label(n, _) if n.starts_with('\u{0}') => {}
+            // (a loop made of a tail call: its start)
+            // (numbered at the jump back (NOTAILLAB))
+            Stmt::Label(n, _) if n.starts_with('\u{1}') => {
+                if std::env::var("NOTAILLAB").is_err() {
+                    if !self.in_late {
+                        self.label_n -= 1;
+                    }
+                }
+                let l = self.user_label(n);
+                self.label(&l);
+            }
             Stmt::Label(n, line) => {
                 let l = self.user_label(n);
                 self.line(*line);
@@ -7617,7 +7702,9 @@ impl<'a> Gen<'a> {
         self.label(&ltop);
         // (a while entered at its body: its closing line twice
         // at the test, though the test's label goes; NOWSKIPDUP)
-        if skip_first && !always && step.is_none() && !o3_skip && std::env::var("NOWSKIPDUP").is_err() {
+        // (so too a for loop's with an empty body (NOFSKIPDUP; ext Slugebn.c clok))
+        let empty_body = matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || matches!(body, Stmt::Empty(_));
+        if skip_first && !always && (step.is_none() || std::env::var("NOFSKIPDUP").is_err() && (empty_body || std::env::var("FSKIPALL").is_ok())) && !o3_skip && std::env::var("NOWSKIPDUP").is_err() {
             self.out.push(Line::Dbg("\u{0}nodup".into()));
         }
         if !o3_skip {
@@ -11656,6 +11743,7 @@ impl<'a> Gen<'a> {
             let so = std::mem::replace(&mut self.bl_own, Some(e.line & !crate::opt::SUBST_MARK));
             let start = self.out.len();
             let nested = self.bl_depth > 0;
+            let lead = self.out.iter().rev().take_while(|l| matches!(l, Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE"))).count();
             self.before_line(|g| g.ev_in(e));
             self.bl_own = so;
             self.before_all = save;
@@ -11665,10 +11753,17 @@ impl<'a> Gen<'a> {
             if !nested && std::env::var("NODEFLD").is_err() && matches!(strip_casts(e).kind, ExprKind::Deref(_)) && e.ty.size(&self.m) <= 2 {
                 let n = self.out.len();
                 let mut j = n;
-                while j > start && matches!(&self.out[j - 1], Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE")) {
+                // (the code may have gone ahead of the line markers that
+                // ended the output: one instruction alone too (NODEFLD1))
+                let lo = if std::env::var("NODEFLD1").is_err() {
+                    start - lead
+                } else {
+                    start
+                };
+                while j > lo && matches!(&self.out[j - 1], Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE")) {
                     j -= 1;
                 }
-                if j < n && j > start && matches!(&self.out[j - 1], Line::Ins(o, a) if (o == "MOVW" || o == "MOV" || o == "MOVX") && a.starts_with("A, @RW")) {
+                if j < n && j > lo && n > start && matches!(&self.out[j - 1], Line::Ins(o, a) if (o == "MOVW" || o == "MOV" || o == "MOVX") && (a.starts_with("A, @RW") || std::env::var("NODEFLDV").is_err() && a.starts_with("A, @VW"))) {
                     let l = self.out.remove(j - 1);
                     self.out.push(l);
                 }
@@ -12900,7 +12995,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                     // (a long is not reached through @A)
-                    let wreg = std::env::var("NOWDEREFR").is_err() && self.level() >= 1 && e.ty.size(&self.m) == 2 && matches!(m, Mem::Frame(_));
+                    let wreg = std::env::var("NOWDEREFR").is_err() && self.level() >= 1 && e.ty.size(&self.m) == 2 && matches!(m, Mem::Frame(_)) && !(self.tail_loop && std::env::var("NOTAILAT").is_err());
                     if disp != 0 || e.ty.size(&self.m) == 4 && !e.ty.is_struct() || wreg {
                         let r = self.rt;
                         self.use_reg(r);
@@ -27154,5 +27249,135 @@ fn stmt_first_line(s: &Stmt) -> Option<u32> {
         Stmt::Return(_, l) | Stmt::Break(l) | Stmt::Continue(l) => Some(*l),
         Stmt::For(_, _, _, _, l, ..) | Stmt::DoWhile(_, _, l, _) => Some(*l),
         _ => None,
+    }
+}
+
+/// A void function whose last statement is `if (c) f(p1, .., pn);`, f
+/// itself and p1..pn its own parameters in order: the body with a label
+/// at its start and the call made a jump to it.
+fn tail_self_loop(f: &Func) -> Option<(Stmt, Vec<VarRef>)> {
+    let fty = f.var.borrow().ty.func().cloned()?;
+    if !fty.ret.is_void() {
+        return None;
+    }
+    let Stmt::Block(v, cl, ol) = &f.body else { return None };
+    let li = v.iter().rposition(|x| !matches!(x, Stmt::Empty(_)))?;
+    let Stmt::If(c, then, els, il) = &v[li] else { return None };
+    // (the then arm ends in the call: alone, or after other statements
+    // (NOTAILPRE); an else arm too (NOTAILELSE))
+    if els.is_some() && std::env::var("NOTAILELSE").is_ok() {
+        return None;
+    }
+    let (pre, call, blk): (Vec<Stmt>, &Expr, Option<(u32, u32)>) = match &**then {
+        Stmt::Expr(e) => (vec![], e, None),
+        Stmt::Block(w, a, b) => {
+            let k = w.iter().rposition(|x| !matches!(x, Stmt::Empty(_)))?;
+            let Stmt::Expr(e) = &w[k] else { return None };
+            if k > 0 && std::env::var("NOTAILPRE").is_ok() {
+                return None;
+            }
+            if w[..k].iter().any(|x| { let mut bad = matches!(x, Stmt::Decl(..)); stmt_has_jump(x, &mut bad); bad }) {
+                return None;
+            }
+            (w[..k].to_vec(), e, Some((*a, *b)))
+        }
+        _ => return None,
+    };
+    let ExprKind::Call(g, args) = &call.kind else { return None };
+    let g = match &strip_casts(g).kind {
+        ExprKind::Addr(x) => &**x,
+        _ => strip_casts(g),
+    };
+    let ExprKind::Var(gv) = &g.kind else { return None };
+    if !Rc::ptr_eq(gv, &f.var) && *gv.borrow().name != *f.var.borrow().name {
+        return None;
+    }
+    if args.len() != f.params.len() {
+        return None;
+    }
+    let same = |a: &Expr, p: &VarRef| matches!(&strip_casts(a).kind, ExprKind::Var(x) if Rc::ptr_eq(x, p));
+    // (other arguments: the parameters set to them, an old value read by a
+    // later argument kept first in a temporary (NOTAILSET))
+    let mut sets: Vec<Expr> = vec![];
+    let mut temps: Vec<VarRef> = vec![];
+    if !args.iter().zip(&f.params).all(|(a, p)| same(a, p)) {
+        if std::env::var("NOTAILSET").is_ok() {
+            return None;
+        }
+        let changed: Vec<usize> = (0..args.len()).filter(|&i| !same(&args[i], &f.params[i])).collect();
+        let reads = |e: &Expr, p: &VarRef| {
+            let mut hit = false;
+            crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(v) if Rc::ptr_eq(v, p)) { hit = true; });
+            hit
+        };
+        let mut args2: Vec<Expr> = args.clone();
+        let mut pre_sets: Vec<Expr> = vec![];
+        for (k, &i) in changed.iter().enumerate() {
+            let p = &f.params[i];
+            if changed[k + 1..].iter().any(|&j| reads(&args[j], p)) {
+                let tv = Var { name: ".tt".into(), ty: p.borrow().ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 };
+                let t = Rc::new(std::cell::RefCell::new(tv));
+                let te = Expr { kind: ExprKind::Var(t.clone()), ty: p.borrow().ty.clone(), line: call.line };
+                let pe = Expr { kind: ExprKind::Var(p.clone()), ty: p.borrow().ty.clone(), line: call.line };
+                pre_sets.push(Expr { kind: ExprKind::Assign(None, Box::new(te.clone()), Box::new(pe)), ty: te.ty.clone(), line: call.line });
+                for &j in &changed[k + 1..] {
+                    if reads(&args[j], p) {
+                        // (only a plain read of it)
+                        if !same(&args[j], p) {
+                            return None;
+                        }
+                        args2[j] = te.clone();
+                    }
+                }
+                temps.push(t);
+            }
+        }
+        sets.extend(pre_sets);
+        for &i in &changed {
+            let p = &f.params[i];
+            let pe = Expr { kind: ExprKind::Var(p.clone()), ty: p.borrow().ty.clone(), line: call.line };
+            let mut a = args2[i].clone();
+            a.line = call.line;
+            sets.push(Expr { kind: ExprKind::Assign(None, Box::new(pe.clone()), Box::new(a)), ty: pe.ty.clone(), line: call.line });
+        }
+    }
+    let name: Rc<str> = "\u{1}tail".into();
+    let mut w: Vec<Stmt> = Vec::with_capacity(v.len() + 1);
+    w.push(Stmt::Label(name.clone(), 0));
+    for (i, x) in v.iter().enumerate() {
+        if i == li {
+            let mut q = pre.clone();
+            if let Some(e) = sets.iter().cloned().reduce(|a, b| Expr { ty: b.ty.clone(), line: call.line, kind: ExprKind::Comma(Box::new(a), Box::new(b)) }) {
+                q.push(Stmt::Expr(e));
+                q.push(Stmt::Goto(name.clone(), 0));
+            } else {
+                q.push(Stmt::Goto(name.clone(), call.line));
+            }
+            let then2 = match blk {
+                Some((a, b)) => Stmt::Block(q, a, b),
+                None if q.len() == 1 => q.pop().unwrap(),
+                None => Stmt::Block(q, u32::MAX, u32::MAX),
+            };
+            w.push(Stmt::If(c.clone(), Box::new(then2), els.clone(), *il));
+        } else {
+            w.push(x.clone());
+        }
+    }
+    Some((Stmt::Block(w, *cl, *ol), temps))
+}
+
+/// (a statement with a return, break, continue, goto or label inside)
+fn stmt_has_jump(s: &Stmt, bad: &mut bool) {
+    match s {
+        Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) | Stmt::Label(..) | Stmt::Switch(..) | Stmt::Asm(..) => *bad = true,
+        Stmt::Block(v, ..) => v.iter().for_each(|x| stmt_has_jump(x, bad)),
+        Stmt::If(_, a, b, _) => {
+            stmt_has_jump(a, bad);
+            if let Some(b) = b {
+                stmt_has_jump(b, bad);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => stmt_has_jump(b, bad),
+        _ => {}
     }
 }
