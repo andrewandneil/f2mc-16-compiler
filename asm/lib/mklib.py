@@ -34,9 +34,9 @@ KIND = {'N': '__near', 'F': '__far'}
 # (asm/LIB-NOTES.md, "Compiler issues found")
 OPTIONS = {}
 # far data only (compact, large), for when -O asks for more than the
-# far-data default of -O 0: fcc907 miscompiles _heap.c at -O 1 and above
-# there, and _doscan.c reads through the wrong bank
-FAR_OPTIONS = {'_heap': ['-O', '0'], '_doscan': ['-O', '0']}
+# far-data default of -O 0: fcc907 miscompiles these at -O 1 and above
+# there (LIB-NOTES.md, compiler issues)
+FAR_OPTIONS = {m: ['-O', '0'] for m in ('_fsetup', '_heap', '_strinit', 'fflush', 'fgetc', 'fseek')}
 
 
 def run(cmd, cwd=None, verbose=False):

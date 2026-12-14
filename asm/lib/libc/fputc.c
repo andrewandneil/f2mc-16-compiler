@@ -16,12 +16,9 @@ int fputc(int c, FILE *stream)
             stream->inf |= _FERR;
         return EOF;
     }
-    *stream->cptr = ch;
-    stream->cptr = stream->cptr + 1;    /* fcc907 miscompiles *p->m++ with far data (LIB-NOTES.md) */
+    *stream->cptr++ = ch;
     stream->inf |= _FDIRTY;
-    /* (int): fcc907 compares a far pointer difference with an int as
-       longs without widening the int (LIB-NOTES.md) */
-    if ((int)(stream->cptr - stream->bptr) >= stream->bsize
+    if (stream->cptr - stream->bptr >= stream->bsize
         || ((stream->inf & _FLBF) && ch == '\n')) {
         if (_fwflush(stream) != 0)
             return EOF;

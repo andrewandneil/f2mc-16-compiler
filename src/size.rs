@@ -228,6 +228,9 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
         // (a bank prefix: one byte before the instruction)
         if args.contains("DTB:@") {
             size(op, &args.replace("DTB:@", "@")).map(|n| n + 1)
+        } else if args.contains("ADB:@") && std::env::var("NOADBSZ").is_err() {
+            // (and ADB: _doscan/fgetc far x++ branches out of range)
+            size(op, &args.replace("ADB:@", "@")).map(|n| n + 1)
         } else {
             None
         }

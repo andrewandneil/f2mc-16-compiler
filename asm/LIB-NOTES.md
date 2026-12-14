@@ -322,83 +322,73 @@ State after merging master (to 0b3de3d, 2026-12-13): the negation, the
 large frame, the out-of-range branch, `VL1`, the far pointer difference
 and `*--d = *--s` are fixed, and the library's workarounds for them are
 gone (`-x` again in `_doprnt` and `fflush`, `qsort` built at the normal
-level, `memmove` with `*--d = *--s`). `_doscan` is built at the normal
-level in the small and medium models; in compact and large it stays at
-`-O 0` (`FAR_OPTIONS`) until a wrong-bank bug is fixed. The 32-byte
-scanset bit map stays: it is smaller anyway. `long3-crash.c` (`a * b +
-a / b + (a % b)`) now compiles in every model, with the long helpers
-called left to right as FCC907S does. Still open:
-
-- New: in the compact and large models, at `-O 0`, `buf + (n & 3)` with
-  `buf` a `static` array is written `MOVL A, #_buf` (the C name) instead
-  of the static's label (`#LI_1`), so the link fails with E4314L (`buf +
-  2` is right; medium and small are right; fcc907s compiles it). Found
-  by the `strings` probe; `buf[i] = D[OFF[c] + i]` (qsr probe) does the
-  same. No library source hits it; the probes are written in steps.
-- Returning a local struct (`div`, `ldiv`) in compact and large copies
-  through the wrong bank; the probes pass only because DTB equals the
-  stack's bank there (maintainer's note).
+level, `memmove` with `*--d = *--s`). The 32-byte scanset bit map
+stays: it is smaller anyway. `long3-crash.c` (`a * b + a / b + (a %
+b)`) now compiles in every model, with the long helpers called left to
+right as FCC907S does.
 
 Found while bringing up the compact and large models (each only with
-far data; FCC907S compiles every case; cases kept with the
-probes):
+far data; FCC907S compiles every case; cases kept with the probes).
+State after merging master (to 4c845f8, 2026-12-14), each case checked
+at `-O 0`, `-O 1` and `-O 4` in both models:
 
-- **Wrong code, every `-O` level:** `*p->m++` (load or store, `p` a
-  pointer to a struct, `m` a pointer member) neither reads `p->m` nor
-  increments it: `*o->s++ = c` becomes `MOVW RW4, A / MOVW A, @RW3+8 /
-  MOV @RW4, A` with A holding whatever was there, and `return *o->s++`
-  becomes `MOV A, @A`. `sprintf` wrote nothing. The six uses in the
-  library (`_doprnt`, `_doscan`, `fgetc` twice, `fputc`, `ungetc`) are
-  written in steps (read the member, use it, store it back).
-- **Wrong code, `-O 1` and above:** `_heap.c` (the heap) loops forever
-  in the heap1 probe; at `-O 0` it is right. Not reduced to one
-  function.
-- **Wrong code, `-O 1` and above:** after an `if` that stores through
-  `f`, `f->cptr = f->bptr` stores through a bank taken from a register
-  never set (RW6) at the loaded value's offset (`@RW4+10`). `_fsetup`
-  left a new stream's `cptr` NULL, so the first `fputc` wrote to the
-  emulator's test port.
+- **Fixed, and the library is written plainly again:**
+  - `*p->m++` (`p` a pointer to a struct, `m` a pointer member) read
+    and incremented nothing (`sprintf` wrote nothing). Its six uses
+    (`_doprnt`, `_doscan`, `fgetc` twice, `fputc`, `ungetc`) are
+    back to `*p->m++`.
+  - A far pointer difference compared with an `int` was compared with
+    `CMPL` straight from the `int`'s memory (FCC907S widens it with
+    `EXTW`); `fputc` no longer casts the difference to `int`.
+  - `f->c = f->b + (n - w)` overwrote the register holding `f`'s
+    address with `f->b`; `fflush` no longer reads `f->bptr` into a
+    local first.
+  - `b->next = up->next == up ? b : up->next` stored through
+    `up->next`; `_hrelease` no longer computes it into a local first.
+  - `_doscan` read through the wrong bank at `-O 1` and above; it is
+    no longer kept at `-O 0`.
+  - `buf + (n & 3)`, with `buf` a `static` array, was written `MOVL A,
+    #_buf` (the C name) instead of the static's label, so the link
+    failed (E4314L).
+  - Crashes ("MOVL RL2, A overwrites a pending RW4/RW5", "RW4/RW5 held
+    across a call"): `p->size += (1 ? 4 : 2) + q->size`; `*buf =
+    fdata[fd][fpos[fd]]` at `-O 0`; `a[i] = (unsigned char)(rnd() %
+    m)`. `_heap.h` still uses `#ifdef _FARDATA` rather than `sizeof`.
+  - Returning a local struct (`div`, `ldiv`) now copies from the stack
+    bank (`USB`).
+- **Still open:**
+  - Wrong code, `-O 1` and above: a store of a pointer (or long) member
+    through a pointer held in a register takes its bank and offset
+    from the wrong registers. `p->b = get(512)` with `p` a register
+    local in RL0 stores through `ADB:@RW4+2`, RW4 being the call's own
+    result, with the bank from RW6, never set
+    (`far-member-call-store.c`); after an `if` that stores through `f`,
+    `f->cptr = f->bptr` stores through RW6:RW4 as well
+    (`far-member-copy-after-if.c`). Building the library at `-O 4`
+    shows it, or bugs like it, in `_strinit` (stdin, stdout and
+    stderr got no buffer), `_fsetup`, `fgetc` (`stream->cptr =
+    stream->bptr` with the bank from the stream's offset), `fflush`,
+    `fseek` and `_heap`, found by building each module in turn at `-O
+    4` with the rest at `-O 0` (the st2, st3, sc1 and heap probes).
+  - Wrong code, `-O 0`, new in 4c845f8: `h[i] = get("m", "w")`, `h` an
+    array of pointers: the call is made first and its result held in
+    RL2 while the element's address is computed, and `MOV R0, #2 /
+    LSLL A, R0` scales the index: R0 is RW4's low byte, so the pointer
+    stored is corrupted (`far-call-index-store.c`). The st3 probe's
+    loop opening files until `fopen` fails never stopped, with either
+    library; the probe now stores the result through a local.
+  - Crash, `-O 1` and above (`-O 0` is fixed): `f - tp->p` (the
+    difference of struct pointers, the second a member read through a
+    pointer in a global) stops fcc907 with "MOVW RW4, A overwrites a
+    pending RW4/RW5" (`far-ptrdiff-member.c`). The library does not
+    hit it.
+  - The large model, `-O 0`: a branch out of range (E4541A) in the
+    qs1 probe (`large-bra-range/`).
 
-- **Wrong code, every level:** a far pointer difference (a long:
-  `ptrdiff_t` is `long`) compared with an `int` is compared with `CMPL`
-  straight from the `int`'s memory, reading the next word as well,
-  instead of widening the `int` (FCC907S: `EXTW`). `fputc` did not
-  flush a full buffer; it casts the difference to `int`.
-- **Wrong code, every level:** `f->c = f->b + (n - w)` loads `f->b`
-  into RL0, overwriting the RW0 that holds `f`'s address for the
-  store, so the value goes to `f->b`'s offset + 10. `fflush` (after a
-  short write) reads `f->bptr` into a local first.
-
-- **Wrong code, every level:** `b->next = up->next == up ? b :
-  up->next` sets RW0/ADB to `b` for the store, then reuses them to read
-  `up->next`, so the store goes to `up->next`. The heap joined free
-  blocks wrongly and corrupted memory (heap3 probe); `_hrelease`
-  computes the value into a local first.
-
-With two wrong-code bugs at `-O 1` and above, `mklib.py` builds the
-compact and large libraries at `-O 0` until they are fixed (`-O` on its
-command line still overrides; `FAR_OPTIONS` keeps `_heap` and `_doscan`
-at `-O 0` then).
-- **Crash, every level:** `p->size += (1 ? 4 : 2) + q->size;` (a
-  constant conditional expression in a compound assignment through far
-  pointers) stops fcc907 with "MOVL RL2, A overwrites a pending
-  RW4/RW5"; with a plain 4 it compiles. `_heap.h` uses `#ifdef
-  _FARDATA` (set by `mklib.py`) instead of `sizeof(char *) == 4 ? 4 :
-  2`.
-- **Crash, `-O 0`:** `*buf = fdata[fd][fpos[fd]];` (a two-dimensional
-  static array indexed by another array's element) stops fcc907 with
-  the same message. The library does not hit it; the probes' `ll.h` is
-  written in steps.
-- **Crash, every level:** `a[i] = (unsigned char)(rnd() % m);` (a
-  static array element given the remainder of a call's result) stops
-  fcc907 with "RW4/RW5 held across a call". Found by the qsort probe
-  (qs1); the library does not hit it.
-- **Crash, every level:** `f - tp->p` (the difference of struct
-  pointers, the second a member read through a pointer in a global, as
-  in `f - _ptr_file->StreamArea`) stops fcc907 with "MOVW RW4, A
-  overwrites a pending RW4/RW5". Found by the st2 probe; the library
-  does not hit it.
-- **Link failure:** `buf + (n & 3)` with a static array (above).
+So `mklib.py` still builds the compact and large libraries at `-O 0`
+(`-O` on its command line overrides; `FAR_OPTIONS` then keeps
+`_fsetup`, `_heap`, `_strinit`, `fflush`, `fgetc` and `fseek` at `-O
+0`, which is enough for every probe).
 
 Neither compiler predefines a macro for the memory model (FCC907S was
 probed with 18 likely names; only `__CPU_MB90F549G__` is defined, by

@@ -19,10 +19,8 @@ int _fwflush(FILE *f)
     if (w < 0) {
         f->inf |= _FERR;
     } else {
-        char *b = f->bptr;
-
-        memmove(b, b + w, n - w);
-        f->cptr = b + (n - w);  /* b: fcc907 miscompiles p->m = p->n + x with far data (LIB-NOTES.md) */
+        memmove(f->bptr, f->bptr + w, n - w);
+        f->cptr = f->bptr + (n - w);
     }
     return EOF;
 }

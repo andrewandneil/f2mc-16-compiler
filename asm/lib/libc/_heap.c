@@ -75,8 +75,6 @@ void *_halloc(unsigned int size)
 void _hrelease(struct _hblock *b)
 {
     struct _hblock *q, *up;
-    /* nx: fcc907 miscompiles p->m = c ? x : y with far data (LIB-NOTES.md) */
-    struct _hblock *nx;
 
     if (_hrover == NULL) {
         if (END(b) == _htop) {
@@ -97,8 +95,7 @@ void _hrelease(struct _hblock *b)
     up = q->next;
     if (END(b) == (char *)up) {
         b->size += _HHDR + up->size;
-        nx = up->next == up ? b : up->next;
-        b->next = nx;
+        b->next = up->next == up ? b : up->next;
         if (q == up)
             q = b;
         if (_hrover == up)
@@ -108,8 +105,7 @@ void _hrelease(struct _hblock *b)
     }
     if (q != b && END(q) == (char *)b) {
         q->size += _HHDR + b->size;
-        nx = b->next == b ? q : b->next;
-        q->next = nx;
+        q->next = b->next == b ? q : b->next;
         if (_hrover == b)
             _hrover = q;
         b = q;

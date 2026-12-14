@@ -28,9 +28,7 @@ static int get(struct in *in)
     if (in->f != NULL)
         c = fgetc(in->f);
     else
-        c = *in->s != '\0' ? (unsigned char)*in->s : EOF;
-    if (in->f == NULL && c != EOF)
-        in->s = in->s + 1;              /* fcc907 miscompiles *p->m++ with far data (LIB-NOTES.md) */
+        c = *in->s != '\0' ? (unsigned char)*in->s++ : EOF;
     if (c != EOF)
         in->n++;
     else

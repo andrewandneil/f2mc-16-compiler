@@ -28,10 +28,8 @@ static void put(struct out *o, int c)
 {
     if (o->f != NULL)
         fputc(c, o->f);
-    else {
-        *o->s = (char)c;
-        o->s = o->s + 1;    /* fcc907 miscompiles *p->m++ with far data (LIB-NOTES.md) */
-    }
+    else
+        *o->s++ = (char)c;
     o->n++;
 }
 
