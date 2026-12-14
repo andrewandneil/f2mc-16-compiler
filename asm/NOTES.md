@@ -235,6 +235,29 @@ Double precision (64-bit mantissa: 53 bits and 11 guard bits):
 | FCMPL: both exponents zero → Z, C as it was; same signs as FCMP; signs differ: only the high words (sign removed) are compared: a positive → V if larger, else N; a negative → C if larger, else N, V and C | emulator (dcf0-7, 1,624 cases) |
 | FTESTL: (top word & 7FFFH) = 0 → Z alone (V cleared); else C = sign, N = bit 62, V cleared | emulator (dcf0-7) |
 
+Carry left by the other helpers (C only; the other flags are not matched).
+It matters to the compiler's code because FCMP and FCMPL keep C when both
+operands are zero (fuzz seed 965). Learnt by calling each helper with CCR
+00H and 1FH on entry and writing out PS (`tools/rtlfp/gen_hflags.py`, seeds
+7-12, 4,428 calls), FTOI/FTOL over every exponent from 100 to 255 with five
+mantissas and both signs, and FDIV around its underflow edge:
+
+| Helper | Carry on return | Source |
+|---|---|---|
+| FADD | set, but clear when the sum is zero and the left operand was not | emulator (gen_hflags) |
+| FMUL | set, but clear when the product overflowed to the top exponent | emulator (gen_hflags) |
+| FDIV | set when either exponent is zero, or the quotient's exponent before rounding (ea - eb + 127, less one when a's mantissa is the smaller) is below zero; clear otherwise, an overflow too | emulator (gen_hflags, edge probes, 172 cases) |
+| FTOD | as it came for a zero exponent; otherwise bit 19 of the float | emulator (gen_hflags) |
+| FTOI, FTOL | 0 below 0.5; up to 2^23: a positive float's last significand bit shifted out, a negative one's result being non-zero; 1 from 2^23; the sign from 2^24 to 2^32; from 2^33 (overflow) no rule found: ours takes the low 16 mantissa bits being non-zero | emulator (sweep, 896 cases) |
+| LTOF | set but for 0 and 80000000H | emulator (gen_hflags, powers of two) |
+| ITOF | as ours gave already (clear but for 0, which keeps it) | emulator (gen_hflags) |
+| ITOD, LTOD | as it came for 0; otherwise bit 10 of the value's magnitude shifted up until bit 31 is set (the first bit below the double's high long) | emulator (gen_hflags) |
+| FADDL, FMULL, FDIVL, DTOF, DTOI, DTOL | clear | emulator (gen_hflags) |
+| FTOUI, FTOUL, UITOD, ULTOD | not measured: as the signed forms | - |
+
+Our C routines may change their stack arguments, so a stub that needs an
+operand for the carry pushes a second copy of it before the call.
+
 ## Startup (`asm/lib/start907.asm`)
 
 | Rule | Source |

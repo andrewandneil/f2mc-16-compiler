@@ -12089,7 +12089,19 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                 }
                 in_slot = false;
                 let at = j.unwrap_or(b + 1);
+                // (read back just before a conditional branch on the run's
+                // flags: the flags kept around it, MOVW sets N and Z
+                // (NOLSPILLPS; wrong code before, fuzz seed 967 at -K SPEED:
+                // ORL A, RL0 then the reads back, then BEQ))
+                let flags = j.is_none() && std::env::var("NOLSPILLPS").is_err() && matches!(body.get(b + 1), Some(Line::Br(o, ..)) if o != "BRA" && o != "JMP" && o != "JMPP");
+                // (lines put at one position come out last made first)
+                if flags {
+                    ins.push((at, Line::Ins("POPW".into(), "PS".into())));
+                }
                 ins.push((at, Line::Ins("MOVW".into(), format!("RW{}, {}", w, mem))));
+                if flags {
+                    ins.push((at, Line::Ins("PUSHW".into(), "PS".into())));
+                }
                 // (the value read back: its last use's symbol not added to it
                 // in place, the address made in the pair's other word
                 // (NOLSPILLIP))

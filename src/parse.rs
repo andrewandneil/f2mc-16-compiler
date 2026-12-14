@@ -24,6 +24,9 @@ pub struct Opts {
     /// -O 0: a pointer compared with an explicit null pointer constant
     /// (`(void *)0`) keeps the null as a value of its own (NONULLCMP)
     pub o0_null: bool,
+    /// -O 0: a signed int constant made a far pointer kept a conversion
+    /// (NOFPKSIGN)
+    pub o0_fpk: bool,
 }
 
 #[derive(Clone)]
@@ -1966,6 +1969,11 @@ impl<'a> Parser<'a> {
                     if ty.is_void() {
                         return self.mk(ExprKind::Cast(Box::new(e), false), ty, line);
                     }
+                    // (-O 0: a signed int constant made a far pointer kept a
+                    // conversion (NOFPKSIGN; gold probe fp g1, g5))
+                    if self.o.o0_fpk && matches!(e.kind, ExprKind::Const(k) if k > 255 && k <= 32767) && e.ty.is_integer() && e.ty.is_signed() && e.ty.size(&self.o.model) == 2 && ty.is_ptr() && ty.is_far_ptr(&self.o.model) {
+                        return self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
+                    }
                     let c = self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
                     return fold_expr(c);
                 }
@@ -2254,6 +2262,31 @@ impl<'a> Parser<'a> {
                 if let ExprKind::Deref(inner) = e.kind {
                     // the row of a multi-dimensional array: &*(p + k) == p + k
                     let mut i = *inner;
+                    // (-O 0: a row of scalars of a global's member array,
+                    // &g.m + k: &g + (m + k), the offset a displacement
+                    // (NOROWDISP; ext Terminal.c program.Pack_IN_[0][j],
+                    // gold probe ad2 a1, a3-a5))
+                    if self.o.o0_memarr && el.is_scalar() && std::env::var_os("NOROWDISP").is_none() {
+                        let (am, k) = match &i.kind {
+                            ExprKind::Bin(BinOp::Add, q, c) => match (&q.kind, const_of_expr(c)) { (ExprKind::Addr(_), Some(k)) => (Some(&**q), k), _ => (None, 0) },
+                            ExprKind::Addr(_) => (Some(&i), 0),
+                            _ => (None, 0),
+                        };
+                        if let Some(ExprKind::Addr(m)) = am.map(|x| &x.kind) {
+                            let mut x: &Expr = m;
+                            let mut total = 0i64;
+                            while let ExprKind::Member(bb, _, o2, None) = &x.kind {
+                                total += *o2 as i64;
+                                x = bb;
+                            }
+                            if !std::ptr::eq(x, &**m) && total + k > 0 && matches!(&x.kind, ExprKind::Var(v) if v.borrow().global) {
+                                let mut base = self.mk(ExprKind::Addr(Box::new(x.clone())), ty.clone(), line);
+                                base.ty = ty.clone();
+                                let c = self.mk(ExprKind::Const(total + k), Ty::int(), line);
+                                return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
+                            }
+                        }
+                    }
                     i.ty = ty;
                     return i;
                 }
@@ -2485,6 +2518,12 @@ impl<'a> Parser<'a> {
         // DTB:0000, not folded to the far null (NOFARNULL; an original
         // compiler bug, gold probe nl1))
         if matches!(e.kind, ExprKind::Const(0)) && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.o.model) && to.is_ptr() && to.is_far_ptr(&self.o.model) && std::env::var_os("NOFARNULL").is_none() {
+            return self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line);
+        }
+        // (a signed int constant past a byte made a far pointer: kept a
+        // conversion, extended with its sign (NOFPKSIGN; gold probe fp g1,
+        // g5; not an unsigned one, g4))
+        if matches!(e.kind, ExprKind::Const(k) if k > 255 && k <= 32767) && e.ty.is_integer() && e.ty.is_signed() && e.ty.size(&self.o.model) == 2 && to.is_ptr() && to.is_far_ptr(&self.o.model) && self.o.o0_fpk {
             return self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line);
         }
         fold_expr(self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line))

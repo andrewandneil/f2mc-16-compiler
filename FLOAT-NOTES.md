@@ -262,6 +262,21 @@ every naming of the three- and four-term shapes, through the original at
 (l46 k9-k12) are not covered: the original keeps the last one made on the
 stack and uses it in place.
 
+The same rule takes `*` with `/`, and `+` with `-` (probes l51 and l52, 41
+shapes each, all matching at -O 4). Each leaf carries a sign: it divides
+(or is subtracted) when it sits under the right of a `/` (or `-`), the
+signs composed down the tree. When the order starts with n of these
+negative terms, n of two or more are first combined positively (their
+first pair in declaration order) and the first positive term is divided
+by (or has subtracted) the result; with n of one the first two terms are
+swapped, the positive one first; with none, the first two, if both are
+plain variables, go latest declared first. Two constants made adjacent are
+folded and a constant on the left moved right, as above; a chain of
+constants only is left alone. Switches: NOFRTREEDIV, NOFRTREESUB, NOFRTREEK
+(constants), FRTREEK0 (the old exclusion of constants in the first two
+places). The declaration-order key is also applied to the first pair of
+every other reordered chain (NOFRKEY; probe l50 h10).
+
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
 three deep (probe l37_fold u1, u3, u6, u9, l38 c9). These change results.
@@ -311,6 +326,42 @@ flips come before it (NOBNKHINT0; probe l33_bnk).
 - A LARGE runtime fuzz needs a startup that copies INIT_prog through
   DTRANS; ours copies the medium model's sections only.
 
+### Conversions folded at -O 1 and up (NOFCVT2)
+
+From -O 1 the original converts an exact pair once: `(float)(double)gl` is
+one LTOF, `(double)(float)gi` one ITOD, `(float)(double)fa` is fa itself.
+At -O 0 both conversions are made. Exact means a float made a double, or
+an integer of a word or less (or a long, going to a double) made a
+float or double (probes l48 c1-c9, run at each level).
+
+### A double argument copied while RW0 holds a pointer (NORW0CPY)
+
+From -O 1, an argument list in which a later double argument is copied
+from memory (not a local, not a constant) while RW0 is held for the call's
+earlier arguments: the copy is made through the block copy's own RW0 use,
+not by reading RW0 "again" (fuzz seed 814 at -O 1 and up, an internal
+error "RW1 written while it holds a pointer"; probe l49). At -O 0 the old
+path stays (it gave `MOVW RW8, A` there).
+
+### Conversions on the right worked out first (src/fhoist.rs)
+
+`L op R`, op one of `+ - & | ^` on words or longs, with R holding
+float-to-integer conversions (FTOI, DTOI, ...) and L worked out with no
+helper: the original makes R's conversions first, each into the next
+register (RW0, then RW1), then L, kept in the next register (RW1 past
+one conversion, RW4 past two; a long in RL2), then R reading the
+registers, then the operation. `(gi ^ k) | ((int)a ^ (int)b)` is FTOI,
+`MOVW RW0, A`, DTOI, `MOVW RW1, A`, then gi ^ k into RW4, then `MOVW A,
+RW0`, `XORW A, RW1`, `ORW A, RW4`. Found by running seven such shapes
+through the original at -O 0, -O 1 and -K SPEED (probe l53; fuzz seed
+967, where our left long in RL2 was overwritten by the second helper: an
+internal error). Switch: NOFCONVHOIST. Not with register variables
+(-O 1 and up in a function that has them): the original then mixes
+registers, frame temporaries and kept values (seed 967's f2 at -K SPEED),
+not matched; there a word left is kept in RW7 (then RW6) across the
+helpers, which keep both (NOFHRW7), so the code is right if not the
+same.
+
 ## Runtime helpers
 
 `asm/lib/rtlfp.asm` (entry stubs) and `asm/lib/rtlfpc.c` (arithmetic,
@@ -331,6 +382,17 @@ RW4 on the case run) except FTEST, which changes neither; none changes
 RW0-RW2, RW6 or RW7. So nothing may be held in RL2 across a float helper,
 and the compiler's register passes must count RW4/RW5 as taken at each
 such call (NOCALL45).
+
+The carry each helper leaves matters: FCMPL (and FCMP) with both operands
+zero leave Z set and C as it came, so a compare of two zeros after a
+helper takes that helper's carry (fuzz seed 965 at -K SPEED: FMUL, FTOD of
+0.0, then FCMPL; `>=` came out true with ours, false with the original's).
+The rules, learnt by calling each helper with CCR 00H and 1FH on entry
+and writing out PS (tools/rtlfp/gen_hflags.py, six random operand sets;
+sweeps over every exponent for FTOI and FTOL; probes at FDIV's underflow
+edge), are in asm/NOTES.md. They now hold for every case run (4,428 calls)
+but FTOI and FTOL of a float of 2^33 or more (an overflow, undefined in
+C), whose carry follows no rule found.
 
 ## 3. Bugs of the original (matched or avoided)
 
@@ -619,6 +681,18 @@ buffer for a returned double can overlap the arguments (seed 125, not
 modelled).
 
 ## Wrong code in master, found on the way
+
+### A long spill's read-back between a test and its branch (NOLSPILLPS)
+
+`lspill_apply` (src/opt.rs) gives a long temporary a pair that register
+variables hold, saving their words in the frame and reading them back
+after the run. With no read in straight code after it, the read-back went
+just after the run, which may be the instruction setting the flags for a
+conditional branch: `ORL A, RL0`, `MOVW RW1, @RW3-42`, `MOVW RW0, @RW3-44`,
+`BEQ`. MOVW sets N and Z, so the branch tested RW0. Now a read-back put
+right before a conditional branch is wrapped in `PUSHW PS` / `POPW PS`.
+Seen through floats (fuzz seed 967 at -K SPEED, once its internal error
+was fixed); the integer cases tried do not reach it.
 
 Found by the float fuzzer at -O 4 (seeds 800-829), all three in integer
 or shared code:

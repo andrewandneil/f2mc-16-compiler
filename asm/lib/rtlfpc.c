@@ -321,6 +321,35 @@ u32 rtlfp_uitof(u16 v)
 }
 
 /* float to double, into r[0..3] (low word first) */
+/* The carry the original's FTOI and FTOL leave for the float a (run in
+   the emulator with lib905m.lib over every exponent from 100 up, with four
+   mantissas and both signs; tools/rtlfp/gen_hflags.py): 0 below 0.5; then
+   up to 2^23, for a positive float the last bit of the significand shifted
+   out, for a negative one whether the result is non-zero; 1 from 2^23;
+   the sign from 2^24 to 2^32.  Above that (an overflow, undefined in C)
+   the original's carry follows no rule found yet: the low mantissa bits
+   being non-zero is an approximation. */
+u16 rtlfp_ftoc(u32 a)
+{
+    int e = s_exp(a);
+    u32 m = (a & MAN) | 0x800000UL;
+    int neg = (a & SGN) != 0;
+    if (e <= 125)
+        return 0;
+    if (e <= 149) {
+        if (neg)
+            return e >= 127;
+        return (u16)(m >> (149 - e)) & 1;
+    }
+    if (e == 150)
+        return 1;
+    if (e <= 158)
+        return neg;
+    if (e == 159)
+        return (a & MAN) ? 1 : !neg;
+    return (a & 0xFFFFUL) != 0;
+}
+
 void rtlfp_ftod(u16 *r, u32 a)
 {
     int e = s_exp(a);
@@ -821,13 +850,18 @@ u32 rtlfp_dtof(const u16 *pa)
 }
 
 /* integer to double: exact */
-static void d_from(u16 *r, u32 s, u32 v)
+/* The carry the original's ITOD and LTOD leave (run in the emulator with
+   lib905m.lib, tools/rtlfp/gen_hflags.py): for zero, the carry they were
+   called with (2 here: the stub gives it back); otherwise bit 10 of the
+   value shifted up until bit 31 is set, the first bit shifted out below
+   the double's high long. */
+static u16 d_from(u16 *r, u32 s, u32 v)
 {
     int e = 1023 + 31;
     u32 h;
     if (v == 0) {
         d_put(r, 0, 0);
-        return;
+        return 2;
     }
     while (!(v & SGN)) {
         v <<= 1;
@@ -836,30 +870,29 @@ static void d_from(u16 *r, u32 s, u32 v)
     h = (v >> 11) & DMAN;
     h |= s | ((u32)e << 20);
     d_put(r, h, v << 21);
+    return (u16)(v >> 10) & 1;
 }
 
-void rtlfp_ltod(u16 *r, u32 v)
+u16 rtlfp_ltod(u16 *r, u32 v)
 {
     if (v & SGN)
-        d_from(r, SGN, -v);
-    else
-        d_from(r, 0, v);
+        return d_from(r, SGN, -v);
+    return d_from(r, 0, v);
 }
 
-void rtlfp_ultod(u16 *r, u32 v)
+u16 rtlfp_ultod(u16 *r, u32 v)
 {
-    d_from(r, 0, v);
+    return d_from(r, 0, v);
 }
 
-void rtlfp_itod(u16 *r, u16 v)
+u16 rtlfp_itod(u16 *r, u16 v)
 {
     if (v & 0x8000)
-        d_from(r, SGN, (u32)(u16)-v);
-    else
-        d_from(r, 0, v);
+        return d_from(r, SGN, (u32)(u16)-v);
+    return d_from(r, 0, v);
 }
 
-void rtlfp_uitod(u16 *r, u16 v)
+u16 rtlfp_uitod(u16 *r, u16 v)
 {
-    d_from(r, 0, v);
+    return d_from(r, 0, v);
 }

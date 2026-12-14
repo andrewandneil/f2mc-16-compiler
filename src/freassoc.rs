@@ -151,13 +151,54 @@ fn bin(op: BinOp, a: Expr, b: Expr, like: &Expr) -> Expr {
 /// Not a plain variable or a constant: an array element, `*p`, a member,
 /// a conversion, a call (the original works these out first and applies
 /// them last; probes rf, rh).
+/// A variable set in the function from a value worked out (`c = 3.0 *
+/// a;`, `c = f();`) is worked out too: the original keeps a chain that
+/// reads it twice as written (`c - (c - a)`, Dekker's split; wrong code
+/// before, made `(c - c) + a`), and applies it last when it reads it once
+/// (`a - (c - a)` is `(a + a) - c`) (NOFRCOMP; mrc-rtl
+/// double-reassoc-local-O4, gold b4/pv).
 fn heavy(e: &Expr) -> bool {
+    base_heavy(e) || matches!(&peel(e).kind, ExprKind::Var(v) if COMPUTED.with(|c| c.borrow().contains(&std::rc::Rc::as_ptr(v))))
+}
+
+fn base_heavy(e: &Expr) -> bool {
     !matches!(peel(e).kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_))
 }
 
 /// A variable or a constant (a leaf the chain reads in place).
 pub(crate) fn plain(e: &Expr) -> bool {
-    !heavy(e)
+    !base_heavy(e)
+}
+
+type VPtr = *const std::cell::RefCell<crate::ast::Var>;
+
+thread_local! {
+    /// the function's variables set from a worked-out value (heavy)
+    static COMPUTED: std::cell::RefCell<std::collections::HashSet<VPtr>> = std::cell::RefCell::new(Default::default());
+}
+
+/// `x - x`, x the same plain variable or constant: 0.0, as the original
+/// folds it (`c - (c - a)` of parameters is `a + 0.0`; an infinite or NaN
+/// x gives a, not NaN: ORIGINAL-BUGS; NOFRSELF0; gold b4/pv g, k, q1, p4,
+/// p6).
+fn self_zero(e: &mut Expr) {
+    if let ExprKind::Bin(_, a, b) = &mut e.kind {
+        self_zero(a);
+        self_zero(b);
+    }
+    let z = match &e.kind {
+        ExprKind::Bin(BinOp::Sub, a, b) => {
+            let (a, b) = (peel(a), peel(b));
+            match (&a.kind, &b.kind) {
+                (ExprKind::Var(x), ExprKind::Var(y)) => std::rc::Rc::ptr_eq(x, y) && x.borrow().ty.q & crate::ast::Q_VOLATILE == 0 && !heavy(a),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if z {
+        e.kind = ExprKind::FConst(0.0);
+    }
 }
 
 fn zero(e: &Expr) -> bool {
@@ -212,41 +253,50 @@ fn pair(a: &Expr, c: &Expr, op2: BinOp, f: bool, top: &Expr) -> Option<Expr> {
 /// latest-declared first. A constant among the first two: left to the
 /// rules below (not probed; NOFRTREEK keeps constants out altogether).
 fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
-    fn h<'a>(e: &'a Expr, op: BinOp, f: bool, top: &Expr, out: &mut Vec<&'a Expr>) -> bool {
+    // (each leaf with its sign: false when it divides or is subtracted)
+    fn h<'a>(e: &'a Expr, op: BinOp, f: bool, s: bool, top: &Expr, out: &mut Vec<(&'a Expr, bool)>) -> bool {
         match link(e, f, top) {
             Some((o, a, b)) => {
-                if o != op {
+                if o != op && (!mixed(f) || fam(o) != fam(op)) {
                     return false;
                 }
+                let sb = if comm(o) { s } else { !s };
                 let la = link(a, f, top).is_none();
                 let lb = link(b, f, top).is_none();
                 if la && lb {
                     if !var(a) || !var(b) {
                         return false;
                     }
-                    out.push(a);
-                    out.push(b);
+                    out.push((a, s));
+                    out.push((b, sb));
                     return true;
                 }
                 // (a leaf last; otherwise the right side first)
-                let (p, q) = if lb { (a, b) } else { (b, a) };
-                for s in [p, q] {
-                    let mut x = vec![];
-                    if !h(s, op, f, top, &mut x) {
+                let (p, q) = if lb { ((a, s), (b, sb)) } else { ((b, sb), (a, s)) };
+                for (x, sx) in [p, q] {
+                    let mut y = vec![];
+                    if !h(x, op, f, sx, top, &mut y) {
                         return false;
                     }
-                    out.extend(x.into_iter().rev());
+                    out.extend(y.into_iter().rev());
                 }
                 true
             }
             None => {
-                out.push(e);
+                out.push((e, s));
                 var(e)
             }
         }
     }
+    // (`*` with `/`, `+` with `-` (NOFRTREEDIV, NOFRTREESUB; probes l51,
+    // l52: all 41 shapes of three and four terms each))
+    fn mixed(f: bool) -> bool {
+        std::env::var(if f { "NOFRTREEDIV" } else { "NOFRTREESUB" }).is_err()
+    }
     fn var(e: &Expr) -> bool {
-        matches!(peel(e).kind, ExprKind::Var(..)) || std::env::var("NOFRTREEK").is_err() && kval(e).is_some()
+        // (not a variable set from a worked-out value, which the original
+        // treats as worked out (NOFRCOMP))
+        matches!(peel(e).kind, ExprKind::Var(..)) && !heavy(e) || std::env::var("NOFRTREEK").is_err() && kval(e).is_some()
     }
     fn key(e: &Expr) -> u32 {
         match &peel(e).kind {
@@ -254,21 +304,46 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             _ => 0,
         }
     }
+    let k = |x: &(&Expr, bool)| kval(x.0).is_some();
     let mut v = vec![];
-    if !comm(op) || !h(e, op, f, e, &mut v) || v.len() < 3 {
+    if !(comm(op) || mixed(f)) || !h(e, op, f, true, e, &mut v) || v.len() < 3 {
         return None;
     }
     v.reverse();
-    // (a constant among the first two: not worked out)
-    if kval(v[0]).is_some() || kval(v[1]).is_some() || v.iter().all(|x| kval(x).is_some()) {
+    // (all constants: folded elsewhere; a constant among the first two:
+    // folded with the other if that is one too, then moved right (fold,
+    // reswap), as the original does (probe l50 m1, m2, l38))
+    if v.iter().all(k) || std::env::var("FRTREEK0").is_ok() && (k(&v[0]) || k(&v[1])) {
         return None;
     }
-    if key(v[1]) > key(v[0]) {
-        v.swap(0, 1);
+    let (pos, neg) = if f { (BinOp::Mul, BinOp::Div) } else { (BinOp::Add, BinOp::Sub) };
+    let apply = |x: Expr, y: &(&Expr, bool)| bin(if y.1 { pos } else { neg }, x, y.0.clone(), e);
+    // (led by terms that divide: those multiplied together, the first
+    // that multiplies divided by them; one alone: just the two swapped)
+    let n = v.iter().take_while(|x| !x.1).count();
+    if n == v.len() {
+        return None;
     }
-    let mut x = bin(op, v[0].clone(), v[1].clone(), e);
-    for y in &v[2..] {
-        x = bin(op, x, (*y).clone(), e);
+    let (mut x, rest) = if n == 0 {
+        if !k(&v[0]) && !k(&v[1]) && v[1].1 && key(v[1].0) > key(v[0].0) {
+            v.swap(0, 1);
+        }
+        (apply(v[0].0.clone(), &v[1]), 2)
+    } else if n == 1 {
+        (bin(neg, v[1].0.clone(), v[0].0.clone(), e), 2)
+    } else {
+        let mut d: Vec<(&Expr, bool)> = v[..n].iter().map(|x| (x.0, true)).collect();
+        if !k(&d[0]) && !k(&d[1]) && key(d[1].0) > key(d[0].0) {
+            d.swap(0, 1);
+        }
+        let mut den = apply(d[0].0.clone(), &d[1]);
+        for y in &d[2..] {
+            den = apply(den, y);
+        }
+        (bin(neg, v[n].0.clone(), den, e), n + 1)
+    };
+    for y in &v[rest..] {
+        x = apply(x, y);
     }
     Some(x)
 }
@@ -360,6 +435,40 @@ fn reorder(e: &Expr) -> Option<Expr> {
     }
 }
 
+/// The first operation of a reordered chain, two plain variables under a
+/// commutative op: the latest declared first, as `tree` orders them.
+fn firstkey(e: &mut Expr) {
+    let ty = e.clone();
+    let Some(f) = (match &peel(e).kind { ExprKind::Bin(op, ..) => fam(*op), _ => None }) else { return };
+    let mut n = e;
+    loop {
+        let ExprKind::Bin(op, a, b) = &mut n.kind else { return };
+        let la = link(a, f, &ty).is_some();
+        let lb = link(b, f, &ty).is_some();
+        if la {
+            n = a;
+            continue;
+        }
+        if lb {
+            n = b;
+            continue;
+        }
+        if !comm(*op) {
+            return;
+        }
+        let id = |x: &Expr| match &peel(x).kind {
+            ExprKind::Var(v) => Some(v.borrow().id),
+            _ => None,
+        };
+        if let (Some(i), Some(j)) = (id(a), id(b)) {
+            if j > i {
+                std::mem::swap(a, b);
+            }
+        }
+        return;
+    }
+}
+
 fn walk(e: &mut Expr, in_chain: bool) {
     let root = !in_chain && matches!(&peel(e).kind, ExprKind::Bin(op, ..) if fam(*op).is_some()) && e.ty.is_float();
     if root {
@@ -373,6 +482,12 @@ fn walk(e: &mut Expr, in_chain: bool) {
                 unswap(&mut src, f, &top);
             }
             if let Some(mut n) = reorder(&src) {
+                if std::env::var("NOFRKEY").is_err() {
+                    firstkey(&mut n);
+                }
+                if std::env::var("NOFRSELF0").is_err() {
+                    self_zero(&mut n);
+                }
                 if std::env::var("NOFRFOLD").is_err() {
                     fold(&mut n);
                 }
@@ -455,6 +570,21 @@ fn reswap(e: &mut Expr) {
 pub fn run(body: &mut Stmt) {
     if std::env::var("NOFREASSOC").is_ok() {
         return;
+    }
+    COMPUTED.with(|c| c.borrow_mut().clear());
+    if std::env::var("NOFRCOMP").is_err() {
+        let mut set = std::collections::HashSet::new();
+        crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(op, l, r) = &x.kind {
+                if let ExprKind::Var(v) = &peel(l).kind {
+                    let b = v.borrow();
+                    if !b.global && !matches!(b.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern) && b.ty.is_float() && (op.is_some() || base_heavy(r)) {
+                        set.insert(std::rc::Rc::as_ptr(v));
+                    }
+                }
+            }
+        }));
+        COMPUTED.with(|c| *c.borrow_mut() = set);
     }
     crate::opt::stmt_exprs_mut(body, &mut |e| walk(e, false));
 }

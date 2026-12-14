@@ -1681,6 +1681,18 @@ impl<'a> Gen<'a> {
     fn d_neg_copy_m(&mut self, lm: Mem, src: Mem) {
         // (optimized: the addresses in RW1 and RW4, RW0 kept over the copy)
         let o1 = self.level() >= 1;
+        // (`x = -x`: the sign byte flipped in place, through RW0, optimized
+        // RW4; no copy, which optimized went from an unset register when
+        // RW1 held a variable (NODNEGSELF; mrc-rtl
+        // double-negate-param-copy))
+        if lm == src && std::env::var("NODNEGSELF").is_err() {
+            let r = if o1 { 4 } else { 0 };
+            self.use_reg(r);
+            self.d_addr_to(r, &lm);
+            self.emit("MOV", "A, #128");
+            self.emit("XOR", &format!("@RW{}+7, A", r));
+            return;
+        }
         let (rd, rs) = if o1 { (1, 4) } else { (0, 1) };
         self.use_reg(0);
         self.use_reg(rd);
@@ -2225,7 +2237,11 @@ impl<'a> Gen<'a> {
                 // (past RW7, RW1 holding the pointer and RW0 free once its
                 // copies are done: RW0 again (NORW0AGAIN; gold probe
                 // s11_mcall g1), RW1 checked not written)
-                if self.rt >= 8 && self.rw0_skip && rt0 == 2 && std::env::var("NORW0AGAIN").is_err() {
+                // (not with a later double still to copy by MOVSI, which
+                // saves RW0 about it and keeps RL3 (NORW0CPY; fuzz seed
+                // 814))
+                let cpy = std::env::var("NORW0CPY").is_err() && self.level() >= 1 && args[ai + 1..saved].iter().any(|x| dbl(&x.ty) && is_lvalue(x) && !loc_arg(x) && dconst_bits(x).is_none());
+                if self.rt >= 8 && self.rw0_skip && rt0 == 2 && !cpy && std::env::var("NORW0AGAIN").is_err() {
                     self.rt = 0;
                     guard = Some(self.out.len());
                     RW1_KEPT.with(|c| c.set(true));
@@ -3265,11 +3281,60 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
             _ => false,
         }
     }
-    fn reads(e: &Expr, l: &Expr) -> usize {
+    // (the same object read as the double stored: `u.w` at u's offset 0
+    // is not `u.d` (NODSTFWDTY; mrc-rtl union-copy-store-to-source))
+    let tyck = std::env::var("NODSTFWDTY").is_err();
+    let same = move |x: &Expr, l: &Expr| crate::codegen::same_lvalue(x, l) && (!tyck || dbl(&x.ty) && x.ty.size(&Default::default()) == l.ty.size(&Default::default()));
+    let reads = move |e: &Expr, l: &Expr| -> usize {
         let mut n = 0;
-        crate::ast::walk_expr(e, &mut |x| if crate::codegen::same_lvalue(x, l) { n += 1 });
+        crate::ast::walk_expr(e, &mut |x| if same(x, l) { n += 1 });
         n
+    };
+    // (the variable an lvalue lies in; None: reached through a pointer)
+    fn root(e: &Expr) -> Option<*const std::cell::RefCell<crate::ast::Var>> {
+        match &e.kind {
+            ExprKind::Var(v) => Some(std::rc::Rc::as_ptr(v)),
+            ExprKind::Member(x, ..) | ExprKind::Cast(x, _) | ExprKind::Addr(x) => root(x),
+            ExprKind::Deref(x) => match &x.kind {
+                ExprKind::Addr(y) => root(y),
+                ExprKind::Cast(y, _) => root(&Expr { kind: ExprKind::Deref(y.clone()), ty: e.ty.clone(), line: 0 }),
+                ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) => {
+                    let p = if a.ty.is_ptr() || a.ty.is_array() { a } else { b };
+                    match &p.kind {
+                        ExprKind::Addr(y) => root(y),
+                        ExprKind::Var(v) if v.borrow().ty.is_array() => Some(std::rc::Rc::as_ptr(v)),
+                        ExprKind::Member(..) => root(p),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
+    // (the next statement storing into the object stored to: not
+    // forwarded, its store would go to the source (NODSTFWDST; mrc-rtl
+    // union-copy-store-to-source))
+    let stores_into = |e: &Expr, l: &Expr| -> bool {
+        if std::env::var("NODSTFWDST").is_ok() {
+            return false;
+        }
+        let lr = root(l);
+        let mut hit = false;
+        crate::ast::walk_expr(e, &mut |x| {
+            let t = match &x.kind {
+                ExprKind::Assign(_, t, _) | ExprKind::IncDec(_, _, t) => t,
+                _ => return,
+            };
+            match (lr, root(t)) {
+                (Some(a), Some(b)) => hit |= a == b,
+                (None, Some(b)) => hit |= unsafe { (*b).borrow().addr_taken || (*b).borrow().global },
+                (Some(a), None) => hit |= unsafe { (*a).borrow().addr_taken || (*a).borrow().global },
+                (None, None) => hit = true,
+            }
+        });
+        hit
+    };
     visit_lists_mut(body, &mut |v| {
         let mut i = 0;
         while i + 1 < v.len() {
@@ -3279,7 +3344,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                         let r = strip_dcasts(r);
                         dbl(&l.ty) && !matches!(l.kind, ExprKind::Var(_)) && l.ty.q & crate::ast::Q_VOLATILE == 0
                             && (!is_lvalue(r) || matches!(r.kind, ExprKind::Var(_)) && fixed(r, true) && r.ty.q & crate::ast::Q_VOLATILE == 0 && std::env::var("NODSTFWDV").is_err()) && dconst_bits(r).is_none() && fixed(l, true)
-                            && reads(e2, l) > 0
+                            && reads(e2, l) > 0 && !stores_into(e2, l)
                             && !matches!(&e2.kind, ExprKind::Assign(_, l2, _) if crate::codegen::same_lvalue(l2, l))
                     }
                     _ => false,
@@ -3295,7 +3360,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                     let src = strip_dcasts(&r).clone();
                     if let Stmt::Expr(e2) = &mut v[i + 1] {
                         crate::opt::walk_mut(e2, &mut |x| {
-                            if crate::codegen::same_lvalue(x, &l) {
+                            if same(x, &l) {
                                 *x = Expr { line: x.line, ..src.clone() };
                                 true
                             } else {
@@ -3319,7 +3384,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                     if std::env::var("NODSTFWDSW").is_err() {
                         crate::opt::walk_mut(e2, &mut |x| {
                             if let ExprKind::Bin(BinOp::Add | BinOp::Mul, a, b) = &mut x.kind {
-                                if crate::codegen::same_lvalue(strip_dcasts(b), &l) && !crate::codegen::same_lvalue(strip_dcasts(a), &l) {
+                                if same(strip_dcasts(b), &l) && !same(strip_dcasts(a), &l) {
                                     std::mem::swap(a, b);
                                 }
                             }
@@ -3327,7 +3392,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                         });
                     }
                     crate::opt::walk_mut(e2, &mut |x| {
-                        if crate::codegen::same_lvalue(x, &l) {
+                        if same(x, &l) {
                             *x = Expr { line: x.line, ..t.clone() };
                             true
                         } else {
@@ -3918,6 +3983,28 @@ pub(crate) fn fold_round_trips(body: &mut Stmt) {
                     _ => z,
                 };
                 return;
+            }
+        }
+        // (-O 1 and up: a conversion to a float type of a conversion to
+        // another that was exact (an integer of a word or less, a long to
+        // a double, a float to a double): converted once (`(float)(double)
+        // gl` is LTOF, `(double)(float)gi` ITOD, `(float)(double)fa` fa)
+        // (NOFCVT2; gold probe l50 k1-k4, fuzz seed 826))
+        if let ExprKind::Cast(x, _) = &e.kind {
+            if let ExprKind::Cast(i, _) = &x.kind {
+                let exact = |i: &Expr, to: &crate::ast::Ty| if i.ty.is_float() { dbl(to) && sgl(&i.ty) } else { i.ty.is_integer() && (i.ty.size(&m) <= 2 || i.ty.size(&m) == 4 && dbl(to)) };
+                if e.ty.is_float() && x.ty.is_float() && exact(i, &x.ty) && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOFCVT2").is_err() {
+                    let i = (**i).clone();
+                    let ty = e.ty.clone();
+                    *e = if i.ty.is_float() && sgl(&i.ty) == sgl(&ty) {
+                        let mut i = i;
+                        i.ty = ty;
+                        i
+                    } else {
+                        Expr { kind: ExprKind::Cast(Box::new(i), false), ty, line: e.line }
+                    };
+                    return;
+                }
             }
         }
         if let ExprKind::Cast(x, _) = &e.kind {
