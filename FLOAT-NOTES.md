@@ -230,10 +230,19 @@ last. With x, y, z, c plain:
   involving 0.0 (folded elsewhere), calls, assignments, volatile.
 - No-op casts (`(double)(b * g)`) do not stop a chain.
 
-Not done: the original computes worked-out leaves first into a slot
-(`(b + g) - fa`: FTOD first). Our code computes the same values in the
-same association but in a different place (layout only).
-Switch: NOFREASSOC.
+Worked-out double leaves are made first, into a slot: for a
+commutative op by putting them on the left (NOFHOIST), and for `A - h`
+or `A / h`, with A a same-family operation over plain leaves and h a
+conversion, by working h out first (NODHOIST). With the outer operand
+worked out, a plain commutative inner pair is swapped (`(b + g) - fa` is
+`(g + b) - fa`). Deeper right chains: `x op (y op (z op w))` takes x, then
+w, z, y with their composed signs; `x op ((y op z) op w)` takes x, then
+z, y, w. Probes l35_*, l36_* (all match at -O 4 apart from depth 3,
+k5). Switch: NOFREASSOC.
+
+Not done: the original folds a chain's constants together after
+reordering, e.g. `98.0 * ((b * x0) * (62.0f * ps->d))` multiplies by 6076.0
+once (probe l37_fold u1, u3, u6). This changes results.
 
 ### Negated left operands (fuzz seeds 623, 659: internal errors)
 
@@ -300,6 +309,10 @@ such call (NOCALL45).
   `Internal Error at BE4@r_table.c@create_rn_inf()@443`. (run: d06_order)
   This holds for doubles only, at -O 0, -O 1 and -O 4 alike: `(gdd + a) - (-b)`
   fails, and `(gf + a) - (-a)` on floats compiles (run: wc ob, ob2-ob4).
+- `(a - a) * (-a)` (a float, as a float or a double, assigned or
+  compounded) makes the original hang at -O 1 and up: ccoms.exe never
+  finishes (killed after 45 s; -O 0 compiles at once). Run: wc h2-h4,
+  l37 u5 (dropped from the probe for this reason). Ours compiles it.
   So does `a - (k ? -gd[0] : x)` at -O 1 when k is a constant that is
   true (`2.0f && 105.0`): the `?:` folds to `a - -gd[0]`. (run: fuzz seed
   278 at -O 1; ours compiles it)

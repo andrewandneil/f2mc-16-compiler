@@ -75,6 +75,19 @@ pub(crate) fn snap_copy(e: &Expr) -> bool {
     }
 }
 
+/// -O 4 (and -K SIZE/SPEED): `A op h`, op `-` or `/`, A an operation of
+/// the same family and h a conversion: h worked out first, into a slot
+/// (NODHOIST; probes l32_rf h5, h6, h11, l35 n9, n11).
+pub(super) fn hoist_b(op: BinOp, a: &Expr, b: &Expr) -> bool {
+    let fam = |o: BinOp| matches!(o, BinOp::Mul | BinOp::Div);
+    matches!(op, BinOp::Sub | BinOp::Div)
+        && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4
+        && !fard()
+        && std::env::var("NODHOIST").is_err()
+        && matches!(&strip_dcasts(a).kind, ExprKind::Bin(o, x, y) if matches!(o, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && fam(*o) == fam(op) && crate::freassoc::plain(x) && crate::freassoc::plain(y))
+        && matches!(&b.kind, ExprKind::Cast(x, _) if !dbl(&x.ty) && crate::freassoc::plain(x))
+}
+
 pub(crate) fn dcopy_rw0(level: u32, skip: bool, rt: usize) -> bool {
     level == 0 && skip && (2..=4).contains(&rt) && DCOPY.with(|c| c.get()) && std::env::var("NOSNAPCOPY").is_err()
 }
@@ -966,6 +979,11 @@ impl Planner {
                     if let Some(t) = h {
                         free_slot(t);
                     }
+                } else if hoist_b(*op, a, b) {
+                    self.push(b);
+                    let tb = alloc_slot();
+                    self.push(a);
+                    free_slot(tb);
                 } else if condop(a) {
                     self.push(a);
                     self.push(b);
@@ -1594,6 +1612,10 @@ impl<'a> Gen<'a> {
                 Some(t) => self.d_push_temp(t, false),
                 None => self.d_push(a),
             }
+        } else if hoist_b(op, a, b) {
+            let tb = self.d_spill(b);
+            self.d_push(a);
+            self.d_push_temp(tb, neg);
         } else if condop(a) {
             // (a ?: on the left: its temporary kept as its copy (gold
             // probe d17_seed4 h5))

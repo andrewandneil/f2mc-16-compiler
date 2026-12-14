@@ -28,6 +28,17 @@ fn fam(op: BinOp) -> Option<bool> {
     }
 }
 
+/// The sign of a term under `a`, as the second operand of `b`.
+fn compose(a: BinOp, b: BinOp) -> BinOp {
+    let neg = comm(a) != comm(b);
+    match (a, neg) {
+        (BinOp::Mul | BinOp::Div, false) => BinOp::Mul,
+        (BinOp::Mul | BinOp::Div, true) => BinOp::Div,
+        (_, false) => BinOp::Add,
+        (_, true) => BinOp::Sub,
+    }
+}
+
 fn comm(op: BinOp) -> bool {
     matches!(op, BinOp::Mul | BinOp::Add)
 }
@@ -61,6 +72,17 @@ fn peel(mut e: &Expr) -> &Expr {
     e
 }
 
+/// `acc op h`, h the chain's last term. A worked-out double h of a
+/// commutative op goes on the left, so that it is worked out first into a
+/// slot, as the original does (probes l35 n7, l32_rf h3).
+fn last(op: BinOp, acc: Expr, h: &Expr, top: &Expr) -> Expr {
+    if comm(op) && heavy(h) && top.ty.size(&crate::ast::Model::default()) == 8 && std::env::var("NOFHOIST").is_err() {
+        bin(op, h.clone(), acc, top)
+    } else {
+        bin(op, acc, h.clone(), top)
+    }
+}
+
 fn konst(e: &Expr) -> bool {
     let mut x = e;
     while let ExprKind::Cast(y, _) = &x.kind {
@@ -83,6 +105,11 @@ fn bin(op: BinOp, a: Expr, b: Expr, like: &Expr) -> Expr {
 /// them last; probes rf, rh).
 fn heavy(e: &Expr) -> bool {
     !matches!(peel(e).kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_))
+}
+
+/// A variable or a constant (a leaf the chain reads in place).
+pub(crate) fn plain(e: &Expr) -> bool {
+    !heavy(e)
 }
 
 fn zero(e: &Expr) -> bool {
@@ -146,6 +173,11 @@ fn reorder(e: &Expr) -> Option<Expr> {
     match (ll, rl) {
         // (an operand worked out by a conversion: left where it is when it
         // is the outer one or both inner ones are; probes rf h1-h14, re)
+        // (the outer operand worked out, the inner pair plain and
+        // commutative: swapped (probe l32_rf h5, h6, h11))
+        (Some((op1, a, b)), None) if heavy(r) && comm(op1) && link(a, f, e).is_none() && link(b, f, e).is_none() && !heavy(a) && !heavy(b) && !konst(a) && !konst(b) && e.ty.size(&crate::ast::Model::default()) == 8 => {
+            Some(bin(*op2, bin(op1, b.clone(), a.clone(), e), (**r).clone(), e))
+        }
         (Some((op1, a, b)), None) if link(b, f, e).is_none() && !heavy(r) && !(heavy(a) && heavy(b)) && !(heavy(a) && !comm(op1) && link(a, f, e).is_none()) => {
             // (a commutative pair: the worked-out side on the right)
             let (a, b) = if comm(op1) && link(a, f, e).is_none() && heavy(a) && !heavy(b) { (b, a) } else { (a, b) };
@@ -153,12 +185,38 @@ fn reorder(e: &Expr) -> Option<Expr> {
             // (B on the left of a commutative op1: `K * (b / 3.0)`)
             Some(if comm(op1) { bin(op1, b.clone(), p, e) } else { bin(op1, p, b.clone(), e) })
         }
+        // (`x op2 (H op1 z)`, H worked out, op1 `/` or `-`: `(x op z) op2
+        // H`, op the composed sign of z (probes l35 n7, n12, l36 k1-k3))
+        (None, Some((op1, y, z))) if link(y, f, e).is_none() && link(z, f, e).is_none() && !heavy(l) && heavy(y) && !heavy(z) && !comm(op1) => {
+            let oz = compose(*op2, op1);
+            let inner = if comm(oz) { bin(oz, z.clone(), (**l).clone(), e) } else { bin(oz, (**l).clone(), z.clone(), e) };
+            Some(last(*op2, inner, y, e))
+        }
+        // (`x op1 (y op2 (z op3 w))`, all plain: x, then the terms last
+        // first, each with its composed sign (probes l35 n1-n5, l36 k6,
+        // k7); deeper: left alone (l36 k5))
+        (None, Some((op1, y, r2))) if link(y, f, e).is_none() && !heavy(l) && !heavy(y) && link(r2, f, e).map_or(false, |(_, z, w)| link(z, f, e).is_none() && link(w, f, e).is_none() && !heavy(z) && !heavy(w)) => {
+            let (op3, z, w) = link(r2, f, e).unwrap();
+            let oy = *op2;
+            let oz = compose(*op2, op1);
+            let ow = compose(oz, op3);
+            let first = if comm(ow) { bin(ow, w.clone(), (**l).clone(), e) } else { bin(ow, (**l).clone(), w.clone(), e) };
+            Some(bin(oy, bin(oz, first, z.clone(), e), y.clone(), e))
+        }
+        // (`x op1 ((y op2 z) op3 w)`, op2 commutative, all plain: x, z, y,
+        // w, each with its composed sign (probe l35 n6))
+        (None, Some((op3, r2, w))) if !heavy(l) && link(w, f, e).is_none() && !heavy(w) && link(r2, f, e).map_or(false, |(o, y, z)| comm(o) && link(y, f, e).is_none() && link(z, f, e).is_none() && !heavy(y) && !heavy(z)) => {
+            let (op2x, y, z) = link(r2, f, e).unwrap();
+            let oz = compose(*op2, op2x);
+            let first = if comm(oz) { bin(oz, z.clone(), (**l).clone(), e) } else { bin(oz, (**l).clone(), z.clone(), e) };
+            Some(bin(compose(*op2, op3), bin(*op2, first, y.clone(), e), w.clone(), e))
+        }
         (None, Some((op1, y, z))) if link(y, f, e).is_none() && link(z, f, e).is_none() && !heavy(l) && !(heavy(y) && heavy(z)) && !(heavy(y) && !comm(op1)) => {
             // (the worked-out one last)
             let (y, z) = if heavy(y) { (z, y) } else { (y, z) };
             let p = if comm(*op2) { bin(*op2, y.clone(), (**l).clone(), e) } else { bin(*op2, (**l).clone(), y.clone(), e) };
             let o = if comm(*op2) { op1 } else { inv(op1) };
-            Some(bin(o, p, z.clone(), e))
+            Some(last(o, p, z, e))
         }
         (Some((op1, a, b)), Some((op3, c, d))) if comm(*op2) && op1 == *op2 && op3 == *op2 && [a, b, c, d].iter().all(|x| link(x, f, e).is_none()) => {
             // (plain leaves first, the first two swapped; then the others,
@@ -171,7 +229,7 @@ fn reorder(e: &Expr) -> Option<Expr> {
             }
             let mut x = bin(*op2, p[1].clone(), p[0].clone(), e);
             for y in p[2..].iter().chain(h.iter()) {
-                x = bin(*op2, x, (*y).clone(), e);
+                x = last(*op2, x, y, e);
             }
             Some(x)
         }
