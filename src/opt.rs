@@ -3178,7 +3178,11 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
             continue;
         }
         // (the same line marker on both sides of a dropped label: once)
-        if dropped && is_line(&l) && out.last() == Some(&l) && !(std::env::var("NODUPKEEP").is_err() && out.len() >= 2 && matches!(&out[out.len() - 2], Line::Label(m) if body[..i].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == m)))) {
+        // (but not after two markers following an instruction: a for's step,
+        // its closing lines and its test label all on one line; probe pr1 p2
+        // c; an empty while body after its own label still once, ext
+        // (NOLINE3))
+        if dropped && is_line(&l) && out.last() == Some(&l) && !(std::env::var("NOLINE3").is_err() && out.len() >= 3 && is_line(&out[out.len() - 2]) && matches!(&out[out.len() - 3], Line::Ins(..))) && !(std::env::var("NODUPKEEP").is_err() && out.len() >= 2 && matches!(&out[out.len() - 2], Line::Label(m) if body[..i].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == m)))) {
             dropped = false;
             continue;
         }
