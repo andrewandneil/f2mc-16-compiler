@@ -13894,7 +13894,17 @@ impl<'a> Gen<'a> {
                                 // (0 - x: x first, kept in a long register;
                                 // SUBL takes A less it)
                                 self.ev(x);
-                                let r = self.rt;
+                                let mut r = self.rt;
+                                // (a word held in RW0, as a pointer for the
+                                // store: the next long register, RL2, not
+                                // RL0 over it; gold mrc-rtl
+                                // member-cond-shift-crash (NONEGLALIGN))
+                                if r % 2 == 1 && std::env::var("NONEGLALIGN").is_err() {
+                                    r += 1;
+                                    if (2..4).contains(&r) {
+                                        r = 4;
+                                    }
+                                }
                                 self.use_reg(r);
                                 self.use_reg(r + 1);
                                 self.emit("MOVL", &format!("RL{}, A", r / 2));

@@ -98,6 +98,8 @@ struct Specs {
     interrupt: bool,
     nosavereg: bool,
     inline: bool,
+    /// (no specifier written at all)
+    bare: bool,
 }
 
 fn is_type_kw(s: &str) -> bool {
@@ -348,6 +350,7 @@ impl<'a> Parser<'a> {
         if self.eat(";") {
             return;
         }
+        let (first_line, first_file) = (self.line(), self.file());
         loop {
             let line = self.line();
             let file = self.file();
@@ -374,7 +377,11 @@ impl<'a> Parser<'a> {
                 let ty = if ty.is_func() { self.apply_func_specs(ty, &specs) } else { ty };
                 let v = self.declare_global(name, ty, specs.storage.unwrap_or(Storage::None), line, file);
                 if self.eat("=") {
-                    let init = self.initializer(&v.borrow().ty.clone());
+                    // (the type taken first: the initializer may name the
+                    // variable itself, `int x = x;` (mrc-rtl
+                    // filescope-neg-assign-panic))
+                    let vty = v.borrow().ty.clone();
+                    let init = self.initializer(&vty);
                     self.check_const_init(&v, &init);
                     self.fix_array_size(&v, &init);
                     let mut vb = v.borrow_mut();
@@ -386,6 +393,13 @@ impl<'a> Parser<'a> {
             if !self.eat(",") {
                 break;
             }
+        }
+        // (no declaration specifier at all, not a function's definition: a
+        // warning once, after the declaration's own (NOW1077C; mrc-rtl
+        // filescope-neg-assign-panic, b2/msg))
+        if specs.bare && std::env::var("NOW1077C").is_err() {
+            let f = self.files.get(first_file as usize).cloned().unwrap_or_default();
+            eprintln!("*** {}({}) W1077C: external declaration has no declaration specifier", f, first_line);
         }
         self.expect(";");
     }
@@ -418,7 +432,13 @@ impl<'a> Parser<'a> {
         if !ok(init) {
             let name = v.borrow().name.clone();
             let f = self.files.get(self.file() as usize).cloned().unwrap_or_default();
-            eprintln!("*** {}({}) E4032C: initialization: constant expression is expected for variable: `{}'", f, self.prev_line(), name);
+            // (the kind named as FCC907S does: a file scope or a static
+            // variable (NOE4032KIND; mrc-rtl filescope-neg-assign-panic))
+            let kind = {
+                let b = v.borrow();
+                if std::env::var("NOE4032KIND").is_ok() { "variable" } else if b.storage == Storage::Static { "static variable" } else if b.global { "file scope variable" } else { "variable" }
+            };
+            eprintln!("*** {}({}) E4032C: initialization: constant expression is expected for {}: `{}'", f, self.prev_line(), kind, name);
             self.unit.errors += 1;
         }
     }
@@ -598,7 +618,7 @@ impl<'a> Parser<'a> {
             seen_any = true;
             self.i += 1;
         }
-        let _ = seen_any;
+        s.bare = !seen_any;
         if s.ty.is_none() {
             let b = match basic {
                 Some("void") => Base::Void,
