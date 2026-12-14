@@ -337,6 +337,8 @@ pub struct Gen<'a> {
     ina_ext: usize,
     /// a byte register local being set from a wider value
     rv_narrow: bool,
+    /// (a long's explicit narrowing stored as a byte: not extended (NOLNARST))
+    byte_dest: bool,
     /// (a far struct's member offset for the element address being made)
     far_member_off: Option<i32>,
     far_member_used: bool,
@@ -774,6 +776,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             kf_tail: None,
             last_real: false,
             rv_narrow: false,
+            byte_dest: false,
             far_member_off: None,
             far_member_used: false,
             ix_var: None,
@@ -2839,7 +2842,21 @@ impl<'a> Gen<'a> {
             flocals.extend(crate::opt::synth_locals(&body));
             crate::opt::SWONE_VARS.with(|x| x.borrow_mut().clear());
             let pre_lines = crate::opt::def_use_lines(&body, &flocals, &Default::default());
-            let (dead, in_a, wide) = crate::opt::locals(&mut body, &flocals);
+            let (mut dead, in_a, wide) = crate::opt::locals(&mut body, &flocals);
+            // (a local whose address only a dead local took: no longer
+            // read anywhere, given no place (NODEADADDR; gold probe pa6,
+            // ext proceedNMTerror))
+            if std::env::var("NODEADADDR").is_err() {
+                let mut seen: std::collections::HashSet<crate::opt::VKey> = Default::default();
+                crate::opt::each_expr(&body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { seen.insert(crate::opt::vkey(v)); }));
+                for l in &f.locals {
+                    let k = crate::opt::vkey(l);
+                    let b = l.borrow();
+                    if b.addr_taken && b.storage != Storage::Static && b.ty.q & Q_VOLATILE == 0 && !seen.contains(&k) && !dead.contains(&k) {
+                        dead.insert(k);
+                    }
+                }
+            }
             self.in_a_wide = wide;
             self.var_lines = crate::opt::def_use_lines(&body, &flocals, &dead);
             // (a local whose constant was carried past a one-exit switch:
@@ -2855,6 +2872,8 @@ impl<'a> Gen<'a> {
             UNR_PLAN.with(|m| m.borrow_mut().clear());
             UNR_SUM.with(|m| m.borrow_mut().clear());
             UNR_SETS.with(|m| m.borrow_mut().clear());
+            crate::opt::UNR_FV.with(|m| m.borrow_mut().clear());
+            crate::opt::UNR_LONE.with(|m| m.borrow_mut().clear());
             self.unr_defer.clear();
             if self.in_late && self.loops_late() && !self.no_unroll && std::env::var("NOUNROLL").is_err() && !self.cfg.kopts.iter().any(|k| k == "NOUNROLL") {
                 let mut ucs = vec![];
@@ -8362,6 +8381,20 @@ impl<'a> Gen<'a> {
         // once after the copies)
         let sv = step.and_then(|st| if let ExprKind::IncDec(_, _, w) = &strip_casts(st).kind { if let ExprKind::Var(v) = &strip_casts(w).kind { Some((v.clone(), w.ty.clone())) } else { None } } else { None });
         let reads_v = sv.as_ref().map_or(false, |(v, _)| { let mut hit = false; crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)))); hit });
+        // (read as a value, not only for elements' addresses: stepped in
+        // each copy instead (NOUNRFVVAL; gold probe us f2))
+        let reads_v = reads_v && !(std::env::var("NOUNRFVVAL").is_err() && sv.as_ref().map_or(false, |(v, _)| {
+            let (mut all, mut addr) = (0usize, 0usize);
+            crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| {
+                if matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) { all += 1; }
+                if let ExprKind::Bin(BinOp::Add, a, c) = &y.kind {
+                    if y.ty.is_ptr() {
+                        addr += [a, c].iter().filter(|x| matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v))).count();
+                    }
+                }
+            }));
+            addr < all
+        }));
         let copy_j = |j: i64| -> Stmt {
             let mut b = body.clone();
             if let (true, Some((v, vty))) = (reads_v && j > 0, sv.as_ref()) {
@@ -8388,11 +8421,23 @@ impl<'a> Gen<'a> {
             let mut b = copy_j(j);
             if let (Some((t, ts)), true) = (sum.as_ref(), j > 0) {
                 crate::opt::stmt_exprs_mut(&mut b, &mut |e| {
-                    if let ExprKind::Assign(Some(BinOp::Add), l, _) = &mut e.kind {
-                        if matches!(&strip_casts(l).kind, ExprKind::Var(w) if Rc::ptr_eq(w, t)) {
-                            let (lt, ll) = (l.ty.clone(), l.line);
-                            **l = Expr { kind: ExprKind::Var(ts[j as usize - 1].clone()), ty: lt, line: ll };
+                    let is_t = |l: &Expr| matches!(&strip_casts(l).kind, ExprKind::Var(w) if Rc::ptr_eq(w, t));
+                    let nv = |l: &Expr| Expr { kind: ExprKind::Var(ts[j as usize - 1].clone()), ty: l.ty.clone(), line: l.line };
+                    match &mut e.kind {
+                        ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), l, _) if is_t(l) => {
+                            **l = nv(l);
                         }
+                        ExprKind::Assign(None, l, r) if is_t(l) => {
+                            **l = nv(l);
+                            let r = crate::opt::strip_casts_mut_pub(r);
+                            if let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &mut r.kind {
+                                let a = crate::opt::strip_casts_mut_pub(a);
+                                if is_t(a) {
+                                    *a = nv(a);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -12662,6 +12707,7 @@ impl<'a> Gen<'a> {
                 self.address_of(x)
             }
             ExprKind::Cast(x, implicit) => {
+                let bdest = std::mem::take(&mut self.byte_dest);
                 if !*implicit && sz == 1 && x.ty.size(&self.m) >= 2 && const_of(x).is_none() {
                     // an explicit narrowing used as a value
                     let xs = x.ty.size(&self.m);
@@ -12696,7 +12742,11 @@ impl<'a> Gen<'a> {
                         }
                     }
                     self.ev(x);
-                    self.emit0(if signed { "EXT" } else { "ZEXT" });
+                    // (a long's, stored as a byte: not extended (NOLNARST;
+                    // gold probe nz2 f9))
+                    if !(bdest && xs == 4 && !x.ty.is_float()) {
+                        self.emit0(if signed { "EXT" } else { "ZEXT" });
+                    }
                 } else {
                     self.cast(x, &e.ty);
                 }
@@ -17923,6 +17973,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             if let (Some(Mem::Rv(n)), ExprKind::Cast(x, _)) = (self.mem_operand(l), &r.kind) {
                 if r.ty.size(&self.m) < x.ty.size(&self.m) && r.ty.size(&self.m) == 1 && matches!(x.kind, ExprKind::Var(_)) {
                     if let Some(m) = self.mem_operand(x).filter(|m| !matches!(m, Mem::Rv(_) | Mem::InA | Mem::InAx)) {
+                        // (a long's: read whole and extended (NOLNARRV;
+                        // gold probe nz1 f4))
+                        if x.ty.size(&self.m) == 4 && !x.ty.is_float() && std::env::var("NOLNARRV").is_err() {
+                            self.load_mem(&m, &x.ty);
+                            self.emit0(if r.ty.is_signed() { "EXT" } else { "ZEXT" });
+                            self.use_reg(n as usize);
+                            self.emit("MOVW", &format!("VW{}, A", n));
+                            return;
+                        }
                         self.load_mem(&m.offset(0), &r.ty);
                         self.use_reg(n as usize);
                         self.emit("MOVW", &format!("VW{}, A", n));
@@ -19617,7 +19676,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     }
                     if disp == 0 && sz <= 2 && self.mem_operand(pb).is_some() && !pb.ty.is_far_ptr(&self.m) && !io_rd {
                         // value, then address: MOVW @AL, AH (no long form)
+                        self.byte_dest = sz == 1 && self.level() >= 1 && matches!(r.kind, ExprKind::Cast(_, false)) && std::env::var("NOLNARST").is_err();
                         self.ev(r);
+                        self.byte_dest = false;
                         let m = self.mem_operand(pb).unwrap();
                         self.load_mem(&m, &pb.ty);
                         let s = match sz {
@@ -25005,6 +25066,28 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let _ = pre;
             return;
         }
+        // (optimized, `++*p` of a long, p a near pointer in the frame: the
+        // sum in RL0 over the pointer's register, the pointer read again
+        // into RW4 for the store, the value back from RL0 (NOLINCP; gold
+        // probe o34/inc h5))
+        if sz == 4 && pre && inc && step == 1 && x.ty.is_integer() && self.rt == 0 && self.level() >= 1 && std::env::var("NOLINCP").is_err() {
+            if let ExprKind::Deref(p) = &x.kind {
+                if let Some(pm @ Mem::Frame(_)) = self.mem_operand(strip_casts(p)).filter(|_| strip_casts(p).ty.is_ptr() && !strip_casts(p).ty.is_far_ptr(&self.m) && matches!(&strip_casts(p).kind, ExprKind::Var(_))) {
+                    self.use_reg(0);
+                    self.use_reg(1);
+                    self.use_reg(4);
+                    self.emit("MOVW", &format!("RW0, {}", pm.fmt()));
+                    self.load_const(1, 4, false);
+                    self.emit("ADDL", "A, @RW0");
+                    self.emit("MOVL", "RL0, A");
+                    self.emit("MOVW", &format!("RW4, {}", pm.fmt()));
+                    self.emit("MOVL", "A, RL0");
+                    self.emit("MOVL", "@RW4, A");
+                    self.emit("MOVL", "A, RL0");
+                    return;
+                }
+            }
+        }
         // (anything else, a long or far pointer through a pointer: made as
         // `x += step` with its value, the old value got back from it (was
         // no code at all: wrong code; an/longincval))
@@ -28729,6 +28812,26 @@ fn unr_plan_forvar(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, b
     // summed in the body: not (the original splits the sum), but for a
     // body of the sum alone (NOUNRSUM))
     let sum = unr_sum_of(body, v, nv);
+    // (a body of `t ^= e` alone (or |=, &=), t a word local: unrolled,
+    // not split (NOUNRXOR; gold probe us f12))
+    let lone = if sum.is_none() && std::env::var("NOUNRXOR").is_err() {
+        let s = match body { Stmt::Block(b, ..) if b.len() == 1 => &b[0], s => s };
+        match s {
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Assign(Some(BinOp::Xor | BinOp::Or | BinOp::And), l, r) => match &strip_casts(l).kind {
+                    ExprKind::Var(t) if !Rc::ptr_eq(t, v) && !Rc::ptr_eq(t, nv) && word_local(t) && { let mut hit = false; crate::ast::walk_expr(r, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(w, t)) || matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); !hit } => Some(t.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    } else { None };
+    // (its copies' reads and sets outweigh the others')
+    if let Some(t) = &lone {
+        crate::opt::UNR_LONE.with(|m| m.borrow_mut().insert(crate::opt::vkey(t)));
+    }
+    let sum = sum.or(lone);
     let mut ok = true;
     crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
         ExprKind::Var(w) if Rc::ptr_eq(w, v) && std::env::var("NOUNRFVREAD").is_ok() => ok = false,
@@ -28751,7 +28854,17 @@ fn unr_sum_of(body: &Stmt, v: &VarRef, nv: &VarRef) -> Option<VarRef> {
         s => s,
     };
     let Stmt::Expr(e) = s else { return None };
-    let ExprKind::Assign(Some(BinOp::Add), l, r) = &e.kind else { return None };
+    // (`t -= e` and `t = t + e`, `t = t - e` too (NOUNRSUM2; gold probe us f7 f11))
+    let s2 = std::env::var("NOUNRSUM2").is_err();
+    let (l, r) = match &e.kind {
+        ExprKind::Assign(Some(BinOp::Add), l, r) => (l, r),
+        ExprKind::Assign(Some(BinOp::Sub), l, r) if s2 => (l, r),
+        ExprKind::Assign(None, l, r) if s2 => match &strip_casts(r).kind {
+            ExprKind::Bin(BinOp::Add | BinOp::Sub, a, r) if same_lvalue(strip_casts(a), strip_casts(l)) => (l, r),
+            _ => return None,
+        },
+        _ => return None,
+    };
     let ExprKind::Var(t) = &strip_casts(l).kind else { return None };
     let b = t.borrow();
     if Rc::ptr_eq(t, v) || Rc::ptr_eq(t, nv) || b.global || !matches!(b.storage, Storage::Auto | Storage::Register) || b.addr_taken || b.ty.size(&Model::default()) != 2 || !b.ty.is_integer() || b.ty.q & Q_VOLATILE != 0 || b.name.starts_with('.') {
@@ -28823,6 +28936,7 @@ fn unroll_prep(s: &mut Stmt, out: &mut Vec<VarRef>) {
                     let p = UnrPlan { k: 8, n: -2, sub: true, rem: 2, start: a };
                     UNR_PLAN.with(|m| m.borrow_mut().insert(Rc::as_ptr(&uc) as usize, p));
                     if std::env::var("DBGUNR").is_ok() { eprintln!("UNR forvar line {} {}", line, v.borrow().name); }
+                    crate::opt::UNR_FV.with(|m| m.borrow_mut().insert(crate::opt::vkey(&v)));
                     let ExprKind::Var(nv) = &strip_casts(c.as_ref().map(|c| match &strip_casts(c).kind { ExprKind::Bin(_, _, n) => &**n, _ => c }).unwrap()).kind else { unreachable!() };
                     if let Some(t) = unr_sum_of(body, &v, nv) {
                         // (the copies' partial sums: frame words of their own)
