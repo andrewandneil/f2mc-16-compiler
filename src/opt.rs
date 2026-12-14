@@ -31,6 +31,23 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOSWEMPTY").is_err() {
         stmts(&mut body, &mut empty_switch);
     }
+    // (a constant cast to void, as va_end: nothing (NOVOIDK; rtl printf
+    // `n = _doprnt(..); va_end(ap); return n;`))
+    if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOVOIDK").is_err() {
+        let voidk = |s: &Stmt| {
+            if let Stmt::Expr(e) = s {
+                let mut x = e;
+                while let ExprKind::Cast(y, _) = &x.kind { x = y; }
+                return matches!(x.kind, ExprKind::Const(_)) && e.ty.is_void() && !matches!(e.kind, ExprKind::Const(_));
+            }
+            false
+        };
+        stmts(&mut body, &mut |s| {
+            if let Stmt::Block(v, ..) = s {
+                v.retain(|x| !voidk(x));
+            }
+        });
+    }
     // (a struct read through a pointer, its value unused: only the
     // pointer's step)
     if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NODISCST").is_err() {
@@ -3514,8 +3531,17 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     continue;
                 }
             }
+            // (a long tested for zero and branched on: A still holds it
+            // (NORLLBR; rtl free))
+            if op == "MOVL" && a.starts_with("A, ") && !a.contains("ADB:") && !a.starts_with("A, #") && std::env::var("NORLLBR").is_err() {
+                let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                if matches!(it.next(), Some(Line::Br(o, p, _)) if (o == "BEQ" || o == "BNE") && p.is_empty())
+                    && matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVL" && p == a) {
+                    continue;
+                }
+            }
             // (a long just stored to a symbol: A holds it)
-            if op == "MOVL" && (a.starts_with("A, _") || a.starts_with("A, VL") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
+            if op == "MOVL" && (a.starts_with("A, _") || std::env::var("NORLLADB").is_err() && a.starts_with("A, ADB:_") || std::env::var("NORLLADB").is_err() && a.starts_with("A, ADB:LI_") || a.starts_with("A, VL") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) {
                     continue;
@@ -3578,6 +3604,21 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     }
                     && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)));
                 let prev = if ptest { None } else { prev };
+                // (a parameter copied straight into its register, zero tested
+                // at once and branched on: read again after (NOPZTEST2; rtl
+                // malloc))
+                let ptest2 = std::env::var("NOPZTEST2").is_err() && !swk && {
+                    let v: Vec<(usize, &Line)> = out.iter().enumerate().rev().filter(|(_, x)| !matches!(x, Line::Dbg(_))).take(4).collect();
+                    v.len() >= 3
+                        && matches!(v[0].1, Line::Br(o, p, _) if matches!(o.as_str(), "BEQ" | "BNE") && p.is_empty())
+                        && matches!(v[1].1, Line::Ins(o, q) if o == "MOVW" && *q == format!("A, {}", r))
+                        && (v.len() == 4 && matches!(v[2].1, Line::Ins(o, q) if o == "MOVW" && *q == format!("{}, A", r))
+                            && matches!(v[3].1, Line::Ins(o, q) if o == "MOVW" && q.starts_with("A, @RW3+") && !q.contains("+-"))
+                            && !out[..v[3].0].iter().any(|x| is_line(x))
+                            || matches!(v[2].1, Line::Ins(o, q) if o == "MOVW" && q.starts_with(&format!("{}, @RW3+", r)) && !q.contains("+-"))
+                            && !out[..v[2].0].iter().any(|x| is_line(x)))
+                };
+                let prev = if ptest2 { None } else { prev };
                 // (a parameter's prologue copy: loaded straight into its
                 // register, so A does not hold it (NOPROREL; ext Timer.c
                 // setTime16))
@@ -4044,7 +4085,17 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                 continue;
             }
             // (a loop's entry jump reached past a break's line: kept)
-            if body[i + 1..j].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}entry")) && body[i + 1..j].iter().filter(|l| is_line(l)).count() >= 2 {
+            if body[i + 1..j].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}entry")) && (body[i + 1..j].iter().filter(|l| is_line(l)).count() >= 2 || std::env::var("NOTHRFALL").is_err() && {
+                // (or fallen into from the code before it (NOTHRFALL; gold
+                // probe lblret t4, rtl atoi))
+                let mut k = i;
+                while k > 0 && matches!(body[k - 1], Line::Dbg(_) | Line::Label(_)) { k -= 1; }
+                k > 0 && match &body[k - 1] {
+                    Line::Br(o, _, _) => o != "BRA",
+                    Line::Ins(o, _) => !matches!(o.as_str(), "RET" | "RETP" | "RETI" | "JMP" | "JMPP"),
+                    _ => true,
+                }
+            }) {
                 continue;
             }
             if let Some(Line::Br(o, a, t)) = body.get(j) {
@@ -4606,8 +4657,30 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = if std::env::var("NODEADIX").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 { dead_index_movea(body) } else { body };
     let body = if std::env::var("NOPDIRECT").is_err() { param_direct(body) } else { body };
     ptrace(20, &body);
+    let body = self_copy(body);
     let body = drop_unused_labels(body);
     if std::env::var("NOBLK128").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 { block_line_128(body) } else { body }
+}
+
+/// A register copied to itself through A, A loaded again from it next:
+/// both dropped (NOSELFCP; rtl toupper), after the jumps are settled.
+fn self_copy(body: Vec<Line>) -> Vec<Line> {
+    if std::env::var("NOSELFCP").is_err() {
+        let mut v: Vec<Line> = Vec::with_capacity(body.len());
+        let mut i = 0;
+        while i < body.len() {
+            if let (Line::Ins(o1, a1), Some(Line::Ins(o2, a2))) = (&body[i], body.get(i + 1)) {
+                if o1 == "MOVW" && o2 == "MOVW" && a1.starts_with("A, ") && (a1[3..].starts_with("RW") || a1[3..].starts_with("VW")) && *a2 == format!("{}, A", &a1[3..])
+                    && matches!(body[i + 2..].iter().find(|x| !matches!(x, Line::Dbg(_) | Line::Label(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a == a1) {
+                    i += 2;
+                    continue;
+                }
+            }
+            v.push(body[i].clone());
+            i += 1;
+        }
+        v
+    } else { body }
 }
 
 /// A straight run of more than 128 statements: the 129th's line marked

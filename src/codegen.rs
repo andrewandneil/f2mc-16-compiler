@@ -251,7 +251,13 @@ pub struct Gen<'a> {
     /// RW0 was passed over for a held value (free for a struct copy)
     rw0_skip: bool,
     /// the next ?: temporary after its one inner ?:'s
-    cond_swap: bool,
+    cond_swap: usize,
+    pinc_defer: bool,
+    loop_do: Vec<bool>,
+    ta_last: Vec<Option<*const Stmt>>,
+    far_member_small: bool,
+    pinc_pending: Vec<(String, String, String)>,
+    cond_desc: usize,
     /// a held register is knowingly replaced (by a value derived from it)
     reuse_ok: bool,
     /// registers below `rt` that hold nothing (bit n: RWn)
@@ -698,7 +704,13 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             then_first: Default::default(),
             aw_pend: vec![],
             rw0_skip: false,
-            cond_swap: false,
+            cond_swap: 0,
+            pinc_defer: false,
+            loop_do: vec![],
+            ta_last: vec![],
+            far_member_small: false,
+            pinc_pending: vec![],
+            cond_desc: 0,
             reuse_ok: false,
             free_mask: 0,
             ix_r1: None,
@@ -897,6 +909,19 @@ impl<'a> Gen<'a> {
     }
 
     fn emit(&mut self, op: &str, args: &str) {
+        // (a far pointer's deferred step: after the access through its copy)
+        if !self.pinc_pending.is_empty() {
+            if let Some(i) = self.pinc_pending.iter().position(|p| args.contains(&p.0)) {
+                let p = self.pinc_pending.remove(i);
+                self.emit_body(op, args);
+                self.emit_body(&p.1, &p.2);
+                return;
+            }
+        }
+        self.emit_body(op, args);
+    }
+
+    fn emit_body(&mut self, op: &str, args: &str) {
         if let Ok(w) = std::env::var("DBGEMITBT") {
             if format!("{} {}", op, args) == w {
                 eprintln!("{}", std::backtrace::Backtrace::force_capture());
@@ -5109,7 +5134,12 @@ impl<'a> Gen<'a> {
                 } else if self.fld_src_first(e) {
                 } else {
                     let at = self.out.len();
+                    self.pinc_defer = self.level() >= 1 && self.m.far_data && std::env::var("NOPINCDEFER").is_err();
                     self.effect(e);
+                    self.pinc_defer = false;
+                    for (_, o, a) in std::mem::take(&mut self.pinc_pending) {
+                        self.emit(&o, &a);
+                    }
                     // -K SIZE: p->m = (x = v): the pointer loaded after the
                     // inner assignment, just before the value stored
                     let chain = matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(strip_casts(l).kind, ExprKind::Member(..) | ExprKind::Deref(_)) && matches!(strip_casts(r).kind, ExprKind::Assign(None, ..)));
@@ -5514,7 +5544,17 @@ impl<'a> Gen<'a> {
                 // (a then arm made only to jump over the else: no label of
                 // its own)
                 let keepj = matches!(&**a, Stmt::Block(_, _, st) if *st == crate::opt::KEEP_JUMP);
-                let lthen = if keepj { "L_99999".to_string() } else { self.new_label() };
+                // (optimized, in a loop, no else and the then arm only a
+                // return or break: the then's label after the else's
+                // (NOLTHENAFT; gold probe lblret))
+                // (the if the loop body's last statement, its then arm bare:
+                // not in braces)
+                let then_aft = !keepj && b.is_none() && self.level() >= 1 && !self.in_late && std::env::var("NOLTHENAFT").is_err()
+                    && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && self.loop_do.last() == Some(&false)
+                    && self.ta_last.last().is_some_and(|t| *t == Some(s as *const Stmt) || *t == Some(std::ptr::null()))
+                    && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))
+                    && matches!(&**a, Stmt::Return(..) | Stmt::Break(_));
+                let lthen = if keepj || then_aft { "L_99999".to_string() } else { self.new_label() };
                 // (an else made by moving a store into it: its label given
                 // in the late pass, the if's own the end's)
                 let late_else = !self.in_late && matches!(b.as_deref(), Some(Stmt::Block(_, _, st)) if *st == crate::opt::LATE_ELSE);
@@ -5620,7 +5660,7 @@ impl<'a> Gen<'a> {
                 if crate::opt::LEAD_DUP.with(|m| m.borrow().contains(line)) {
                     self.new_label();
                 }
-                if !keepj {
+                if !keepj && !then_aft {
                     self.label(&lthen);
                 }
                 // optimized: a test reading a bit field: its branch over a
@@ -5669,6 +5709,9 @@ impl<'a> Gen<'a> {
                     }
                 }
                 self.stmt_t(a, tail && matches!(**a, Stmt::Return(..)));
+                if then_aft {
+                    self.label_n += 1;
+                }
                 if let Stmt::Block(_, e, _) = **a {
                     self.inf_sync(e);
                 }
@@ -6097,6 +6140,7 @@ impl<'a> Gen<'a> {
                 let lend = self.new_label();
                 self.label(&ltop);
                 self.push_loop(None);
+                *self.loop_do.last_mut().unwrap() = true;
                 if let Stmt::Empty(l) = **body {
                     self.line(l & !crate::ast::EMPTY_STMT);
                 }
@@ -7357,6 +7401,12 @@ impl<'a> Gen<'a> {
         let aw_cont = aw_late && step.is_none() && std::env::var("NOAWCONT").is_err();
         let pre = if aw_cont { Some(lbody.clone()) } else { pre };
         self.push_loop(pre);
+        // (the body's last statement, for an if's numbering)
+        // (or any, in a loop without a test (NOTAALW; gold probe lblret v9))
+        *self.ta_last.last_mut().unwrap() = Some(if always && std::env::var("NOTAALW").is_err() { std::ptr::null() } else { match body {
+            Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(body as *const Stmt, |x| x as *const Stmt),
+            _ => body as *const Stmt,
+        } });
         // (-O 3, numbered again late: a loop without a test whose body never
         // falls through: no labels of its own after the body; its end the
         // label placed next)
@@ -8215,9 +8265,13 @@ impl<'a> Gen<'a> {
         f.conts.push(cont);
         f.cont_used.push(false);
         self.loop_ifn.push(self.if_nest);
+        self.loop_do.push(false);
+        self.ta_last.push(None);
     }
     /// Returns (continue label, continue used, break label, line of the first break).
     fn pop_loop(&mut self) -> (Option<String>, bool, Option<String>, Option<u32>) {
+        self.loop_do.pop();
+        self.ta_last.pop();
         {
             self.label_n += std::mem::take(&mut self.ct_defer);
         }
@@ -10989,11 +11043,13 @@ impl<'a> Gen<'a> {
             let fd = |g: &mut Self, x: &Expr| x.ty.size(&g.m) == 1 && matches!(x.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && ptr_disp(x).map_or(false, |(p, _)| p.ty.is_far_ptr(&g.m)) && g.mem_operand(x).is_none() && !has_call(x);
             if self.m.far_data && self.rt == 0 && !self.value_cmp && fd(self, sa) && fd(self, sb) && std::env::var("NOFARBB").is_err() {
                 let ma = self.read_operand(sa);
-                if matches!(ma, Mem::RegL(0, _)) {
-                    self.rt = 4;
+                // (a far pointer kept in a long register: read through it)
+                let kept = |m: &Mem| matches!(m, Mem::RegL(r, _) if *r != 0xff && *r & 0x80 != 0);
+                if matches!(ma, Mem::RegL(0, _)) || kept(&ma) {
+                    self.rt = if kept(&ma) { 0 } else { 4 };
                     let mb = self.read_operand(sb);
                     self.rt = 0;
-                    if matches!(mb, Mem::RegL(2, _)) {
+                    if matches!(mb, Mem::RegL(2, _)) || kept(&mb) || kept(&ma) && matches!(mb, Mem::RegL(0, _)) {
                         self.load_mem(&mb, &sb.ty);
                         self.load_mem(&ma, &sa.ty);
                         self.emit("CMPW", "A");
@@ -11928,6 +11984,23 @@ impl<'a> Gen<'a> {
 
     fn ev_in(&mut self, e: &Expr) {
         self.param_movea(e);
+        // (optimized: *p++ of a far byte pointer in a long register: read
+        // through it, then the register stepped (NOFPINCLD; rtl atoi))
+        if self.level() >= 1 && self.m.far_data && !self.f16 && std::env::var("NOFPINCLD").is_err() {
+            if let ExprKind::Deref(p) = &e.kind {
+                if let ExprKind::IncDec(inc, false, x) = &p.kind {
+                    if let (ExprKind::Var(_), Some(Mem::RvL(n))) = (&strip_casts(x).kind, self.mem_operand(x)) {
+                        if x.ty.is_far_ptr(&self.m) && x.ty.pointee().map(|t| t.size(&self.m)) == Some(1) && e.ty.size(&self.m) == 1 && e.ty.q & Q_VOLATILE == 0 {
+                            self.use_reg(n as usize);
+                            self.use_reg(n as usize + 1);
+                            self.load_mem(&Mem::RegL(0x80 | n, 0), &e.ty);
+                            self.emit(if *inc { "INCL" } else { "DECL" }, &Mem::RvL(n).fmt());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         // (optimized: *g++ of a global byte pointer: read through it, then
         // the pointer stepped in memory)
         if self.level() >= 1 && std::env::var("NOGPINC").is_err() {
@@ -11977,7 +12050,8 @@ impl<'a> Gen<'a> {
         }
         match &e.kind {
             // (a far pointer constant: an int widened with its sign)
-            ExprKind::Const(k) if sz == 4 && e.ty.is_ptr() && (0..=255).contains(k) && !PTR0Z.with(|c| std::ptr::eq(c.get(), e)) => {
+            // (optimized: as a long (NOPZCONST; rtl memchr `return NULL;`))
+            ExprKind::Const(k) if sz == 4 && e.ty.is_ptr() && (0..=255).contains(k) && !PTR0Z.with(|c| std::ptr::eq(c.get(), e)) && (self.level() == 0 || std::env::var("NOPZCONST").is_ok()) => {
                 self.load_const(*k, 2, false);
                 self.emit0("EXTW");
             }
@@ -12175,17 +12249,28 @@ impl<'a> Gen<'a> {
         let f = self.f.as_mut().unwrap();
         // in reverse order, like the locals
         let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
-        // (the one inner ?:'s temporary first (cond_swap))
-        let swap = std::mem::take(&mut self.cond_swap) && f.temp_sizes.get(k) == f.temp_sizes.get(k + 1) && k + 1 < f.temp_sizes.len();
-        let kk = if swap { k + 1 } else { k };
+        // (a ?: inside one taken in reverse: the innermost's first
+        // (cond_swap: how many))
+        if self.cond_desc > 0 {
+            let kk = k + self.cond_desc - 1;
+            self.cond_desc -= 1;
+            let off: u32 = f.temp_sizes.get(kk..).map(|x| x.iter().sum()).unwrap_or(3);
+            return self.cond_to_temp_in(e, Mem::Frame(-(off.max(2) as i32)));
+        }
+        // (the inner ?:s' temporaries first (cond_swap))
+        let n = std::mem::take(&mut self.cond_swap);
+        let swap = n > 0 && k + n < f.temp_sizes.len() && (k + 1..=k + n).all(|j| f.temp_sizes.get(j) == f.temp_sizes.get(k));
+        let kk = if swap { k + n } else { k };
         let off: u32 = f.temp_sizes.get(kk..).map(|x| x.iter().sum()).unwrap_or(3);
         let t = Mem::Frame(-(off.max(2) as i32));
         if !swap {
             f.temp_next += 1;
         }
         let t = if swap {
+            self.cond_desc = n;
             let t2 = self.cond_to_temp_in(e, t);
-            self.f.as_mut().unwrap().temp_next = k + 2;
+            self.cond_desc = 0;
+            self.f.as_mut().unwrap().temp_next = k + n + 1;
             return t2;
         } else { t };
         self.cond_to_temp_in(e, t)
@@ -12199,7 +12284,10 @@ impl<'a> Gen<'a> {
             }
             let lelse = self.new_label();
             let lend = self.new_label();
-            if !skip1 {
+            // (a || test: its label the third (NOCTLOR; rtl _doscan
+            // `c == 'd' || c == 'u' ? 10 : ..`))
+            let lor = matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) && self.level() == 0 && std::env::var("NOCTLOR").is_err();
+            if !skip1 && !lor {
                 self.label_n += 1;
             }
             let arm_line = if std::env::var("NOARML2").is_err() { self.arm_line() } else { None };
@@ -12472,6 +12560,18 @@ impl<'a> Gen<'a> {
                         self.use_reg(r + 1);
                         self.load_mem(&xm, &x.ty);
                         self.emit("MOVL", &format!("RL{}, A", r / 2));
+                        // (optimized, a byte step: INCL/DECL in place
+                        // (NOFPINCL; rtl strcpy `*d++ = *s2++`))
+                        if step == 1 && self.level() >= 1 && std::env::var("NOFPINCL").is_err() {
+                            // (in a statement: after the access (NOPINCDEFER;
+                            // rtl strncpy `*d++ = *s2++`))
+                            if self.pinc_defer {
+                                self.pinc_pending.push((format!("@RL{}", r / 2), (if *inc { "INCL" } else { "DECL" }).to_string(), xm.fmt()));
+                            } else {
+                                self.emit(if *inc { "INCL" } else { "DECL" }, &xm.fmt());
+                            }
+                            return Mem::RegL((r / 2) as u8, 0);
+                        }
                         self.load_const(step, 4, false);
                         self.emit(if *inc { "ADDL" } else { "SUBL" }, &format!("A, RL{}", r / 2));
                         self.store_mem(&xm, &x.ty);
@@ -12675,6 +12775,23 @@ impl<'a> Gen<'a> {
                             self.use_reg(5);
                             self.emit("MOVL", "RL2, A");
                             return Mem::RegL(2, 0);
+                        }
+                    }
+                }
+                // (optimized: through a far pointer kept in a long register:
+                // there, at the displacement (NORVLADDR; rtl strchr `*s`))
+                // (a member's too (NORVLMEM; rtl fseek `fp->flag`))
+                let mdisp = disp + member_off.unwrap_or(0);
+                let mok = member_off.is_none() || std::env::var("NORVLMEM").is_err();
+                if far && self.level() >= 1 && !self.f16 && mok && (member_off.is_some() && std::mem::take(&mut self.far_member_small) || member_off.is_none() && e.ty.size(&self.m) <= 2 && !e.ty.is_struct()) && (-128..=127).contains(&mdisp) && std::env::var("NORVLADDR").is_err() {
+                    if let ExprKind::Var(v) = &strip_casts(base).kind {
+                        if strip_casts(base).ty.is_far_ptr(&self.m) {
+                            if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(v)).copied() {
+                                self.use_reg(r as usize);
+                                self.use_reg(r as usize + 1);
+                                if member_off.is_some() { self.far_member_used = true; }
+                                return Mem::RegL(0x80 | r, mdisp);
+                            }
                         }
                     }
                 }
@@ -13263,6 +13380,7 @@ impl<'a> Gen<'a> {
                         if fold {
                             self.far_member_off = Some(*off as i32);
                             self.far_member_used = false;
+                            self.far_member_small = e.ty.size(&self.m) <= 2 && !e.ty.is_struct();
                         }
                         let m = self.address_operand(b);
                         self.far_member_off = None;
@@ -13519,6 +13637,14 @@ impl<'a> Gen<'a> {
         let from = &x.ty;
         let fs = from.size(&self.m);
         let ts = to.size(&self.m);
+        // (optimized: an integer constant made a far pointer: a long
+        // constant (NOPZCONST; rtl fopen `return NULL;`))
+        if ts == 4 && fs < 4 && to.is_ptr() && from.is_integer() && self.level() >= 1 && std::env::var("NOPZCONST").is_err() {
+            if let ExprKind::Const(k) = x.kind {
+                self.load_const(k, 4, false);
+                return;
+            }
+        }
         // a near data pointer made far: its bank DTB, not 0 (NONEARFAR;
         // wrong code before: ZEXTW gave bank 0; gold probe nl1 t8)
         if ts == 4 && fs == 2 && to.is_ptr() && from.is_ptr() && !from.is_far_ptr(&self.m) && !from.pointee().map_or(false, |t| t.is_func()) && std::env::var("NONEARFAR").is_err() {
@@ -18823,6 +18949,21 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                     self.use_reg(n as usize);
                                     self.store_mem(&Mem::Vp(n, 0), &ty);
                                     self.emit(if *inc { "INCW" } else { "DECW" }, &format!("VW{}", n));
+                                    return;
+                                }
+                            }
+                            // (a far one in a long register too: INCL
+                            // (NOFPINCST; rtl memset `*p++ = (unsigned char)c`))
+                            if let (ExprKind::Var(xv), Some(Mem::RvL(n))) = (&strip_casts(x).kind, self.mem_operand(x)) {
+                                let xk = crate::opt::vkey(xv);
+                                let mut refs = false;
+                                crate::ast::walk_expr(r, &mut |y| refs |= matches!(&y.kind, ExprKind::Var(v) if crate::opt::vkey(v) == xk));
+                                if !refs && x.ty.is_far_ptr(&self.m) && self.m.far_data && !self.f16 && x.ty.pointee().map(|t| t.size(&self.m)) == Some(1) && !has_call(r) && !calls_helper(r) && std::env::var("NOFPINCST").is_err() {
+                                    self.ev(r);
+                                    self.use_reg(n as usize);
+                                    self.use_reg(n as usize + 1);
+                                    self.store_mem(&Mem::RegL(0x80 | n, 0), &ty);
+                                    self.emit(if *inc { "INCL" } else { "DECL" }, &Mem::RvL(n).fmt());
                                     return;
                                 }
                             }
@@ -24188,9 +24329,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         }
                         // (far data: the one inner ?:'s temporary first
                         // (NOCARGSPF; rtl _doprnt number()))
-                        self.cond_swap = self.m.far_data && inner_temps(sa) == 1 && std::env::var("NOCARGSPF").is_err();
+                        // (and more than one: all in reverse (NOCARGSPN; rtl
+                        // _doscan `integer(&in, c == 'd' ? 10 : c == 'i' ? 0 : ..)`))
+                        let it = inner_temps(sa);
+                        self.cond_swap = if self.m.far_data && std::env::var("NOCARGSPF").is_err() && (it == 1 || it > 1 && std::env::var("NOCARGSPN").is_err()) { it } else { 0 };
                         let t = self.cond_to_temp(sa);
-                        self.cond_swap = false;
+                        self.cond_swap = 0;
                         self.f.as_mut().unwrap().temp_next += sp.len();
                         cond_pre = Some((a as *const Expr, t));
                     }
@@ -24407,7 +24551,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 };
                 // a long zero: A pushed as both halves (NOLZPUSH; ext os.c
                 // initTask(.., NULL) with a long parameter)
-                if sz == 4 && !a.ty.is_float() && !a.ty.is_ptr() && const_of(strip_casts(a)) == Some(0) && std::env::var("NOLZPUSH").is_err() {
+                // (optimized, a null pointer too (NOPZPUSH; rtl printf
+                // `_doprnt(stdout, NULL, ..)`))
+                if sz == 4 && !a.ty.is_float() && (!a.ty.is_ptr() || self.level() >= 1 && std::env::var("NOPZPUSH").is_err()) && const_of(strip_casts(a)) == Some(0) && std::env::var("NOLZPUSH").is_err() {
                     self.emit("MOVN", "A, #0");
                     self.emit("PUSHW", "A");
                     self.emit("PUSHW", "A");
@@ -25109,15 +25255,21 @@ fn carg_spills(args: &[Expr], m: &Model) -> Option<(usize, Vec<usize>)> {
         crate::ast::walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Cond(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)));
         ok
     };
-    if ci.len() != 1 || !(ci[0] + 1..n).all(|i| const_of(&args[i]).is_some() || farx && plain(&args[i])) {
+    let local_addr = |a: &Expr| {
+        let sa = strip_casts(a);
+        farx && a.ty.size(m) == 4 && matches!(&sa.kind, ExprKind::Addr(x) if matches!(&x.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) }))
+    };
+    // (a local's far address after it plain too (NOCARGSPFA; rtl _doscan
+    // `integer(&in, c == 'd' ? 10 : .., width, &v)`))
+    let farx_a = farx && std::env::var("NOCARGSPFA").is_err();
+    if ci.len() != 1 || !(ci[0] + 1..n).all(|i| const_of(&args[i]).is_some() || farx && plain(&args[i]) || farx_a && local_addr(&args[i])) {
         return None;
     }
     let sp: Vec<usize> = (0..ci[0]).filter(|&i| const_of(&args[i]).is_none()).collect();
     if sp.is_empty() || !sp.iter().all(|&i| {
         let a = &args[i];
         let sa = strip_casts(a);
-        let local_addr = farx && a.ty.size(m) == 4 && matches!(&sa.kind, ExprKind::Addr(x) if matches!(&x.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) }));
-        local_addr || matches!(sa.kind, ExprKind::Var(_)) && !a.ty.is_struct() && !a.ty.is_float() && matches!(a.ty.size(m), 2 | 4) && sa.ty.size(m) == a.ty.size(m) && !sa.ty.is_array()
+        local_addr(a) || matches!(sa.kind, ExprKind::Var(_)) && !a.ty.is_struct() && !a.ty.is_float() && matches!(a.ty.size(m), 2 | 4) && sa.ty.size(m) == a.ty.size(m) && !sa.ty.is_array()
             && !matches!(&sa.kind, ExprKind::Var(v) if v.borrow().global)
     }) {
         return None;
