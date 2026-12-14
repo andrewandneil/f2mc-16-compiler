@@ -453,6 +453,12 @@ fn dcse_items(s: &Stmt) -> Vec<Expr> {
     items
 }
 
+/// Anything the statement copied first, still in its slot.
+fn held_any(e: &Expr) -> bool {
+    DCSE.with(|d| d.borrow().iter().any(|(x, _)| dsame(x, e)))
+        || DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && dsame(&p.0, e)))
+}
+
 /// A conversion the statement copied first, still in its slot.
 fn held_conv(e: &Expr) -> bool {
     DCSE.with(|d| d.borrow().iter().any(|(x, _)| citem(x) && dsame(x, e)))
@@ -592,17 +598,53 @@ fn alloc_slot() -> usize {
 /// statement's first slot is the higher (NOFNEGHID; gold probes wc2 k2,
 /// k3, k7, k12 and h3-h5 at -K SIZE: `gff = gff * -b;` then a statement
 /// with two slots takes -16 first; k1: the frame does not grow).
-fn neg_hidden(a: &Expr, b: &Expr) {
+fn neg_hidden(a: &Expr, b: &Expr, lh: bool) {
     if std::env::var("NOFNEGHID").is_ok() {
         return;
     }
     let conv = matches!(&strip_dcasts(a).kind, ExprKind::Cast(x, _) if !dbl(&x.ty)) || matches!(&a.kind, ExprKind::Cast(x, _) if !dbl(&x.ty));
     let negv = matches!(&strip_dcasts(b).kind, ExprKind::Un(UnOp::Neg, x) if is_lvalue(x) && dbl(&strip_dcasts(x).ty));
-    if conv && negv {
-        let h: Vec<usize> = (0..2).filter_map(|_| alloc_hidden()).collect();
-        for t in h {
-            free_slot(t);
-        }
+    if conv && negv || lh {
+        hidden2();
+    }
+}
+
+fn hidden2() {
+    let h: Vec<usize> = (0..2).filter_map(|_| alloc_hidden()).collect();
+    for t in h {
+        free_slot(t);
+    }
+}
+
+/// Not a plain variable or a constant: an element, a member, `*p`, a
+/// conversion or a value worked out.
+fn nonvar(a: &Expr) -> bool {
+    // (one the statement copied first is read from its slot as a
+    // variable (probe wc6 h1 at -O 1))
+    let a = strip_dcasts(a);
+    !matches!(a.kind, ExprKind::Var(_)) && dconst_bits(a).is_none() && !held_any(a)
+}
+
+/// An operation whose right operand is a double element, member or `*p`
+/// read in place, its left one not a plain variable: two slots taken and
+/// given back, as for a negated variable above, so that the result's own
+/// slot, when it is spilled, is the higher (NOLVHID; probes wc6 j1-j10,
+/// j13, k3 at -O 0, -O 1, -K SPEED: `((d * c) - gd[1]) - (a * b)` spills
+/// the left to -16; `((d * c) - a)` to -8, k8).
+fn lv_hidden(a: &Expr, b: &Expr) -> bool {
+    if std::env::var("NOLVHID").is_ok() {
+        return false;
+    }
+    let x = strip_dcasts(b);
+    nonvar(a) && is_lvalue(x) && !matches!(x.kind, ExprKind::Var(_)) && dbl(&x.ty) && !held_any(x)
+}
+
+/// The same for a right operand hoisted into a slot (probes wc6 h1, h3,
+/// h9: `(gd[1] - (d * c)) - (gd[1] + d)`; a plain variable on the left:
+/// none, k13, h7).
+fn hoist_hidden(nv: bool) {
+    if std::env::var("NOLVHID").is_err() && nv {
+        hidden2();
     }
 }
 
@@ -1107,10 +1149,14 @@ impl Planner {
                         free_slot(t);
                     }
                 } else if !heavy(b) {
+                    // (decided before the pushes: a copy's last read gives
+                    // it back (probe o14_dcse e7))
+                    let lh = lv_hidden(a, b);
                     self.push(a);
                     self.push(b);
-                    neg_hidden(a, b);
+                    neg_hidden(a, b, lh);
                 } else if comm && !fcopy(b) {
+                    let lh = lv_hidden(b, a);
                     let ta = (heavy(a) || snap_c(a)).then(|| {
                         self.push(a);
                         alloc_slot()
@@ -1123,17 +1169,23 @@ impl Planner {
                     if let Some(t) = h {
                         free_slot(t);
                     }
+                    if ta.is_none() && lh {
+                        hidden2();
+                    }
                 } else if hoist_b(*op, a, b) {
+                    let nv = nonvar(a);
                     self.push(b);
                     let tb = alloc_slot();
                     self.push(a);
                     free_slot(tb);
+                    hoist_hidden(nv);
                 } else if condop(a) {
                     self.push(a);
                     self.push(b);
                     let tb = alloc_slot();
                     free_slot(tb);
                 } else {
+                    let nv = nonvar(a);
                     let ta = (heavy(a) || snap_nc(a)).then(|| {
                         self.push(a);
                         alloc_slot()
@@ -1145,6 +1197,9 @@ impl Planner {
                     }
                     if let Some(t) = tb {
                         free_slot(t);
+                    }
+                    if ta.is_none() && tb.is_some() {
+                        hoist_hidden(nv);
                     }
                 }
             }
@@ -1713,9 +1768,10 @@ impl<'a> Gen<'a> {
             self.d_push(b);
             self.d_push(a);
         } else if !heavy(b) && !qf {
+            let lh = lv_hidden(a, b);
             self.d_push(a);
             self.d_push_n(b, neg);
-            neg_hidden(a, b);
+            neg_hidden(a, b, lh);
         } else if dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err()) {
             // (a ?: on the right: pushed from its own temporary, negated
             // for a subtraction (NODCONDOP; gold probe o11_ice q6))
@@ -1749,11 +1805,17 @@ impl<'a> Gen<'a> {
             self.d_push_temp(ta, false);
             self.d_push_mem(&mb, neg);
         } else if comm && !fcopy(b) {
+            let lh = lv_hidden(b, a);
             let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap_c(a).then(|| self.d_snap(a)));
             self.d_push(b);
             let h = ta.and_then(|_| alloc_hidden());
             if let Some(t) = h {
                 free_slot(t);
+            }
+            // (the left one read in place after the right one worked out:
+            // as lv_hidden, the operands swapped (probe wc6 j9, j10))
+            if ta.is_none() && lh {
+                hidden2();
             }
             match ta {
                 // (far data: the slot kept to the statement's end (gold
@@ -1767,9 +1829,11 @@ impl<'a> Gen<'a> {
                 None => self.d_push(a),
             }
         } else if hoist_b(op, a, b) {
+            let nv = nonvar(a);
             let tb = self.d_spill(b);
             self.d_push(a);
             self.d_push_temp(tb, neg);
+            hoist_hidden(nv);
         } else if condop(a) {
             // (a ?: on the left: its temporary kept as its copy (gold
             // probe d17_seed4 h5))
@@ -1778,13 +1842,18 @@ impl<'a> Gen<'a> {
             self.d_push_mem(&ma, false);
             self.d_push_temp(tb, neg);
         } else {
+            let nv = nonvar(a);
             let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap_nc(a).then(|| self.d_snap(a)));
             let tb = self.d_spill(b);
+            let none = ta.is_none();
             match ta {
                 Some(t) => self.d_push_temp(t, false),
                 None => self.d_push(a),
             }
             self.d_push_temp(tb, neg);
+            if none {
+                hoist_hidden(nv);
+            }
         }
         let h = match op {
             BinOp::Add => "FADDL",

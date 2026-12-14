@@ -766,6 +766,27 @@ never hold -0.0), so `41.0 / -(a - a)` gave +inf for -inf, and `gdd =
 Now such a conversion is not a constant (NOFNEGZCV; probe l63 n1-n6 at
 -O 0, -O 1, -K SPEED; fuzz seed 973 f0 at -K SPEED).
 
+### Hidden slots of an element read in place (all levels)
+
+`((d * c) - gd[1]) - (a * b)`: the left operand is spilled to -16, the
+right to -8, though -8 is free; with `- a` for `- gd[1]` to -8 (probes
+l66j j1-j13, l66k k3, k8 at -O 0, -O 1, -K SPEED). The same for any of
+`+ - * /`, for an element, member or `*p` on the right read in place,
+and for one on the left of a commutative operation whose right is worked
+out first (j9, j10); not when the other operand is a plain variable or a
+constant, nor for an object the statement copied first (o14_dcse e7). A
+right operand hoisted into a slot does the same when the left is not a
+plain variable (`(gd[1] - (d * c)) - (gd[1] + d)`, l66h h1, h3, h9; `(a
+- (d * c))`: not, h7, k13). Modelled as for a negated variable after a
+conversion (NOFNEGHID): two slots taken and given back, so that the next
+slot taken, the result's, is the higher of them (NOLVHID). Fixes l65 q5,
+q23, q37 at -O 0.
+
+Not done: at -O 1 and up, the statement's copy of an object read twice
+is made at its first read, after a product worked out before it, which
+is then spilled (`((d * c) - gd[1]) - (gd[1] + d)`: d * c to -8, gd[1]
+to -16; ours copies gd[1] first) (l66h h1, h2, h5, h6, h8, h10-h12).
+
 ## Wrong code in master, found on the way
 
 ### A long spill's read-back between a test and its branch (NOLSPILLPS)
