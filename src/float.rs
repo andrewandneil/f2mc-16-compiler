@@ -1681,6 +1681,18 @@ impl<'a> Gen<'a> {
     fn d_neg_copy_m(&mut self, lm: Mem, src: Mem) {
         // (optimized: the addresses in RW1 and RW4, RW0 kept over the copy)
         let o1 = self.level() >= 1;
+        // (`x = -x`: the sign byte flipped in place, through RW0, optimized
+        // RW4; no copy, which optimized went from an unset register when
+        // RW1 held a variable (NODNEGSELF; mrc-rtl
+        // double-negate-param-copy))
+        if lm == src && std::env::var("NODNEGSELF").is_err() {
+            let r = if o1 { 4 } else { 0 };
+            self.use_reg(r);
+            self.d_addr_to(r, &lm);
+            self.emit("MOV", "A, #128");
+            self.emit("XOR", &format!("@RW{}+7, A", r));
+            return;
+        }
         let (rd, rs) = if o1 { (1, 4) } else { (0, 1) };
         self.use_reg(0);
         self.use_reg(rd);

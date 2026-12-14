@@ -7812,6 +7812,16 @@ impl<'a> Gen<'a> {
                     } => None,
                     // (a volatile variable: read again (NOVOLFTP; ext vectors.c))
                     ExprKind::Var(v) if v.borrow().ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLFTP").is_err() => Some(c.unwrap().clone()),
+                    // (a starting value that reads the variable itself, `n =
+                    // n + 1`, `x = -x`: the test as it is, the variable read
+                    // after the init (wrong code before: the value
+                    // substituted after the store, stepped twice; NOGUSELF;
+                    // gold b3/gi, mrc-rtl double-negate-param-copy))
+                    ExprKind::Var(v) if std::env::var("NOGUSELF").is_err() && {
+                        let mut w = false;
+                        crate::ast::walk_expr(r, &mut |x| w |= matches!(&x.kind, ExprKind::Var(z) if Rc::ptr_eq(v, z)));
+                        w
+                    } => Some(c.unwrap().clone()),
                     ExprKind::Var(v) => {
                         let mut g = c.unwrap().clone();
                         let mut hit = false;
