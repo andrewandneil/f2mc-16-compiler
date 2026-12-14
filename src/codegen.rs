@@ -4467,8 +4467,15 @@ impl<'a> Gen<'a> {
                 }
             }
             let outside = body.iter().enumerate().any(|(i, l)| !spans.iter().any(|&(a, b)| a <= i && i <= b) && uses_rw0(l));
-            if outside && std::env::var("NOT4R0").is_err() {
-                for &(a, b) in &spans {
+            // (or a byte register, in RW4, used in the statement just before
+            // the span: RW0 then too (NOT4R0B; gold probe ra13, ext
+            // getNodeState))
+            let byte_r = |l: &Line| matches!(l, Line::Ins(_, a) if a.split(|c: char| c == ',' || c == ' ').any(|t| matches!(t, "R0" | "R1")));
+            let r0b = |a: usize| std::env::var("NOT4R0B").is_err() && body[..a].iter().rev().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE")) && !matches!(l, Line::Label(_) | Line::Br(..))).any(|l| byte_r(l));
+            let r0s: Vec<bool> = spans.iter().map(|&(a, _)| r0b(a)).collect();
+            if (outside || r0s.iter().any(|x| *x)) && std::env::var("NOT4R0").is_err() {
+                for (si, &(a, b)) in spans.iter().enumerate() {
+                    if !outside && !r0s[si] { continue; }
                     // (RW0 not live across the span: written before any later read)
                     let dead0 = match body[b + 1..].iter().find(|l| uses_rw0(l) || matches!(l, Line::Label(_))) {
                         None => true,
@@ -6601,6 +6608,11 @@ impl<'a> Gen<'a> {
             }
             // (a switch with nothing in its arms: made for its labels,
             // then dropped, its first break's line left)
+            Stmt::Label(n, _) if n.starts_with("\u{0}swskip") => {
+                for _ in 0..n["\u{0}swskip".len()..].parse::<usize>().unwrap_or(0) {
+                    self.new_label();
+                }
+            }
             Stmt::Label(n, _) if &**n == "\u{0}swdrop" => {
                 self.swdrop_at = Some(self.out.len());
             }
