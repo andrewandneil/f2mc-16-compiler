@@ -205,6 +205,62 @@ after the ?:'s; when optimizing, it comes before. A named variable x
 is read in place (NOFQCOPY). At -O 1 the ?:'s value is stored to its
 temporary at the join before `MOVL RL2, A` (NOLCSEJOIN).
 
+### -O 4: chains of * / and + - reordered (src/freassoc.rs)
+
+At -O 4, -K SIZE and -K SPEED (not -O 3) the original reorders a chain of
+float or double operations of one family (`*` `/`, or `+` `-`). The order
+changes the last bit of results, which is how the fuzz found it (seeds
+446-458 at -O 4, 506-526 at -K SPEED). It was worked out from the
+original's output on probes l32_ra to l32_rh, run at each level. A leaf
+is plain (a variable or a constant) or worked out (an array element, `*p`, a
+member, a conversion); worked-out leaves are computed first and applied
+last. With x, y, z, c plain:
+
+- `(x op1 y) op2 z` becomes `(z op2 x) op1 y` for `*` `+`, `(x op2 z) op1 y`
+  for `/` `-`; a constant z stays on the right: `(b * g) / 36.0` is
+  `(b / 36.0) * g`. A chain on the left is unwound term by term:
+  `((a * b) * c) * d` is `((d * b) * a) * c`.
+- `x op1 (y op2 z)` becomes `(y op1 x) op2 z` for `*` `+`, `(x op1 y) op2' z`
+  for `/` `-` (op2' the inverse).
+- `(a op b) op (c op d)`, one commutative op: the plain leaves first, the
+  first two swapped, then the worked-out ones, last first. With fewer
+  than two plain leaves it is left alone.
+- Left alone: the outer right operand (or, for a chain on the right, the
+  outer left) worked out, both inner operands worked out, anything
+  involving 0.0 (folded elsewhere), calls, assignments, volatile.
+- No-op casts (`(double)(b * g)`) do not stop a chain.
+
+Not done: the original computes worked-out leaves first into a slot
+(`(b + g) - fa`: FTOD first). Our code computes the same values in the
+same association but in a different place (layout only).
+Switch: NOFREASSOC.
+
+### Negated left operands (fuzz seeds 623, 659: internal errors)
+
+- Single: `(-a) op y`, a plain, y calling a helper: y first, kept in RL0;
+  then a loaded into RL3 and its sign flipped there (`XORW RW7`); the
+  helper with RL2 = y. Before, ours held -a in RL0 and failed on a pointer
+  in RW0 (`(-a) - (ps->f - a)`). Probe l29_negl, all levels. NOFNEGL3.
+- Double: `(-x) op y`, y calling a helper: -x first copied to a slot.
+  For a named variable, the sign byte goes first and the other seven bytes
+  are moved after it, as for `d = -x`. For a member or `*p`, MOVSI copies
+  eight bytes and then `XOR @RW0+7`. Probe l30_negd v1-v9, w1-w5.
+  NODNEGSNAP.
+
+### An integer operation over a double compare (fuzz seed 697)
+
+`gi = (!gff) ^ (gd[k] > a)`: the compare copies gd[k] to a slot with
+MOVSI, which counts in RW0, so the left value is held in RW1, the same
+rule as for a struct copy (NOSNAPCOPY). At -O 0 the copy's address goes
+in RW0 all the same; optimized, it goes in RW4, with RW0 saved around the
+copy (NOCPORW4). Before, this was an internal error. Probe l31_xcmp.
+
+### Far data: a float operation's bank at the statement's start
+
+`gff - a` in LARGE: the bank for gff is loaded at the statement's start,
+before -a is worked out in RL0, when nothing but frame reads and sign
+flips come before it (NOBNKHINT0; probe l33_bnk).
+
 ### Known remaining differences (not yet matched)
 
 - The rule above for x reached through a pointer (`*pf op= ...`,
@@ -242,6 +298,8 @@ such call (NOCALL45).
 
 - `x = -fd()` (fd returning double) and `x = y - -z` stop the original with
   `Internal Error at BE4@r_table.c@create_rn_inf()@443`. (run: d06_order)
+  This holds for doubles only, at -O 0, -O 1 and -O 4 alike: `(gdd + a) - (-b)`
+  fails, and `(gf + a) - (-a)` on floats compiles (run: wc ob, ob2-ob4).
   So does `a - (k ? -gd[0] : x)` at -O 1 when k is a constant that is
   true (`2.0f && 105.0`): the `?:` folds to `a - -gd[0]`. (run: fuzz seed
   278 at -O 1; ours compiles it)
@@ -409,6 +467,32 @@ Probes i01_cmpd, i02_cond, i03_idx; integers only:
 - `return c ? a : b;`: a `._LINE` after the join label.
 - `a[i] = a[i+1] op x`: the scaled index is computed once into RW0, the
   two addresses as `MOVEA RW1, @RW0+_a+4` and `MOVEA RW0, @RW0+_a`.
+
+## Rules found by fuzzing at -O 4, -K SIZE, -K SPEED (seeds 400-699)
+
+Each learnt from the original's output on the generated program, then on
+a reduced probe (named):
+- `*p op= y` / `p->m op= y` on floats, p a near pointer variable, y over
+  one ?:: x read through the pointer and copied to a frame temporary
+  before y. At -O 1 to -O 3 the pointer stays in RW0 and RW1; at -O 4,
+  -K SIZE and -K SPEED it is loaded into RW0 again before the store
+  (NOFQPTR, NOFQPTR4; o44_pfq2 w1-w3).
+- An assignment whose value involves a float or a double (other than a
+  float constant) blocks global dead-store elimination: the original
+  keeps `i = j + 1; <float statement>; i = 1;` (NOGDSEFL; l28_gdse).
+- `x * 0.0` with a ?: in x: x worked out all the same, the result +0.0
+  (NOZCOMPQ; fuzz seed 440, where ours gave -0.0).
+- At -O 1, a ?:'s value reaching `MOVL RL0, A` at a join is stored there
+  too (NOLCSEJOIN0).
+
+Fuzz results with this round's compiler (runtime output compared, our
+compiler against the original, both linked with lib905m.lib):
+- -O 4, seeds 446-458 and 600-639: 37 of 44 the same.
+- -K SPEED, seeds 506-524 and 640-669: 27 of 33 the same.
+- -K SIZE, seeds 670-699: 27 of 30 the same.
+Before this round, seeds 623, 659 and 697 stopped our compiler with an
+internal error; all three now compile. The other differences are being
+reduced.
 
 ## -O 1 rules found by fuzzing (fpfuzz seeds 169-322, O0 seed 92)
 

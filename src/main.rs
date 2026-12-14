@@ -5,6 +5,7 @@
 mod ast;
 mod codegen;
 mod dbg;
+mod freassoc;
 mod lex;
 mod opt;
 mod parse;

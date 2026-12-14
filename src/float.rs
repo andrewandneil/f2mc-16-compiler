@@ -45,11 +45,49 @@ pub(super) fn heavy(e: &Expr) -> bool {
     h
 }
 
+/// `-x`, x a double in memory at a known place: read before a helper
+/// call on the other operand, copied to a temporary with its sign byte
+/// flipped (NODNEGSNAP; gold probe l30_negd v1-v9).
+pub(super) fn negl(e: &Expr) -> Option<&Expr> {
+    let e = strip_dcasts(e);
+    match &e.kind {
+        ExprKind::Un(UnOp::Neg, x) if !fard() && dbl(&e.ty) && dconst_bits(e).is_none() && std::env::var("NODNEGSNAP").is_err() => {
+            let x = strip_dcasts(x);
+            (dbl(&x.ty) && is_lvalue(x) && matches!(x.kind, ExprKind::Var(..) | ExprKind::Member(..) | ExprKind::Deref(..))).then_some(x)
+        }
+        _ => None,
+    }
+}
+
+/// A double operation whose left operand is copied to a temporary by a
+/// block copy (MOVSI, counting in RW0) before the right one is worked out
+/// (NOSNAPCOPY; gold probe l31_xcmp, fuzz seed 697).
+pub(crate) fn snap_copy(e: &Expr) -> bool {
+    if std::env::var("NOSNAPCOPY").is_ok() || fard() {
+        return false;
+    }
+    match &e.kind {
+        ExprKind::Bin(op, a, b) if (is_cmp_op(*op) || matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)) && dbl(&strip_dcasts(a).ty) && dbl(&a.ty) => {
+            let a = strip_dcasts(a);
+            heavy(b) && (snap(a) && !matches!(a.kind, ExprKind::Var(..)) || negl(a).map_or(false, |x| !matches!(x.kind, ExprKind::Var(..))))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn dcopy_rw0(level: u32, skip: bool, rt: usize) -> bool {
+    level == 0 && skip && (2..=4).contains(&rt) && DCOPY.with(|c| c.get()) && std::env::var("NOSNAPCOPY").is_err()
+}
+
+fn is_cmp_op(op: BinOp) -> bool {
+    matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne)
+}
+
 /// A double lvalue reached through a pointer or an index: read before a helper call on the other
 /// operand, it is first copied to a temporary (NODSNAP; gold probe
 /// d15_lspill).
 pub(super) fn snap(e: &Expr) -> bool {
-    if fcopy(e) {
+    if fcopy(e) || negl(e).is_some() {
         return true;
     }
     if std::env::var("NODSNAP").is_ok() {
@@ -1615,6 +1653,10 @@ impl<'a> Gen<'a> {
     /// (the top byte first, then the other seven moved).
     fn d_neg_copy(&mut self, l: &Expr, src: Mem) {
         let lm = self.d_mem(l);
+        self.d_neg_copy_m(lm, src);
+    }
+
+    fn d_neg_copy_m(&mut self, lm: Mem, src: Mem) {
         // (optimized: the addresses in RW1 and RW4, RW0 kept over the copy)
         let o1 = self.level() >= 1;
         let (rd, rs) = if o1 { (1, 4) } else { (0, 1) };
@@ -2278,6 +2320,22 @@ impl<'a> Gen<'a> {
     /// An lvalue copied to a new temporary.
     fn d_snap(&mut self, a: &Expr) -> usize {
         let t = self.d_alloc();
+        if let Some(x) = negl(a) {
+            if let (ExprKind::Var(..), Some(src)) = (&x.kind, self.mem_operand(x)) {
+                let m = self.d_tmem(t);
+                self.d_neg_copy_m(m, src);
+            } else {
+                // (a member or `*p`: copied, then the sign flipped in
+                // place (gold probe l30_negd v6, v7))
+                self.d_copy_temp_from(t, x);
+                let m = self.d_tmem(t);
+                self.use_reg(0);
+                self.d_addr_to(0, &m);
+                self.emit("MOV", "A, #128");
+                self.emit("XOR", "@RW0+7, A");
+            }
+            return t;
+        }
         self.d_copy_temp_from(t, strip_dcasts(a));
         t
     }
@@ -2713,7 +2771,8 @@ impl<'a> Gen<'a> {
             self.rt = rt0;
             return false;
         }
-        let mut regs = [1usize, 4].into_iter();
+        // (RW1 held: RW4 (gold probe l31_xcmp z12))
+        let mut regs = if rt0 >= 2 && std::env::var("NOCPORW4").is_err() { [4usize, 5] } else { [1usize, 4] }.into_iter();
         let mut kl = None;
         let mut kr = None;
         if ll.1 > 1 {
@@ -3993,6 +4052,48 @@ pub(crate) fn fq_left_copy<'a>(a: &Expr, b: &'a Expr) -> Option<&'a Expr> {
     if one(b, &mut c) { c } else { None }
 }
 
+/// Optimized, `*p op= y` / `p->m op= y` on a float, p a near pointer
+/// variable, y as for fq_left_copy: p into RW0 for the store, again into
+/// RW1 for the read, the value copied to a frame temporary before the
+/// ?:'s, the store through RW0 (NOFQPTR; gold probes o44_pfq2 w1-w3, wc
+/// k5, k8 at -O 1). The ?: and p's displacement.
+pub(crate) fn fq_ptr_copy<'a>(l: &'a Expr, r: &'a Expr) -> Option<(&'a Expr, &'a Expr, i32)> {
+    if crate::opt::OPT_LEVEL.with(|l| l.get()) < 1 || std::env::var("NOFQPTR").is_ok() || crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let m = crate::ast::Model::default();
+    let sl = crate::codegen::strip_casts(l);
+    if !sl.ty.is_float() || sl.ty.size(&m) != 4 || !r.ty.is_float() || r.ty.size(&m) != 4 || sl.ty.q & crate::ast::Q_VOLATILE != 0 {
+        return None;
+    }
+    if !matches!(sl.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) {
+        return None;
+    }
+    let (pb, d) = super::ptr_disp(sl)?;
+    if !matches!(crate::codegen::strip_casts(pb).kind, ExprKind::Var(_)) || !pb.ty.is_ptr() || !(0..=127).contains(&d) {
+        return None;
+    }
+    // (y as fq_left_copy's, read through a fixed place standing in for l)
+    let c = fq_rhs_cond(r)?;
+    Some((c, pb, d))
+}
+
+/// y arithmetic over one ?: (its condition free of calls): the ?:.
+fn fq_rhs_cond(b: &Expr) -> Option<&Expr> {
+    fn one<'b>(e: &'b Expr, c: &mut Option<&'b Expr>) -> bool {
+        match &e.kind {
+            ExprKind::Cond(x, _, _) if c.is_none() && !crate::codegen::has_call(x) => { *c = Some(e); true }
+            ExprKind::Cast(x, _) | ExprKind::Un(UnOp::Neg, x) => one(x, c),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) => one(x, c) && one(y, c),
+            ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::FConst(_) => true,
+            ExprKind::Deref(_) | ExprKind::Member(..) => true,
+            _ => false,
+        }
+    }
+    let mut c = None;
+    if one(b, &mut c) { c } else { None }
+}
+
 /// The zero operand of x * 0.0 when it is itself y * 0.0 (NOZNEST).
 pub(super) fn znest(e: &Expr) -> Option<&Expr> {
     zmul(e)?;
@@ -4039,7 +4140,11 @@ pub(crate) fn zcomp(x: &Expr) -> bool {
         return false;
     }
     let mut f = false;
-    crate::ast::walk_expr(sx, &mut |y| f |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0);
+    // (a ?: in x too (NOZCOMPQ; fuzz seed 440 at -O 4: `*pd = ((k ? gf[k
+    // & 3] : a) - 25.65) * (double)!674.995f` stores +0.0, x worked out
+    // into a slot))
+    let q = std::env::var("NOZCOMPQ").is_ok();
+    crate::ast::walk_expr(sx, &mut |y| f |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || q && matches!(y.kind, ExprKind::Cond(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0);
     !f && (sx.ty.is_float() || sx.ty.is_integer())
 }
 
