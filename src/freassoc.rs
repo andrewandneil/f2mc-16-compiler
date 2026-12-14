@@ -151,13 +151,54 @@ fn bin(op: BinOp, a: Expr, b: Expr, like: &Expr) -> Expr {
 /// Not a plain variable or a constant: an array element, `*p`, a member,
 /// a conversion, a call (the original works these out first and applies
 /// them last; probes rf, rh).
+/// A variable set in the function from a value worked out (`c = 3.0 *
+/// a;`, `c = f();`) is worked out too: the original keeps a chain that
+/// reads it twice as written (`c - (c - a)`, Dekker's split; wrong code
+/// before, made `(c - c) + a`), and applies it last when it reads it once
+/// (`a - (c - a)` is `(a + a) - c`) (NOFRCOMP; mrc-rtl
+/// double-reassoc-local-O4, gold b4/pv).
 fn heavy(e: &Expr) -> bool {
+    base_heavy(e) || matches!(&peel(e).kind, ExprKind::Var(v) if COMPUTED.with(|c| c.borrow().contains(&std::rc::Rc::as_ptr(v))))
+}
+
+fn base_heavy(e: &Expr) -> bool {
     !matches!(peel(e).kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_))
 }
 
 /// A variable or a constant (a leaf the chain reads in place).
 pub(crate) fn plain(e: &Expr) -> bool {
-    !heavy(e)
+    !base_heavy(e)
+}
+
+type VPtr = *const std::cell::RefCell<crate::ast::Var>;
+
+thread_local! {
+    /// the function's variables set from a worked-out value (heavy)
+    static COMPUTED: std::cell::RefCell<std::collections::HashSet<VPtr>> = std::cell::RefCell::new(Default::default());
+}
+
+/// `x - x`, x the same plain variable or constant: 0.0, as the original
+/// folds it (`c - (c - a)` of parameters is `a + 0.0`; an infinite or NaN
+/// x gives a, not NaN: ORIGINAL-BUGS; NOFRSELF0; gold b4/pv g, k, q1, p4,
+/// p6).
+fn self_zero(e: &mut Expr) {
+    if let ExprKind::Bin(_, a, b) = &mut e.kind {
+        self_zero(a);
+        self_zero(b);
+    }
+    let z = match &e.kind {
+        ExprKind::Bin(BinOp::Sub, a, b) => {
+            let (a, b) = (peel(a), peel(b));
+            match (&a.kind, &b.kind) {
+                (ExprKind::Var(x), ExprKind::Var(y)) => std::rc::Rc::ptr_eq(x, y) && x.borrow().ty.q & crate::ast::Q_VOLATILE == 0 && !heavy(a),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if z {
+        e.kind = ExprKind::FConst(0.0);
+    }
 }
 
 fn zero(e: &Expr) -> bool {
@@ -298,6 +339,9 @@ fn walk(e: &mut Expr, in_chain: bool) {
                 unswap(&mut src, f, &top);
             }
             if let Some(mut n) = reorder(&src) {
+                if std::env::var("NOFRSELF0").is_err() {
+                    self_zero(&mut n);
+                }
                 if std::env::var("NOFRFOLD").is_err() {
                     fold(&mut n);
                 }
@@ -380,6 +424,21 @@ fn reswap(e: &mut Expr) {
 pub fn run(body: &mut Stmt) {
     if std::env::var("NOFREASSOC").is_ok() {
         return;
+    }
+    COMPUTED.with(|c| c.borrow_mut().clear());
+    if std::env::var("NOFRCOMP").is_err() {
+        let mut set = std::collections::HashSet::new();
+        crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(op, l, r) = &x.kind {
+                if let ExprKind::Var(v) = &peel(l).kind {
+                    let b = v.borrow();
+                    if !b.global && !matches!(b.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern) && b.ty.is_float() && (op.is_some() || base_heavy(r)) {
+                        set.insert(std::rc::Rc::as_ptr(v));
+                    }
+                }
+            }
+        }));
+        COMPUTED.with(|c| *c.borrow_mut() = set);
     }
     crate::opt::stmt_exprs_mut(body, &mut |e| walk(e, false));
 }
