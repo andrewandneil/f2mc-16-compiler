@@ -24565,6 +24565,75 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         self.emit("MOVSI", &format!("{}, {}", d, sr));
     }
 
+    /// A bit field through a computed address stepped: the unit's address
+    /// first, in a register kept over the step (was re-formed in A, or
+    /// overwritten by the old value: wrong code; an/bfincval). With `value`:
+    /// the old (x++) or the stepped (++x) value left in A. False when the
+    /// unit is static (nothing to form).
+    fn bf_step_ptr(&mut self, inc: bool, pre: bool, x: &Expr, value: bool) -> bool {
+        let n0 = self.out.len();
+        let saved = self.rt;
+        self.field_store = true;
+        let f = self.field_access(x);
+        self.field_store = false;
+        let Some(mut f) = f else { return false };
+        if self.out.len() == n0 && !matches!(f.mem, Mem::AtA) {
+            return false;
+        }
+        if matches!(f.mem, Mem::AtA) {
+            let r = self.to_reg();
+            f.mem = Mem::Reg(r as u8, 0);
+        }
+        if let Mem::Reg(k, _) = f.mem {
+            self.rt = k as usize;
+            self.bump(1);
+        }
+        let word = if value { x.ty.size(&self.m) != 1 } else { f.bytes != 1 };
+        let step = |g: &mut Self| {
+            let op = if inc { "ADD" } else { "SUB" };
+            if word {
+                g.emit("MOVN", "A, #1");
+                g.emit(&format!("{}W", op), "A");
+            } else {
+                g.emit(op, "A, #1");
+            }
+        };
+        let pre_unmasked = value && pre && std::env::var("NOBFPREVAL").is_err();
+        self.field_value(&f, x);
+        if pre_unmasked {
+            step(self);
+        }
+        let r0 = self.to_reg();
+        self.bump(1);
+        // (the stepped value placed first: a shift's R0 is free of RW4)
+        self.emit("MOVW", &format!("A, RW{}", r0));
+        if !pre_unmasked {
+            step(self);
+        }
+        self.field_insert(&f, false);
+        let r1 = self.to_reg();
+        self.load_unit(&f);
+        let bits = f.bytes * 8;
+        let mask: i64 = ((1i64 << f.w) - 1) << f.bo;
+        let inv: i64 = !mask & ((1i64 << bits) - 1);
+        if f.bytes == 1 {
+            self.emit("AND", &format!("A, #{}", inv as u8));
+        } else {
+            self.emit("ANDW", &format!("A, #{}", inv as u16 as i16));
+        }
+        self.emit("ORW", &format!("A, RW{}", r1));
+        self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+        if value {
+            if pre && !pre_unmasked {
+                self.field_value(&f, x);
+            } else {
+                self.emit("MOVW", &format!("A, RW{}", r0));
+            }
+        }
+        self.rt = saved;
+        true
+    }
+
     fn incdec_stmt(&mut self, inc: bool, x: &Expr) {
         if x.ty.is_float() {
             let one = Expr { kind: ExprKind::FConst(1.0), ty: x.ty.unqual(), line: x.line };
@@ -24580,6 +24649,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.store_bitfield(x, Some(if inc { BinOp::Add } else { BinOp::Sub }), &one);
                     return;
                 }
+            }
+            if self.bf_step_ptr(inc, self.incdec_prefix, x, false) {
+                return;
             }
             // old value, the other bits, then the new value merged in
             self.load_bitfield(x);
@@ -24844,6 +24916,70 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn incdec_value(&mut self, inc: bool, pre: bool, x: &Expr) {
+        // a bit field: stepped within its bits, merged with the unit's other
+        // bits; the old value kept in a register (x++), or the stepped one
+        // (++x: not masked, as gold: an original bug, NOBFPREVAL reads the
+        // field back instead) (was the whole unit stepped: wrong code;
+        // an/bfincval, ext appLED.c, gold probe o0x/p2 bf)
+        if let ExprKind::Member(_, _, _, Some(_)) = &x.kind {
+            let n0 = self.out.len();
+            let Some(f) = self.field_access(x) else { return };
+            self.out.truncate(n0);
+            if f.bytes == 4 {
+                self.emit("???", "long bit field ++/-- value");
+                return;
+            }
+            if self.bf_step_ptr(inc, pre, x, true) {
+                return;
+            }
+            let saved = self.rt;
+            // (optimized, a leaf function, a byte field: RW4, RW5)
+            if self.level() >= 1 && self.fn_leaf && self.rt == 0 && x.ty.size(&self.m) == 1 {
+                self.rt = 4;
+            }
+            let word = x.ty.size(&self.m) != 1;
+            let step = |g: &mut Self| {
+                let op = if inc { "ADD" } else { "SUB" };
+                if word {
+                    g.emit("MOVN", "A, #1");
+                    g.emit(&format!("{}W", op), "A");
+                } else {
+                    g.emit(op, "A, #1");
+                }
+            };
+            let pre_unmasked = pre && std::env::var("NOBFPREVAL").is_err();
+            self.load_bitfield(x);
+            if pre_unmasked {
+                step(self);
+            }
+            let r0 = self.to_reg();
+            self.bump(1);
+            self.load_unit(&f);
+            let bits = f.bytes * 8;
+            let mask: i64 = ((1i64 << f.w) - 1) << f.bo;
+            let inv: i64 = !mask & ((1i64 << bits) - 1);
+            if f.bytes == 1 {
+                self.emit("AND", &format!("A, #{}", inv as u8));
+            } else {
+                self.emit("ANDW", &format!("A, #{}", inv as u16 as i16));
+            }
+            let r1 = self.to_reg();
+            self.unbump(1);
+            self.emit("MOVW", &format!("A, RW{}", r0));
+            if !pre_unmasked {
+                step(self);
+            }
+            self.field_insert(&f, false);
+            self.emit("ORW", &format!("A, RW{}", r1));
+            self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
+            if pre && !pre_unmasked {
+                self.load_bitfield(x);
+            } else {
+                self.emit("MOVW", &format!("A, RW{}", r0));
+            }
+            self.rt = saved;
+            return;
+        }
         if let Some(r) = self.far_long_step(inc, pre, x) {
             self.emit("MOVL", &format!("A, RL{}", r));
             return;
