@@ -744,6 +744,23 @@ right before a conditional branch is wrapped in `PUSHW PS` / `POPW PS`.
 Seen through floats (fuzz seed 967 at -K SPEED, once its internal error
 was fixed); the integer cases tried do not reach it.
 
+### A register variable in RW0 under a scratch RL0 (NOFHOLDFR)
+
+Code generation writes register variables as VWn and leaves scratch
+registers to `finalize_regs` (src/opt.rs), which moves each variable to a
+word the code does not use. When the code uses every word, nothing moves:
+in fuzz seed 941 f0 at -K SPEED (`int k` read often, so kept in a
+register) a float product `(gs.f - a) * ((float)guc * (float)k)` held its
+left in RL0 and the inner product's in RL3, so k went to RW0 under them,
+and `(float)k` read the float's low word; the long test before it,
+`gs.i | (k + gl)`, held its left in RL0 over k too. The original keeps
+such a float's left in a frame temporary when a variable has RW0 or RW1
+and the right operand holds a value of its own (in RL3), else in RL3
+(probe o10_hold h2). Ours now does the same (planned in cond_temps,
+float.rs fhold_plan); with RL0 free, the long's hold moves off RW0 as
+before. The general case, a variable with no free word left, is still
+not detected by `finalize_regs`.
+
 Found by the float fuzzer at -O 4 (seeds 800-829), all three in integer
 or shared code:
 - A narrowing cast tested for zero, `if ((unsigned int)x)` with x a long

@@ -4445,3 +4445,76 @@ impl<'a> Gen<'a> {
         true
     }
 }
+
+impl<'a> Gen<'a> {
+    /// Optimized, a variable in RW0 or RW1: a float left operand that calls
+    /// a helper, with a right one that calls one too, kept in a frame
+    /// temporary, not RL0 (NOFHOLDFR; fuzz seed 941 f0 at -K SPEED: wrong
+    /// code before, RL0 held over the variable k in RW0, then k read).
+    pub(super) fn fhold_frame(&mut self, a: &Expr, b: &Expr, neg_b: bool) -> bool {
+        let e = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(a.clone()), Box::new(b.clone())), ty: a.ty.clone(), line: a.line };
+        if !fhold_test(&e, a, b) {
+            return false;
+        }
+        let m = Mem::Frame(self.cond_temp_off());
+        self.ev(a);
+        self.emit("MOVL", &format!("{}, A", m.fmt()));
+        let was = FHOLD_IN_B.with(|c| c.replace(true));
+        self.ev(b);
+        FHOLD_IN_B.with(|c| c.set(was));
+        if neg_b {
+            self.float_negate();
+        }
+        self.use_reg(4);
+        self.use_reg(5);
+        self.emit("MOVL", "RL2, A");
+        self.emit("MOVL", &format!("A, {}", m.fmt()));
+        true
+    }
+}
+
+thread_local! {
+    /// The function has a variable in RW0 or RW1 (set before planning).
+    pub(crate) static FHOLD_RW01: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Making the right operand of one kept so.
+    static FHOLD_IN_B: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Planning: expressions within the right operand of one kept so.
+    static FHOLD: RefCell<std::collections::HashSet<*const Expr>> = RefCell::new(Default::default());
+}
+
+/// A new function: whether it has a variable in RW0 or RW1.
+pub(crate) fn fhold_reset(rw01: bool) {
+    FHOLD_RW01.with(|c| c.set(rw01));
+    FHOLD.with(|f| f.borrow_mut().clear());
+}
+
+/// Planning (cond_temps): `a op b` on floats, both calling helpers, a
+/// variable in RW0 or RW1: a frame temporary for a (fhold_frame).
+pub(crate) fn fhold_plan(e: &Expr, a: &Expr, b: &Expr) -> bool {
+    // (not within the right operand of one: that one made while the left is
+    // kept, as without a variable (RL3))
+    if FHOLD.with(|f| f.borrow().contains(&(e as *const Expr))) {
+        return false;
+    }
+    let ok = fhold_ok(e, a, b);
+    if ok {
+        crate::ast::walk_expr(b, &mut |y| { FHOLD.with(|f| f.borrow_mut().insert(y as *const Expr)); });
+    }
+    ok
+}
+
+fn fhold_ok(e: &Expr, a: &Expr, b: &Expr) -> bool {
+    let m = Model::default();
+    let ok = crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOFHOLDFR").is_err() && FHOLD_RW01.with(|c| c.get())
+        && !fard() && !crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed)
+        && e.ty.is_float() && e.ty.size(&m) == 4 && calls_helper(a) && calls_helper(b)
+        && !matches!(strip_casts(a).kind, ExprKind::Cond(..)) && fq_left_copy(a, b).is_none()
+        // (the right one holding a value of its own in RL3: else the left
+        // kept in RL3 (gold probe o10_hold h2, h3))
+        && { let mut n = false; crate::ast::walk_expr(b, &mut |y| n |= matches!(&y.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, z) if y.ty.is_float() && y.ty.size(&m) == 4 && calls_helper(x) && calls_helper(z))); n };
+    ok
+}
+
+fn fhold_test(e: &Expr, a: &Expr, b: &Expr) -> bool {
+    !FHOLD_IN_B.with(|c| c.get()) && fhold_ok(e, a, b)
+}
