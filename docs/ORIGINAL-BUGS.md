@@ -74,6 +74,20 @@ probes, or the library's emulator runs.
 - **Ours:** matched (rule NOBFPREVAL turns it off: the field is read back).
   Gold probe o0x/p2 bf (b5) at all six levels.
 
+### 9. An unterminated character constant swallows the rest of the file
+- **Wrong:** a `'` with no closing quote on its line (for example
+  `#pragma intvect h12 H'0C`) makes the preprocessor read the rest of the
+  file as part of the constant. It warns once, at the file's last line
+  (`W1008P: unterminated character constant`), and everything after the
+  quote is lost silently: in the probe, `main` vanished, and the link then
+  failed with E4305L.
+- **Right:** the constant should end at the end of its line, as other
+  compilers do, so only that line is affected.
+- **Ours:** matched in active text (rule NOCHAREOF turns it off; the W1008P
+  warning itself is NOW1008P). Inside a skipped `#if` group we keep going at
+  the next line, since what the original does there has not been probed.
+  Vector probe hexnum.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

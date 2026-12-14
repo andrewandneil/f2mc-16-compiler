@@ -109,7 +109,44 @@ fn align_up(a: u32, al: u32) -> u32 {
 
 pub fn link(objs: &[Object], opt: &Options) -> Linked {
     let mut errors = Vec::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
+    // located sections: a name given twice (W1307L, once a name), then each
+    // pair that overlaps, by start address, ties in object order (W1308L)
+    // (vector probes twofiles, reset8, defvect2: FLNK907S's messages)
+    {
+        let mut loc: Vec<(u32, u32, &str)> = Vec::new();
+        for o in objs {
+            for s in &o.sections {
+                if let Some(a) = s.locate {
+                    loc.push((a, s.size, s.name.as_str()));
+                }
+            }
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut dup: Vec<&str> = Vec::new();
+        for &(_, _, n) in &loc {
+            if seen.contains(&n) {
+                if !dup.contains(&n) {
+                    dup.push(n);
+                }
+            } else {
+                seen.push(n);
+            }
+        }
+        for n in dup {
+            warnings.push(format!("*** W1307L: Duplicate section name exist ({})", n));
+        }
+        loc.sort_by_key(|x| x.0);
+        for i in 0..loc.len() {
+            for j in i + 1..loc.len() {
+                let (a, sa, na) = loc[i];
+                let (b, sb, nb) = loc[j];
+                if sa > 0 && sb > 0 && b < a + sa && a < b + sb {
+                    warnings.push(format!("*** W1308L: Overlap located section ({}, {})", na, nb));
+                }
+            }
+        }
+    }
 
     // combine sections in order of first appearance
     let mut comb: Vec<Combined> = Vec::new();
@@ -242,6 +279,7 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
     // only symbols a field needs must be defined: FLNK907S says nothing
     // about a declared symbol that no field uses
     let mut undefined: Vec<String> = Vec::new();
+    let mut unres: Vec<(usize, u32, String)> = Vec::new();
 
     // relocate: data records get their addresses, fixes are applied
     let mut records: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -265,9 +303,15 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
                     let mut names = Vec::new();
                     ext_names(&f.e, &mut names);
                     for n in names {
-                        if !globals.contains_key(&n) && !undefined.contains(&n) {
-                            errors.push(format!("*** E4314L: Unresolved external symbol ({n})"));
-                            undefined.push(n);
+                        // (one line a reference, as FLNK907S: in object
+                        // order, then line order (probe unres))
+                        if !globals.contains_key(&n) {
+                            unres.push((m, f.line, format!("*** {}({}) E4305L: Unresolved external symbol ({n})", o.source, f.line)));
+                            // (FLNK907S: E4305L, with the file and line of the first
+                            // reference (rt probes: "drv.asm(136) E4305L"))
+                            if !undefined.contains(&n) {
+                                undefined.push(n);
+                            }
                         }
                     }
                     continue;
@@ -339,6 +383,8 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
             }
         }
     }
+    unres.sort_by_key(|x| (x.0, x.1));
+    errors.extend(unres.into_iter().map(|x| x.2));
 
     let mut abs = Abs { records, ..Default::default() };
     let mut placed: Vec<&Combined> = comb.iter().collect();

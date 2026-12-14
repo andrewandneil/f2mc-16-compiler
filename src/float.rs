@@ -411,7 +411,11 @@ fn alloc_slot() -> usize {
         let fresh = d.busy.len();
         // (far data: the highest free slot of those used, else a new one
         // (NOFARDOP; gold probe l07_bin b4))
-        let high = fard().then(|| (0..d.top).rev().find(|&k| free(k) && !d.hold.contains(&k)).unwrap_or(d.top));
+        // (near data too: the highest free slot of those used so far, a
+        // new one only when none is free (NOSLOTHI; gold probes o26_s203
+        // r1, o28_orq q1: `d = (b * c) + (double)gi` three times takes
+        // the first slot, then a second one twice))
+        let high = (fard() || std::env::var("NOSLOTHI").is_err()).then(|| (0..d.top).rev().find(|&k| free(k) && !d.hold.contains(&k)).unwrap_or(d.top));
         let i = mine.then(|| d.hold.iter().copied().find(|&k| free(k))).flatten()
             .or_else(|| (mine && d.plan).then_some(fresh))
             .or(high)
@@ -438,6 +442,29 @@ fn alloc_slot() -> usize {
             }
         }
         i
+    })
+}
+
+/// The right operand's value of an operation whose left one is in a slot:
+/// given a slot of its own, though it stays on the stack (the highest
+/// free one, else a new one; the frame holds only the slots some code
+/// uses) (NOSLOTHID; gold probes o26_s203 r1, o28_orq q1: after
+/// `d = (b * c) + (double)gi`, the next such statement's left operand
+/// goes to a second slot, the one this took).
+fn alloc_hidden() -> Option<usize> {
+    if fard() || std::env::var("NOSLOTHI").is_ok() || std::env::var("NOSLOTHID").is_ok() {
+        return None;
+    }
+    DT.with(|d| {
+        let mut d = d.borrow_mut();
+        let free = |k: usize| d.busy.get(k).map_or(true, |b| !b);
+        let i = (0..d.top).rev().find(|&k| free(k) && !d.hold.contains(&k)).unwrap_or(d.top);
+        while d.busy.len() <= i {
+            d.busy.push(false);
+        }
+        d.busy[i] = true;
+        d.top = d.top.max(i + 1);
+        Some(i)
     })
 }
 
@@ -894,8 +921,12 @@ impl Planner {
                         alloc_slot()
                     });
                     self.push(b);
+                    let h = ta.and_then(|_| alloc_hidden());
                     if let Some(t) = ta {
                         pend_free(t);
+                    }
+                    if let Some(t) = h {
+                        free_slot(t);
                     }
                 } else if condop(a) {
                     self.push(a);
@@ -1510,6 +1541,10 @@ impl<'a> Gen<'a> {
         } else if comm && !fcopy(b) {
             let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap(a).then(|| self.d_snap(a)));
             self.d_push(b);
+            let h = ta.and_then(|_| alloc_hidden());
+            if let Some(t) = h {
+                free_slot(t);
+            }
             match ta {
                 // (far data: the slot kept to the statement's end (gold
                 // probe l07_bin b3))
@@ -3914,6 +3949,48 @@ pub(crate) fn cond_spill_left_f<'a>(op: BinOp, a: &Expr, b: &'a Expr) -> Option<
         return None;
     }
     Some(c)
+}
+
+/// A float operation `x op y` (or `x op= y`), x a float object at a fixed
+/// address other than a named variable (an array element, a member) and
+/// y arithmetic over one ?:: x copied into a frame temporary of its own
+/// before y is worked out (after the ?:'s temporary at -O 0, before it
+/// optimized) (NOFQCOPY; gold probes d18_order h1, h2, h4, d17_seed4 h2,
+/// s08_mixed g8; `x += ...` with x a named variable is read in place).
+/// The ?:.
+pub(crate) fn fq_left_copy<'a>(a: &Expr, b: &'a Expr) -> Option<&'a Expr> {
+    if std::env::var("NOFQCOPY").is_ok() || crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let m = crate::ast::Model::default();
+    let sa = crate::codegen::strip_casts(a);
+    if !sa.ty.is_float() || sa.ty.size(&m) != 4 || !a.ty.is_float() || a.ty.size(&m) != 4 || !b.ty.is_float() || b.ty.size(&m) != 4 {
+        return None;
+    }
+    let fixed = match &sa.kind {
+        ExprKind::Member(x, _, _, None) => matches!(crate::codegen::strip_casts(x).kind, ExprKind::Var(_)),
+        ExprKind::Deref(p) => {
+            let (base, _) = crate::codegen::split_disp(p);
+            matches!(&crate::codegen::strip_casts(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array())
+                || matches!(&crate::codegen::strip_casts(base).kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_)))
+        }
+        _ => false,
+    };
+    if !fixed {
+        return None;
+    }
+    fn one<'b>(e: &'b Expr, c: &mut Option<&'b Expr>) -> bool {
+        match &e.kind {
+            ExprKind::Cond(x, _, _) if c.is_none() && !crate::codegen::has_call(x) => { *c = Some(e); true }
+            ExprKind::Cast(x, _) | ExprKind::Un(UnOp::Neg, x) => one(x, c),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) => one(x, c) && one(y, c),
+            ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::FConst(_) => true,
+            ExprKind::Deref(_) | ExprKind::Member(..) => true,
+            _ => false,
+        }
+    }
+    let mut c = None;
+    if one(b, &mut c) { c } else { None }
 }
 
 /// The zero operand of x * 0.0 when it is itself y * 0.0 (NOZNEST).

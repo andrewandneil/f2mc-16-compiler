@@ -4622,7 +4622,12 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
         for i in 0..body.len().saturating_sub(1) {
             let st = matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a.starts_with("@RW3+-") && a.ends_with(", A"));
             let sv = matches!(&body[i + 1], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL") && a.ends_with(", A"));
-            if st && sv {
+            // (not a float ?:'s value stored to its temporary at the join,
+            // then made a helper's right operand: the store first
+            // (NOLCSEJOIN; gold `x += (k ? a : b)` at -O 1, probe k3))
+            let join = std::env::var("NOLCSEJOIN").is_err() && matches!(&body[i + 1], Line::Ins(_, a) if a == "RL2, A")
+                && matches!(body[..i].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(_)));
+            if st && sv && !join {
                 body.swap(i, i + 1);
             }
         }
@@ -11944,7 +11949,14 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                     [] => None,
                     [i] if matches!(&body[*i], Line::Ins(o, x) if o == "MOVW" && *x == format!("RW{}, A", w)) => Some(*i),
                     _ => {
-                        eprintln!("warning: long spill: RW{} used within the run at {}", w, a);
+                        // (the word read or set again inside the run: no
+                        // save can keep both values; an internal error, not
+                        // wrong code (NOLSPILLERR; far-member-copy-rl3 f))
+                        if std::env::var("NOLSPILLERR").is_err() {
+                            ins.push((a, Line::Ins("???".into(), format!("long spill: RW{} used within the run", w))));
+                        } else {
+                            eprintln!("warning: long spill: RW{} used within the run at {}", w, a);
+                        }
                         in_slot = false;
                         continue;
                     }

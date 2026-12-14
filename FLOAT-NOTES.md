@@ -185,16 +185,31 @@ NOFARPIXC (`pf[k] = f(...)`, a long or float: pointer in RL0, scaled
 index in RL3, call, value in RL2, the sum into RW0 and ADB: s09_pcall
 g6), NOFARLCALL, NOLONGHERE, NOVIAPTRBIT, NORLMEMF, NOREGOPSINK, NOFARPRERT, NOFARFKL.
 
+### Double temporaries: which slot
+
+Worked out from thirty gold sequences (wc probes, `-O 0`): a double
+temporary takes the highest free slot of those used so far, a new one
+only when none is free. The right operand of an operation whose left
+operand is in a slot takes a slot too (the highest free, else a new
+one), though its value stays on the stack. The frame holds only the
+slots some code uses. So `d = (b * c) + (double)gi` three times takes
+-8, then -16 twice: the first statement's right value took -16, and -16
+is the highest free slot from then on. Switches: NOSLOTHI, NOSLOTHID.
+
+### A float at a fixed address before a ?:
+
+`x op y` (or `x op= y`) on floats, with x an array element or member at
+a fixed address and y arithmetic over one ?:: x is read first and
+copied to a frame temporary of its own. At -O 0 that temporary comes
+after the ?:'s; when optimizing, it comes before. A named variable x
+is read in place (NOFQCOPY). At -O 1 the ?:'s value is stored to its
+temporary at the join before `MOVL RL2, A` (NOLCSEJOIN).
+
 ### Known remaining differences (not yet matched)
 
-- Single precision `x op= y` with x an array element (`gf[3] += 2.5f *
-  (k ? (float)gi : *pf)`, also under -K FCONST from `2.5 * ...`): the
-  original first copies x's old value into a frame temporary, then makes
-  y; the old value's slot is above the ?:'s at -O 0 and below it at -O 1.
-  A plain variable (`x += ...`) is read in place. (d18_order h1, h2, h4,
-  d17_seed4 h2, s08_mixed g8 under KFCONST.)
-- -O 1: a float ?:'s value stored to its temporary before `MOVL RL2, A`,
-  not after (`x += (k ? a : b)`).
+- The rule above for x reached through a pointer (`*pf op= ...`,
+  `ps->f op= ...`, `gf[k] op= ...`): at -O 0 the original keeps the
+  address in a word temporary as well; not done.
 - Far data: the bank for `q[i]` set before the index where A is free (the
   original's order) is done only beside a call; elsewhere the index is
   kept in RL0 over the bank load (correct, a different order).
