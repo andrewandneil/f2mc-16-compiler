@@ -10,6 +10,9 @@ pub struct Opts {
     /// -J c: strict ANSI (an implicit declaration is local to its block)
     pub strict: bool,
     pub uchar: bool,
+    /// -K FCONST: a real constant with no suffix is a float (doc: the
+    /// option's help text; run: c01_data at KFCONST)
+    pub fconst: bool,
     pub ubit: bool,
     pub model: Model,
     /// -O 1 and up: a file-level const integer variable with a constant
@@ -999,6 +1002,16 @@ impl<'a> Parser<'a> {
             self.i += 2;
             return (v, false, true);
         }
+        // (a typedef name for void alone: no parameters too)
+        if self.peek_at(1).map(|t| t.is(")")).unwrap_or(false) && std::env::var("NOTDVOID").is_err() {
+            let t = self.peek().text.clone();
+            if let Some(Sym::Typedef(ty)) = self.lookup(&t) {
+                if ty.is_void() && ty.q == 0 {
+                    self.i += 2;
+                    return (v, false, true);
+                }
+            }
+        }
         // K&R identifier list
         if !self.starts_decl() && !self.is("...") {
             while let Some(n) = self.ident() {
@@ -1567,7 +1580,8 @@ impl<'a> Parser<'a> {
                 r.ty = ty;
                 return r;
             }
-            return self.mk(ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), ty, line);
+            let e = self.mk(ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), ty, line);
+            return crate::codegen::fold_float(&e).unwrap_or(e);
         }
         c
     }
@@ -2177,9 +2191,11 @@ impl<'a> Parser<'a> {
         let lower = s.to_ascii_lowercase();
         let is_hex = lower.starts_with("0x");
         if !is_hex && (lower.contains('.') || lower.contains('e')) {
-            let fl = lower.ends_with('f');
+            let fl = lower.ends_with('f') || self.o.fconst && !lower.ends_with('l');
             let body = lower.trim_end_matches(|c| c == 'f' || c == 'l');
-            let v: f64 = body.parse().unwrap_or(0.0);
+            // (a float literal holds its single value: promoted to double,
+            // that value (gold probe c02_misc: 0.1f is 3FB99999A0000000))
+            let v: f64 = if fl && std::env::var("NOFLIT32").is_err() { body.parse::<f32>().map(|x| x as f64).unwrap_or(0.0) } else { body.parse().unwrap_or(0.0) };
             let ty = Ty::base(if fl { Base::Float } else { Base::Double });
             return self.mk(ExprKind::FConst(v), ty, line);
         }
@@ -2508,6 +2524,9 @@ pub fn fold(e: &Expr) -> Option<i64> {
 
 /// Constant folding of a node whose operands are constants.
 pub fn fold_expr(e: Expr) -> Expr {
+    if let Some(x) = crate::codegen::fold_float(&e) {
+        return x;
+    }
     let ty = e.ty.clone();
     let line = e.line;
     let v = match &e.kind {

@@ -477,6 +477,35 @@ impl Asm {
                 self.sections[c].skip(n * sz);
                 self.dump.push(DumpLine { line: st.line, section: Some(c), loc, bytes: vec![], flag: String::new() });
             }
+            // floating-point data: .FDATA.S/.FDATA.D values (bit patterns
+            // H'..., or decimal numbers), .FRES.S/.FRES.D room for n of them
+            "FDATA" => {
+                let sz = match size.as_deref() {
+                    Some("S") => 4,
+                    Some("D") => 8,
+                    _ => return Err(format!("E4600A: bad size in {op}")),
+                };
+                let mut bytes = Vec::new();
+                for o in &st.operands {
+                    let v = float_bits(o.trim(), sz).ok_or_else(|| format!("E4510A: floating-point constant expected ({})", o.trim()))?;
+                    bytes.extend_from_slice(&v.to_le_bytes()[..sz]);
+                }
+                let units = vec![sz; bytes.len() / sz];
+                self.emit_units(st, &bytes, Vec::new(), &units)?;
+            }
+            "FRES" => {
+                self.rec_break = true;
+                let sz = match size.as_deref() {
+                    Some("S") => 4,
+                    Some("D") => 8,
+                    _ => return Err(format!("E4600A: bad size in {op}")),
+                };
+                let c = self.need_section()?;
+                let n = self.abs_operand(&st.rest)?;
+                let loc = self.sections[c].lc;
+                self.sections[c].skip(n * sz);
+                self.dump.push(DumpLine { line: st.line, section: Some(c), loc, bytes: vec![], flag: String::new() });
+            }
             // listing control and other directives without effect on code
             "LIST" | "FORM" | "TITLE" | "HEADING" | "PAGE" | "SPACE" | "DEBUG" => {}
             _ => return Err(format!("E4600A: Invalid operation mnemonic ({})", st.op.as_deref().unwrap_or(""))),
@@ -1090,4 +1119,18 @@ impl Ctx for Asm {
         let line = self.stmts[self.at].line;
         self.warnings.push(Diag { line, msg });
     }
+}
+
+/// A floating-point constant's bits: H'... (or 0x...) as the bit pattern,
+/// else a decimal number (an optional F' prefix) rounded to the size.
+fn float_bits(t: &str, sz: usize) -> Option<u64> {
+    let u = t.to_ascii_uppercase();
+    let hex = u.strip_prefix("H'").or_else(|| u.strip_prefix("0X")).map(|h| h.trim_end_matches('\''));
+    if let Some(h) = hex {
+        let v = u64::from_str_radix(h, 16).ok()?;
+        return if sz == 4 && v > 0xFFFF_FFFF { None } else { Some(v) };
+    }
+    let d = u.strip_prefix("F'").unwrap_or(&u);
+    let x: f64 = d.parse().ok()?;
+    Some(if sz == 4 { (x as f32).to_bits() as u64 } else { x.to_bits() })
 }

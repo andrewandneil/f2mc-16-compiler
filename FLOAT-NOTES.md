@@ -1,0 +1,695 @@
+# Floating point in fcc907s: notes
+
+Rules for `float` and `double` code, learnt black-box. Each rule says where
+it came from:
+
+- **run**: a run of the original compiler (V30L10, under Wine) on a probe
+  written for the purpose. The probe is named; the probes are in
+  `tests/float/` (see the end).
+- **doc**: Fujitsu's published documentation.
+
+No Softune executable or library was disassembled or dumped. The runtime
+library has been used only by linking it and watching inputs and outputs.
+
+The code is in `src/float.rs` (a child module of `codegen`), called from
+small hooks in `src/codegen.rs` and `src/parse.rs`.
+
+## 1. Formats and constants
+
+- `float` is 4 bytes, IEEE single; `double` and `long double` are both 8
+  bytes, IEEE double. Debug type codes: float 11, double 12, long double 13
+  (`._BTYPE 11, 4`, `12, 8`, `13, 8`). (run: c01_data)
+- Data: `.FDATA.S H'xxxxxxxx` for a float, `.FDATA.D H'xxxxxxxxxxxxxxxx` for
+  a double, the IEEE bits in hexadecimal. Uninitialised: `.FRES.S 1` /
+  `.FRES.D 1` in INIT, `.RES.B 4` / `.RES.B 8` in DATA. (run: c01_data)
+- Decimal literals round to nearest (`0.1` is `3FB999999999999A`,
+  `16777217` as a float is `4B800000`). (run: c01_data)
+- **-0.0 is never kept in a double**: `-0.0` in double data and in code
+  is `+0.0`, and a double's value is flushed before it is converted to a
+  float (`float x = -0.0;`, `(float)-0.0`, `1.0 * -0.0` give
+  `H'00000000`). A float constant keeps it: `float x = -0.0f;` and
+  `-(0.0f)` give `H'80000000`, as does `return -0.0f;`. (run: c01_data
+  `fa[2]`, d07_args `g1(-0.0)`, c03_negz, c04_negz2; NOFNEGZ)
+- **-K FCONST**: a real constant with no suffix is a `float` (doc: the
+  option's help text, "the type of the real number constant without the
+  suffix"); `1.0/3.0` is folded in single precision (`H'3FD5555560000000`
+  when stored to a double), `1e300` is infinity, `1e-300` zero, and `-0.0`
+  is kept in float data. `-K DCONST` (the default) undoes it; the last
+  one given wins. (run: c01_data, c04_negz2 at -K FCONST)
+- A braced scalar initialiser (`float x = { 2.5 };`) is its one value
+  (NOFBRACE; it was emitted as zero before: wrong data).
+- **A double below the normal range is zero**: `1e-310` gives 0 (in code and
+  data). A float denormal is kept: `1e-40f` is `H'000116C2`.
+  (run: d02_const f6, f14)
+- Constant expressions are folded at compile time, a float's in single
+  precision and a double's in double: `1.0/3.0`, `1.0 + 2.0`, `(float)1.0`,
+  `-0.5f`, `4294967296.0 + 300`. (run: c01_data, d02_const, d10_cpush)
+- A double constant in code is two long loads: stored low long first, pushed
+  high long first. A long zero pushed is one word pushed twice
+  (`MOVN A, #0; PUSHW A; PUSHW A`); other longs by the usual constant load
+  and `PUSHW AH; PUSHW A`. (run: d02_const, d10_cpush)
+
+## 2. The double machine
+
+A double never lives in A. It is computed on the stack (run: s01_arith,
+d04_expr):
+
+- **push** from memory: `MOVL A, m+4; PUSHW AH; PUSHW A; MOVL A, m; PUSHW
+  AH; PUSHW A` (high long first, so the stack holds the double in memory
+  order). The high half is written as the operand's text plus `+4`
+  (`_s+2+4`, `@RW3+-8+4`, `@RW0+2+4`). (run: d05_mem)
+- **push negated** (a subtraction's right operand, `-y`): `MOVL A, m+4;
+  SWAPW; XORW A, #32768; PUSHW A; PUSHW AH`, then the low long as usual.
+  (run: s01_arith f7, d06_order f15/f16)
+- **pop** to memory: `POPW A; POPW AH; MOVL m, A; POPW A; POPW AH; MOVL
+  m+4, A`. A store through a pointer computes the address after the value
+  (into RW0). (run: d05_mem f6-f8)
+- helpers: `FADDL`, `FMULL`, `FDIVL` (subtraction is `FADDL` with the right
+  operand negated; `FSUBL` is declared but `FADDL` is called) take two
+  doubles and leave one; `FCMPL` takes two and sets the flags (unsigned
+  branches, as `FCMP`); `FTESTL` takes one. `DTOI`, `DTOUI`, `DTOL`,
+  `DTOUL`, `DTOF` take one and leave the result in A. `ITOD`, `UITOD`,
+  `LTOD`, `ULTOD`, `FTOD` take A and push the double. A char converts by
+  `ITOD`. (run: s01_arith, s02_conv, s03_cmp)
+- A comparison with zero is `FTESTL` (`FTEST` for a float).
+  (run: s03_cmp f9, f14)
+
+### Operand order and temporaries (run: d06_order, d08_temps, d09_temps2)
+
+For `a op b` ("heavy" = evaluating it calls a function or a helper, a
+float/double conversion included):
+
+- b not heavy: push a, push b (negated for `-`).
+- b heavy, op commutative (`+`, `*`): a heavy goes to a temporary first;
+  then b is pushed, then a (from its temporary).
+- b heavy, op `-` or `/` (and comparisons): a heavy goes to a temporary,
+  then b to a temporary, then both are pushed in order.
+- Temporaries are 8-byte frame slots laid out after the word-aligned locals
+  (before byte locals and arrays). The lowest free slot is taken; a slot is
+  freed when its value is pushed back. A discarded double result (`fd();`)
+  is stored to a slot that stays taken to the end of the function.
+
+### Assignment (run: d01_move, d04_expr, s01_arith)
+
+- `x = y` (both in memory): an 8-byte block copy, `MOVSI DTB, DTB` even for
+  locals. A computed source address is put in a register first (RW0), the
+  destination's before it if that is computed too (RW0, RW1).
+- `x = const`: two long stores, low long first.
+- `x = -y`: the top byte flipped, then 7 bytes copied: `MOV A, @RW1+7;
+  MOV A, #128; XORW A; MOV @RW0+7, A; MOVW A, RW0; MOVW A, RW1; MOVW RW0,
+  #7; MOVSI DTB, DTB`. `x = -(expr)`: the value into a temporary first.
+- `x = c ? y : z`: a store in each arm; one more label number is taken than
+  used. (run: d04_expr f13, label numbering)
+- `y = x++`: x's old value copied to a temporary, `x = temp + 1.0`, then
+  `y = temp`. (run: d04_expr f18)
+- `x op= y`, `x++`: as `x = x op y`; `--x` adds `-1.0`.
+
+### Calls and returns (run: s04_call, d03_ret, d07_args)
+
+- Arguments are pushed right to left; a double is 8 bytes. A float passed
+  without a prototype (or in the `...` part) is converted to double.
+- Arguments up to the last one that calls something are evaluated first,
+  left to right: a double into a temporary (copied if in memory), a float
+  into RL0, a constant not at all (pushed in its turn).
+- A function returning a double: the caller reserves 8 bytes when the
+  arguments take fewer (`ADDSP #-(8-n)`), passes in A the address of the
+  argument block's top 8 bytes (`MOVW A, SP; MOVN A, #k; ADDW A`), and
+  after the call drops all but those 8 bytes, which hold the result.
+- The callee keeps A on the stack (`PUSHW A` after the register saves, as
+  for a struct result) and stores through it: a variable `MOVW A, SP; MOVW
+  A, @A; MOVW RW4, A`, high long first; a computed value from the stack
+  through `@(SP+8)`; a constant through RW0.
+
+### Far data (run: -model LARGE on every probe, and l01_cp to l11_psts)
+
+With data far, the original copies doubles with MEMCPYFF (count, source
+far address, destination far address pushed in that order, then `ADDSP
+#10`) wherever the near model reads one through a pointer or by name:
+- A double read from anything but a named variable (a member, through a
+  pointer) is first copied to a slot of its own; the slot is then read.
+- A computed result is popped into a slot and copied to the destination;
+  at -O 1 a named variable is popped into directly. A destination with a
+  computed index has its index set aside in RL0 unscaled first, scaled
+  after (`MOV R0, #3; LSLL A, R0; ADDL A, #_g+d`).
+- The result slot is the highest free one among those the function has
+  used; a commutative operator's spilled left operand and argument
+  copies are held until the statement ends.
+- `-x` is not FNEGL: the sign byte is flipped from the source to the
+  destination through RL2 and RL0 (`MOV A, @RL2; XORW A, #128; MOV
+  @RL0, A`) and the other seven bytes copied by MEMCPYFF; into a slot of
+  its own when it is an operand.
+- A returned double is stored through SPB (`MOVW A, SPB:@A`, `MOVL
+  SPB:@RW4+4, A`); a member or negation goes through a slot first.
+- `.GLOBAL MEMCPYFF` is printed once per kind of copy (name to name, from
+  a pointer, to a pointer, a negation), at the first use of each.
+- The bank for a stack adjustment's statement is set after the `ADDSP`;
+  for a float binary operator it is named after the left operand even
+  when the right one is read first; and a `0/1` value made by branches
+  keeps the current bank (`MOVN A, #1; Bcc L; MOVN A, #0; L:` then the
+  store).
+- A double constant stored through a far pointer: the pointer in RL0, ADB
+  from RW1, the low long first (`MOVL ADB:@RW0+2, A`, then `+2+4`). A
+  call's double stored through one: the pointer set aside in RL0 before
+  the arguments, the result popped into a slot and copied to `RL0+d`.
+- Floats: an operand read through a far pointer is made in source order,
+  the left kept in RL0 (or, for a commutative operator whose left only is
+  so read, put in RL2 first); a helper-made right side is made first and
+  kept in RL0 (RL2 when RL0 is taken), the left's pointer then in RW7.
+  `x op= y` through a far pointer at -O 0: the pointer in RL0 and ADB set
+  again from RW1 before x is read and before the store; x read first into
+  RL3 when y reads far data. A float converted to a byte keeps its
+  EXT/ZEXT when stored to a far variable (the store is after `SWAPW`).
+- -O 1: a double copied into a named variable goes there at once, with
+  no slot; an element's index is made in its place, not set aside first
+  (l23_o1cp). No RW0 save is made about a far double or struct copy
+  (MEMCPYFF does not count in RW0) (NOFDCNOSAVE, NOFARNOSAVE; l20_o1z,
+  l22_fblk).
+- Held call arguments: neither the "zero constant" hold nor the rule that
+  holds a double lvalue in RL3 applies with far data (l16_fdcall).
+- A long or float made by a helper (FMUL, MULL, DIVL...) stored to a far
+  element with a computed index: the index first (RL0, scaled into RW0
+  after), the value then kept in RL3 (NOFARIXH; l21_fixh). A left
+  operand held over a right side that needs RL0 goes in RL3 (s06_floc
+  f5). The bank of a long helper's left operand is named as for floats
+  (l17_lcall).
+- A helper's double result popped into a far variable has its bank set
+  between the call and the pops (`CALLP FADDL; MOV A, #bnksym _x; MOV
+  ADB, A; POPW A; POPW AH; MOVL ADB:_x, A`) (NOPOPBANK; d08_temps); a bank set straight after a CALLP whose result goes to an
+  RL register keeps the result in RL0 about it (NOCALLKEEP).
+Switches: NOFARDOP (all of it), NOFARDTMP, NOFARO1CP, NOFARNEG, NOMCKIND, NOBNKHINT,
+NOVALJOIN, NOADDSPB, NOFARIXPRE, NOFARDK, NOFARDPTR, NOFARFOP, NOFARFORD,
+NONEGSINK, NOFTOBXF, NOFARIXH, NOPOPBANK, NOCALLKEEP, NORL2SINK,
+NOFARLCOMP, NOFARLVAR, NOFARLCAST, NOFARBLKCALL, NOFARCONDO1 (-O 1: a ?:'s
+double arm popped straight into the ?:'s temporary, no slot: o12_cframe),
+NOFARPIXC (`pf[k] = f(...)`, a long or float: pointer in RL0, scaled
+index in RL3, call, value in RL2, the sum into RW0 and ADB: s09_pcall
+g6), NOFARLCALL, NOLONGHERE, NOVIAPTRBIT, NORLMEMF, NOREGOPSINK, NOFARPRERT, NOFARFKL.
+
+### Double temporaries: which slot
+
+Worked out from thirty gold sequences (wc probes, `-O 0`): a double
+temporary takes the highest free slot of those used so far, a new one
+only when none is free. The right operand of an operation whose left
+operand is in a slot takes a slot too (the highest free, else a new
+one), though its value stays on the stack. The frame holds only the
+slots some code uses. So `d = (b * c) + (double)gi` three times takes
+-8, then -16 twice: the first statement's right value took -16, and -16
+is the highest free slot from then on. Switches: NOSLOTHI, NOSLOTHID.
+
+### A float at a fixed address before a ?:
+
+`x op y` (or `x op= y`) on floats, with x an array element or member at
+a fixed address and y arithmetic over one ?:: x is read first and
+copied to a frame temporary of its own. At -O 0 that temporary comes
+after the ?:'s; when optimizing, it comes before. A named variable x
+is read in place (NOFQCOPY). At -O 1 the ?:'s value is stored to its
+temporary at the join before `MOVL RL2, A` (NOLCSEJOIN).
+
+### -O 4: chains of * / and + - reordered (src/freassoc.rs)
+
+At -O 4, -K SIZE and -K SPEED (not -O 3) the original reorders a chain of
+float or double operations of one family (`*` `/`, or `+` `-`). The order
+changes the last bit of results, which is how the fuzz found it (seeds
+446-458 at -O 4, 506-526 at -K SPEED). It was worked out from the
+original's output on probes l32_ra to l32_rh, run at each level. A leaf
+is plain (a variable or a constant) or worked out (an array element, `*p`, a
+member, a conversion); worked-out leaves are computed first and applied
+last. With x, y, z, c plain:
+
+- `(x op1 y) op2 z` becomes `(z op2 x) op1 y` for `*` `+`, `(x op2 z) op1 y`
+  for `/` `-`; a constant z stays on the right: `(b * g) / 36.0` is
+  `(b / 36.0) * g`. A chain on the left is unwound term by term:
+  `((a * b) * c) * d` is `((d * b) * a) * c`.
+- `x op1 (y op2 z)` becomes `(y op1 x) op2 z` for `*` `+`, `(x op1 y) op2' z`
+  for `/` `-` (op2' the inverse).
+- `(a op b) op (c op d)`, one commutative op: the plain leaves first, the
+  first two swapped, then the worked-out ones, last first. With fewer
+  than two plain leaves it is left alone.
+- Left alone: the outer right operand (or, for a chain on the right, the
+  outer left) worked out, both inner operands worked out, anything
+  involving 0.0 (folded elsewhere), calls, assignments, volatile.
+- No-op casts (`(double)(b * g)`) do not stop a chain.
+
+Worked-out double leaves are made first, into a slot: for a
+commutative op by putting them on the left (NOFHOIST), and for `A - h`
+or `A / h`, with A a same-family operation over plain leaves and h a
+conversion, by working h out first (NODHOIST). With the outer operand
+worked out, a plain commutative inner pair is swapped (`(b + g) - fa` is
+`(g + b) - fa`). Deeper right chains: `x op (y op (z op w))` takes x, then
+w, z, y with their composed signs; `x op ((y op z) op w)` takes x, then
+z, y, w. Probes l35_*, l36_* (all match at -O 4 apart from depth 3,
+k5). Switch: NOFREASSOC.
+
+The original reorders in source order: a constant our folding moved to
+the right of `+` or `*` (kswap) is put back before reordering (each move
+is recorded; NOFRUNSWAP), then moved right again. Two constants the
+reordering puts side by side are folded: `((x * 3.0) * y) * 5.0` is
+`(x * 15.0) * y`, `(3.0 / x) * 5.0` is `15.0 / x`, but `(x * 3.0) * 5.0` stays
+`(x * 5.0) * 3.0` (NOFRFOLD; probes l38, l39).
+
+Not done: reordering through a compound assignment (`gs.d /= C / T` is
+`gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
+three deep (probe l37_fold u1, u3, u6, u9, l38 c9). These change results.
+
+### Negated left operands (fuzz seeds 623, 659: internal errors)
+
+- Single: `(-a) op y`, a plain, y calling a helper: y first, kept in RL0;
+  then a loaded into RL3 and its sign flipped there (`XORW RW7`); the
+  helper with RL2 = y. Before, ours held -a in RL0 and failed on a pointer
+  in RW0 (`(-a) - (ps->f - a)`). Probe l29_negl, all levels. NOFNEGL3.
+- Double: `(-x) op y`, y calling a helper: -x first copied to a slot.
+  For a named variable, the sign byte goes first and the other seven bytes
+  are moved after it, as for `d = -x`. For a member or `*p`, MOVSI copies
+  eight bytes and then `XOR @RW0+7`. Probe l30_negd v1-v9, w1-w5.
+  NODNEGSNAP.
+
+### An integer operation over a double compare (fuzz seed 697)
+
+`gi = (!gff) ^ (gd[k] > a)`: the compare copies gd[k] to a slot with
+MOVSI, which counts in RW0, so the left value is held in RW1, the same
+rule as for a struct copy (NOSNAPCOPY). At -O 0 the copy's address goes
+in RW0 all the same; optimized, it goes in RW4, with RW0 saved around the
+copy (NOCPORW4). Before, this was an internal error. Probe l31_xcmp.
+
+### A converted float on the left, a pointer read on the right (fuzz seed 773)
+
+`(float)gi - (*pf - x1)`: the left is converted first and kept in RL0,
+and the pointer goes to RW7. Only RW7 is then taken, so the right
+operand's sign flip still uses RL2 (NOFPTR7T). Before, this was an
+internal error at every level. Probe l40_cvl.
+
+### Far data: a float operation's bank at the statement's start
+
+`gff - a` in LARGE: the bank for gff is loaded at the statement's start,
+before -a is worked out in RL0, when nothing but frame reads and sign
+flips come before it (NOBNKHINT0; probe l33_bnk).
+
+### Known remaining differences (not yet matched)
+
+- The rule above for x reached through a pointer (`*pf op= ...`,
+  `ps->f op= ...`, `gf[k] op= ...`): at -O 0 the original keeps the
+  address in a word temporary as well; not done.
+- Far data: the bank for `q[i]` set before the index where A is free (the
+  original's order) is done only beside a call; elsewhere the index is
+  kept in RL0 over the bank load (correct, a different order).
+- `pl[k] = ql[k] + fl(k)`: internal error (see above).
+- A LARGE runtime fuzz needs a startup that copies INIT_prog through
+  DTRANS; ours copies the medium model's sections only.
+
+## Runtime helpers
+
+`asm/lib/rtlfp.asm` (entry stubs) and `asm/lib/rtlfpc.c` (arithmetic,
+compiled by our fcc907 into `rtlfpc.asm` with `asm/tools/mkrtlfp.sh`):
+every helper the compiler calls, single and double. Their rules (rounding,
+the original's departures from IEEE 754, NaNs, conversions, condition
+codes, registers) are in `asm/NOTES.md`, each learnt by running
+lib905m.lib as a black box in an emulator. Differential result: the same
+drivers linked with ours and with lib905m.lib give identical output on all
+17 data sets (about 21,000 cases) and identical condition codes on 3,248
+comparisons and tests. There is no FSUB or FSUBL in lib905m.lib, and none
+in ours.
+
+Registers the helpers change (run: lib905m.lib in the emulator, each
+helper called from inline assembly with RW0-RW7 holding markers, probe
+`hr` of the fuzz work): every float helper changes RW4 and RW5 (FTOI only
+RW4 on the case run) except FTEST, which changes neither; none changes
+RW0-RW2, RW6 or RW7. So nothing may be held in RL2 across a float helper,
+and the compiler's register passes must count RW4/RW5 as taken at each
+such call (NOCALL45).
+
+## 3. Bugs of the original (matched or avoided)
+
+- `x = -fd()` (fd returning double) and `x = y - -z` stop the original with
+  `Internal Error at BE4@r_table.c@create_rn_inf()@443`. (run: d06_order)
+  This holds for doubles only, at -O 0, -O 1 and -O 4 alike: `(gdd + a) - (-b)`
+  fails, and `(gf + a) - (-a)` on floats compiles (run: wc ob, ob2-ob4).
+- `(a - a) * (-a)` (a float, as a float or a double, assigned or
+  compounded) makes the original hang at -O 1 and up: ccoms.exe never
+  finishes (killed after 45 s; -O 0 compiles at once). Run: wc h2-h4,
+  l37 u5 (dropped from the probe for this reason). Ours compiles it.
+  So does `a - (k ? -gd[0] : x)` at -O 1 when k is a constant that is
+  true (`2.0f && 105.0`): the `?:` folds to `a - -gd[0]`. (run: fuzz seed
+  278 at -O 1; ours compiles it)
+
+## 4. Fixes outside floats found on the way
+
+- Struct copy with both addresses computed (`sa[i] = pe->d`) lost the
+  destination address (wrong code). The original keeps the computed
+  addresses in registers. (run: t04_struct)
+- `i = !l` for a long compared only one word (wrong code); the original
+  uses `CMPL A, #0`. (run: s05_lnot)
+- A long zero argument is pushed as one word twice. (run: d10_cpush)
+- An empty statement `;` has a `._LINE` of its own (an empty `{}` none), at
+  every level: `DEBUGOUT(c)` defined as `; {};` gives three. (run: g04_empty)
+- `T_void f(T_void)`, a typedef name for void alone, declares no
+  parameters. (run: g01_quals)
+- A const volatile object's debug type is `._TYPED C` then `._TYPED V`.
+  (run: g01_quals)
+- A volatile object read for nothing: a word into RW0 (RW4 when optimized),
+  a long or float through A into RL0, a byte into A; a word through a
+  pointer: pointer and value both in RW0. (run: g02_vread)
+- String literals in a call's arguments are numbered left to right (they
+  are pushed right to left). (run: g03_strs)
+- At -O 1 and up a block copy with a computed address puts each computed
+  address in a register (RW1, then RW4), saves RW0, loads both addresses
+  and copies. (run: t04_struct, d01_move)
+- A function returning a struct (or a double) has no LINK when it needs no
+  frame, at -O 1 and up. (run: t01_struct g4, d03_ret)
+- At -O 1 and up, RW0 is saved around every block copy
+  (`MOVW A, RW0; PUSHW A ... POPW A; MOVW RW0, A`). (run: t02_struct,
+  t03_struct)
+
+- Wrong code: a long temporary placed in RL2 while a MULUL call inside its
+  span overwrites RL2 (`m = ((u32)ah * bh << 16) + mid + (ll >> 16)` with
+  u16 locals in RW0-RW2, -O 1). The original takes RL3. Fixed: a pair the
+  code writes inside the span is not chosen (NOLCLOB). (run: wc2)
+- Wrong code: RL2 set for MULUL (`MOVL RL2, A`), then a scratch word for an
+  array index placed in RW4 before the call (`(u32)x[i] * y[j]` with local
+  arrays and RW0 holding a local, -O 1). Fixed: RL2 counts as held from its
+  setting to the helper call that reads it (NORL2CALL). (run: wm3)
+- Wrong code: a long temporary that takes over a local's register pair
+  saved the pair inside one conditional block and restored it in another;
+  a path skipping the first restored a value never saved (the local `s` in
+  rtlfp_fdivl). Fixed: the save and restore go round each setting when the
+  whole extent is not entered only at its start and left only at its end
+  (NOLSPCLOSED). (run: rtlfpc.c)
+- Internal error ("MOV R0, #11 overwrites a pending RW4/RW5") for
+  `m->h = ((x->h & M) | K) << 11 | (x->l >> 21)` with members through
+  pointers: the right operand is kept in RL2 and the left's shift count
+  goes through R0. The original keeps the left in RL3 and makes the right
+  second. Not fixed here. (run: ie1)
+- Internal error ("MOVL RL0, A overwrites a held register") for rtlfpc.c at
+  -O 0. Not fixed here.
+- A declaration after a statement (C99) is accepted; the original stops
+  with E4062C. Not fixed here.
+
+Found by the float fuzzer at -O 1 (`tools/fuzz/fpfuzz.py -O "-O 1"`), all
+in master's register passes, all wrong code, all fixed here:
+- A load into A folded into a register load before `CALLP ITOF` (any
+  helper), as if the call overwrote A: the helper read garbage (NOHELPA).
+- A float helper's RL2 operand renamed to RL3 by the long temporaries'
+  allocation (NOFRL2FIX); a float negated in RL2 renamed but not its
+  `XORW RW5, A` (NOFNEGFIX).
+- A temporary living across an RW0-saved block copy renamed outside the
+  copy and not inside it (NOMOVSFIXW); the save not recognised when the
+  parameter's load before it had been folded away, so the copy's count
+  went to RW1 (NOPUSHRW0X).
+- RW0's restore after a block copy taken for a scratch word and moved to
+  RW7 over a helper call (NOHX7POP).
+- A value held in a register pair moved to RL2 across a helper or function
+  call, which changes RW4/RW5 (NOCALL45, from the measurement above).
+- `gf[i] = f(k)` with f returning int stored the int extended, with no
+  ITOF; a long call's value stored to a float element unconverted
+  (NOCALLIXF). In master too.
+- -O 1 and up: `x * 0.0` (x free of effects) is +0.0 in the original, x not
+  read (a double in memory still copied to a frame temporary); computing
+  it gave -0.0 for negative x (NOZMUL; gold probe o03_alg).
+
+## -O 1 single precision (runs)
+
+- A float or double local left in the frame is named in the debug
+  information as in register RW0 (`._SYMBOL "t", V, 11, R, "RW0"`), with no
+  RW0 save; one removed by copy propagation is `A, 0`. (s06_floc f1, f12;
+  d05_mem f9)
+- `*p op= x` on a float through a global pointer `p`: `p` is loaded again
+  after the helper call, before the store. (s06_floc f6, f14; i01_cmpd f5)
+- A discarded volatile read goes to RW4 only in a leaf function; with a
+  call in the function, RW0 (saved). (g01_quals)
+- Float arguments: the arguments up to the last one that calls a helper
+  or a function are evaluated first (a float into RL0, an int call result
+  into RW4), then all pushed right to left. (s07_fcall f4)
+
+## -O 1 doubles and block copies (runs)
+
+All learnt by running the original on the probes named.
+- `x = arr[i]`, `arr[i] = x` for doubles: the element's address made into a
+  register of its own first, RW0 saved after it, then the copy (the struct
+  case keeps the symbol-plus-offset form). (d01_move f8, f9)
+- `sa[i].d`: the member's displacement added to the symbol
+  (`ADDW A, #_sa+2`), then `@RW0` and `@RW0+4`. (d05_mem f10)
+- A struct-returning call's value copied: the call first, then RW0 saved.
+  (t01_struct)
+- A function whose only calls are block copies is not a leaf for register
+  order. A local set and read once that lives across a copy, in a function
+  with no branch, avoids RW0 (RW1 then RW4). Read more, or with a branch
+  anywhere in the function: RW0. (t05_leaf, t07_blk, t08_blk; two ties
+  among such locals, g6 and h6, still differ)
+- A copy just after a loop head: A holds RW0 only when the loop's test
+  compares RW0's variable with something not a constant; a head that a
+  forward branch reaches: A is unknown. (t03_struct, t05_leaf, d12_copy,
+  d04_expr f13)
+- In a function making no call, a scratch pointer goes in RW4 (no save),
+  not RW0: `pw->f = gi` is `MOVW RW4, _pw`. With a call: RW0. Integers too.
+  (i04_pst, d13_pstore)
+- A float global used often has its address kept in a register (RW0) as an
+  integer one does; a float negated while RW0 or RW1 holds a variable goes
+  through RL2 (`XORW RW5, A`), otherwise RL0. (d04_expr f16, f17)
+- `x = c ? y : z` on doubles: a `._LINE` at the start of each arm, and the
+  copies' common tail merged after the join. (d04_expr f13)
+- `y = x++` on doubles: the old value copied to a temporary, the sum made
+  from x itself. (d04_expr f18)
+- `L = e; ... L ...` with L a double at a fixed address (a member of a
+  global, or reached through a local or parameter pointer) and e computed:
+  e kept in a frame temporary, copied to L, and the next statement reads
+  the temporary (a sum's left operand). Through a global pointer, into a
+  plain variable, past another store, or with e a constant: no. With e a
+  variable: the next statement reads the variable. (d14_fwd, d05_mem f11)
+- A store to a double local or parameter that nothing later reads is
+  dropped, its line kept, in a function without loops. (d12_copy f5)
+
+## 3a. A miscompilation by the original, matched
+
+- At -O 1 and up the value of `a || a` and of `a && a` (one object read
+  twice) is taken as 1 whatever `a` holds: `i = j || j;` stores 1, and
+  `i = i && x; ... i = i || i;` drops the first statement. As a branch's
+  test it is made rightly, as a test of `a` alone. The labels the dropped
+  code would have taken are still used. Matched (NOLVSAME). (i08_oror,
+  d08_temps f4)
+
+## -O 1 differences found outside floats (not fixed here)
+
+Found with the probes t05_leaf, t06_loop, i05_lv, i06_lv, i07_wdec (in
+master too):
+- A constant-bound `for` loop at -O 1: one `._LINE` fewer than the original
+  before the test, and one fewer after it. (t06_loop)
+- `i = j && k` (a logical value) at -O 1: the original keeps the value in
+  a register local (RW4, RW5 in a leaf), set to 0 then to 1, and forwards
+  it into the next statement's read of `i`; ours uses the -O 0 frame
+  temporary. (i05_lv, i06_lv)
+- `while (i--)` on a global at -O 3: the original keeps `&i` in RW0.
+  (i07_wdec)
+- At -O 0, `for (...) g += i; sx = sy;`: a `._LINE` after the closing copy
+  is missing. (t05_leaf f2)
+- A double global set to a constant is propagated into the next
+  statement (`y = 1.0; x = *p + y;` pushes 1.0). (d14_fwd f6)
+
+
+
+Probes i01_cmpd, i02_cond, i03_idx; integers only:
+- `*p op= x` through a global pointer with a helper operation: the
+  original loads `p` again after the call (`*pl /= g`, `ps->l *= g`); with a
+  helper on the right (`*pl += g * 3`) the right side comes first, into
+  RL0, then the pointer into RW4.
+- `x = c ? x : y` becomes `if (!c) x = y`.
+- `return c ? a : b;`: a `._LINE` after the join label.
+- `a[i] = a[i+1] op x`: the scaled index is computed once into RW0, the
+  two addresses as `MOVEA RW1, @RW0+_a+4` and `MOVEA RW0, @RW0+_a`.
+
+## Rules found by fuzzing at -O 4, -K SIZE, -K SPEED (seeds 400-699)
+
+Each learnt from the original's output on the generated program, then on
+a reduced probe (named):
+- `*p op= y` / `p->m op= y` on floats, p a near pointer variable, y over
+  one ?:: x read through the pointer and copied to a frame temporary
+  before y. At -O 1 to -O 3 the pointer stays in RW0 and RW1; at -O 4,
+  -K SIZE and -K SPEED it is loaded into RW0 again before the store
+  (NOFQPTR, NOFQPTR4; o44_pfq2 w1-w3).
+- An assignment whose value involves a float or a double (other than a
+  float constant) blocks global dead-store elimination: the original
+  keeps `i = j + 1; <float statement>; i = 1;` (NOGDSEFL; l28_gdse).
+- `x * 0.0` with a ?: in x: x worked out all the same, the result +0.0
+  (NOZCOMPQ; fuzz seed 440, where ours gave -0.0).
+- At -O 1, a ?:'s value reaching `MOVL RL0, A` at a join is stored there
+  too (NOLCSEJOIN0).
+
+Fuzz results with this round's compiler (runtime output compared, our
+compiler against the original, both linked with lib905m.lib):
+- -O 4, seeds 446-458 and 600-639: 37 of 44 the same.
+- -K SPEED, seeds 506-524 and 640-669: 27 of 33 the same.
+- -K SIZE, seeds 670-699: 27 of 30 the same.
+Before this round, seeds 623, 659 and 697 stopped our compiler with an
+internal error; all three now compile.
+After the chain rules, fresh seeds: -O 4 700-729: 26 of 29 the same (725:
+the original fails); -K SPEED 730-759: 27 of 29 (737: the original
+fails); -K SIZE 760-789: 26 of 30 (773 was an internal error, now fixed).
+
+## -O 1 rules found by fuzzing (fpfuzz seeds 169-322, O0 seed 92)
+
+Each learnt by running the original on the generated program and then on
+a reduced probe (named); each rule has a switch that turns it off.
+- A float argument held in RL2 is pushed in its turn when a later argument
+  calls a helper (NOHELDLAST, NOSNAPHELD; o20_ret, o21_held, o22_snap), and a
+  float lvalue argument with a plain address is read again then rather than
+  held (NOHELDFLV; o26_s203, o27_parg). `(double)f` already made for a held
+  argument is reused (NOCONVCSE).
+- A float `?:` on the left is made before the right's helper call
+  (NOFCONDA; o23_s192).
+- `x * 0.0` is 0.0 only for +0.0: `x * -(b - b)` is multiplied
+  (NOZMULNEG), and `-(0.0)` pushes 0x8000000000000000 (NOZNEGPUSH; o24_nz).
+  A product with a zero product as a factor, `(x * 0.0) * y`, is 0.0: x and
+  y are worked out, each into a slot of its own, and 0.0 stored (NOZNEST;
+  o34_znest z1). `0 * (a * b)`, a and b plain: 0.0 (NOZMULP; o30_plan).
+- A double `?:` copied with RW0 holding a value: RW0 saved about the
+  copies (NODCQSAVE; o25_ci).
+- A float `||` as a test: no label number is taken for the unused arm, and
+  the other-arm label is not carried into the next function (NOFCOTHER,
+  NODQORL; o28_orq, o29_lbl).
+- `return -(c ? a : b)` on doubles: the `?:` made into a temporary, then
+  negated (NODRETNEG, NODRETNEGQ; o30_plan); `-*p` stored by way of a slot
+  (NONEGPTR; o32_negp).
+- A float constant as a test, or as an operand of `&&` and `||`, is its
+  truth value; `&&` and `||` decided by a constant with a pure other
+  operand fold, integers too (NOFKTEST, NOFKDECIDE; o31_lork).
+- A pointer is not kept in RW4 across a float negate through RL2
+  (NOFNEGHELD; o33_negreg).
+- A float or double local never read: its stores of pure values dropped,
+  their `._LINE`s kept, the local out of the frame (NODEADFL; o34_znest z4,
+  z6, z7).
+- `(long)(float)k`, k an int or unsigned int: `(long)k` (NOFRTRIPL;
+  o34_znest z5).
+
+- An integer return whose value holds a float `?:` numbers its exit
+  label after the `?:`'s labels (NORETFCQI), and the closing `._LINE` is
+  repeated after a float `?:`'s join whose value a helper converts
+  (NOXJDUPF). (o25_ci, o39_rlbl)
+- A float `?:`'s temporary, stored at the join, is read again before
+  FTOI, FTOL or FTOD, as before FTEST (NOFCQRELDC; o40_fqr).
+- A double `?:` on the right of an operator is made first, then the left
+  pushed (from a slot if it is computed) (NODCONDF; o43_dq). At -O 0 that
+  slot is at the frame's top, above the `?:` ones, and no other value
+  takes it (NODCONDFF, NODCONDFH). The integer spill after a `?:`
+  (`cond_spill_left`) is not used for doubles (NODQSPILL).
+- At -O 1 the `?:` temporaries go after the locals only when the function
+  has a local of the program's own; with temporaries alone they come
+  first (NODCTLATEU; o43_dq, o04_condmul, d17_seed4 h5, d18_order h3).
+- -O 0, `x op (int)(c ? d1 : d2)` on words with x computed: x stored in a
+  word after the `?:`'s temporary, the operation done on it (NOFQSPILL;
+  o25_ci).
+- -O 0, `*p op= r` (float or double, through a plain pointer variable or
+  member) with a double `?:` in r, whose copies count in RW0: the pointer
+  is kept in a word at the frame's top (`MOVW A, _p; MOVW @RW3+-2, A`),
+  RW0 is loaded from it for the read and again for the store; a float's
+  old value is kept in a long word below it, a double's copied from the
+  word's address (NOPINW; o42_pfq, o44_pfq2, fuzz seeds 116, 131).
+
+Not matched yet (layout only, the values agree): label numbers after a
+folded test, the order slots are reused in, some register choices
+(o25 c1, o27 p1 at -O 4, o33), `(double)a` reused across statements (o26
+r5), a loop-invariant conversion hoisted (o26 r4). At -O 0 the original
+keeps the left int of an operator in a frame word when the right side
+copies a struct (fuzz seeds 116, 131: ours stops with an internal error,
+no wrong code; fixed since by NOFQSPILL and NOPINW).
+- Integer layout differences in master met by the float probes: a long
+  `?:` as the left operand of MULL/DIVL is made first by the original
+  (kept in RL0 at -O 1, in its temporary at -O 0) while ours loads RL2
+  first, and at -O 1 keeps a needless temporary (o40_fqr f4, f5); in
+  `gi + (k ? 1 : 2) + (int)(k ? b : 1.0)` the original makes the left sum
+  first (o39_rlbl r5). At -O 3 the original folds `if (k) ... (k ? b :
+  1.0)` to b and `k ? x0 : x0` to x0 (o39_rlbl r6, o25_ci c2). -O 0
+  `gf[i] op= r` with a double `?:` in r keeps the scaled index in the
+  frame word (o42_pfq q3; ours recomputes it, same value).
+
+The original makes no output for O1 seed 278 (GERR); and at -O 1 its
+buffer for a returned double can overlap the arguments (seed 125, not
+modelled).
+
+## Wrong code in master, found on the way
+
+Far data (-model LARGE or COMPACT), all three in integer code too, found
+with our own probes compiled by the original (l02_madr, l03_padd,
+l08_valj, l09_pst, l10_psth, l11_psts):
+- The address of a member of a far struct (`&s.t`, `&ps->t`, a member
+  copy, a chain of members) was made as `MOVL A, #_s; MOVN A, #10; ADDW
+  A`: the 16-bit add loses the bank on a carry. The original adds the
+  offset as a long (`MOVL A, #_s+10`, or `MOVN A, #10; ZEXTW; ADDL A,
+  ...`). Fixed by faraddr.rs (NOFARMADDR, NOFARMADDRL).
+- `q = pa[i] + 1` with q far: the bank load for q was put between the
+  element read (`ADDL A, ADB:@RW0`) and the store, over the sum in A.
+  NOVIAPTRADD counts an ADDL/SUBL through a far register as a read of A.
+- A long or float stored through a far pointer (`ps->l = a`, `ps->l = ia`,
+  `ps->f = x * x`, `ps->l = -a`): ADB was set to the pointer's bank, then
+  the value's own far reads (or a helper call) loaded another bank over
+  it, so the store went to the wrong bank. The original keeps the
+  pointer in RL0 and the value in RL2 and sets ADB again from RW1; a
+  value made by a helper (FMUL, MULL, DIVL, ITOF) is made first and kept
+  in RL0, the address then in RW4. NOFARLVAR, NOFARLCOMP.
+- `ps->l = fi()`, an int call's result widened to long and stored through
+  a far pointer: the value was made without its EXTW/ZEXTW, so the high
+  word was whatever the call left in AH (l17_lcall). NOFARLCAST.
+
+- -O 1 far data: a struct copy (MEMCPYFF) was taken as no call, so a
+  loop counter could be kept in RW4 across it (`for (i = 0; i < n; i++)
+  s = t;`, l22_fblk); MEMCPYFF changes RW4 and RW5 (run in the
+  emulator: lib905l.lib's MEMCPYFF called with markers in RW0-RW7, probe
+  `hm` of the fuzz work; it changes RW4 and RW5 only, and copies
+  correctly). NOFARBLKCALL counts every far block copy, and every double
+  read from a member or through a pointer, as a call; and no RW0 save is
+  made about a far copy (it does not count in RW0; NOFARNOSAVE).
+
+- Far data, a long read through a far pointer with a call in the other
+  operand (`gx = ql[k] + fl(k)`, `fl(k) + ql[k]`, `fl(k) - ql[k]`, `&`,
+  `|`; l24_flcall): master set the element's address and ADB, made the
+  call, then read `ADB:@RW0` after it; a called function sets ADB as it
+  likes (none of the original's functions saves it), so the read went to
+  whatever bank the callee left. Worse, with the call on the left its
+  result was kept in RL0 and the bank pass then kept the index in RL0 too
+  (`MOVL RL0, A` over it), so the sum used the index for the call's
+  value. The original reads the element into RL0 before the call (left)
+  or keeps the call's value in RL0 and makes the address in RW4, the bank
+  set before the index (right). NOFARLCALL; the bank at the mark in the
+  long-keep branch, NOLONGHERE. With ANDL/ORL/XORL the bank load for the
+  store also replaced the result (`ANDL A, ADB:@RW4; MOV A, #bnksym _gx`):
+  NOVIAPTRBIT.
+- Far data, a word value kept in a register over a call and then added
+  to (`gi = ps->b + fi(k) + ps->a`, l25_fwcall w7): the bank pass put the
+  next bank load straight after `CALLP`, before the argument's `POPW AH`;
+  `MOV A, #bnksym` moves AL (the call's value) into AH and the pop then
+  replaced it, so `ADDW RW0, A` added the bank number. An operation from A
+  into a register (`ADDW RW0, A`) now gives A up as a move does
+  (NOREGOPSINK).
+- `pl[k] = ql[k] + fl(k)` (a far element stored from a value with a far
+  element read and a call): master stored into `ql[k]`, not `pl[k]` (RW0,
+  the destination's address, replaced by the source's), and read `ql[k]`
+  after the call with ADB set before it. Master now stops with an internal
+  error there ("far store with a call on the right"), which is safe; the
+  original's form, with frame temporaries, is not done yet.
+- `-O 1 -model LARGE`: the reload of a far variable just stored was kept
+  (`MOVW ADB:_i, A; MOVW A, ADB:_i; BEQ`; the original tests the store's
+  flags, as with near data). Not wrong code (NORLMEMF; s05_lnot).
+
+Found in this branch's own float code and fixed (no switch kept where
+the old form was simply wrong): a far float operand's bank set between
+its read and `MOVL RL2, A` (l13_fbin; NOFARFORD, NORL2SINK); a helper's
+result in A replaced by a bank load before `MOVL RL2, A` (o26_s203 r1;
+NOCALLKEEP); `ps->f op= y` with a helper in y (s10_pinrd; NOFARFOP);
+`ps->d = f0(b, b, ...)`, a double stored through a far pointer from a
+call with a held argument: the held argument put in RL0 over the
+pointer kept there, so the copy went through the float's bits as an
+address (s11_mcall g1 -model LARGE; NOFARPRERT: the value's registers
+start past RL0, the held argument in RL3, then RW4; a float constant on
+the left of a helper loaded after the right side, not held (NOFARFKL)).
+
+- A block copy whose count register RW0 holds a parameter, first thing in
+  the function at -O 1 (`gs.t = gt; gl = k;`, o41_r0cp): master counts
+  the copy in RW1 (MOVSI counts in RW0), so the copy's length is the
+  parameter's value. On this branch the value is saved about the copy
+  and restored into VW0 (NOVW0REST), as the original does.
+
+Each is fixed on this branch with the switch named; master still has it:
+- NOFNEGFIX, NOFNEGHELD (opt.rs finalize_regs): a register live across the
+  float negate's RL2 sequence was reused.
+- NOLEAFOP4 keeps a leaf's left operand in RW4 across a float helper
+  (DTOI changes RW4); NOLEAFOP4F.
+- The stale `cond_other` label after a float test (NOFCOTHER).
+- At -O 1 master does not fold `x || 1` on integers (a missed
+  optimisation only); NOFKDECIDE.

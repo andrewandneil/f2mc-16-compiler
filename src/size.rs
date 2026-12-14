@@ -79,7 +79,19 @@ pub fn shape(op: &str, args: &str) -> String {
                 while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
                 }
-                let v: i64 = args[i + 1..j].parse().unwrap_or(0);
+                let mut v: i64 = args[i + 1..j].parse().unwrap_or(0);
+                // (a double's high long: +d+4, the sum)
+                while j + 1 < b.len() && b[j] == b'+' && (b[j + 1].is_ascii_digit() || b[j + 1] == b'-') {
+                    let mut k = j + 1;
+                    if b[k] == b'-' {
+                        k += 1;
+                    }
+                    while k < b.len() && b[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    v += args[j + 1..k].parse::<i64>().unwrap_or(0);
+                    j = k;
+                }
                 out.push('+');
                 out.push_str(dcls(v));
                 i = j;
@@ -94,14 +106,16 @@ pub fn shape(op: &str, args: &str) -> String {
             while j < b.len() && ((b[j] as char).is_ascii_alphanumeric() || b[j] == b'_') {
                 j += 1;
             }
-            // +offset
-            if j < b.len() && b[j] == b'+' {
+            // +offset (more than one: a double's high long)
+            while j < b.len() && b[j] == b'+' {
                 let mut k = j + 1;
                 while k < b.len() && b[k].is_ascii_digit() {
                     k += 1;
                 }
                 if k > j + 1 {
                     j = k;
+                } else {
+                    break;
                 }
             }
             out.push_str(if is_lbl { "LBL" } else { "SYM" });
