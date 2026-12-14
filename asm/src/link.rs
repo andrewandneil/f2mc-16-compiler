@@ -303,7 +303,9 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
                     ext_names(&f.e, &mut names);
                     for n in names {
                         if !globals.contains_key(&n) && !undefined.contains(&n) {
-                            errors.push(format!("*** E4314L: Unresolved external symbol ({n})"));
+                            // (FLNK907S: E4305L, with the file and line of the first
+                            // reference (rt probes: "drv.asm(136) E4305L"))
+                            errors.push(format!("*** {}({}) E4305L: Unresolved external symbol ({n})", o.source, f.line));
                             undefined.push(n);
                         }
                     }
