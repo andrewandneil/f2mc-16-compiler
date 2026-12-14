@@ -206,6 +206,15 @@ holds only the slots some code takes, closing up over the others
 cutting fuzz seed 905 f5 down at -K SIZE: `gff *= (-b)` before the
 return swapped its two slots).
 
+### A double read through a pointer, left of a worked-out right operand
+
+`x op y`, x an element, member or `*p`, y worked out: x is copied to a slot
+first only when the value is stored to a double (`gdd = pd[2] / (b + a)`).
+Returned, converted to a float or an integer, or tested, y is worked out
+first and x pushed from where it is (NOSNAPCTX; probe l59 c1-c8 at -O 0,
+the same at -O 1 and -K SPEED, l61 b1-b7; fuzz seed 973). A leaf a
+reordered chain put first is still copied first (l50 h1).
+
 ### A float at a fixed address before a ?:
 
 `x op y` (or `x op= y`) on floats, with x an array element or member at
@@ -304,6 +313,19 @@ NOFRTREEHC. One worked-out copy times a chain of plain leaves is just
 swapped, the chain first (`p[1] * (p[2] * c)`), but a conversion there is
 still made first into a slot (l32_re e7). Fuzz seed 905 f5 at -K SIZE
 (`(pf[1] * (b * a)) * b`) now matches.
+
+The same holds with `/` and `-` and on floats (NOFRTREEHX; probe l58, 60
+functions, all matching at -O 4 but v23, v24, a register choice): the
+plain terms by the tree rule, signs and all, then each worked-out leaf
+with its sign. A double one that divides or is subtracted is copied first
+into a slot (NOFRTREEH1); two or more with `/` or `-` likewise, but not
+on the right of a compound assignment, which the original leaves alone
+(NOFRTREEHS2; probes s14_pend h5, l60 a1, a6). On floats an integer
+converted is made first and kept in RL0, the chain made with its
+temporary in RL3, then `MOVL RL3, A; MOVL A, RL0; MOVL RL2, A; MOVL A,
+RL3` (or `MOVL RL2, A; MOVL A, RL0` for `*` and `+`) (NOFCVTFIRST); an
+element through a pointer is read last as it stands. Fuzz seeds 879 (f1
+at -O 4) and 901 (f1 at -K SIZE) now run the same.
 
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant

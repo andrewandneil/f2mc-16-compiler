@@ -134,6 +134,21 @@ pub(super) fn snap(e: &Expr) -> bool {
     dbl(&e.ty) && is_lvalue(e) && mem(e)
 }
 
+/// snap(a) for the left of a `/` or `-` with a worked-out right: only for
+/// a value stored to a double; returned, converted or tested, the right
+/// operand first and the left read in place (NOSNAPCTX; gold probe l59
+/// c1-c8 at -O 0, l61 b1, fuzz seed 973 f0).
+fn snap_nc(a: &Expr) -> bool {
+    snap(a) && (SNAPOK.with(|c| c.get()) || fcopy(a) || negl(a).is_some() || std::env::var("NOSNAPCTX").is_ok())
+}
+
+/// snap(a) for the left of a commutative operation with a worked-out
+/// right: as snap_nc, and for a leaf a reordered chain put first (gold
+/// probe l59 c5, l50 h1).
+fn snap_c(a: &Expr) -> bool {
+    snap(a) && (SNAPOK.with(|c| c.get()) || fcopy(a) || negl(a).is_some() || crate::freassoc::hoisted(strip_dcasts(a)) || std::env::var("NOSNAPCTX").is_ok())
+}
+
 /// The bits of a constant double.  (Both -0.0 and a denormal become +0:
 /// the original's constants never hold either.)
 pub(super) fn dconst_bits(e: &Expr) -> Option<u64> {
@@ -334,6 +349,8 @@ thread_local! {
     /// no member snapshot by MOVSI, which counts in RW0 (NOSNAPHELD; gold
     /// probe o21_held h4)
     static HELD4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Working out the value of an assignment to a double (snap).
+    static SNAPOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// -O 0: the next front slot goes before the others (NODCONDFF)
     static FRONT_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// -O 0: a pointer word at the frame's top planned (NOPINW)
@@ -832,6 +849,12 @@ impl Planner {
     }
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr) {
+        let was = SNAPOK.with(|c| c.replace(true));
+        self.assign0(op, l, r);
+        SNAPOK.with(|c| c.set(was));
+    }
+
+    fn assign0(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr) {
         let e = Expr { kind: ExprKind::Assign(op, Box::new(l.clone()), Box::new(r.clone())), ty: l.ty.unqual(), line: r.line };
         // (the right operand's x * 0.0 alone only for a plain store: l op=
         // r works r out as an operand (NOZPLANOP; gold probe o30_plan t3,
@@ -1044,7 +1067,7 @@ impl Planner {
                     self.push(b);
                     neg_hidden(a, b);
                 } else if comm && !fcopy(b) {
-                    let ta = (heavy(a) || snap(a)).then(|| {
+                    let ta = (heavy(a) || snap_c(a)).then(|| {
                         self.push(a);
                         alloc_slot()
                     });
@@ -1067,7 +1090,7 @@ impl Planner {
                     let tb = alloc_slot();
                     free_slot(tb);
                 } else {
-                    let ta = (heavy(a) || snap(a)).then(|| {
+                    let ta = (heavy(a) || snap_nc(a)).then(|| {
                         self.push(a);
                         alloc_slot()
                     });
@@ -1682,7 +1705,7 @@ impl<'a> Gen<'a> {
             self.d_push_temp(ta, false);
             self.d_push_mem(&mb, neg);
         } else if comm && !fcopy(b) {
-            let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap(a).then(|| self.d_snap(a)));
+            let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap_c(a).then(|| self.d_snap(a)));
             self.d_push(b);
             let h = ta.and_then(|_| alloc_hidden());
             if let Some(t) = h {
@@ -1711,7 +1734,7 @@ impl<'a> Gen<'a> {
             self.d_push_mem(&ma, false);
             self.d_push_temp(tb, neg);
         } else {
-            let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap(a).then(|| self.d_snap(a)));
+            let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap_nc(a).then(|| self.d_snap(a)));
             let tb = self.d_spill(b);
             match ta {
                 Some(t) => self.d_push_temp(t, false),
@@ -1826,6 +1849,12 @@ impl<'a> Gen<'a> {
 
     /// `l = r` (or `l op= r`) on doubles.
     pub(super) fn d_assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        let was = SNAPOK.with(|c| c.replace(true));
+        self.d_assign0(op, l, r, want);
+        SNAPOK.with(|c| c.set(was));
+    }
+
+    fn d_assign0(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
         if want {
             self.emit("???", "double assignment's value");
         }
@@ -4213,7 +4242,7 @@ pub(crate) fn cond_spill_left_f<'a>(op: BinOp, a: &Expr, b: &'a Expr) -> Option<
     if !matches!(c.kind, ExprKind::Cond(..)) || !dbl(&c.ty) {
         return None;
     }
-    let sa = crate::codegen::strip_casts(a);
+    let sa = strip_casts(a);
     if matches!(sa.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(_, _, _, None) | ExprKind::Cond(..)) {
         return None;
     }
@@ -4232,16 +4261,16 @@ pub(crate) fn fq_left_copy<'a>(a: &Expr, b: &'a Expr) -> Option<&'a Expr> {
         return None;
     }
     let m = crate::ast::Model::default();
-    let sa = crate::codegen::strip_casts(a);
+    let sa = strip_casts(a);
     if !sa.ty.is_float() || sa.ty.size(&m) != 4 || !a.ty.is_float() || a.ty.size(&m) != 4 || !b.ty.is_float() || b.ty.size(&m) != 4 {
         return None;
     }
     let fixed = match &sa.kind {
-        ExprKind::Member(x, _, _, None) => matches!(crate::codegen::strip_casts(x).kind, ExprKind::Var(_)),
+        ExprKind::Member(x, _, _, None) => matches!(strip_casts(x).kind, ExprKind::Var(_)),
         ExprKind::Deref(p) => {
             let (base, _) = crate::codegen::split_disp(p);
-            matches!(&crate::codegen::strip_casts(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array())
-                || matches!(&crate::codegen::strip_casts(base).kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_)))
+            matches!(&strip_casts(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array())
+                || matches!(&strip_casts(base).kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_)))
         }
         _ => false,
     };
@@ -4272,7 +4301,7 @@ pub(crate) fn fq_ptr_copy<'a>(l: &'a Expr, r: &'a Expr) -> Option<(&'a Expr, &'a
         return None;
     }
     let m = crate::ast::Model::default();
-    let sl = crate::codegen::strip_casts(l);
+    let sl = strip_casts(l);
     if !sl.ty.is_float() || sl.ty.size(&m) != 4 || !r.ty.is_float() || r.ty.size(&m) != 4 || sl.ty.q & crate::ast::Q_VOLATILE != 0 {
         return None;
     }
@@ -4280,7 +4309,7 @@ pub(crate) fn fq_ptr_copy<'a>(l: &'a Expr, r: &'a Expr) -> Option<(&'a Expr, &'a
         return None;
     }
     let (pb, d) = super::ptr_disp(sl)?;
-    if !matches!(crate::codegen::strip_casts(pb).kind, ExprKind::Var(_)) || !pb.ty.is_ptr() || !(0..=127).contains(&d) {
+    if !matches!(strip_casts(pb).kind, ExprKind::Var(_)) || !pb.ty.is_ptr() || !(0..=127).contains(&d) {
         return None;
     }
     // (y as fq_left_copy's, read through a fixed place standing in for l)
@@ -4375,4 +4404,44 @@ fn zero_of(e: &Expr) -> Expr {
         _ => e.ty.clone(),
     };
     Expr { kind: ExprKind::FConst(0.0), ty, line: e.line }
+}
+
+impl<'a> Gen<'a> {
+    /// -O 4: a chain on floats with an integer converted on the right (a
+    /// reordered chain's worked-out leaf, applied last): the conversion
+    /// first, kept in RL0, the chain then made with its temporary in RL3
+    /// (NOFCVTFIRST; probe l58 v1-v12, v25-v36, fuzz seed 879 f1).
+    pub(super) fn fcvt_first(&mut self, a: &Expr, b: &Expr, neg_b: bool, commutes: bool) -> bool {
+        let sa = strip_casts(a);
+        let conv = matches!(&b.kind, ExprKind::Cast(x, _) if !x.ty.is_float() && !calls_helper(x) && self.mem_operand(strip_casts(x)).is_some());
+        if self.level() < 4 || self.rt != 0 || std::env::var("NOFCVTFIRST").is_ok() || !conv || !crate::freassoc::fleaf(b) || dbl(&b.ty) || b.ty.size(&self.m) != 4
+            || !matches!(sa.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, ..)) || !calls_helper(sa) || rw1_kept()
+        {
+            return false;
+        }
+        self.ev(b);
+        self.use_reg(0);
+        self.use_reg(1);
+        self.emit("MOVL", "RL0, A");
+        self.rt = 2;
+        self.ev(a);
+        self.rt = 0;
+        if commutes && !neg_b {
+            self.use_reg(4);
+            self.use_reg(5);
+            self.emit("MOVL", "RL2, A");
+            self.emit("MOVL", "A, RL0");
+        } else {
+            self.use_reg(6);
+            self.use_reg(7);
+            self.emit("MOVL", "RL3, A");
+            self.emit("MOVL", "A, RL0");
+            if neg_b {
+                self.float_negate();
+            }
+            self.emit("MOVL", "RL2, A");
+            self.emit("MOVL", "A, RL3");
+        }
+        true
+    }
 }

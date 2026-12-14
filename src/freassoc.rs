@@ -77,6 +77,7 @@ fn peel(mut e: &Expr) -> &Expr {
 /// slot, as the original does (probes l35 n7, l32_rf h3).
 fn last(op: BinOp, acc: Expr, h: &Expr, top: &Expr) -> Expr {
     if comm(op) && heavy(h) && top.ty.size(&crate::ast::Model::default()) == 8 && std::env::var("NOFHOIST").is_err() {
+        HOISTED.with(|g| g.borrow_mut().push((top.line, h.clone())));
         bin(op, h.clone(), acc, top)
     } else {
         bin(op, acc, h.clone(), top)
@@ -328,7 +329,17 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
     // or more; fewer: left to the other rules))
     let hv: Vec<(&Expr, bool)> = v.iter().filter(|x| !var(x.0)).cloned().collect();
     if !hv.is_empty() {
-        if !comm(op) || v.iter().any(|x| !x.1) || e.ty.size(&crate::ast::Model::default()) != 8 {
+        // (with `/` and `-` too, and on floats, one worked-out leaf (NOFRTREEHX;
+        // probe l58, fuzz seed 879 f1 at -O 4))
+        let dbl8 = e.ty.size(&crate::ast::Model::default()) == 8;
+        if std::env::var("NOFRTREEHX").is_ok() && (!comm(op) || v.iter().any(|x| !x.1) || !dbl8) {
+            return None;
+        }
+        // (two or more with `/` or `-`: not under a compound assignment
+        // (probe s14_pend h5; wc3 a1, a6: elsewhere as for `*` alone))
+        let nh = v.iter().filter(|x| !var(x.0)).count();
+        let signed = !comm(op) || v.iter().any(|x| !x.1);
+        if nh > 1 && (!dbl8 || signed && (CMPD.with(|c| c.get()) || std::env::var("NOFRTREEHS2").is_ok())) {
             return None;
         }
         v.retain(|x| var(x.0));
@@ -411,12 +422,21 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         let src: Vec<Expr> = all.into_iter().filter(|y| hv.iter().any(|h| std::ptr::eq(h.0, *y))).cloned().collect();
         HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
         for y in hv.iter().rev() {
-            x = bin(op, x, y.0.clone(), e);
+            x = apply(x, y);
         }
         return Some(x);
     }
+    // (a double one that divides or is subtracted: copied first into a
+    // slot, as for two (NOFRTREEH1; probe l58 v37-v60))
+    if e.ty.size(&crate::ast::Model::default()) == 8 && hv.len() == 1 && !hv[0].1 && std::env::var("NOFRTREEH1").is_err() {
+        HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![hv[0].0.clone()])));
+    }
+    // (a float one: recorded, to be made first (codegen fcvt_first))
+    if e.ty.size(&crate::ast::Model::default()) == 4 && hv.len() == 1 {
+        FLEAVES.with(|g| g.borrow_mut().push((e.line, hv[0].0.clone())));
+    }
     for y in hv.iter().rev() {
-        x = last(op, x, y.0, e);
+        x = if y.1 { last(pos, x, y.0, e) } else { apply(x, y) };
     }
     Some(x)
 }
@@ -424,6 +444,33 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
 thread_local! {
     /// Reordered chains' worked-out leaves, in source order, by line.
     static HGROUPS: std::cell::RefCell<Vec<(u32, Vec<Expr>)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+thread_local! {
+    /// Walking the right of a compound assignment.
+    static CMPD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Reordered float chains' worked-out leaves, by line.
+    static FLEAVES: std::cell::RefCell<Vec<(u32, Expr)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+thread_local! {
+    /// Worked-out leaves put first by last(), by line.
+    static HOISTED: std::cell::RefCell<Vec<(u32, Expr)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// `a` a leaf a reordered chain put first to be made first (float.rs
+/// snap_c).
+pub(crate) fn hoisted(a: &Expr) -> bool {
+    HOISTED.with(|g| g.borrow().iter().any(|(l, x)| *l == a.line && crate::codegen::same_lvalue(peel(x), peel(a))))
+}
+
+/// `b` a reordered float chain's worked-out leaf.
+pub(crate) fn fleaf(b: &Expr) -> bool {
+    let same = |x: &Expr| match (&x.kind, &b.kind) {
+        (ExprKind::Cast(p, _), ExprKind::Cast(q, _)) => x.ty.size(&crate::ast::Model::default()) == b.ty.size(&crate::ast::Model::default()) && p.ty.is_signed() == q.ty.is_signed() && p.ty.size(&crate::ast::Model::default()) == q.ty.size(&crate::ast::Model::default()) && crate::codegen::same_lvalue(peel(p), peel(q)),
+        _ => false,
+    };
+    FLEAVES.with(|g| g.borrow().iter().any(|(l, x)| *l == b.line && same(x)))
 }
 
 /// The worked-out leaves of chains on `line` to be copied first.
@@ -590,6 +637,12 @@ fn walk(e: &mut Expr, in_chain: bool) {
             let ib = f.map_or(false, |f| link(b, f, &ty).is_some());
             walk(a, ia);
             walk(b, ib);
+        }
+        ExprKind::Assign(Some(_), a, b) => {
+            walk(a, false);
+            let was = CMPD.with(|c| c.replace(true));
+            walk(b, false);
+            CMPD.with(|c| c.set(was));
         }
         ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
             walk(a, false);

@@ -11486,6 +11486,9 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        if self.fcvt_first(a, b, neg_b, commutes) {
+            return;
+        }
         if (calls_helper(a) || matches!(strip_casts(a).kind, ExprKind::Un(UnOp::Neg, _))) && self.rt == 0 {
             // a left operand that calls a helper (or is negated): first,
             // kept in RL0
