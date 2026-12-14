@@ -11,6 +11,8 @@ use std::rc::Rc;
 
 #[path = "float.rs"]
 mod float;
+#[path = "faraddr.rs"]
+mod faraddr;
 pub(crate) use float::fold_float;
 
 // ---------------------------------------------------------------- output
@@ -1718,6 +1720,9 @@ impl<'a> Gen<'a> {
         }
     }
     fn helper(&mut self, h: &str) {
+        // (far data: each kind of double copy declares MEMCPYFF again)
+        let k = float::memcpy_kind(h);
+        let h = k.as_deref().unwrap_or(h);
         if !self.helpers.iter().any(|x| x == h) {
             self.helpers.push(h.to_string());
         }
@@ -2280,12 +2285,12 @@ impl<'a> Gen<'a> {
             "FTOD", "DTOF",
         ];
         let mut hs = self.helpers.clone();
-        hs.sort_by_key(|h| ORDER.iter().position(|o| o == h).unwrap_or(999));
+        hs.sort_by_key(|h| ORDER.iter().position(|o| *o == h.split('#').next().unwrap()).unwrap_or(999));
         for h in &hs {
             let name = match h.as_str() {
                 "FSUB" => "FADD",
                 "FSUBL" => "FADDL",
-                h => h,
+                h => h.split('#').next().unwrap(),
             };
             let _ = writeln!(s, "\t.GLOBAL\t{}", name);
         }
@@ -3615,7 +3620,7 @@ impl<'a> Gen<'a> {
         // (double temporaries: those for a mixed op='s left operand at the
         // top, above the ?: ones, in their order; the rest after the word
         // locals)
-        let (dts, dfront) = float::plan_dtemps_f(&f.body);
+        let (dts, dfront) = float::plan_dtemps_f(&f.body, self.m.far_data);
         let dfront = if std::env::var("NODTFRONT").is_ok() { vec![] } else { dfront };
         let nct = temps.len();
         for _ in &dfront {
@@ -9860,6 +9865,8 @@ impl<'a> Gen<'a> {
             Some((op, a, false))
         };
         let mut need0 = false;
+        // (the next bank load's symbol, by a marker (NOBNKHINT))
+        let mut bnk_hint: Option<String> = None;
         let mut op_rw0 = false;
         let mut op_reg = "RW0";
         let mut adb_floor = 0usize;
@@ -9958,8 +9965,28 @@ impl<'a> Gen<'a> {
             if matches!(&l, Line::Dbg(d) if d.starts_with("\u{0}adb0")) {
                 continue;
             }
+            if let Line::Dbg(d) = &l {
+                if let Some(n) = d.strip_prefix("\u{0}bnkn ") {
+                    bnk_hint = Some(n.to_string());
+                    continue;
+                }
+            }
             match &l {
                 Line::Label(x) => {
+                    // (the join of a condition's value, `MOVN A, #1; Bcc L;
+                    // MOVN A, #0; L:`: the bank unchanged on both ways, the
+                    // value in A kept (NOVALJOIN; wrong code before: the
+                    // bank reloaded over the value (gold probe l08_valj))
+                    let n = out.len();
+                    if far && n >= 3 && std::env::var("NOVALJOIN").is_err()
+                        && matches!(&out[n - 1], Line::Ins(o, a) if o == "MOVN" && a == "A, #0")
+                        && matches!(&out[n - 2], Line::Br(_, _, t) if t == x)
+                        && matches!(&out[n - 3], Line::Ins(o, a) if o == "MOVN" && a == "A, #1")
+                    {
+                        out.push(l);
+                        keep_a = true;
+                        continue;
+                    }
                     // (a label nothing jumps to is dropped later)
                     if used.contains(x.as_str()) {
                         cur = None;
@@ -9997,6 +10024,10 @@ impl<'a> Gen<'a> {
                     if let Some(p) = args.find("ADB:_").or_else(|| args.find("ADB:L")) {
                         let sym: String = args[p + 4..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                         let key = if io_syms.contains(&sym) { "\u{0}0".to_string() } else { self.far_keys.get(&sym).cloned().unwrap_or_else(|| if far { sym.clone() } else { "D".to_string() }) };
+                        let sym = match bnk_hint.take() {
+                            Some(h) if !io_syms.contains(&h) && self.far_keys.get(&h).cloned().unwrap_or_else(|| if far { h.clone() } else { "D".to_string() }) == key => h,
+                            _ => sym,
+                        };
                         if self.f16 && cur.as_ref() != Some(&key) {
                             // F2MC-16F: the bank loaded as an immediate (A kept)
                             out.push(ins("MOV", &format!("ADB, #bnksym {}", sym)));
@@ -10012,7 +10043,10 @@ impl<'a> Gen<'a> {
                         // (only constants set into registers before it)
                         let first = out[start.min(out.len())..].iter().all(|l| match l {
                             Line::Ins(o, a) => matches!(o.as_str(), "MOVN" | "MOV" | "MOVW" | "MOVX") && a.starts_with("A, #")
-                                || o == "MOVW" && a.starts_with("RW") && a.ends_with(", A"),
+                                || o == "MOVW" && a.starts_with("RW") && a.ends_with(", A")
+                                // (a double's result address read (NOFARDOP;
+                                // gold probe d03_ret r1))
+                                || o == "MOVW" && (a == "A, SP" || a == "A, SPB:@A") && std::env::var("NOFARDOP").is_err(),
                             _ => true,
                         });
                         let addr_kept = !store_a && reg_saved > start && out[start..reg_saved].iter().any(|l| matches!(l, Line::Ins(o, a) if o == "ADDL" && a.starts_with("A, #_")))
@@ -10173,8 +10207,16 @@ impl<'a> Gen<'a> {
                             continue;
                         }
                         // (a long just read through a far pointer: kept too)
-                        let via_ptr = std::env::var("NOVIAPTR").is_err() && matches!(out.last(), Some(Line::Ins(o, a)) if o == "MOVL" && a.starts_with("A, ADB:@RW"));
-                        if cur.as_ref() != Some(&key) && far && long && store_a && ((out.len() > at || ret_a) && (keep_a || std::env::var("NOLONGKEEP").is_err() && computed(&out[at..])) || via_ptr) {
+                        let via_ptr = std::env::var("NOVIAPTR").is_err() && matches!(out.last(), Some(Line::Ins(o, a)) if (o == "MOVL" || std::env::var("NOVIAPTRADD").is_err() && matches!(o.as_str(), "ADDL" | "SUBL")) && a.starts_with("A, ADB:@RW"));
+                        // (NOVIAPTRADD: a sum ending in the add from far
+                        // memory kept too; wrong code before, the bank load
+                        // replaced the sum (gold probe l02_madr x1))
+                        // (just the pop of a double's low long: the bank
+                        // before it (NOPOPBANK))
+                        let popped = std::env::var("NOPOPBANK").is_err() && out.len() == at + 2
+                            && matches!(&out[at], Line::Ins(o, a) if o == "POPW" && a == "A")
+                            && matches!(&out[at + 1], Line::Ins(o, a) if o == "POPW" && a == "AH");
+                        if cur.as_ref() != Some(&key) && far && long && store_a && !popped && ((out.len() > at || ret_a) && (keep_a || std::env::var("NOLONGKEEP").is_err() && computed(&out[at..])) || via_ptr) {
                             // a long value kept in RL0 across the bank load
                             // (not again when just stored from there)
                             let n = out.len();
@@ -10187,7 +10229,7 @@ impl<'a> Gen<'a> {
                             out.push(ins("MOVL", "A, RL0"));
                             regs_used = [true, true];
                             cur = Some(key);
-                        } else if cur.as_ref() != Some(&key) && far && store_a && (out.len() > at || ret_a) && (keep_a || computed(&out[at..out.len() - (op == "MOVB" && matches!(out.last(), Some(Line::Ins(o, _)) if o == "AND")) as usize])) {
+                        } else if cur.as_ref() != Some(&key) && far && store_a && !popped && (out.len() > at || ret_a) && (keep_a || computed(&out[at..out.len() - (op == "MOVB" && matches!(out.last(), Some(Line::Ins(o, _)) if o == "AND")) as usize])) {
                             // far data: the value in A kept across the bank load
                             // (a bit field's mask after it)
                             let mask = if op == "MOVB" && matches!(out.last(), Some(Line::Ins(o, a)) if o == "AND" && a.starts_with("A, #")) { out.pop() } else { None };
@@ -10265,8 +10307,26 @@ impl<'a> Gen<'a> {
                             };
                             keep_a = true;
                             later = true;
-                            for (k, b) in bank(&sym).into_iter().enumerate() {
+                            // (a call's long result moved on after the
+                            // insertion point: kept in RL0 across the bank
+                            // load (wrong code before, NOCALLKEEP; gold probe
+                            // o26_s203 r1))
+                            let wrap = far && at >= 1 && at < out.len() && std::env::var("NOCALLKEEP").is_err()
+                                && matches!(&out[at - 1], Line::Ins(o, _) if o == "CALLP" || o == "CALL")
+                                && matches!(&out[at], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL") && a.ends_with(", A") && a != "RL0, A");
+                            let mut v = bank(&sym);
+                            if wrap {
+                                v.insert(0, ins("MOVL", "RL0, A"));
+                                v.push(ins("MOVL", "A, RL0"));
+                                regs_used = [true, true];
+                            }
+                            for (k, b) in v.into_iter().enumerate() {
                                 out.insert(at + k, b);
+                            }
+                            if wrap {
+                                if saved >= at {
+                                    saved += 2;
+                                }
                             }
                             prev_cur = cur.clone();
                             // (an element read for an operation on another
@@ -10335,16 +10395,42 @@ impl<'a> Gen<'a> {
                         saved = out.len();
                         keep_a = false;
                     }
+                    // (a double popped from the stack after its helper: A
+                    // dead before it, the bank there (NOPOPBANK; gold probe
+                    // o13_negs w2 -model LARGE -O 1))
+                    if far && op == "POPW" && args == "A" && std::env::var("NOPOPBANK").is_err()
+                        && matches!(out.last(), Some(Line::Ins(o, _)) if o == "CALLP")
+                        && matches!(body.get(i + 1), Some(Line::Ins(o, a)) if o == "POPW" && a == "AH")
+                        && matches!(body.get(i + 2), Some(Line::Ins(o, a)) if o == "MOVL" && a.starts_with("ADB:_"))
+                    {
+                        saved = out.len();
+                        keep_a = false;
+                        ret_a = false;
+                    }
                     let call = op == "CALLP" || op == "CALL";
                     // A given up: the bank can be loaded from here on
                     let sink = (op == "PUSHW" && args == "A")
                         || (far && op == "MOVSI")
                         || (op == "MOVW" && args.starts_with("RW") && (args.ends_with(", A") || far && args.contains(", ADB:")))
-                        || (op == "MOVL" && args.starts_with("RL") && args.ends_with(", A"))
+                        || (op == "MOVL" && args.starts_with("RL") && args.ends_with(", A")
+                            // (not a float's sign flipped in a pair: A
+                            // comes back (NONEGSINK; gold probe l13_fbin f5))
+                            && !(far && std::env::var("NONEGSINK").is_err()
+                                && matches!(body.get(i + 1), Some(Line::Ins(o2, a2)) if o2 == "MOVW" && a2 == "A, #32768")
+                                && matches!(body.get(i + 3), Some(Line::Ins(o3, a3)) if o3 == "MOVL" && *a3 == format!("A, {}", &args[..3]))))
                         || (far && matches!(op, "MOV" | "MOVW" | "MOVL") && args.starts_with("@RW3+") && args.ends_with(", A") && (out.len() <= adb_floor + 1 && adb_floor > 0 || op == "MOVL"));
                     // (far data: code after a conditional branch loads its own)
                     let brk = br && far && op != "BRA";
+                    // (a stack adjustment at a statement's start: the bank
+                    // loaded after it (NOADDSPB; gold probes d03_ret c3,
+                    // d07_args f3))
+                    let sp_first = far && op == "ADDSP" && start == out.len() && saved == out.len() && std::env::var("NOADDSPB").is_err();
                     out.push(l);
+                    if sp_first {
+                        start = out.len();
+                        saved = out.len();
+                        continue;
+                    }
                     if call {
                         cur = None;
                         (start, saved, keep_a, later, ret_a) = (out.len(), out.len(), true, true, true);
@@ -10352,7 +10438,12 @@ impl<'a> Gen<'a> {
                     } else if brk {
                         (start, saved, keep_a, later, ret_a) = (out.len(), out.len(), false, false, false);
                         first_sink = None;
-                    } else if sink && !(far && args.starts_with("RL2,") && helper_operand(i)) {
+                    } else if sink && !(far && args.starts_with("RL2,") && helper_operand(i)
+                        // (unless A was read through a far pointer just
+                        // before: its bank set after (wrong code before,
+                        // NORL2SINK; gold probe l13_fbin f6))
+                        && !(std::env::var("NORL2SINK").is_err() && matches!(out.len().checked_sub(2).and_then(|k| out.get(k)), Some(Line::Ins(o, a)) if o.starts_with("MOV") && a.starts_with("A, ADB:@"))))
+                    {
                         // (far data: not an argument pushed, nor a helper's
                         // operand)
                         saved = out.len();
@@ -10638,6 +10729,9 @@ impl<'a> Gen<'a> {
             self.load_mem(&m, &sa.ty);
             return;
         }
+        if self.far_fopnds(a, b, neg_b, commutes) {
+            return;
+        }
         if commutes && calls_helper(a) && simple_b && !neg_b {
             // a left operand that calls a helper: first, into RL2
             self.ev(a);
@@ -10730,6 +10824,9 @@ impl<'a> Gen<'a> {
             self.emit("MOVL", "A, RL3");
             return;
         }
+        // (far data: the bank loaded for the right operand named by the
+        // left one (NOBNKHINT; gold probe s01_arith f1, l08_valj f3))
+        self.bank_hint_left(sa, b);
         self.ev(b);
         if neg_b {
             self.float_negate();
@@ -12625,7 +12722,10 @@ impl<'a> Gen<'a> {
         }
         // (a float converted to a byte, stored: not extended (gold probe
         // c05_rnar s1, s2))
-        if sz == 1 {
+        // (far data, to a far variable: kept, before the bank load and
+        // SWAPW (NOFTOBXF; gold probe c05_rnar s1 -model LARGE))
+        let far_sym = self.m.far_data && !self.f16 && std::env::var("NOFTOBXF").is_err() && matches!(m, Mem::Sym(..)) && m.fmt().starts_with("ADB:");
+        if sz == 1 && !far_sym {
             let n = self.out.len();
             if n >= 2 && matches!(&self.out[n - 1], Line::Ins(o, _) if o == "EXT" || o == "ZEXT")
                 && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "CALLP" && matches!(a.as_str(), "FTOI" | "FTOUI" | "DTOI" | "DTOUI"))
@@ -14668,6 +14768,9 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                if self.far_member_addr(x) {
+                    return;
+                }
                 self.address_of(b);
                 if *off != 0 {
                     self.load_const(*off as i64, 2, false);
@@ -15402,6 +15505,7 @@ impl<'a> Gen<'a> {
                         self.emit("MOVL", "RL2, A");
                         self.emit("MOVL", "A, RL0");
                     } else {
+                        self.bank_hint_left(y, x);
                         self.ev(x);
                         self.emit("MOVL", "RL2, A");
                         let tm = self.taken_mask;
@@ -15543,6 +15647,7 @@ impl<'a> Gen<'a> {
                         self.emit("MOVL", &format!("A, RL{}", lr));
                     } else if self.long_ptr_operands(a, b) {
                     } else {
+                        self.bank_hint_left(a, b);
                         self.ev(b);
                         self.emit("MOVL", "RL2, A");
                         let tm = self.taken_mask;
@@ -18656,6 +18761,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.unpin_rt(true);
                 return;
             }
+            if self.far_fop_assign(bop, l, r) {
+                return;
+            }
             if self.mem_operand(l).is_none() && ptr_disp(l).map_or(false, |(pb, _)| !pb.ty.is_far_ptr(&self.m)) && self.ix_base(l).is_none() {
                 // through a pointer: its address held, the operand into RL2
                 let n0 = self.out.len();
@@ -20662,6 +20770,84 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // (far data: a long read through a far pointer, stored at
                 // a computed far address: the address in RL0, the value in
                 // RL2, the bank set again from RW1)
+                // (far data: a long or float computed, stored through a far
+                // pointer: as below, the value in RL2 (or, made by a
+                // helper, first, the address then in RW4); the value's own
+                // bank loads replaced the pointer's (wrong code before,
+                // NOFARLCOMP; gold probe l09_pst))
+                if let Mem::Adb(r0 @ (0 | 4), d) = m {
+                    let n = self.out.len();
+                    let sr = strip_casts(r);
+                    if sz == 4 && !want && self.rt == 0 && n >= 3 && std::env::var("NOFARLCOMP").is_err()
+                        && matches!(&self.out[n - 3], Line::Ins(o, a) if o == "MOVW" && *a == format!("RW{}, A", r0))
+                        && matches!(&self.out[n - 2], Line::Ins(o, _) if o == "SWAPW")
+                        && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A")
+                        && !has_call(sr) && (!float::is_lvalue(sr) || sr.ty.size(&self.m) != 4)
+                        && !matches!(sr.kind, ExprKind::Const(_) | ExprKind::FConst(_))
+                        && const_of(sr).is_none() && !sr.ty.is_struct()
+                    {
+                        if calls_helper(sr) {
+                            self.out.truncate(n_addr);
+                            // (an element at a scaled index: the index set
+                            // aside in RL0 first, the value kept in RL3
+                            // (NOFARIXH; gold probe l21_fixh))
+                            if std::env::var("NOFARIXH").is_err() {
+                                if let Some((sym, dd, sh)) = self.far_dst_index(l) {
+                                    let tm = self.taken_mask;
+                                    self.taken_mask |= 0x03;
+                                    self.rt = 4;
+                                    self.ev(r);
+                                    self.rt = 0;
+                                    self.taken_mask = tm;
+                                    self.use_reg(6);
+                                    self.use_reg(7);
+                                    self.emit("MOVL", "RL3, A");
+                                    self.emit("MOVL", "A, RL0");
+                                    self.emit("MOV", &format!("R0, #{}", sh));
+                                    self.emit("LSLL", "A, R0");
+                                    self.emit("ADDL", &format!("A, #{}", fmt_sym_off(&sym, dd as i64)));
+                                    self.emit("MOVW", "RW0, A");
+                                    self.emit0("SWAPW");
+                                    self.emit("MOV", "ADB, A");
+                                    self.emit("MOVL", "A, RL3");
+                                    self.store_mem(&Mem::Adb(0, 0), &ty);
+                                    return;
+                                }
+                            }
+                            self.ev(r);
+                            self.use_reg(0);
+                            self.use_reg(1);
+                            self.emit("MOVL", "RL0, A");
+                            let tm = self.taken_mask;
+                            self.taken_mask |= 0x03;
+                            self.rt = 4;
+                            let m2 = self.address_operand(l);
+                            self.rt = 0;
+                            self.taken_mask = tm;
+                            self.emit("MOVL", "A, RL0");
+                            self.store_mem(&m2, &ty);
+                            return;
+                        }
+                        self.out.truncate(n - 3);
+                        self.use_reg(0);
+                        self.use_reg(1);
+                        self.emit("MOVL", "RL0, A");
+                        self.rt = 4;
+                        let tm = self.taken_mask;
+                        self.taken_mask |= 0x03;
+                        self.ev(r);
+                        self.taken_mask = tm;
+                        self.rt = 0;
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.emit("MOVW", "A, RW1");
+                        self.emit("MOV", "ADB, A");
+                        self.emit("MOVL", "A, RL2");
+                        self.store_mem(&Mem::Adb(0, d), &ty);
+                        return;
+                    }
+                }
                 if let Mem::Adb(0, d) = m {
                     let n = self.out.len();
                     let sr = strip_casts(r);
@@ -20675,7 +20861,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A")
                         && (call || sr.ty.size(&self.m) == 4 && !calls_helper(sr) && !has_call(sr)
                             && matches!(ptr_disp(sr), Some((p, _)) if p.ty.is_far_ptr(&self.m))
-                            && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_))))
+                            && !matches!(sr.kind, ExprKind::Member(_, _, _, Some(_)))
+                            // (a far variable too: its bank load replaced the
+                            // pointer's (wrong code before, NOFARLVAR; gold
+                            // probe l09_pst))
+                            || sr.ty.size(&self.m) == 4 && !calls_helper(sr) && !has_call(sr)
+                                && std::env::var("NOFARLVAR").is_err()
+                                && self.obj_far(sr) && !self.in_frame(sr)
+                                && matches!(self.mem_operand(sr), Some(Mem::Sym(..))))
                     {
                         self.out.truncate(n - 3);
                         self.use_reg(0);
@@ -20684,7 +20877,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.rt = 4;
                         let tm = self.taken_mask;
                         self.taken_mask |= 0x03;
-                        self.ev(sr);
+                        // (the value with its conversion: an int call widened was
+                        // stored unextended (wrong code before, NOFARLCAST;
+                        // gold probe l17_lcall))
+                        if std::env::var("NOFARLCAST").is_err() { self.ev(r) } else { self.ev(sr) }
                         self.taken_mask = tm;
                         self.rt = 0;
                         self.use_reg(4);
@@ -24745,6 +24941,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let mut pre: Vec<Option<(usize, String, i32)>> = vec![None, None];
             let mut next = 0;
             for (k, e) in if dst_first { [(1, l), (0, r)] } else { [(0, r), (1, l)] } {
+                // (an index scaled by a shift: made in place (NOFARIXPRE;
+                // gold probe l04_fix i1-i4))
+                if std::env::var("NOFARIXPRE").is_err() && far_indexed(strip_casts(e), &self.m).map_or(false, |(_, i, _)| !calls_helper(i)) {
+                    continue;
+                }
                 if let Some((sym, idx, d)) = far_indexed(strip_casts(e), &self.m) {
                     self.rt = next;
                     self.ev(idx);
@@ -24978,6 +25179,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
               // (a common value: set already)
               None => std::env::var("NORW0CSE").is_err() && unsafe { (**k).borrow().name.starts_with(".cse") } && (self.out.iter().any(|x| matches!(x, Line::Ins(_, a) if a.contains("VW0"))) || std::env::var("NORW0LIVEU").is_err() && self.cse_last.get(k).map_or(false, |u| *u > ln)),
           }) };
+        // (far data, a double copied by MEMCPYFF: RW0 not counted, not
+        // saved (NOFDCNOSAVE; gold probe o03_alg b4 -model LARGE -O 1))
+        let di = di && !float::in_far_dcopy() && !(self.m.far_data && !self.f16 && std::env::var("NOFARNOSAVE").is_err());
         // (both sides rows at offsets indexed by kept registers: each
         // index plus its offset into a high register, the symbols added
         // in place, before RW0 is saved (SCIX2))
@@ -27791,7 +27995,7 @@ fn byte_source(e: &Expr) -> (&Expr, bool) {
 }
 
 /// `*(p + d)` or `p->m`: the pointer and the displacement.
-fn ptr_disp(e: &Expr) -> Option<(&Expr, i32)> {
+pub(crate) fn ptr_disp(e: &Expr) -> Option<(&Expr, i32)> {
     match &e.kind {
         ExprKind::Deref(p) => Some(split_disp(p)),
         ExprKind::Member(b, _, off, None) => {

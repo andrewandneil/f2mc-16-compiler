@@ -120,6 +120,67 @@ float/double conversion included):
   A, @A; MOVW RW4, A`, high long first; a computed value from the stack
   through `@(SP+8)`; a constant through RW0.
 
+### Far data (run: -model LARGE on every probe, and l01_cp to l11_psts)
+
+With data far, the original copies doubles with MEMCPYFF (count, source
+far address, destination far address pushed in that order, then `ADDSP
+#10`) wherever the near model reads one through a pointer or by name:
+- A double read from anything but a named variable (a member, through a
+  pointer) is first copied to a slot of its own; the slot is then read.
+- A computed result is popped into a slot and copied to the destination;
+  at -O 1 a named variable is popped into directly. A destination with a
+  computed index has its index set aside in RL0 unscaled first, scaled
+  after (`MOV R0, #3; LSLL A, R0; ADDL A, #_g+d`).
+- The result slot is the highest free one among those the function has
+  used; a commutative operator's spilled left operand and argument
+  copies are held until the statement ends.
+- `-x` is not FNEGL: the sign byte is flipped from the source to the
+  destination through RL2 and RL0 (`MOV A, @RL2; XORW A, #128; MOV
+  @RL0, A`) and the other seven bytes copied by MEMCPYFF; into a slot of
+  its own when it is an operand.
+- A returned double is stored through SPB (`MOVW A, SPB:@A`, `MOVL
+  SPB:@RW4+4, A`); a member or negation goes through a slot first.
+- `.GLOBAL MEMCPYFF` is printed once per kind of copy (name to name, from
+  a pointer, to a pointer, a negation), at the first use of each.
+- The bank for a stack adjustment's statement is set after the `ADDSP`;
+  for a float binary operator it is named after the left operand even
+  when the right one is read first; and a `0/1` value made by branches
+  keeps the current bank (`MOVN A, #1; Bcc L; MOVN A, #0; L:` then the
+  store).
+- A double constant stored through a far pointer: the pointer in RL0, ADB
+  from RW1, the low long first (`MOVL ADB:@RW0+2, A`, then `+2+4`). A
+  call's double stored through one: the pointer set aside in RL0 before
+  the arguments, the result popped into a slot and copied to `RL0+d`.
+- Floats: an operand read through a far pointer is made in source order,
+  the left kept in RL0 (or, for a commutative operator whose left only is
+  so read, put in RL2 first); a helper-made right side is made first and
+  kept in RL0 (RL2 when RL0 is taken), the left's pointer then in RW7.
+  `x op= y` through a far pointer at -O 0: the pointer in RL0 and ADB set
+  again from RW1 before x is read and before the store; x read first into
+  RL3 when y reads far data. A float converted to a byte keeps its
+  EXT/ZEXT when stored to a far variable (the store is after `SWAPW`).
+- -O 1: a double copied into a named variable goes there at once, with
+  no slot; an element's index is made in its place, not set aside first
+  (l23_o1cp). No RW0 save is made about a far double or struct copy
+  (MEMCPYFF does not count in RW0) (NOFDCNOSAVE, NOFARNOSAVE; l20_o1z,
+  l22_fblk).
+- Held call arguments: neither the "zero constant" hold nor the rule that
+  holds a double lvalue in RL3 applies with far data (l16_fdcall).
+- A long or float made by a helper (FMUL, MULL, DIVL...) stored to a far
+  element with a computed index: the index first (RL0, scaled into RW0
+  after), the value then kept in RL3 (NOFARIXH; l21_fixh). A left
+  operand held over a right side that needs RL0 goes in RL3 (s06_floc
+  f5). The bank of a long helper's left operand is named as for floats
+  (l17_lcall).
+- A helper's double result popped into a far variable has its bank set
+  between the call and the pops (`CALLP FADDL; MOV A, #bnksym _x; MOV
+  ADB, A; POPW A; POPW AH; MOVL ADB:_x, A`) (NOPOPBANK; d08_temps); a bank set straight after a CALLP whose result goes to an
+  RL register keeps the result in RL0 about it (NOCALLKEEP).
+Switches: NOFARDOP (all of it), NOFARDTMP, NOFARO1CP, NOFARNEG, NOMCKIND, NOBNKHINT,
+NOVALJOIN, NOADDSPB, NOFARIXPRE, NOFARDK, NOFARDPTR, NOFARFOP, NOFARFORD,
+NONEGSINK, NOFTOBXF, NOFARIXH, NOPOPBANK, NOCALLKEEP, NORL2SINK,
+NOFARLCOMP, NOFARLVAR, NOFARLCAST, NOFARBLKCALL.
+
 ## Runtime helpers
 
 `asm/lib/rtlfp.asm` (entry stubs) and `asm/lib/rtlfpc.c` (arithmetic,
@@ -394,6 +455,43 @@ buffer for a returned double can overlap the arguments (seed 125, not
 modelled).
 
 ## Wrong code in master, found on the way
+
+Far data (-model LARGE or COMPACT), all three in integer code too, found
+with our own probes compiled by the original (l02_madr, l03_padd,
+l08_valj, l09_pst, l10_psth, l11_psts):
+- The address of a member of a far struct (`&s.t`, `&ps->t`, a member
+  copy, a chain of members) was made as `MOVL A, #_s; MOVN A, #10; ADDW
+  A`: the 16-bit add loses the bank on a carry. The original adds the
+  offset as a long (`MOVL A, #_s+10`, or `MOVN A, #10; ZEXTW; ADDL A,
+  ...`). Fixed by faraddr.rs (NOFARMADDR, NOFARMADDRL).
+- `q = pa[i] + 1` with q far: the bank load for q was put between the
+  element read (`ADDL A, ADB:@RW0`) and the store, over the sum in A.
+  NOVIAPTRADD counts an ADDL/SUBL through a far register as a read of A.
+- A long or float stored through a far pointer (`ps->l = a`, `ps->l = ia`,
+  `ps->f = x * x`, `ps->l = -a`): ADB was set to the pointer's bank, then
+  the value's own far reads (or a helper call) loaded another bank over
+  it, so the store went to the wrong bank. The original keeps the
+  pointer in RL0 and the value in RL2 and sets ADB again from RW1; a
+  value made by a helper (FMUL, MULL, DIVL, ITOF) is made first and kept
+  in RL0, the address then in RW4. NOFARLVAR, NOFARLCOMP.
+- `ps->l = fi()`, an int call's result widened to long and stored through
+  a far pointer: the value was made without its EXTW/ZEXTW, so the high
+  word was whatever the call left in AH (l17_lcall). NOFARLCAST.
+
+- -O 1 far data: a struct copy (MEMCPYFF) was taken as no call, so a
+  loop counter could be kept in RW4 across it (`for (i = 0; i < n; i++)
+  s = t;`, l22_fblk); MEMCPYFF changes RW4 and RW5 (run in the
+  emulator: lib905l.lib's MEMCPYFF called with markers in RW0-RW7, probe
+  `hm` of the fuzz work; it changes RW4 and RW5 only, and copies
+  correctly). NOFARBLKCALL counts every far block copy, and every double
+  read from a member or through a pointer, as a call; and no RW0 save is
+  made about a far copy (it does not count in RW0; NOFARNOSAVE).
+
+Found in this branch's own float code and fixed (no switch kept where
+the old form was simply wrong): a far float operand's bank set between
+its read and `MOVL RL2, A` (l13_fbin; NOFARFORD, NORL2SINK); a helper's
+result in A replaced by a bank load before `MOVL RL2, A` (o26_s203 r1;
+NOCALLKEEP); `ps->f op= y` with a helper in y (s10_pinrd; NOFARFOP).
 
 - A block copy whose count register RW0 holds a parameter, first thing in
   the function at -O 1 (`gs.t = gt; gl = k;`, o41_r0cp): master counts

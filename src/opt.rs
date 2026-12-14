@@ -7638,6 +7638,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (far data: a block copy, or a double read through a pointer or
+    // from a member, is a MEMCPYFF call, which changes RW4 and RW5 (run in
+    // the emulator, lib905l.lib): a call wherever it is (NOFARBLKCALL;
+    // wrong code before: a loop counter kept in RW4 across the copy,
+    // gold probe l22_fblk))
+    if std::env::var("NOFARBLKCALL").is_err() && crate::ast::cur_model().far_data {
+        for n in fl.nodes.iter_mut() {
+            if n.expr.map_or(false, |e| blk_copy(unsafe { &*e }) || far_dcopy(unsafe { &*e })) {
+                n.call = true;
+            }
+        }
+    }
     // (a function whose only calls are block copies: not a leaf, each
     // copy taken as a call (NOBLKCALL; gold probes t05_leaf, t03_struct))
     // (not with a copy in an if's or a switch's arm (NOBLKCALLBR; kernel
@@ -23417,6 +23429,14 @@ fn lsp_closed(body: &[Line], fixed: &[bool], r: Reg, sp: (usize, usize)) -> Opti
 fn blk_copy(e: &Expr) -> bool {
     let mut f = false;
     crate::ast::walk_expr(e, &mut |x| f |= matches!(&x.kind, ExprKind::Assign(None, l, _) if matches!(&l.ty.kind, TyKind::Tag(_))));
+    f
+}
+
+/// A double read from a member or through a pointer (far data: copied by
+/// MEMCPYFF).
+fn far_dcopy(e: &Expr) -> bool {
+    let mut f = false;
+    crate::ast::walk_expr(e, &mut |x| f |= matches!(x.kind, ExprKind::Deref(_) | ExprKind::Member(..)) && x.ty.is_float() && x.ty.size(&crate::ast::cur_model()) == 8);
     f
 }
 

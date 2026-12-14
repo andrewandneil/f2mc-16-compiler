@@ -33,7 +33,7 @@ pub(super) fn sgl(t: &Ty) -> bool {
 /// Evaluating `e` calls something: a function or a helper (a conversion
 /// between float and double included).
 pub(super) fn heavy(e: &Expr) -> bool {
-    if calls_helper(e) {
+    if calls_helper(e) || fcopy(e) || fneg(e).is_some() {
         return true;
     }
     let mut h = false;
@@ -49,6 +49,9 @@ pub(super) fn heavy(e: &Expr) -> bool {
 /// operand, it is first copied to a temporary (NODSNAP; gold probe
 /// d15_lspill).
 pub(super) fn snap(e: &Expr) -> bool {
+    if fcopy(e) {
+        return true;
+    }
     if std::env::var("NODSNAP").is_ok() {
         return false;
     }
@@ -112,7 +115,7 @@ fn strip_dcasts(e: &Expr) -> &Expr {
     }
 }
 
-fn is_lvalue(e: &Expr) -> bool {
+pub(super) fn is_lvalue(e: &Expr) -> bool {
     matches!(strip_dcasts(e).kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_))
 }
 
@@ -159,9 +162,116 @@ struct DtState {
     // -O 0: front slots of a left operand spilled past a ?:, never taken
     // for anything else (kept for the code generation too) (NODCONDFH)
     hold: Vec<usize>,
+    // far data: the slots used so far
+    top: usize,
+}
+
+/// Far data, and a double read from anything but a named variable: copied
+/// into a slot first, then from there (NOFARDTMP; gold probe l01_cp: `x =
+/// *px`, `x = s.d`, `x = xa[i]` go through an eight-byte temporary,
+/// `x = y` and `s.d = x` do not; struct copies never do).
+/// Far data: a double object other than a named variable, read only by
+/// copying it (MEMCPYFF) into a slot: it calls something, so it is
+/// heavy, and it is always snapped (NOFARDOP; gold probes l05_ctx,
+/// l06_ord, l07_bin).
+pub(super) fn fcopy(e: &Expr) -> bool {
+    let e = strip_dcasts(e);
+    fard() && dbl(&e.ty) && matches!(e.kind, ExprKind::Member(..) | ExprKind::Deref(_))
+}
+
+/// Far data: MEMCPYFF for a double copy is declared once for each kind
+/// of copy used: from one named object or slot to another (an argument's
+/// copy too), from anything else to one, from one to anything else, the
+/// seven bytes of a negation; struct copies are one more kind (NOMCKIND;
+/// gold probes mc m1-m15, n1-n10, q1-q12).
+pub(super) fn memcpy_kind(h: &str) -> Option<String> {
+    if h != "MEMCPYFF" || std::env::var("NOMCKIND").is_ok() {
+        return None;
+    }
+    DKIND.with(|c| c.get()).map(|k| format!("MEMCPYFF#{}", k))
+}
+
+/// A slot done with: free at once, or (far data) at the statement's end
+/// (gold probes l07_bin b3, l05_ctx c17: an argument's or a commutative
+/// left operand's slot is not taken again in the statement).
+fn pend_free(t: usize) {
+    if fard() {
+        FAR_PEND.with(|p| p.borrow_mut().push(t));
+    } else {
+        free_slot(t);
+    }
+}
+
+fn flush_pend() {
+    for t in FAR_PEND.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+        free_slot(t);
+    }
+}
+
+/// The arguments held before any is pushed (pre_count); far data: every
+/// double object too, copied to its slot (gold probe l05_ctx c1, c17; a
+/// computed last one is pushed at once: d07_args f2).
+fn held_count(args: &[Expr]) -> usize {
+    let n = pre_count(args);
+    if fard() {
+        if let Some(k) = args.iter().rposition(|a| dbl(&a.ty) && is_lvalue(a)) {
+            return n.max(k + 1);
+        }
+    }
+    n
+}
+
+pub(super) fn set_dkind(k: Option<u8>) {
+    DKIND.with(|c| c.set(k));
+}
+
+/// The kind of a double copy from `r` to `l` (memcpy_kind).
+fn copy_kind(l: &Expr, r: &Expr) -> u8 {
+    let plain = |e: &Expr| matches!(strip_dcasts(e).kind, ExprKind::Var(_));
+    match (plain(r), plain(l)) {
+        (true, true) => 1,
+        (false, _) => 2,
+        (true, false) => 3,
+    }
+}
+
+/// Far data: a double negated (not a constant), made by the byte copy into
+/// a slot of its own (gold probe d07_args f8: `g1(-x)`).  Its operand.
+pub(super) fn fneg(e: &Expr) -> Option<&Expr> {
+    let e = strip_dcasts(e);
+    match &e.kind {
+        ExprKind::Un(UnOp::Neg, a) if fard() && dbl(&e.ty) && dconst_bits(e).is_none() && std::env::var("NOFARNEG").is_err() => Some(strip_dcasts(a)),
+        _ => None,
+    }
+}
+
+/// A double being copied by MEMCPYFF (far data).
+pub(super) fn in_far_dcopy() -> bool {
+    fard() && DCOPY.with(|c| c.get()) && std::env::var("NOFDCNOSAVE").is_err()
+}
+
+/// The function's data is far, the far double rules on (NOFARDOP).
+pub(super) fn fard() -> bool {
+    FARD.with(|c| c.get()) && std::env::var("NOFARDOP").is_err()
+}
+
+fn far_dtmp(r: &Expr) -> bool {
+    FARD.with(|c| c.get()) && std::env::var("NOFARDTMP").is_err() && !matches!(strip_dcasts(r).kind, ExprKind::Var(_))
+}
+
+/// As far_dtmp, for `l = r`: -O 1, a named variable copied into at once
+/// (gold probe l23_o1cp).
+fn far_dtmp_to(l: &Expr, r: &Expr) -> bool {
+    far_dtmp(r) && !(crate::opt::OPT_LEVEL.with(|v| v.get()) >= 1 && matches!(strip_dcasts(l).kind, ExprKind::Var(_)) && std::env::var("NOFARO1CP").is_err())
 }
 
 thread_local! {
+    /// far data: slots kept to the statement's end
+    static FAR_PEND: RefCell<Vec<usize>> = const { RefCell::new(vec![]) };
+    /// the kind of the double copy being made (memcpy_kind)
+    static DKIND: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// the function's data is far (-model COMPACT, LARGE)
+    static FARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// a float or long argument held in a register for a call being made:
     /// no member snapshot by MOVSI, which counts in RW0 (NOSNAPHELD; gold
     /// probe o21_held h4)
@@ -299,13 +409,21 @@ fn alloc_slot() -> usize {
         // code generation, which knows them all from the start, skips
         // the same ones (fuzz seed 46 at -O 0))
         let fresh = d.busy.len();
+        // (far data: the highest free slot of those used, else a new one
+        // (NOFARDOP; gold probe l07_bin b4))
+        let high = fard().then(|| (0..d.top).rev().find(|&k| free(k) && !d.hold.contains(&k)).unwrap_or(d.top));
         let i = mine.then(|| d.hold.iter().copied().find(|&k| free(k))).flatten()
             .or_else(|| (mine && d.plan).then_some(fresh))
+            .or(high)
             .unwrap_or_else(|| (0..).find(|&k| free(k) && !d.hold.contains(&k)).unwrap());
         while d.busy.len() <= i {
             d.busy.push(false);
         }
+        if std::env::var("DBGSLOT").is_ok() {
+            eprintln!("alloc {} plan={} busy={:?}", i, d.plan, d.busy);
+        }
         d.busy[i] = true;
+        d.top = d.top.max(i + 1);
         if d.plan {
             d.max = d.max.max(i + 1);
             if FRONT_NEXT.with(|c| c.replace(false)) && !d.front.contains(&i) {
@@ -324,6 +442,9 @@ fn alloc_slot() -> usize {
 }
 
 fn free_slot(i: usize) {
+    if std::env::var("DBGSLOT").is_ok() {
+        eprintln!("free {}", i);
+    }
     DT.with(|d| d.borrow_mut().busy[i] = false);
 }
 
@@ -372,11 +493,12 @@ fn new_dtemp(line: u32, k: usize) -> VarRef {
 /// The double temporaries `body` needs, planned before the frame is laid
 /// out (as frame variables of type double, given offsets by the layout).
 pub(super) fn plan_dtemps(body: &Stmt) -> Vec<VarRef> {
-    plan_dtemps_f(body).0
+    plan_dtemps_f(body, false).0
 }
 
 /// The double temporaries, and which of them go at the frame's top.
-pub(super) fn plan_dtemps_f(body: &Stmt) -> (Vec<VarRef>, Vec<usize>) {
+pub(super) fn plan_dtemps_f(body: &Stmt, far: bool) -> (Vec<VarRef>, Vec<usize>) {
+    FARD.with(|c| c.set(far));
     DT.with(|d| *d.borrow_mut() = DtState { plan: true, ..Default::default() });
     PLAN_PINW.with(|c| c.set(false));
     PLAN_PINWF.with(|c| c.set(false));
@@ -386,7 +508,7 @@ pub(super) fn plan_dtemps_f(body: &Stmt) -> (Vec<VarRef>, Vec<usize>) {
     let front = DT.with(|d| d.borrow().front.clone());
     let hold = DT.with(|d| d.borrow().hold.clone());
     let slots: Vec<VarRef> = (0..n).map(|k| new_dtemp(0, k)).collect();
-    DT.with(|d| *d.borrow_mut() = DtState { slots: slots.clone(), busy: vec![false; n], plan: false, max: 0, front: vec![], hold });
+    DT.with(|d| *d.borrow_mut() = DtState { slots: slots.clone(), busy: vec![false; n], plan: false, max: 0, front: vec![], hold, top: 0 });
     (slots, front)
 }
 
@@ -402,6 +524,7 @@ impl Planner {
         let cse: Vec<usize> = items.iter().map(|_| alloc_slot()).collect();
         DCSE_PLAN.with(|d| *d.borrow_mut() = items.iter().zip(&cse).map(|(x, t)| (x.clone(), *t, dcse_reads(s, x))).collect());
         self.stmt0(s);
+        flush_pend();
         let left: Vec<usize> = DCSE_PLAN.with(|d| d.borrow_mut().drain(..).map(|x| x.1).collect());
         for t in cse {
             if left.contains(&t) {
@@ -480,7 +603,18 @@ impl Planner {
                 self.stmt(b);
             }
             Stmt::Return(Some(e), _) => {
-                if dbl(&e.ty) {
+                if dbl(&e.ty) && fard() {
+                    // (far data, as d_return)
+                    let se = strip_dcasts(e);
+                    if fcopy(se) {
+                        let t = alloc_slot();
+                        free_slot(t);
+                    } else if dconst_bits(se).is_none() && !is_lvalue(se) && !matches!(se.kind, ExprKind::Cond(..)) {
+                        self.push(se);
+                    } else if matches!(se.kind, ExprKind::Cond(..)) {
+                        self.push(se);
+                    }
+                } else if dbl(&e.ty) {
                     let se = strip_dcasts(e);
                     // (-x, x worked out: into a slot, its sign flipped into
                     // the result as d_return does (NODRETNEG; gold probe
@@ -525,7 +659,16 @@ impl Planner {
         }
         match &e.kind {
             ExprKind::Assign(op, l, r) if dbl(&l.ty) => self.assign(*op, l, r),
-            ExprKind::IncDec(_, _, x) if dbl(&x.ty) => {}
+            ExprKind::IncDec(_, pre, x) if dbl(&x.ty) => {
+                if fard() && !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(strip_dcasts(x).kind, ExprKind::Var(_))) {
+                    if !*pre {
+                        let t = alloc_slot();
+                        free_slot(t);
+                    }
+                    let t = alloc_slot();
+                    free_slot(t);
+                }
+            }
             ExprKind::Call(..) if dbl(&e.ty) => {
                 self.call(e);
                 alloc_slot();
@@ -557,13 +700,40 @@ impl Planner {
         if let Some(op) = op {
             let b = Expr { kind: ExprKind::Bin(op, Box::new(l.clone()), Box::new(r.clone())), ty: l.ty.clone(), line: r.line };
             self.push(&b);
+            if fard() && !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(strip_dcasts(l).kind, ExprKind::Var(_))) {
+                let t = alloc_slot();
+                free_slot(t);
+            }
             return;
         }
         let r = strip_dcasts(r);
+        if is_lvalue(r) && far_dtmp_to(l, r) {
+            let t = alloc_slot();
+            free_slot(t);
+            return;
+        }
         if dconst_bits(r).is_some() || is_lvalue(r) {
             return;
         }
         match &r.kind {
+            ExprKind::Un(UnOp::Neg, a) if fard() && std::env::var("NOFARNEG").is_err() => {
+                let a = strip_dcasts(a);
+                let ts = if is_lvalue(a) && !fcopy(a) {
+                    None
+                } else {
+                    if !is_lvalue(a) {
+                        self.push(a);
+                    }
+                    Some(alloc_slot())
+                };
+                if !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(strip_dcasts(l).kind, ExprKind::Var(_))) {
+                    let td = alloc_slot();
+                    free_slot(td);
+                }
+                if let Some(t) = ts {
+                    free_slot(t);
+                }
+            }
             ExprKind::Un(UnOp::Neg, a) => {
                 if !is_lvalue(a) {
                     self.push(a);
@@ -584,7 +754,16 @@ impl Planner {
                 self.effect(a);
                 self.assign(None, l, b);
             }
-            ExprKind::IncDec(_, false, _) => {
+            ExprKind::IncDec(_, false, x) => {
+                let t = alloc_slot();
+                if fard() && !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(strip_dcasts(x).kind, ExprKind::Var(_))) {
+                    let t2 = alloc_slot();
+                    free_slot(t2);
+                }
+                free_slot(t);
+            }
+            _ if fard() && !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(strip_dcasts(l).kind, ExprKind::Var(_))) => {
+                self.push(r);
                 let t = alloc_slot();
                 free_slot(t);
             }
@@ -665,7 +844,15 @@ impl Planner {
             return;
         }
         match &e.kind {
+            ExprKind::Member(..) | ExprKind::Deref(_) if fcopy(e) => {
+                let t = alloc_slot();
+                free_slot(t);
+            }
             ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_) => self.lv_read(e),
+            ExprKind::Un(UnOp::Neg, _) if fneg(e).is_some() => {
+                let t = self.plan_fneg(fneg(e).unwrap());
+                free_slot(t);
+            }
             ExprKind::Un(UnOp::Neg, a) if dcondop(a) => self.push(a),
             ExprKind::Un(UnOp::Neg, a) if !is_lvalue(strip_dcasts(a)) && dconst_bits(a).is_none() => {
                 self.push(a);
@@ -699,14 +886,14 @@ impl Planner {
                 } else if !heavy(b) {
                     self.push(a);
                     self.push(b);
-                } else if comm {
+                } else if comm && !fcopy(b) {
                     let ta = (heavy(a) || snap(a)).then(|| {
                         self.push(a);
                         alloc_slot()
                     });
                     self.push(b);
                     if let Some(t) = ta {
-                        free_slot(t);
+                        pend_free(t);
                     }
                 } else if condop(a) {
                     self.push(a);
@@ -744,6 +931,23 @@ impl Planner {
         }
     }
 
+    /// As d_spill of a far negation: its slot, taken.
+    fn plan_fneg(&mut self, a: &Expr) -> usize {
+        let ts = if is_lvalue(a) && !fcopy(a) {
+            None
+        } else if fcopy(a) {
+            Some(alloc_slot())
+        } else {
+            self.push(a);
+            Some(alloc_slot())
+        };
+        let td = alloc_slot();
+        if let Some(t) = ts {
+            free_slot(t);
+        }
+        td
+    }
+
     fn scan_children(&mut self, e: &Expr) {
         let mut v: Vec<&Expr> = vec![];
         match &e.kind {
@@ -762,7 +966,7 @@ impl Planner {
         let ExprKind::Call(f, args) = &e.kind else { return };
         let ft = f.ty.func().cloned();
         let args: Vec<Expr> = args.iter().enumerate().map(|(i, a)| if sgl(&a.ty) && promoted(ft.as_deref(), i) { dcast(a) } else { a.clone() }).collect();
-        let saved = pre_count(&args);
+        let saved = held_count(&args);
         let mut held = vec![];
         let h0 = HELD4.with(|h| h.get());
         for a in &args[..saved] {
@@ -788,7 +992,7 @@ impl Planner {
         }
         HELD4.with(|h| h.set(h0));
         for t in held {
-            free_slot(t);
+            pend_free(t);
         }
     }
 }
@@ -1086,6 +1290,16 @@ impl<'a> Gen<'a> {
             return;
         }
         match &e.kind {
+            ExprKind::Member(..) | ExprKind::Deref(_) if fcopy(e) => {
+                let t = self.d_snap(e);
+                self.d_push_temp(t, neg);
+                return;
+            }
+            ExprKind::Un(UnOp::Neg, _) if fneg(e).is_some() => {
+                let t = self.d_spill(e);
+                self.d_push_temp(t, neg);
+                return;
+            }
             ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_) => {
                 let m = self.d_read_mem(e);
                 self.d_push_mem(&m, neg);
@@ -1156,6 +1370,22 @@ impl<'a> Gen<'a> {
 
     /// `e` computed and kept in a temporary.
     fn d_spill(&mut self, e: &Expr) -> usize {
+        if fcopy(e) {
+            return self.d_snap(e);
+        }
+        if let Some(a) = fneg(e) {
+            let ts = if is_lvalue(a) && !fcopy(a) { None } else { Some(self.d_spill(a)) };
+            let src = match ts {
+                Some(t) => crate::codegen::faraddr::FarPlace::Frame(self.d_slot_off(t)),
+                None => self.far_place(a),
+            };
+            let td = self.d_alloc();
+            self.far_neg_copy(&crate::codegen::faraddr::FarPlace::Frame(self.d_slot_off(td)), &src);
+            if let Some(t) = ts {
+                free_slot(t);
+            }
+            return td;
+        }
         // (-(?:): the ?: into its temporary, copied to the slot with its
         // sign flipped (NODCONDOP; gold probe o11_ice q4))
         if let Some(x) = negcond(e) {
@@ -1268,17 +1498,24 @@ impl<'a> Gen<'a> {
                 None => self.d_push(a),
             }
             self.d_push_mem(&mb, neg);
-        } else if comm && heavy(a) && matches!(strip_dcasts(b).kind, ExprKind::Cond(..)) && std::env::var("NODCONDR").is_err() {
+        } else if comm && !fcopy(b) && heavy(a) && matches!(strip_dcasts(b).kind, ExprKind::Cond(..)) && std::env::var("NODCONDR").is_err() {
             // (a ?: on the right: into its temporary, then the operands in
             // order (gold probe d17_seed4 h4))
             let ta = self.d_spill(a);
             let mb = self.d_cond_temp(strip_dcasts(b));
             self.d_push_temp(ta, false);
             self.d_push_mem(&mb, neg);
-        } else if comm {
+        } else if comm && !fcopy(b) {
             let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap(a).then(|| self.d_snap(a)));
             self.d_push(b);
             match ta {
+                // (far data: the slot kept to the statement's end (gold
+                // probe l07_bin b3))
+                Some(t) if fard() => {
+                    let m = self.d_tmem(t);
+                    self.d_push_mem(&m, false);
+                    pend_free(t);
+                }
                 Some(t) => self.d_push_temp(t, false),
                 None => self.d_push(a),
             }
@@ -1381,7 +1618,9 @@ impl<'a> Gen<'a> {
     fn d_copy(&mut self, l: &Expr, r: &Expr) {
         DCOPY.with(|c| c.set(true));
         let (l, r) = (strip_dcasts(l).clone(), strip_dcasts(r).clone());
+        DKIND.with(|c| c.set(Some(copy_kind(&l, &r))));
         self.struct_copy(&l, &r);
+        DKIND.with(|c| c.set(None));
         DCOPY.with(|c| c.set(false));
     }
 
@@ -1393,6 +1632,11 @@ impl<'a> Gen<'a> {
         if op == Some(BinOp::Mul) {
             let e = Expr { kind: ExprKind::Assign(op, Box::new(l.clone()), Box::new(r.clone())), ty: l.ty.unqual(), line: r.line };
             if self.d_zcopy(&e) {
+                // (far data: the zero through the far pointer (gold probe
+                // o03_alg b4 -model LARGE -O 1))
+                if self.far_dconst_store(l, 0) {
+                    return;
+                }
                 let m = self.d_mem(l);
                 self.d_store_const(&m, 0);
                 return;
@@ -1401,28 +1645,98 @@ impl<'a> Gen<'a> {
         if let Some(op) = op {
             let pin = self.pin_lvalue(l, r, false);
             let b = Expr { kind: ExprKind::Bin(op, Box::new(l.clone()), Box::new(r.clone())), ty: l.ty.unqual(), line: r.line };
-            self.d_push(&b);
-            let m = self.d_mem(l);
-            self.d_pop_mem(&m);
+            if self.fard_store(l) {
+                let pre = self.far_dst_index(l);
+                self.d_push(&b);
+                self.far_store_top(l, pre);
+            } else {
+                self.d_push(&b);
+                let m = self.d_mem(l);
+                self.d_pop_mem(&m);
+            }
             self.unpin_rt(pin);
             return;
         }
         let r = strip_dcasts(r);
         if self.d_zcopy(r) {
+            if self.far_dconst_store(l, 0) {
+                return;
+            }
             let m = self.d_mem(l);
             self.d_store_const(&m, 0);
             return;
         }
         if let Some(bits) = dconst_bits(r) {
+            if self.far_dconst_store(l, bits) {
+                return;
+            }
             let m = self.d_mem(l);
             self.d_store_const(&m, bits);
             return;
         }
         if is_lvalue(r) {
+            // (far data: from anything but a named variable, through a
+            // slot (NOFARDTMP; gold probe l01_cp))
+            if far_dtmp_to(l, r) {
+                // (-O 1: the element's address made in its place (gold
+                // probe l23_o1cp f4))
+                let pre = if self.level() >= 1 && std::env::var("NOFARO1CP").is_err() { None } else { self.far_dst_index(l) };
+                let t = self.d_alloc();
+                self.d_copy_temp_from(t, r);
+                if let Some(p) = pre {
+                    let m = self.d_tmem(t);
+                    self.far_copy_to_index(&m, &p, 8);
+                    free_slot(t);
+                    return;
+                }
+                let v = DT.with(|d| d.borrow().slots.get(t).cloned());
+                if let Some(v) = v {
+                    let tv = Expr { kind: ExprKind::Var(v), ty: l.ty.unqual(), line: l.line };
+                    self.d_copy(l, &tv);
+                }
+                free_slot(t);
+                return;
+            }
             self.d_copy(l, r);
             return;
         }
         match &r.kind {
+            ExprKind::Un(UnOp::Neg, a) if fard() && std::env::var("NOFARNEG").is_err() => {
+                // (far data: into a slot of its own by the byte copy, copied
+                // from there (-O 1: a named variable at once))
+                let a = strip_dcasts(a);
+                let ts = if is_lvalue(a) && !fcopy(a) { None } else { Some(self.d_spill(a)) };
+                let src = match ts {
+                    Some(t) => crate::codegen::faraddr::FarPlace::Frame(self.d_slot_off(t)),
+                    None => self.far_place(a),
+                };
+                if self.fard_store(l) {
+                    let pre = self.far_dst_index(l);
+                    let td = self.d_alloc();
+                    self.far_neg_copy(&crate::codegen::faraddr::FarPlace::Frame(self.d_slot_off(td)), &src);
+                    if let Some(t) = ts {
+                        free_slot(t);
+                    }
+                    let m = self.d_tmem(td);
+                    match pre {
+                        Some(p) => self.far_copy_to_index(&m, &p, 8),
+                        None => {
+                            let v = DT.with(|d| d.borrow().slots.get(td).cloned());
+                            if let Some(v) = v {
+                                let tv = Expr { kind: ExprKind::Var(v), ty: l.ty.unqual(), line: l.line };
+                                self.d_copy(l, &tv);
+                            }
+                        }
+                    }
+                    free_slot(td);
+                } else {
+                    let dst = self.far_place(l);
+                    self.far_neg_copy(&dst, &src);
+                    if let Some(t) = ts {
+                        free_slot(t);
+                    }
+                }
+            }
             ExprKind::Un(UnOp::Neg, a) => {
                 if is_lvalue(a) && ptr_obj(a) {
                     // (an object through a pointer: copied to a slot first,
@@ -1490,8 +1804,14 @@ impl<'a> Gen<'a> {
                 self.d_push_mem(&m, false);
                 self.d_push_const(if *inc { 1f64 } else { -1f64 }.to_bits());
                 self.call_helper("FADDL");
-                let xm = self.d_mem(x);
-                self.d_pop_mem(&xm);
+                // (far data: by way of a slot of its own (gold probe
+                // d04_expr f18))
+                if self.fard_store(x) {
+                    self.far_store_top(x, None);
+                } else {
+                    let xm = self.d_mem(x);
+                    self.d_pop_mem(&xm);
+                }
                 let v = DT.with(|d| d.borrow().slots.get(t).cloned());
                 if let Some(v) = v {
                     let tv = Expr { kind: ExprKind::Var(v), ty: l.ty.clone(), line: l.line };
@@ -1525,12 +1845,86 @@ impl<'a> Gen<'a> {
                 self.rt = 0;
                 self.d_pop_mem(&Mem::Reg(reg as u8, d));
             }
+            // (far data: popped into a slot, copied from there; -O 1, a
+            // named variable at once (NOFARDOP; gold probe l05_ctx c3-c6))
+            _ if self.fard_store(l) => {
+                let pre = self.far_dst_index(l).or_else(|| self.far_dst_ptr(l, r));
+                self.d_push(r);
+                self.far_store_top(l, pre);
+            }
             _ => {
                 self.d_push(r);
                 let m = self.d_mem(l);
                 self.d_pop_mem(&m);
             }
         }
+    }
+
+    /// Far data: a double constant stored through a far pointer: the
+    /// pointer in RL0, the bank from RW1, the low long first (NOFARDK;
+    /// gold probe l15_fdk).
+    fn far_dconst_store(&mut self, l: &Expr, bits: u64) -> bool {
+        if !fard() || std::env::var("NOFARDK").is_ok() || self.mem_operand(strip_dcasts(l)).is_some() {
+            return false;
+        }
+        let Some((pb, d)) = crate::codegen::ptr_disp(strip_dcasts(l)) else { return false };
+        if !pb.ty.is_far_ptr(&self.m) {
+            return false;
+        }
+        let pb = pb.clone();
+        self.ev(&pb);
+        for k in [0, 1] {
+            self.use_reg(k);
+        }
+        self.emit("MOVL", "RL0, A");
+        self.emit("MOVW", "A, RW1");
+        self.emit("MOV", "ADB, A");
+        let at = if d == 0 { "ADB:@RW0".to_string() } else { format!("ADB:@RW0+{}", d) };
+        self.load_const(bits as u32 as i32 as i64, 4, true);
+        self.emit("MOVL", &format!("{}, A", at));
+        self.load_const((bits >> 32) as u32 as i32 as i64, 4, true);
+        self.emit("MOVL", &format!("{}+4, A", at));
+        true
+    }
+
+    /// A named double's place for the far byte copy.
+    fn far_place(&mut self, e: &Expr) -> crate::codegen::faraddr::FarPlace {
+        use crate::codegen::faraddr::FarPlace;
+        match self.mem_operand(strip_dcasts(e)) {
+            Some(Mem::Frame(o)) => FarPlace::Frame(o),
+            Some(m) => {
+                let f = m.fmt();
+                FarPlace::Sym(f.trim_start_matches("ADB:").to_string())
+            }
+            None => {
+                self.emit("???", "far double place");
+                FarPlace::Frame(0)
+            }
+        }
+    }
+
+    /// Far data: a value stored by way of a slot (-O 1: not to a named
+    /// variable) (NOFARDOP).
+    fn fard_store(&self, l: &Expr) -> bool {
+        fard() && !(self.level() >= 1 && matches!(strip_dcasts(l).kind, ExprKind::Var(_)))
+    }
+
+    /// The double on the stack popped into a slot, copied from there to
+    /// `l` (gold probe l05_ctx c3-c6).
+    fn far_store_top(&mut self, l: &Expr, pre: Option<(String, i32, u32)>) {
+        let t = self.d_alloc();
+        let m = self.d_tmem(t);
+        self.d_pop_mem(&m);
+        if let Some(p) = pre {
+            self.far_copy_to_index(&m, &p, 8);
+        } else {
+            let v = DT.with(|d| d.borrow().slots.get(t).cloned());
+            if let Some(v) = v {
+                let tv = Expr { kind: ExprKind::Var(v), ty: l.ty.unqual(), line: l.line };
+                self.d_copy(l, &tv);
+            }
+        }
+        free_slot(t);
     }
 
     /// A volatile object read for nothing: a word into a register (RW0;
@@ -1591,8 +1985,19 @@ impl<'a> Gen<'a> {
                 self.d_assign(*op, l, r, false);
                 true
             }
-            ExprKind::IncDec(inc, _, x) if dbl(&x.ty) => {
+            ExprKind::IncDec(inc, pre, x) if dbl(&x.ty) => {
                 let one = Expr { kind: ExprKind::FConst(1.0), ty: x.ty.unqual(), line: x.line };
+                // (far data, x++: x copied to a slot first, the sum made
+                // from there (gold probe d04_expr f11))
+                if !*pre && self.fard_store(x) {
+                    let p = self.far_dst_index(x);
+                    let t = self.d_snap(x);
+                    self.d_push_temp(t, false);
+                    self.d_push_n(&one, !*inc);
+                    self.call_helper("FADDL");
+                    self.far_store_top(x, p);
+                    return true;
+                }
                 self.d_assign(Some(if *inc { BinOp::Add } else { BinOp::Sub }), x, &one, false);
                 true
             }
@@ -1623,7 +2028,7 @@ impl<'a> Gen<'a> {
         let ExprKind::Call(f, args) = &e.kind else { return };
         let ft = f.ty.func().cloned();
         let args: Vec<Expr> = args.iter().enumerate().map(|(i, a)| if sgl(&a.ty) && promoted(ft.as_deref(), i) { dcast(a) } else { a.clone() }).collect();
-        let saved = pre_count(&args);
+        let saved = held_count(&args);
         let rt0 = self.rt;
         let fm0 = self.free_mask;
         let mut guard: Option<usize> = None;
@@ -1679,7 +2084,9 @@ impl<'a> Gen<'a> {
                 // which counts in RW0 (fuzz seed 42))
                 // (a later x * 0.0 copying x, RW0 counting: RL2 (NOHELDZC;
                 // gold probe o13_negs w2, fuzz seed 117))
-                let zarg = |x: &Expr| std::env::var("NOHELDZC").is_err() && {
+                // (far data: copies by MEMCPYFF, not counting in RW0: RL0
+                // (gold probe o13_negs w2 -model LARGE))
+                let zarg = |x: &Expr| std::env::var("NOHELDZC").is_err() && !fard() && {
                     let y = match &x.kind { ExprKind::Cast(y, _) => strip_dcasts(y), _ => strip_dcasts(x) };
                     zmul(y).map_or(false, zmul_mem)
                 };
@@ -1691,7 +2098,7 @@ impl<'a> Gen<'a> {
                 // seeds 169, 185, 189, 192))
                 let upto = if std::env::var("NOHELDLAST").is_err() { args.len() } else { saved };
                 if (r == 4 && (args[ai + 1..saved].iter().any(|x| !zarg(x) && heavy(x) || dbl(&x.ty) && is_lvalue(x) && !loc_arg(x)) || args[saved.max(ai + 1)..upto].iter().any(|x| !zarg(x) && heavy(x)))
-                    || r == 0 && args[ai + 1..saved].iter().any(|x| dbl(&x.ty) && is_lvalue(x) && !loc_arg(x) && dconst_bits(x).is_none()))
+                    || r == 0 && !fard() && args[ai + 1..saved].iter().any(|x| dbl(&x.ty) && is_lvalue(x) && !loc_arg(x) && dconst_bits(x).is_none()))
                     && std::env::var("NOHELDRL3").is_err()
                 {
                     r = 6;
@@ -1738,6 +2145,11 @@ impl<'a> Gen<'a> {
         for h in held.into_iter().rev() {
             match h {
                 Held::Arg(a) => self.d_push_arg(&a),
+                Held::Temp(t) if fard() => {
+                    let m = self.d_tmem(t);
+                    self.d_push_mem(&m, false);
+                    pend_free(t);
+                }
                 Held::Temp(t) => self.d_push_temp(t, false),
                 Held::RegL(r) => {
                     self.emit("MOVL", &format!("A, RL{}", r / 2));
@@ -1867,32 +2279,53 @@ impl<'a> Gen<'a> {
     pub(super) fn d_return(&mut self, e: &Expr) {
         let e = strip_dcasts(e);
         let z = self.d_zcopy(e);
+        // (far data: the result's address read and written through SPB
+        // (NOFARDOP; gold probe d03_ret))
+        let sp = if fard() { "SPB:" } else { "" };
         if let Some(bits) = dconst_bits(e).or(z.then_some(0)) {
             self.emit("MOVW", "A, SP");
-            self.emit("MOVW", "A, @A");
+            self.emit("MOVW", &format!("A, {}@A", sp));
             self.use_reg(0);
             self.emit("MOVW", "RW0, A");
+            if fard() {
+                self.load_const(bits as u32 as i32 as i64, 4, true);
+                self.emit("MOVL", "SPB:@RW0, A");
+                self.load_const((bits >> 32) as u32 as i32 as i64, 4, true);
+                self.emit("MOVL", "SPB:@RW0+4, A");
+                return;
+            }
             self.d_store_const(&Mem::Reg(0, 0), bits);
             return;
         }
         // (a ?:: copied from its temporary (NODRETQ; gold probe o32_negp
         // n1))
         let qm = if matches!(e.kind, ExprKind::Cond(..)) && std::env::var("NODRETQ").is_err() { Some(self.d_cond_temp(e)) } else { None };
-        if is_lvalue(e) || qm.is_some() {
-            if let Some(m) = qm.or_else(|| self.mem_operand(e)) {
+        // (far data: an object through a pointer copied to a slot first
+        // (gold probe l05_ctx c12))
+        // (a negation: by the byte copy into its slot (gold probe o20_ret
+        // r2))
+        let fm = if fcopy(e) || fneg(e).is_some() {
+            let t = self.d_spill(e);
+            free_slot(t);
+            Some(self.d_tmem(t))
+        } else {
+            None
+        };
+        if is_lvalue(e) || qm.is_some() || fm.is_some() {
+            if let Some(m) = qm.or(fm).or_else(|| self.mem_operand(e)) {
                 self.emit("MOVW", "A, SP");
-                self.emit("MOVW", "A, @A");
+                self.emit("MOVW", &format!("A, {}@A", sp));
                 self.emit("MOVW", "RW4, A");
                 self.emit("MOVL", &format!("A, {}", Self::hi(&m)));
-                self.emit("MOVL", "@RW4+4, A");
+                self.emit("MOVL", &format!("{}@RW4+4, A", sp));
                 self.emit("MOVL", &format!("A, {}", m.fmt()));
-                self.emit("MOVL", "@RW4, A");
+                self.emit("MOVL", &format!("{}@RW4, A", sp));
                 return;
             }
         }
         // (a negated value: its sign byte flipped into the result, the
         // other seven bytes copied (NODRETNEG; gold probe d16_neg f7-f9))
-        if let (ExprKind::Un(UnOp::Neg, a), true) = (&e.kind, std::env::var("NODRETNEG").is_err()) {
+        if let (ExprKind::Un(UnOp::Neg, a), true, false) = (&e.kind, std::env::var("NODRETNEG").is_err(), fard()) {
             let a = strip_dcasts(a);
             let src = if is_lvalue(a) {
                 self.mem_operand(a)
@@ -1931,8 +2364,16 @@ impl<'a> Gen<'a> {
         self.emit("MOVW", "A, SP");
         self.emit("MOVN", "A, #8");
         self.emit("ADDW", "A");
-        self.emit("MOVW", "A, @A");
+        self.emit("MOVW", &format!("A, {}@A", sp));
         self.emit("MOVW", "RW4, A");
+        if fard() {
+            for k in ["", "+4"] {
+                self.emit("POPW", "A");
+                self.emit("POPW", "AH");
+                self.emit("MOVL", &format!("SPB:@RW4{}, A", k));
+            }
+            return;
+        }
         self.d_pop_mem(&Mem::Reg(4, 0));
     }
 
@@ -2023,6 +2464,7 @@ impl<'a> Gen<'a> {
     }
 
     pub(super) fn dcse_end(&mut self, ts: Vec<usize>) {
+        flush_pend();
         if ts.is_empty() {
             return;
         }
