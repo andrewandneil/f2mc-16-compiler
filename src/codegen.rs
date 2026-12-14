@@ -5199,6 +5199,10 @@ impl<'a> Gen<'a> {
                     self.inf_sync(*e);
                 }
             }
+            Stmt::Empty(l) if *l == crate::opt::CONDARM_GONE => {
+                // (a stored conditional's three labels)
+                self.label_n += 3;
+            }
             Stmt::Empty(l) if *l & 0x4000_0000 != 0 && *l != u32::MAX => self.line(*l & !0x4000_0000),
             Stmt::Empty(_) => {}
             Stmt::Decl(v, line) => {
@@ -17809,7 +17813,20 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 };
                 // the right side uses the same pointer: loaded once into a
                 // register, used for both
-                let shared = uses && !calls && self.ptr_reg.is_none();
+                // (not when another operand is read first: the pointer read
+                // again for the store (NOLVFIRST; gold probe ks2 k6, k13))
+                let first_ok = std::env::var("NOLVFIRST").is_ok() || {
+                    fn first_leaf(e: &Expr) -> &Expr {
+                        match &e.kind {
+                            ExprKind::Cast(x, _) | ExprKind::Un(_, x) => first_leaf(x),
+                            ExprKind::Bin(_, a, b) => if const_of(strip_casts(a)).is_some() { first_leaf(b) } else { first_leaf(a) },
+                            _ => e,
+                        }
+                    }
+                    let f = first_leaf(r);
+                    !(matches!(f.kind, ExprKind::Var(_)) || ptr_disp(f).map_or(false, |(pb, _)| !same_address(pb, pl)))
+                };
+                let shared = uses && !calls && self.ptr_reg.is_none() && first_ok;
                 if shared {
                     let pm = self.mem_operand(pl).unwrap();
                     let k = self.rt;
@@ -19627,6 +19644,29 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         _ => "ASRW",
                     };
                     self.emit(ins, "A, R0");
+                    self.store_mem(&m, &ty);
+                    return;
+                }
+                // (`*q |= x`, x a far read: q's old value first, kept in
+                // the next register (NOORFIRST; gold probe sd s6, s8, s9))
+                fn far_lv(e: &Expr, m: &Model) -> bool {
+                    match &e.kind {
+                        ExprKind::Deref(p) => p.ty.is_far_ptr(m),
+                        ExprKind::Member(x, _, _, None) => far_lv(strip_casts(x), m),
+                        _ => false,
+                    }
+                }
+                if sz == 1 && bop == BinOp::Or && self.level() >= 1 && std::env::var("NOORFIRST").is_err() && far_lv(strip_casts(r), &self.m) && matches!(m, Mem::Reg(..)) {
+                    let Mem::Reg(a, _) = m else { unreachable!() };
+                    let t = next_reg(a as usize);
+                    let saved = self.rt;
+                    self.load_mem(&m, &ty);
+                    self.use_reg(t);
+                    self.emit("MOVW", &format!("RW{}, A", t));
+                    self.rt = next_reg(t);
+                    self.ev(r);
+                    self.rt = saved;
+                    self.emit("ORW", &format!("A, RW{}", t));
                     self.store_mem(&m, &ty);
                     return;
                 }
