@@ -2763,6 +2763,15 @@ impl<'a> Gen<'a> {
         self.nlab += 1;
         k
     }
+    /// A ?: temporary's label number: an LS number only, the LI numbering
+    /// not advanced (NOCTLI; gold probes ct2, ct4; ext global.c GetError)
+    fn alloc_ct(&mut self) {
+        if std::env::var("NOCTLI").is_ok() {
+            self.alloc_ls();
+            return;
+        }
+        self.nls += 1;
+    }
     /// A string literal's label, given when first needed.
     fn ls_of(&mut self, id: u32) -> u32 {
         if let Some(k) = self.str_ls.get(&id) {
@@ -4073,7 +4082,7 @@ impl<'a> Gen<'a> {
                     }
                     None => {
                         while done < n.min(nct) {
-                            self.alloc_ls();
+                            self.alloc_ct();
                             done += 1;
                         }
                     }
@@ -4081,7 +4090,7 @@ impl<'a> Gen<'a> {
             }
         }
         for _ in done..nct {
-            self.alloc_ls();
+            self.alloc_ct();
         }
         // (optimized: a ?: set to a register temporary for a narrower
         // variable: a label number still taken (NOLVLS; lcd_draw_sw_beep))
@@ -4139,7 +4148,7 @@ impl<'a> Gen<'a> {
                         }
                         Some(_) => {}
                         None => {
-                            self.alloc_ls();
+                            self.alloc_ct();
                         }
                     }
                 }
@@ -11742,6 +11751,21 @@ impl<'a> Gen<'a> {
                     let m = if let Some(m) = ma {
                         Some(m)
                     } else if let Some((pb, d)) = ptr_disp(a).filter(|_| !has_call(a) && !matches!(a.kind, ExprKind::Member(_, _, _, Some(_)))) {
+                        // (-O 0, near data: a far element at an address made:
+                        // the address in RL0, the null, the element through
+                        // RL0 (NOFELNULL; gold probe fe2; ext objacces.c scanOD))
+                        if pb.ty.is_far_ptr(&self.m) && d == 0 && self.level() == 0 && !self.m.far_data && self.rt == 0 && nsz == 2 && self.mem_operand(pb).is_none() && std::env::var("NOFELNULL").is_err() {
+                            let pb = pb.clone();
+                            self.ev(&pb);
+                            self.use_reg(0);
+                            self.use_reg(1);
+                            self.emit("MOVL", "RL0, A");
+                            null(self);
+                            self.load_mem(&Mem::RegL(0, 0), &a.ty);
+                            self.emit(cmp, "A");
+                            self.br(branch_op(swap(bop), true), target);
+                            return;
+                        }
                         if pb.ty.is_far_ptr(&self.m) {
                             // (a far element: its address, its bank in ADB)
                             let pb = pb.clone();
@@ -15535,6 +15559,25 @@ impl<'a> Gen<'a> {
     }
 
     fn address_of(&mut self, x: &Expr) {
+        // (-O 0: a struct element of a two-subscript static array taken
+        // whole: the offsets summed, the symbol added last (NOSTSYMLAST;
+        // gold probes sr r1, sa2 v3, v4; ext sdo.c getSDOerror))
+        if self.level() == 0 && x.ty.is_struct() && self.rt == 0 && !self.m.far_data && std::env::var("NOSTSYMLAST").is_err() {
+            if let ExprKind::Deref(p) = &x.kind {
+                if let ExprKind::Bin(BinOp::Add, q0, e2) = &p.kind {
+                    if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
+                        if const_of(e1).is_none() && const_of(e2).is_none() && !e1.ty.is_ptr() && !e2.ty.is_ptr() && !has_call(e1) && !has_call(e2) {
+                            if let Some(s) = self.sym_address(q) {
+                                let sum = Expr { kind: ExprKind::Bin(BinOp::Add, e1.clone(), e2.clone()), ty: e2.ty.clone(), line: p.line };
+                                self.ev(&sum);
+                                self.emit("ADDW", &format!("A, #{}", s));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(Mem::Reg(r, d)) = float::pinned(x) {
             // (the pointer kept in its word: from there (NOPINW; gold
             // probe o44_pfq2 w4, w5))
@@ -20600,6 +20643,53 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         if !want && op.is_none() && self.call_first_store(l, r, sz as usize) {
             return;
         }
+        // (-O 0: a value from a long helper's result, itself narrowed or a
+        // global byte table's element at it, for a computed address: the
+        // result kept in RL0, the address in RW4, then the value
+        // (NOLHELPRL0; gold probe hs; ext global.c conv_dec_R))
+        if !want && op.is_none() && self.level() == 0 && self.rt == 0 && sz <= 2 && !self.m.far_data && std::env::var("NOLHELPRL0").is_err()
+            && !ty.is_struct() && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) && self.mem_operand(l).is_none() && !has_call(l) && l.ty.q & Q_VOLATILE == 0 && !needs_r0(l)
+            && ptr_disp(l).map_or(false, |(pb, _)| !pb.ty.is_far_ptr(&self.m))
+        {
+            let fcall = { let mut c = false; crate::ast::walk_expr(r, &mut |x| c |= matches!(x.kind, ExprKind::Call(..))); c };
+            let lh = |x: &Expr| -> Option<Expr> {
+                let mut x = x;
+                while let ExprKind::Cast(y, _) = &x.kind {
+                    if !(y.ty.is_integer() && x.ty.is_integer()) { return None; }
+                    x = y;
+                }
+                (x.ty.size(&Model::default()) == 4 && x.ty.is_integer() && matches!(x.kind, ExprKind::Bin(BinOp::Div | BinOp::Mod | BinOp::Mul, ..)) && calls_helper(x)).then(|| x.clone())
+            };
+            let rs = strip_casts(r);
+            let tab = if sz == 1 && rs.ty.size(&self.m) == 1 && !rs.ty.is_struct() && rs.ty.q & Q_VOLATILE == 0 {
+                self.sym_offset(rs).and_then(|(s, o, d)| lh(o).map(|x| (if d == 0 { s } else { format!("{}+{}", s, d) }, x)))
+            } else {
+                None
+            };
+            let direct = if sz == 2 && matches!(r.kind, ExprKind::Cast(..)) { lh(r) } else { None };
+            if !fcall && (tab.is_some() || direct.is_some()) {
+                let x = direct.clone().unwrap_or_else(|| tab.as_ref().unwrap().1.clone());
+                self.ev(&x);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.rt = 4;
+                let m = match self.address_operand(l) {
+                    Mem::AtA => {
+                        let k = self.to_reg();
+                        Mem::Reg(k as u8, 0)
+                    }
+                    m => m,
+                };
+                self.rt = 0;
+                match &tab {
+                    Some((sym, _)) => self.load_mem(&Mem::Ix(0, sym.clone()), &rs.ty),
+                    None => self.emit("MOVW", "A, RW0"),
+                }
+                self.store_mem(&m, &ty);
+                return;
+            }
+        }
         if !want && sz <= 2 && l.ty.q & Q_VOLATILE == 0 && !self.m.far_data {
             if let Some((fo, idx, d)) = self.frame_index(l) {
                 let sr = strip_casts(r);
@@ -20628,6 +20718,29 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             }
                         }
                     }
+                }
+                // (-O 0: a member array's element of a frame struct set
+                // from *p++: the struct's address in RW0, the index in RW1,
+                // p's old value in RW4, then the element's address
+                // (NOPIFRMD; gold probe fm m1; ext bootloader.c SendCanBuf))
+                if postinc && d != 0 && self.level() == 0 && self.rt == 0 && std::env::var("NOPIFRMD").is_err() {
+                    self.use_reg(0);
+                    self.emit("MOVEA", &format!("RW0, {}", Mem::Frame(fo).fmt()));
+                    self.rt = 1;
+                    self.ev(idx);
+                    let ri = self.to_reg();
+                    self.rt = 4;
+                    let m = self.address_operand(sr);
+                    if matches!(m, Mem::Reg(4, _)) && ri == 1 {
+                        self.rt = 0;
+                        self.emit("MOVW", "A, RW0");
+                        self.emit("ADDW", "A, RW1");
+                        self.emit("MOVW", "RW0, A");
+                        self.load_mem(&m, &sr.ty);
+                        self.store_mem(&Mem::Reg(0, d), &ty);
+                        return;
+                    }
+                    panic!("NOPIFRMD: unexpected registers");
                 }
                 if call || postinc || rmw {
                     // the index kept in a register, the element's address

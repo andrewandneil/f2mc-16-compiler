@@ -1687,8 +1687,19 @@ impl<'a> Parser<'a> {
                     // sym[x + k] -> x + (&sym + k): the constant joins the symbol
                     if let ExprKind::Addr(av) = &p.kind {
                         let static_var = matches!(&av.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.global || vb.storage == Storage::Static });
+                        // (an unsigned word's sum under its conversion to int
+                        // too (NOUKFOLD; gold probe ki; ext tcp_client_demo.c
+                        // tcpc_demo_send `net_buf[20 + i]`))
+                        let ik = match &i.kind {
+                            ExprKind::Cast(y, true) if std::env::var_os("NOUKFOLD").is_none() && y.ty.is_integer() && !y.ty.is_signed() && y.ty.size(&self.o.model) == 2 && matches!(&y.kind, ExprKind::Bin(Add, _, c) if matches!(c.kind, ExprKind::Const(_))) => {
+                                let ExprKind::Bin(_, x, c) = &y.kind else { unreachable!() };
+                                let xi = self.convert((**x).clone(), &Ty::int());
+                                self.mk(ExprKind::Bin(Add, Box::new(xi), c.clone()), i.ty.clone(), line)
+                            }
+                            _ => i.clone(),
+                        };
                         if static_var {
-                            if let ExprKind::Bin(bop @ Add, x, c) = &i.kind {
+                            if let ExprKind::Bin(bop @ Add, x, c) = &ik.kind {
                                 if let ExprKind::Const(k) = c.kind {
                                     let k = if *bop == Sub { -k } else { k };
                                     let kc = self.mk(ExprKind::Const(k), Ty::int(), line);
