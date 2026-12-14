@@ -1450,8 +1450,11 @@ impl<'a> Parser<'a> {
                     };
                     self.scale(r, &lt)
                 } else {
-                    // operand converted to the common type of l and r
+                    // operand converted to the common type of l and r (a
+                    // char promoted to int before it is widened to long
+                    // (NOCHARL2))
                     let ct = self.common_type(&self.promote_ty(&lt), &self.promote_ty(&r.ty));
+                    let r = if ct.size(&self.o.model) == 4 && ct.is_integer() && r.ty.is_integer() && r.ty.size(&self.o.model) == 1 && std::env::var_os("NOCHARL2").is_none() { self.promote(r) } else { r };
                     self.convert(r, &ct)
                 }
             }
@@ -1676,6 +1679,13 @@ impl<'a> Parser<'a> {
             Lt | Gt | Le | Ge | Eq | Ne => {
                 let (l, r) = if l.ty.is_arith() && r.ty.is_arith() {
                     let ct = self.common_type(&self.promote_ty(&l.ty), &self.promote_ty(&r.ty));
+                    // (a char promoted to int before it is widened to long (NOCHARL2))
+                    let (l, r) = if ct.size(&self.o.model) == 4 && ct.is_integer() && std::env::var_os("NOCHARL2").is_none() {
+                        let p = |g: &Self, x: Expr| if x.ty.is_integer() && x.ty.size(&g.o.model) == 1 { g.promote(x) } else { x };
+                        (p(self, l), p(self, r))
+                    } else {
+                        (l, r)
+                    };
                     (self.convert(l, &ct), self.convert(r, &ct))
                 } else if l.ty.is_ptr() && !r.ty.is_ptr() {
                     let t = l.ty.clone();

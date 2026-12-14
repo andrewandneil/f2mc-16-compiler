@@ -54,6 +54,17 @@ probes, or the library's emulator runs.
 - **Right:** USB, which the original does use for a plain `&b`.
 - **Ours:** matched, as NOSTKDTB (setting it gives USB). Probe nf1 t9.
 
+### 7. A pointer cast to `unsigned char` keeps its high byte when widened (every level)
+- **Wrong:** in `unsigned long t = (unsigned char)&p[0];` (p a near
+  pointer), the original loads the whole pointer word (`MOVW A, ...`) and
+  zero-extends it with `ZEXTW`, so t gets all 16 bits of the address, not
+  only its low byte. Seen in ext EI2OS.c.
+- **Right:** load the byte (`MOV A, ...`, which clears AH), then `ZEXTW`:
+  t is the address's low byte.
+- **Ours:** matched (rule NOPTRBYTEW turns it off and gives the correct
+  code). Gold only shows `&p[0]`, with p a parameter; the rule covers any near
+  pointer cast to `unsigned char` and then widened to a long.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.
