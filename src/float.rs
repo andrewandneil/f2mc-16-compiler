@@ -33,6 +33,11 @@ pub(super) fn sgl(t: &Ty) -> bool {
 /// Evaluating `e` calls something: a function or a helper (a conversion
 /// between float and double included).
 pub(super) fn heavy(e: &Expr) -> bool {
+    // (a converted leaf the statement copied first: read from its slot
+    // (NOFRTREEHS))
+    if matches!(e.kind, ExprKind::Cast(..)) && held_conv(e) {
+        return false;
+    }
     if calls_helper(e) || fcopy(e) || fneg(e).is_some() {
         return true;
     }
@@ -215,6 +220,8 @@ struct DtState {
     hold: Vec<usize>,
     // far data: the slots used so far
     top: usize,
+    // planning: the slots some code takes (alloc_slot, not alloc_hidden)
+    used: Vec<bool>,
 }
 
 /// Far data, and a double read from anything but a named variable: copied
@@ -406,7 +413,38 @@ fn dcse_items(s: &Stmt) -> Vec<Expr> {
         }
     });
     let _ = lhs;
-    seen.into_iter().filter(|(_, n)| *n >= 2).map(|(x, _)| x).collect()
+    let mut items: Vec<Expr> = seen.iter().filter(|(_, n)| *n >= 2).map(|(x, _)| x.clone()).collect();
+    // (-O 4: a reordered chain's worked-out leaves, copied first in source
+    // order (freassoc, NOFRTREEHS; probe l54))
+    for g in crate::freassoc::hgroups(e.line) {
+        let found = |x: &Expr| { let mut f = false; crate::ast::walk_expr(r, &mut |y| f |= dsame(x, y)); f };
+        if g.iter().all(|x| found(x)) {
+            for x in g {
+                if !items.iter().any(|y| dsame(&x, y)) {
+                    items.push(x);
+                }
+            }
+        }
+    }
+    items
+}
+
+/// A conversion the statement copied first, still in its slot.
+fn held_conv(e: &Expr) -> bool {
+    DCSE.with(|d| d.borrow().iter().any(|(x, _)| matches!(x.kind, ExprKind::Cast(..)) && dsame(x, e)))
+        || DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && matches!(p.0.kind, ExprKind::Cast(..)) && dsame(&p.0, e)))
+}
+
+/// The same statement copy: the same lvalue, or the same conversion of
+/// the same lvalue to a double (a reordered chain's worked-out leaf).
+fn dsame(x: &Expr, e: &Expr) -> bool {
+    if crate::codegen::same_lvalue(x, e) {
+        return true;
+    }
+    match (&x.kind, &e.kind) {
+        (ExprKind::Cast(a, _), ExprKind::Cast(b, _)) => dbl(&x.ty) && dbl(&e.ty) && !dbl(&a.ty) && a.ty.size(&Model::default()) == b.ty.size(&Model::default()) && a.ty.is_float() == b.ty.is_float() && a.ty.is_signed() == b.ty.is_signed() && crate::codegen::same_lvalue(a, b),
+        _ => false,
+    }
 }
 
 fn dcse_pick(v: Vec<Expr>) -> Vec<Expr> {
@@ -435,7 +473,7 @@ fn dcse_reads(s: &Stmt, x: &Expr) -> usize {
         ExprKind::Assign(_, _, r) => &**r,
         _ => e,
     };
-    crate::ast::walk_expr(r, &mut |y| if dbl(&y.ty) && matches!(y.kind, ExprKind::Member(..) | ExprKind::Deref(_)) && crate::codegen::same_lvalue(x, y) { n += 1 });
+    crate::ast::walk_expr(r, &mut |y| if dbl(&y.ty) && (matches!(y.kind, ExprKind::Member(..) | ExprKind::Deref(_)) && crate::codegen::same_lvalue(x, y) || matches!(x.kind, ExprKind::Cast(..)) && dsame(x, y)) { n += 1 });
     n
 }
 
@@ -480,6 +518,10 @@ fn alloc_slot() -> usize {
         d.busy[i] = true;
         d.top = d.top.max(i + 1);
         if d.plan {
+            while d.used.len() <= i {
+                d.used.push(false);
+            }
+            d.used[i] = true;
             d.max = d.max.max(i + 1);
             if FRONT_NEXT.with(|c| c.replace(false)) && !d.front.contains(&i) {
                 if FRONT_FIRST.with(|c| c.replace(false)) {
@@ -494,6 +536,25 @@ fn alloc_slot() -> usize {
         }
         i
     })
+}
+
+/// A converted left operand with a negated double variable on the right:
+/// two slots taken and given back, none of them used, so that the next
+/// statement's first slot is the higher (NOFNEGHID; gold probes wc2 k2,
+/// k3, k7, k12 and h3-h5 at -K SIZE: `gff = gff * -b;` then a statement
+/// with two slots takes -16 first; k1: the frame does not grow).
+fn neg_hidden(a: &Expr, b: &Expr) {
+    if std::env::var("NOFNEGHID").is_ok() {
+        return;
+    }
+    let conv = matches!(&strip_dcasts(a).kind, ExprKind::Cast(x, _) if !dbl(&x.ty)) || matches!(&a.kind, ExprKind::Cast(x, _) if !dbl(&x.ty));
+    let negv = matches!(&strip_dcasts(b).kind, ExprKind::Un(UnOp::Neg, x) if is_lvalue(x) && dbl(&strip_dcasts(x).ty));
+    if conv && negv {
+        let h: Vec<usize> = (0..2).filter_map(|_| alloc_hidden()).collect();
+        for t in h {
+            free_slot(t);
+        }
+    }
 }
 
 /// The right operand's value of an operation whose left one is in a slot:
@@ -586,7 +647,18 @@ pub(super) fn plan_dtemps_f(body: &Stmt, far: bool) -> (Vec<VarRef>, Vec<usize>)
     let front = DT.with(|d| d.borrow().front.clone());
     let hold = DT.with(|d| d.borrow().hold.clone());
     let slots: Vec<VarRef> = (0..n).map(|k| new_dtemp(0, k)).collect();
-    DT.with(|d| *d.borrow_mut() = DtState { slots: slots.clone(), busy: vec![false; n], plan: false, max: 0, front: vec![], hold, top: 0 });
+    // (a slot only taken hidden: left out of the frame, the others closing
+    // up (NODTCOMPACT; gold probe wc2 h7: one slot after two hidden ones
+    // at -8, LINK #8))
+    if std::env::var("NODTCOMPACT").is_err() {
+        let used = DT.with(|d| d.borrow().used.clone());
+        for (k, v) in slots.iter().enumerate() {
+            if !used.get(k).copied().unwrap_or(false) {
+                v.borrow_mut().used = false;
+            }
+        }
+    }
+    DT.with(|d| *d.borrow_mut() = DtState { slots: slots.clone(), busy: vec![false; n], plan: false, max: 0, front: vec![], hold, top: 0, used: vec![] });
     (slots, front)
 }
 
@@ -635,7 +707,7 @@ impl Planner {
         }
         DCSE_PLAN.with(|d| {
             let mut d = d.borrow_mut();
-            if let Some(p) = d.iter_mut().find(|p| p.1 != usize::MAX && crate::codegen::same_lvalue(&p.0, e)) {
+            if let Some(p) = d.iter_mut().find(|p| p.1 != usize::MAX && dsame(&p.0, e)) {
                 p.2 = p.2.saturating_sub(1);
                 if p.2 == 0 {
                     free_slot(p.1);
@@ -909,6 +981,10 @@ impl Planner {
     }
 
     fn push(&mut self, e: &Expr) {
+        if matches!(e.kind, ExprKind::Cast(..)) && DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && matches!(p.0.kind, ExprKind::Cast(..)) && dsame(&p.0, e))) {
+            self.lv_read(e);
+            return;
+        }
         let e = strip_dcasts(e);
         if dconst_bits(e).is_some() {
             return;
@@ -966,6 +1042,7 @@ impl Planner {
                 } else if !heavy(b) {
                     self.push(a);
                     self.push(b);
+                    neg_hidden(a, b);
                 } else if comm && !fcopy(b) {
                     let ta = (heavy(a) || snap(a)).then(|| {
                         self.push(a);
@@ -1356,6 +1433,15 @@ impl<'a> Gen<'a> {
     }
 
     fn d_push_n(&mut self, e: &Expr, neg: bool) {
+        // (a reordered chain's converted leaf copied first: from its slot
+        // (NOFRTREEHS))
+        if matches!(e.kind, ExprKind::Cast(..)) {
+            if let Some(m) = DCSE.with(|d| d.borrow().iter().find(|(x, _)| matches!(x.kind, ExprKind::Cast(..)) && dsame(x, e)).map(|x| x.1.clone())) {
+                self.dcse_used(e);
+                self.d_push_mem(&m, neg);
+                return;
+            }
+        }
         // (a float converted again that a held argument holds converted:
         // pushed from its slot (NOCONVCSE; gold probe o21_held h4))
         if let Some(x) = conv_key(e) {
@@ -1562,6 +1648,7 @@ impl<'a> Gen<'a> {
         } else if !heavy(b) && !qf {
             self.d_push(a);
             self.d_push_n(b, neg);
+            neg_hidden(a, b);
         } else if dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err()) {
             // (a ?: on the right: pushed from its own temporary, negated
             // for a subtraction (NODCONDOP; gold probe o11_ice q6))
@@ -2581,9 +2668,15 @@ impl<'a> Gen<'a> {
             let t = self.d_alloc();
             let was = self.rw0_skip;
             self.rw0_skip = true;
-            self.d_copy_temp_from(t, &x);
-            self.rw0_skip = was;
             let m = self.d_tmem(t);
+            if matches!(x.kind, ExprKind::Cast(..)) {
+                // (a converted leaf: converted, popped into its slot)
+                self.d_push(&x);
+                self.d_pop_mem(&m);
+            } else {
+                self.d_copy_temp_from(t, &x);
+            }
+            self.rw0_skip = was;
             DCSE_LEFT.with(|d| d.borrow_mut().push((t, dcse_reads(s, &x))));
             DCSE.with(|d| d.borrow_mut().push((x, m)));
             ts.push(t);
@@ -2595,7 +2688,7 @@ impl<'a> Gen<'a> {
         if std::env::var("NODCSEFREE").is_ok() {
             return;
         }
-        let k = DCSE.with(|d| d.borrow().iter().position(|(x, _)| crate::codegen::same_lvalue(x, e)));
+        let k = DCSE.with(|d| d.borrow().iter().position(|(x, _)| dsame(x, e)));
         let Some(k) = k else { return };
         let fin = DCSE_LEFT.with(|d| {
             let mut d = d.borrow_mut();

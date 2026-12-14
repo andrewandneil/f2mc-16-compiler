@@ -196,6 +196,16 @@ slots some code uses. So `d = (b * c) + (double)gi` three times takes
 -8, then -16 twice: the first statement's right value took -16, and -16
 is the highest free slot from then on. Switches: NOSLOTHI, NOSLOTHID.
 
+A converted operand times (or plus) a negated double variable, `gff =
+gff * -b`, `gff += -b`, `gi = gff * -b`, also takes two slots and gives
+them back unused: the next statement's first slot is the higher of the
+two (-16 before -8), while a statement with one slot still gets -8 and
+the frame does not grow (LINK #0 for that statement alone). So the frame
+holds only the slots some code takes, closing up over the others
+(NOFNEGHID, NODTCOMPACT; probes l56 h3-h5, h7 and l57 k1-k12, found by
+cutting fuzz seed 905 f5 down at -K SIZE: `gff *= (-b)` before the
+return swapped its two slots).
+
 ### A float at a fixed address before a ?:
 
 `x op y` (or `x op= y`) on floats, with x an array element or member at
@@ -276,6 +286,24 @@ constants only is left alone. Switches: NOFRTREEDIV, NOFRTREESUB, NOFRTREEK
 (constants), FRTREEK0 (the old exclusion of constants in the first two
 places). The declaration-order key is also applied to the first pair of
 every other reordered chain (NOFRKEY; probe l50 h10).
+
+Worked-out double leaves in such a chain (an element, `*p`, a member, or
+a float or integer variable converted) follow the same rule: the plain
+terms are ordered alone, then the worked-out ones are applied last, last
+first (NOFRTREEH; probe l54, 62 functions of three and four terms with
+one or two of `p[1]`, `p[2]`, and l55, 70 with conversions; all match at
+-O 4 but l55 u7, a float product outside the rule). Two or more are made
+first, at the statement's start, each into a slot as for a double read
+twice (NOFRTREEHS), and read from there. They are made in this order: of
+a leaf and a chain, the chain's first, unless the leaf is a conversion on
+the left; of two leaves, a conversion first, else left to right. Found
+from the order of the slot stores in l54 and l55 (`(p[1] * (p[2] * c)) * d`
+makes p[2] first; `(pf[1] * (c * pf[2])) * d` makes pf[1] first; `(c *
+(p[1] * fa)) * d` makes fa first). Conversions are included by
+NOFRTREEHC. One worked-out copy times a chain of plain leaves is just
+swapped, the chain first (`p[1] * (p[2] * c)`), but a conversion there is
+still made first into a slot (l32_re e7). Fuzz seed 905 f5 at -K SIZE
+(`(pf[1] * (b * a)) * b`) now matches.
 
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant

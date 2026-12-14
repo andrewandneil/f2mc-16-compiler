@@ -245,6 +245,17 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
         } else if args.contains("ADB:@") && std::env::var("NOADBSZ").is_err() {
             // (and ADB: _doscan/fgetc far x++ branches out of range)
             size(op, &args.replace("ADB:@", "@")).map(|n| n + 1)
+        } else if let Some(p) = ["SPB:@", "PCB:@"].into_iter().find(|p| args.contains(p)).filter(|_| std::env::var("NOSPBSZ").is_err()) {
+            // (and SPB:, PCB: (far data stores through RW4 at -O 1 and up
+            // sized 2, a short branch out of range: mrc-rtl
+            // far-bra-range-O1); @RW4-7 with no displacement as +0, as
+            // the assembler encodes them)
+            let a = args.replace(p, "@");
+            size(op, &a).or_else(|| {
+                let b = a.as_bytes();
+                let k = (0..b.len().saturating_sub(3)).find(|&k| &a[k..k + 3] == "@RW" && (b'4'..=b'7').contains(&b[k + 3]) && b.get(k + 4).map_or(true, |c| *c != b'+'))?;
+                size(op, &format!("{}+0{}", &a[..k + 4], &a[k + 4..]))
+            }).map(|n| n + 1)
         } else {
             None
         }

@@ -11103,7 +11103,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     if std::env::var("NOCALL45").is_err() {
         for (i, l) in body.iter().enumerate() {
             if let Line::Ins(o, a) = l {
-                if o.starts_with("CALL") && (a.starts_with('_') || matches!(a.as_str(), "FTOD" | "DTOF" | "ITOF" | "UITOF" | "LTOF" | "ULTOF" | "FTOI" | "FTOUI" | "FTOL" | "FTOUL" | "FADD" | "FSUB" | "FMUL" | "FDIV" | "FCMP" | "ITOD" | "UITOD" | "LTOD" | "ULTOD" | "DTOI" | "DTOUI" | "DTOL" | "DTOUL" | "FADDL" | "FSUBL" | "FMULL" | "FDIVL" | "FTESTL" | "FCMPL")) {
+                // (MEMCPYFF too, far data's double and block copies (NOMCPY45;
+                // wrong code before: mrc-rtl far-arg-rl2-memcpyff, a held
+                // argument's RL0 moved to RL2 across the copy))
+                if o.starts_with("CALL") && (a.starts_with('_') || a == "MEMCPYFF" && std::env::var("NOMCPY45").is_err() || matches!(a.as_str(), "FTOD" | "DTOF" | "ITOF" | "UITOF" | "LTOF" | "ULTOF" | "FTOI" | "FTOUI" | "FTOL" | "FTOUL" | "FADD" | "FSUB" | "FMUL" | "FDIV" | "FCMP" | "ITOD" | "UITOD" | "LTOD" | "ULTOD" | "DTOI" | "DTOUI" | "DTOL" | "DTOUL" | "FADDL" | "FSUBL" | "FMULL" | "FDIVL" | "FTESTL" | "FCMPL")) {
                     held.push((4, (i, i)));
                     held.push((5, (i, i)));
                 }

@@ -264,7 +264,7 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
                 let la = link(a, f, top).is_none();
                 let lb = link(b, f, top).is_none();
                 if la && lb {
-                    if !var(a) || !var(b) {
+                    if !leaf(a) || !leaf(b) {
                         return false;
                     }
                     out.push((a, s));
@@ -284,7 +284,7 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             }
             None => {
                 out.push((e, s));
-                var(e)
+                leaf(e)
             }
         }
     }
@@ -298,6 +298,18 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         // treats as worked out (NOFRCOMP))
         matches!(peel(e).kind, ExprKind::Var(..)) && !heavy(e) || std::env::var("NOFRTREEK").is_err() && kval(e).is_some()
     }
+    // (a worked-out leaf too: made first, applied after the plain ones
+    // (NOFRTREEH; probe l54))
+    fn leaf(e: &Expr) -> bool {
+        var(e) || std::env::var("NOFRTREEH").is_err() && dbl_leaf(e)
+    }
+    fn dbl_leaf(e: &Expr) -> bool {
+        heavy(e) && kval(e).is_none() && match &peel(e).kind {
+            ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..) => true,
+            // (a float or integer lvalue converted (NOFRTREEHC))
+            _ => std::env::var("NOFRTREEHC").is_err() && matches!(&e.kind, ExprKind::Cast(x, _) if !(x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 8) && matches!(x.kind, ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..))),
+        }
+    }
     fn key(e: &Expr) -> u32 {
         match &peel(e).kind {
             ExprKind::Var(v) => v.borrow().id,
@@ -310,6 +322,29 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         return None;
     }
     v.reverse();
+    // (worked-out leaves: the plain terms ordered alone, then the
+    // worked-out ones applied last, in reverse order, each on the left so
+    // that it is made first into a slot (probe l54: with two plain leaves
+    // or more; fewer: left to the other rules))
+    let hv: Vec<(&Expr, bool)> = v.iter().filter(|x| !var(x.0)).cloned().collect();
+    if !hv.is_empty() {
+        if !comm(op) || v.iter().any(|x| !x.1) || e.ty.size(&crate::ast::Model::default()) != 8 {
+            return None;
+        }
+        v.retain(|x| var(x.0));
+        if v.len() < 2 {
+            // (a worked-out leaf times a chain: just swapped, the chain
+            // first (probe l54 t10, t11))
+            if let Some((o, a, b)) = link(e, f, e) {
+                // (a copy only: a conversion is made first into a slot
+                // (probe l32_re e7))
+                if comm(o) && link(a, f, e).is_none() && dbl_leaf(a) && !matches!(a.kind, ExprKind::Cast(..)) && link(b, f, e).is_some() {
+                    return Some(bin(o, b.clone(), a.clone(), e));
+                }
+            }
+            return None;
+        }
+    }
     // (all constants: folded elsewhere; a constant among the first two:
     // folded with the other if that is one too, then moved right (fold,
     // reswap), as the original does (probe l50 m1, m2, l38))
@@ -345,7 +380,55 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
     for y in &v[rest..] {
         x = apply(x, y);
     }
+    // (two or more: copied to slots first in source order, at the
+    // statement's start (float.rs dcse_items), then read there on the
+    // right (NOFRTREEHS))
+    if hv.len() >= 2 && std::env::var("NOFRTREEHS").is_err() {
+        // (the order the original makes them: of a leaf and a chain, the
+        // chain's first; else left to right (probe l54 t17, t27, t47, t60;
+        // fuzz seed 905 f5 at -K SIZE))
+        fn order<'a>(x: &'a Expr, f: bool, top: &Expr, out: &mut Vec<&'a Expr>) {
+            match link(x, f, top) {
+                Some((_, a, b)) => {
+                    let la = link(a, f, top).is_none();
+                    let lb = link(b, f, top).is_none();
+                    let cv = |x: &Expr| matches!(x.kind, ExprKind::Cast(..));
+                    // (a conversion on the left first, whether its partner
+                    // is a chain or a copy (probe l55))
+                    if la && (!lb && !cv(a) || lb && cv(b) && !cv(a)) {
+                        order(b, f, top, out);
+                        order(a, f, top, out);
+                    } else {
+                        order(a, f, top, out);
+                        order(b, f, top, out);
+                    }
+                }
+                None => out.push(x),
+            }
+        }
+        let mut all = vec![];
+        order(e, f, e, &mut all);
+        let src: Vec<Expr> = all.into_iter().filter(|y| hv.iter().any(|h| std::ptr::eq(h.0, *y))).cloned().collect();
+        HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
+        for y in hv.iter().rev() {
+            x = bin(op, x, y.0.clone(), e);
+        }
+        return Some(x);
+    }
+    for y in hv.iter().rev() {
+        x = last(op, x, y.0, e);
+    }
     Some(x)
+}
+
+thread_local! {
+    /// Reordered chains' worked-out leaves, in source order, by line.
+    static HGROUPS: std::cell::RefCell<Vec<(u32, Vec<Expr>)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// The worked-out leaves of chains on `line` to be copied first.
+pub(crate) fn hgroups(line: u32) -> Vec<Vec<Expr>> {
+    HGROUPS.with(|g| g.borrow().iter().filter(|x| x.0 == line).map(|x| x.1.clone()).collect())
 }
 
 /// The chain rooted at e, reordered (None: left alone).
