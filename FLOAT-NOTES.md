@@ -327,6 +327,18 @@ RL3` (or `MOVL RL2, A; MOVL A, RL0` for `*` and `+`) (NOFCVTFIRST); an
 element through a pointer is read last as it stands. Fuzz seeds 879 (f1
 at -O 4) and 901 (f1 at -K SIZE) now run the same.
 
+An operation of the other family over plain objects (`(gs.f - b)` in a
+chain of `/`) is a worked-out leaf too, made first into a slot like a
+conversion; of a leaf and a chain it goes first as a conversion does
+(NOFRTREEHB; probe l60 a2, fuzz seed 958 f2 at -K SPEED). With `/` or
+`-`, two or more worked-out leaves are applied in the reverse of the
+order made (NOFRTREEHR; l60 a2, a6). The one such leaf of a chain of `*`
+or `+` with two plain terms is left to the other rules: the original keeps
+the plain pair as written there (`(a + b) * (c * d)` pushes c, d; l64 m1,
+m31, m46); with three it reorders (m57). Probe l64 (60 functions) still
+has 23 differing at -O 4, as many as before this rule and the same ones:
+operation leaves elsewhere in a chain are not worked out yet.
+
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
 three deep (probe l37_fold u1, u3, u6, u9, l38 c9). These change results.
@@ -729,6 +741,17 @@ no wrong code; fixed since by NOFQSPILL and NOPINW).
 The original makes no output for O1 seed 278 (GERR); and at -O 1 its
 buffer for a returned double can overlap the arguments (seed 125, not
 modelled).
+
+### A float's negated zero converted (wrong value before)
+
+`(double)-(a - a)`, a a float: the original folds `a - a` to a float zero
+but does not fold the negation or the conversion: `MOVN A, #0; ZEXTW;
+MOVL RL0, A; MOVW A, #32768; XORW RW1, A; MOVL A, RL0; CALLP FTOD`, so the
+value is -0.0. Ours took the whole as the double constant 0.0 (constants
+never hold -0.0), so `41.0 / -(a - a)` gave +inf for -inf, and `gdd =
+-(a - a)` stored +0.0, at -O 1 and up (at -O 0 the fold is not made).
+Now such a conversion is not a constant (NOFNEGZCV; probe l63 n1-n6 at
+-O 0, -O 1, -K SPEED; fuzz seed 973 f0 at -K SPEED).
 
 ## Wrong code in master, found on the way
 

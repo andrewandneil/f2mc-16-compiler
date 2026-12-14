@@ -308,8 +308,16 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         heavy(e) && kval(e).is_none() && match &peel(e).kind {
             ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..) => true,
             // (a float or integer lvalue converted (NOFRTREEHC))
-            _ => std::env::var("NOFRTREEHC").is_err() && matches!(&e.kind, ExprKind::Cast(x, _) if !(x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 8) && matches!(x.kind, ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..))),
+            _ => std::env::var("NOFRTREEHC").is_err() && matches!(&e.kind, ExprKind::Cast(x, _) if !(x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 8) && matches!(x.kind, ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..)))
+                // (an operation of the other family, double, of plain
+                // objects (NOFRTREEHB; probe l60 a2, fuzz seed 958))
+                || std::env::var("NOFRTREEHB").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if simple(x) && simple(y)),
         }
+    }
+    fn simple(e: &Expr) -> bool {
+        let x = peel(e);
+        matches!(x.kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(..))
+            || matches!(&x.kind, ExprKind::Cast(y, _) if matches!(peel(y).kind, ExprKind::Var(..) | ExprKind::Member(..) | ExprKind::Deref(..)))
     }
     fn key(e: &Expr) -> u32 {
         match &peel(e).kind {
@@ -338,6 +346,12 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         // (two or more with `/` or `-`: not under a compound assignment
         // (probe s14_pend h5; wc3 a1, a6: elsewhere as for `*` alone))
         let nh = v.iter().filter(|x| !var(x.0)).count();
+        // (an operation as the one worked-out leaf of a chain of `*` or `+`
+        // with two plain terms: left to the other rules (probe l64 m1, m31,
+        // m46; three: reordered, m57))
+        if nh == 1 && v.len() < 4 && comm(op) && v.iter().all(|x| x.1) && v.iter().any(|x| !var(x.0) && matches!(peel(x.0).kind, ExprKind::Bin(..))) {
+            return None;
+        }
         let signed = !comm(op) || v.iter().any(|x| !x.1);
         if nh > 1 && (!dbl8 || signed && (CMPD.with(|c| c.get()) || std::env::var("NOFRTREEHS2").is_ok())) {
             return None;
@@ -403,7 +417,7 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
                 Some((_, a, b)) => {
                     let la = link(a, f, top).is_none();
                     let lb = link(b, f, top).is_none();
-                    let cv = |x: &Expr| matches!(x.kind, ExprKind::Cast(..));
+                    let cv = |x: &Expr| matches!(x.kind, ExprKind::Cast(..) | ExprKind::Bin(..));
                     // (a conversion on the left first, whether its partner
                     // is a chain or a copy (probe l55))
                     if la && (!lb && !cv(a) || lb && cv(b) && !cv(a)) {
@@ -419,7 +433,18 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         }
         let mut all = vec![];
         order(e, f, e, &mut all);
-        let src: Vec<Expr> = all.into_iter().filter(|y| hv.iter().any(|h| std::ptr::eq(h.0, *y))).cloned().collect();
+        let idx: Vec<usize> = all.iter().filter_map(|y| hv.iter().position(|h| std::ptr::eq(h.0, *y))).collect();
+        let src: Vec<Expr> = idx.iter().map(|&i| hv[i].0.clone()).collect();
+        // (with `/` or `-`: applied in the reverse of the order made (probe
+        // l60 a2, a6))
+        let signed = !comm(op) || hv.iter().any(|x| !x.1) || v.iter().any(|x| !x.1);
+        if signed && idx.len() == hv.len() && std::env::var("NOFRTREEHR").is_err() {
+            for &i in idx.iter().rev() {
+                x = apply(x, &hv[i]);
+            }
+            HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
+            return Some(x);
+        }
         HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
         for y in hv.iter().rev() {
             x = apply(x, y);

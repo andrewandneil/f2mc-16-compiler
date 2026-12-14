@@ -35,7 +35,7 @@ pub(super) fn sgl(t: &Ty) -> bool {
 pub(super) fn heavy(e: &Expr) -> bool {
     // (a converted leaf the statement copied first: read from its slot
     // (NOFRTREEHS))
-    if matches!(e.kind, ExprKind::Cast(..)) && held_conv(e) {
+    if citem(e) && held_conv(e) {
         return false;
     }
     if calls_helper(e) || fcopy(e) || fneg(e).is_some() {
@@ -152,6 +152,13 @@ fn snap_c(a: &Expr) -> bool {
 /// The bits of a constant double.  (Both -0.0 and a denormal become +0:
 /// the original's constants never hold either.)
 pub(super) fn dconst_bits(e: &Expr) -> Option<u64> {
+    // (a float -(x - x) converted: not a constant; the float's zero made
+    // and negated at run time, then FTOD: -0.0 (NOFNEGZCV; probe l63 n1-n6
+    // at -O 1 and -K SPEED; fuzz seed 973 f0 at -K SPEED, wrong value
+    // before: +0.0, so 41.0 / -(a - a) was +inf))
+    if std::env::var("NOFNEGZCV").is_err() && matches!(&e.kind, ExprKind::Cast(x, _) if sgl(&x.ty) && matches!(x.kind, ExprKind::Un(UnOp::Neg, _)) && dconst_value(x) == Some(0.0)) {
+        return None;
+    }
     let v = dconst_value(e)?;
     let b = v.to_bits();
     if v == 0.0 || (b >> 52) & 0x7ff == 0 {
@@ -448,8 +455,8 @@ fn dcse_items(s: &Stmt) -> Vec<Expr> {
 
 /// A conversion the statement copied first, still in its slot.
 fn held_conv(e: &Expr) -> bool {
-    DCSE.with(|d| d.borrow().iter().any(|(x, _)| matches!(x.kind, ExprKind::Cast(..)) && dsame(x, e)))
-        || DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && matches!(p.0.kind, ExprKind::Cast(..)) && dsame(&p.0, e)))
+    DCSE.with(|d| d.borrow().iter().any(|(x, _)| citem(x) && dsame(x, e)))
+        || DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && citem(&p.0) && dsame(&p.0, e)))
 }
 
 /// The same statement copy: the same lvalue, or the same conversion of
@@ -460,6 +467,31 @@ fn dsame(x: &Expr, e: &Expr) -> bool {
     }
     match (&x.kind, &e.kind) {
         (ExprKind::Cast(a, _), ExprKind::Cast(b, _)) => dbl(&x.ty) && dbl(&e.ty) && !dbl(&a.ty) && a.ty.size(&Model::default()) == b.ty.size(&Model::default()) && a.ty.is_float() == b.ty.is_float() && a.ty.is_signed() == b.ty.is_signed() && crate::codegen::same_lvalue(a, b),
+        (ExprKind::Bin(..), ExprKind::Bin(..)) => dbl(&x.ty) && dbl(&e.ty) && eq_expr(x, e),
+        _ => false,
+    }
+}
+
+/// A statement copy that is a value worked out (a conversion, or an
+/// operation of another family a reordered chain takes as a leaf), not an
+/// object read.
+fn citem(x: &Expr) -> bool {
+    matches!(x.kind, ExprKind::Cast(..) | ExprKind::Bin(..))
+}
+
+/// The same expression, structurally (operations, conversions, objects,
+/// constants).
+fn eq_expr(x: &Expr, e: &Expr) -> bool {
+    if x.ty.size(&Model::default()) != e.ty.size(&Model::default()) || x.ty.is_float() != e.ty.is_float() || x.ty.is_signed() != e.ty.is_signed() {
+        return false;
+    }
+    match (&x.kind, &e.kind) {
+        (ExprKind::Bin(o1, a1, b1), ExprKind::Bin(o2, a2, b2)) => o1 == o2 && eq_expr(a1, a2) && eq_expr(b1, b2),
+        (ExprKind::Un(o1, a1), ExprKind::Un(o2, a2)) => o1 == o2 && eq_expr(a1, a2),
+        (ExprKind::Cast(a1, _), ExprKind::Cast(a2, _)) => eq_expr(a1, a2),
+        (ExprKind::FConst(v1), ExprKind::FConst(v2)) => v1.to_bits() == v2.to_bits(),
+        (ExprKind::Const(k1), ExprKind::Const(k2)) => k1 == k2,
+        (ExprKind::Var(..) | ExprKind::Member(..) | ExprKind::Deref(_), _) => crate::codegen::same_lvalue(x, e),
         _ => false,
     }
 }
@@ -490,7 +522,7 @@ fn dcse_reads(s: &Stmt, x: &Expr) -> usize {
         ExprKind::Assign(_, _, r) => &**r,
         _ => e,
     };
-    crate::ast::walk_expr(r, &mut |y| if dbl(&y.ty) && (matches!(y.kind, ExprKind::Member(..) | ExprKind::Deref(_)) && crate::codegen::same_lvalue(x, y) || matches!(x.kind, ExprKind::Cast(..)) && dsame(x, y)) { n += 1 });
+    crate::ast::walk_expr(r, &mut |y| if dbl(&y.ty) && (matches!(y.kind, ExprKind::Member(..) | ExprKind::Deref(_)) && crate::codegen::same_lvalue(x, y) || citem(x) && dsame(x, y)) { n += 1 });
     n
 }
 
@@ -688,7 +720,14 @@ struct Planner;
 impl Planner {
     fn stmt(&mut self, s: &Stmt) {
         let items = dcse_items(s);
-        let cse: Vec<usize> = items.iter().map(|_| alloc_slot()).collect();
+        let cse: Vec<usize> = items.iter().map(|x| {
+            let t = alloc_slot();
+            // (a worked-out one: made into it, as the code does)
+            if citem(x) {
+                self.push(x);
+            }
+            t
+        }).collect();
         DCSE_PLAN.with(|d| *d.borrow_mut() = items.iter().zip(&cse).map(|(x, t)| (x.clone(), *t, dcse_reads(s, x))).collect());
         self.stmt0(s);
         flush_pend();
@@ -1004,7 +1043,7 @@ impl Planner {
     }
 
     fn push(&mut self, e: &Expr) {
-        if matches!(e.kind, ExprKind::Cast(..)) && DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && matches!(p.0.kind, ExprKind::Cast(..)) && dsame(&p.0, e))) {
+        if citem(e) && DCSE_PLAN.with(|d| d.borrow().iter().any(|p| p.1 != usize::MAX && citem(&p.0) && dsame(&p.0, e))) {
             self.lv_read(e);
             return;
         }
@@ -1458,8 +1497,8 @@ impl<'a> Gen<'a> {
     fn d_push_n(&mut self, e: &Expr, neg: bool) {
         // (a reordered chain's converted leaf copied first: from its slot
         // (NOFRTREEHS))
-        if matches!(e.kind, ExprKind::Cast(..)) {
-            if let Some(m) = DCSE.with(|d| d.borrow().iter().find(|(x, _)| matches!(x.kind, ExprKind::Cast(..)) && dsame(x, e)).map(|x| x.1.clone())) {
+        if citem(e) {
+            if let Some(m) = DCSE.with(|d| d.borrow().iter().find(|(x, _)| citem(x) && dsame(x, e)).map(|x| x.1.clone())) {
                 self.dcse_used(e);
                 self.d_push_mem(&m, neg);
                 return;
@@ -2698,7 +2737,7 @@ impl<'a> Gen<'a> {
             let was = self.rw0_skip;
             self.rw0_skip = true;
             let m = self.d_tmem(t);
-            if matches!(x.kind, ExprKind::Cast(..)) {
+            if citem(&x) {
                 // (a converted leaf: converted, popped into its slot)
                 self.d_push(&x);
                 self.d_pop_mem(&m);
