@@ -310,7 +310,9 @@ fn sys_include_dir(cfg: &Config) -> Option<PathBuf> {
 }
 
 fn compile_one(cfg: &Config, file: &Path) -> bool {
-    let display = file.to_string_lossy().replace('/', "\\");
+    // (the original's driver lower-cases the source file's path:
+    // "subdir\\kvvc.c")
+    let display = file.to_string_lossy().replace('/', "\\").to_lowercase();
     let mut defines = vec![
         (format!("__CPU_{}__", cpu_family(cfg).as_deref().and_then(|f| f.strip_prefix("FMC")).unwrap_or("16LX")), None),
         (format!("__CPU_{}__", cfg.cpu.to_ascii_uppercase()), None),
@@ -352,7 +354,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         far_data: matches!(cfg.model.as_str(), "COMPACT" | "LARGE"),
     };
     let files: Vec<String> = pre.files.iter().map(|f| f.name.clone()).collect();
-    let popts = parse::Opts { strict: cfg.strict, uchar: cfg.uchar, ubit: cfg.ubit, model: model.clone() };
+    let popts = parse::Opts { strict: cfg.strict, uchar: cfg.uchar, ubit: cfg.ubit, model: model.clone(), fold_const: cfg.level() >= 1 && std::env::var("NOCONSTG").is_err(), o0_memarr: cfg.level() == 0 && std::env::var("NOO0MEMARR").is_err(), o0_null: cfg.level() == 0 && std::env::var("NONULLCMP").is_err() };
     let mut unit = parse::Parser::new(&pre.toks, popts, files.clone()).parse();
     if cfg.inf.is_some() {
         unit.tok_lines = pre.toks.iter().filter(|t| t.file == 0).map(|t| t.line).collect();

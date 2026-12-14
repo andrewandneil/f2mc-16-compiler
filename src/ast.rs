@@ -298,6 +298,16 @@ pub struct Model {
     pub far_data: bool,
 }
 
+thread_local! {
+    /// The memory model being compiled (set by the generator), for sizes
+    /// the optimizer takes.
+    pub static CUR_MODEL: std::cell::RefCell<Model> = Default::default();
+}
+
+pub fn cur_model() -> Model {
+    CUR_MODEL.with(|m| m.borrow().clone())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Storage {
     None,
@@ -450,7 +460,8 @@ pub struct Func {
 pub enum TopItem {
     Func(Func),
     Var(VarRef),
-    Asm(String),
+    /// `#pragma asm` at file level: its text and each line's (file, line)
+    Asm(String, Vec<(u32, u32)>),
     Pragma(Vec<String>),
 }
 

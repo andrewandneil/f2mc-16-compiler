@@ -121,6 +121,14 @@ drivers linked with ours and with lib905m.lib give identical output on all
 comparisons and tests. There is no FSUB or FSUBL in lib905m.lib, and none
 in ours.
 
+Registers the helpers change (run: lib905m.lib in the emulator, each
+helper called from inline assembly with RW0-RW7 holding markers, probe
+`hr` of the fuzz work): every float helper changes RW4 and RW5 (FTOI only
+RW4 on the case run) except FTEST, which changes neither; none changes
+RW0-RW2, RW6 or RW7. So nothing may be held in RL2 across a float helper,
+and the compiler's register passes must count RW4/RW5 as taken at each
+such call (NOCALL45).
+
 ## 3. Bugs of the original (matched or avoided)
 
 - `x = -fd()` (fd returning double) and `x = y - -z` stop the original with
@@ -177,6 +185,28 @@ in ours.
   -O 0. Not fixed here.
 - A declaration after a statement (C99) is accepted; the original stops
   with E4062C. Not fixed here.
+
+Found by the float fuzzer at -O 1 (`tools/fuzz/fpfuzz.py -O "-O 1"`), all
+in master's register passes, all wrong code, all fixed here:
+- A load into A folded into a register load before `CALLP ITOF` (any
+  helper), as if the call overwrote A: the helper read garbage (NOHELPA).
+- A float helper's RL2 operand renamed to RL3 by the long temporaries'
+  allocation (NOFRL2FIX); a float negated in RL2 renamed but not its
+  `XORW RW5, A` (NOFNEGFIX).
+- A temporary living across an RW0-saved block copy renamed outside the
+  copy and not inside it (NOMOVSFIXW); the save not recognised when the
+  parameter's load before it had been folded away, so the copy's count
+  went to RW1 (NOPUSHRW0X).
+- RW0's restore after a block copy taken for a scratch word and moved to
+  RW7 over a helper call (NOHX7POP).
+- A value held in a register pair moved to RL2 across a helper or function
+  call, which changes RW4/RW5 (NOCALL45, from the measurement above).
+- `gf[i] = f(k)` with f returning int stored the int extended, with no
+  ITOF; a long call's value stored to a float element unconverted
+  (NOCALLIXF). In master too.
+- -O 1 and up: `x * 0.0` (x free of effects) is +0.0 in the original, x not
+  read (a double in memory still copied to a frame temporary); computing
+  it gave -0.0 for negative x (NOZMUL; gold probe o03_alg).
 
 ## -O 1 single precision (runs)
 
@@ -267,3 +297,61 @@ Probes i01_cmpd, i02_cond, i03_idx; integers only:
 - `return c ? a : b;`: a `._LINE` after the join label.
 - `a[i] = a[i+1] op x`: the scaled index is computed once into RW0, the
   two addresses as `MOVEA RW1, @RW0+_a+4` and `MOVEA RW0, @RW0+_a`.
+
+## -O 1 rules found by fuzzing (fpfuzz seeds 169-322, O0 seed 92)
+
+Each learnt by running the original on the generated program and then on
+a reduced probe (named); each rule has a switch that turns it off.
+- A float argument held in RL2 is pushed in its turn when a later argument
+  calls a helper (NOHELDLAST, NOSNAPHELD; o20_ret, o21_held, o22_snap), and a
+  float lvalue argument with a plain address is read again then rather than
+  held (NOHELDFLV; o26_s203, o27_parg). `(double)f` already made for a held
+  argument is reused (NOCONVCSE).
+- A float `?:` on the left is made before the right's helper call
+  (NOFCONDA; o23_s192).
+- `x * 0.0` is 0.0 only for +0.0: `x * -(b - b)` is multiplied
+  (NOZMULNEG), and `-(0.0)` pushes 0x8000000000000000 (NOZNEGPUSH; o24_nz).
+  A product with a zero product as a factor, `(x * 0.0) * y`, is 0.0: x and
+  y are worked out, each into a slot of its own, and 0.0 stored (NOZNEST;
+  o34_znest z1). `0 * (a * b)`, a and b plain: 0.0 (NOZMULP; o30_plan).
+- A double `?:` copied with RW0 holding a value: RW0 saved about the
+  copies (NODCQSAVE; o25_ci).
+- A float `||` as a test: no label number is taken for the unused arm, and
+  the other-arm label is not carried into the next function (NOFCOTHER,
+  NODQORL; o28_orq, o29_lbl).
+- `return -(c ? a : b)` on doubles: the `?:` made into a temporary, then
+  negated (NODRETNEG, NODRETNEGQ; o30_plan); `-*p` stored by way of a slot
+  (NONEGPTR; o32_negp).
+- A float constant as a test, or as an operand of `&&` and `||`, is its
+  truth value; `&&` and `||` decided by a constant with a pure other
+  operand fold, integers too (NOFKTEST, NOFKDECIDE; o31_lork).
+- A pointer is not kept in RW4 across a float negate through RL2
+  (NOFNEGHELD; o33_negreg).
+- A float or double local never read: its stores of pure values dropped,
+  their `._LINE`s kept, the local out of the frame (NODEADFL; o34_znest z4,
+  z6, z7).
+- `(long)(float)k`, k an int or unsigned int: `(long)k` (NOFRTRIPL;
+  o34_znest z5).
+
+Not matched yet (layout only, the values agree): label numbers after a
+folded test, the order slots are reused in, some register choices
+(o25 c1, o27 p1 at -O 4, o33), `(double)a` reused across statements (o26
+r5), a loop-invariant conversion hoisted (o26 r4). At -O 0 the original
+keeps the left int of an operator in a frame word when the right side
+copies a struct (fuzz seeds 116, 131: ours stops with an internal error,
+no wrong code).
+
+The original makes no output for O1 seed 278 (GERR); and at -O 1 its
+buffer for a returned double can overlap the arguments (seed 125, not
+modelled).
+
+## Wrong code in master, found on the way
+
+Each is fixed on this branch with the switch named; master still has it:
+- NOFNEGFIX, NOFNEGHELD (opt.rs finalize_regs): a register live across the
+  float negate's RL2 sequence was reused.
+- NOLEAFOP4 keeps a leaf's left operand in RW4 across a float helper
+  (DTOI changes RW4); NOLEAFOP4F.
+- The stale `cond_other` label after a float test (NOFCOTHER).
+- At -O 1 master does not fold `x || 1` on integers (a missed
+  optimisation only); NOFKDECIDE.

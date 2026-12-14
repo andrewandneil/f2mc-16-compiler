@@ -1,0 +1,93 @@
+# Bugs in the original toolchain
+
+These are places where Softune's own compiler (FCC907S V30L10) or its C
+library gives a wrong result. To stay byte-identical, our compiler and library
+reproduce each one. A later variant that is "the same, but correct" can fix
+them. Each entry says where the bug shows, what goes wrong, whether we
+currently match it and which switch turns our copy off, and what the correct
+code would be.
+
+Add new findings here as they turn up: from the fuzzer (`tools/fuzz/`), the
+probes, or the library's emulator runs.
+
+## Compiler
+
+### 1. `a || a` and `a && a` are always 1 (-O 1 and up)
+- **Wrong:** when the same object is read on both sides, the value of
+  `a || a` and of `a && a` is taken as 1, whatever `a` holds. For example,
+  `i = j || j;` stores 1, and in `i = i && x; ... i = i || i;` the first
+  statement is dropped. The labels the dropped code would have used are
+  still used up.
+- **Right:** as a branch test (`if (j || j)`) the original compiles it
+  correctly, as a test of `j` alone. The value should be the same: `j != 0`.
+- **Ours:** matched on the `float` branch (rule NOLVSAME, which turns it
+  off); see FLOAT-NOTES.md §3a. Probes i08_oror, d08_temps f4.
+
+### 2. A shift count overwrites a live long in RL2 (fuzzer, 2026-12-09)
+- **Wrong:** in `((gl << 5) * (gul / (gul | 1))) * ((s.l << 11) << 12)`
+  (gl and gul long globals, s.l a long member), the original holds the first
+  product in RL2, then loads the shift count with `MOV R0, #11`. R0 is the
+  low byte of RW4, which is the low word of RL2, so the product is
+  corrupted.
+- **Right:** keep the product somewhere the shift count does not overlap,
+  or load the count after the product is used.
+- **Ours:** not known whether we reproduce it; check with
+  tools/fuzz/diffrun.py before changing anything.
+
+### 3. A far `NULL` is DTB:0000, not the null pointer (every level)
+- **Wrong:** `(void *)0` converted to a far data or function pointer
+  becomes the current data bank with offset 0. So `fp = NULL` stores
+  DTB:0000, and `fp != NULL` compares against DTB:0000. A pointer that
+  really is null (00:0000, for example a zero-initialised static) then
+  compares unequal to `NULL` whenever DTB is not 0.
+- **Right:** the folded far 0. The original already does this for a plain
+  integer 0 (`fp != 0`).
+- **Ours:** matched, as NOFARNULL (setting it gives the right code), in
+  src/parse.rs `convert()` and the comparison branch. Probe nl1 (t1–t3, t6,
+  t9, t10). Seen in public code (alex262 Main.c, PakUart.c,
+  canOpenDriver.c).
+
+### 4. A local array's element address made far takes the data bank
+- **Wrong:** `&b[i]` for a local array `b`, widened to a far pointer,
+  takes its bank from DTB instead of the stack bank. The far address then
+  points into the wrong bank whenever DTB is not the stack bank.
+- **Right:** USB, which the original does use for a plain `&b`.
+- **Ours:** matched, as NOSTKDTB (setting it gives USB). Probe nf1 t9.
+
+### 7. A pointer cast to `unsigned char` keeps its high byte when widened (every level)
+- **Wrong:** in `unsigned long t = (unsigned char)&p[0];` (p a near
+  pointer), the original loads the whole pointer word (`MOVW A, ...`) and
+  zero-extends it with `ZEXTW`, so t gets all 16 bits of the address, not
+  only its low byte. Seen in ext EI2OS.c.
+- **Right:** load the byte (`MOV A, ...`, which clears AH), then `ZEXTW`:
+  t is the address's low byte.
+- **Ours:** matched (rule NOPTRBYTEW turns it off and gives the correct
+  code). Gold only shows `&p[0]`, with p a parameter; the rule covers any near
+  pointer cast to `unsigned char` and then widened to a long.
+
+## C library
+
+These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.
+Our library follows the C standard here, not the original.
+
+### 5. `atexit` overflows its table after 22 functions
+- **Wrong:** the original always returns 0, but its table holds 22
+  entries. From the 23rd call on, it overwrites whatever data follows. What
+  gets overwritten differs by memory model.
+- **Right:** hold at least 32 (the standard's minimum), and return
+  non-zero when full.
+- **Ours:** correct (32 entries). Probes ex1_22, ex1_23, ex1_24 show the
+  difference.
+
+### 6. `fgets(s, n, f)` writes one byte past the array
+- **Wrong:** the original reads n characters and stores the NUL at
+  `s[n]`, beyond the array.
+- **Right:** read at most n-1 characters, so the NUL fits in `s[n-1]`.
+- **Ours:** correct. Probes st4, st5.
+
+## For the modified variant
+
+A single option (for example `-K FIXBUGS`, which the original does not have)
+could turn off every compiler entry above that we reproduce, so the default
+stays byte-identical. Library entries are already correct in ours, so they
+need nothing.

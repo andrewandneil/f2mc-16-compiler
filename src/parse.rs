@@ -12,6 +12,15 @@ pub struct Opts {
     pub uchar: bool,
     pub ubit: bool,
     pub model: Model,
+    /// -O 1 and up: a file-level const integer variable with a constant
+    /// initializer, not volatile, read as its value (NOCONSTG; probe pf_cint)
+    pub fold_const: bool,
+    /// -O 0: a global's member array decays to its constant address, the
+    /// member offset folded into the symbol (NOO0MEMARR; ext probe fc2)
+    pub o0_memarr: bool,
+    /// -O 0: a pointer compared with an explicit null pointer constant
+    /// (`(void *)0`) keeps the null as a value of its own (NONULLCMP)
+    pub o0_null: bool,
 }
 
 #[derive(Clone)]
@@ -43,6 +52,8 @@ pub struct Unit {
     pub globals: Vec<VarRef>,
     pub errors: usize,
     pub intvects: Vec<(String, u32, u32)>,
+    /// `#pragma defvect f`: every vector no intvect sets
+    pub defvect: Option<String>,
     pub pragmas: Vec<(u32, Vec<String>)>,
     /// lines of the main file holding tokens (-INF)
     pub tok_lines: std::collections::BTreeSet<u32>,
@@ -60,6 +71,8 @@ pub struct Parser<'a> {
     scopes: Vec<Scope>,
     pub unit: Unit,
     files: Vec<String>,
+    /// parsing the operand of a unary `&`
+    in_addr: bool,
     // current function state
     locals: Vec<VarRef>,
     params: Vec<VarRef>,
@@ -110,10 +123,12 @@ impl<'a> Parser<'a> {
                 globals: vec![],
                 errors: 0,
                 intvects: vec![],
+                defvect: None,
                 pragmas: vec![],
                 tok_lines: Default::default(),
             },
             files,
+            in_addr: false,
             locals: vec![],
             params: vec![],
             cur_ret: None,
@@ -245,8 +260,10 @@ impl<'a> Parser<'a> {
         self.i += 1; // newline
         if words.first().map(|w| w == "asm").unwrap_or(false) {
             let mut body = String::new();
+            let mut lines = vec![];
             while self.is("#asmline") {
                 self.i += 1;
+                lines.push((self.peek().file, self.peek().line));
                 body.push_str(&self.peek().text);
                 body.push('\n');
                 self.i += 1;
@@ -260,15 +277,18 @@ impl<'a> Parser<'a> {
                 self.i += 1;
             }
             if top {
-                self.unit.items.push(TopItem::Asm(body));
+                self.unit.items.push(TopItem::Asm(body, lines));
             } else {
-                self.pending_items.push(TopItem::Asm(body));
+                self.pending_items.push(TopItem::Asm(body, lines));
             }
             return;
         }
         if words.first().map(|w| w == "intvect").unwrap_or(false) && words.len() >= 3 {
             let n = crate::pp::parse_int(&words[2]).unwrap_or(0) as u32;
             self.unit.intvects.push((words[1].clone(), n, line));
+        }
+        if words.first().map(|w| w == "defvect").unwrap_or(false) && words.len() >= 2 && std::env::var("NODEFVECT").is_err() {
+            self.unit.defvect = Some(words[1].clone());
         }
         self.unit.pragmas.push((line, words.clone()));
         if top {
@@ -1074,7 +1094,7 @@ impl<'a> Parser<'a> {
             if self.is("#pragma") {
                 let line = self.line();
                 self.pragma(false);
-                if let Some(TopItem::Asm(s)) = self.pending_items.last() {
+                if let Some(TopItem::Asm(s, _)) = self.pending_items.last() {
                     let s = s.clone();
                     self.pending_items.pop();
                     stmts.push(Stmt::Asm(s, line));
@@ -1232,7 +1252,7 @@ impl<'a> Parser<'a> {
         let line = self.line();
         if self.is("#pragma") {
             self.pragma(false);
-            if let Some(TopItem::Asm(s)) = self.pending_items.last() {
+            if let Some(TopItem::Asm(s, _)) = self.pending_items.last() {
                 let s = s.clone();
                 self.pending_items.pop();
                 return Stmt::Asm(s, line);
@@ -1429,11 +1449,22 @@ impl<'a> Parser<'a> {
             Some(BinOp::Shl) | Some(BinOp::Shr) => self.promote(r),
             Some(o) => {
                 if lt.is_ptr() && (o == BinOp::Add || o == BinOp::Sub) {
-                    let r = self.convert(r, &Ty::int());
+                    // (a far pointer: stepped as a long, the step widened as
+                    // in p + i (NOFPCOMP))
+                    let r = if lt.is_far_ptr(&self.o.model) && std::env::var("NOFPCOMP").is_err() {
+                        let r = self.promote(r);
+                        let it = if r.ty.is_signed() { Ty::base(Base::Long) } else { Ty::base(Base::ULong) };
+                        self.convert(r, &it)
+                    } else {
+                        self.convert(r, &Ty::int())
+                    };
                     self.scale(r, &lt)
                 } else {
-                    // operand converted to the common type of l and r
+                    // operand converted to the common type of l and r (a
+                    // char promoted to int before it is widened to long
+                    // (NOCHARL2))
                     let ct = self.common_type(&self.promote_ty(&lt), &self.promote_ty(&r.ty));
+                    let r = if ct.size(&self.o.model) == 4 && ct.is_integer() && r.ty.is_integer() && r.ty.size(&self.o.model) == 1 && std::env::var_os("NOCHARL2").is_none() { self.promote(r) } else { r };
                     self.convert(r, &ct)
                 }
             }
@@ -1487,9 +1518,24 @@ impl<'a> Parser<'a> {
             } else {
                 a.ty.clone()
             };
+            // (-O 0, far data: an int 0 arm of a pointer ?: widened as
+            // unsigned (NOCNULLZ; gold probe farform2 f5))
+            let znull = |p: &Self, x: &Expr| p.o.o0_null && p.o.model.far_data && ty.is_ptr() && x.ty.is_integer() && matches!(x.kind, ExprKind::Const(0)) && std::env::var("NOCNULLZ").is_err();
+            let zb = znull(self, &b);
             let a = if ty.is_arith() { self.convert(a, &ty) } else { a };
-            let b = if ty.is_arith() || ty.is_ptr() { self.convert(b, &ty) } else { b };
-            return self.mk(ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), ty, line);
+            let b = if zb {
+                let k = self.mk(ExprKind::Const(0), Ty::base(Base::UInt), line);
+                self.mk(ExprKind::Cast(Box::new(k), true), ty.clone(), line)
+            } else if ty.is_arith() || ty.is_ptr() { self.convert(b, &ty) } else { b };
+            // (a constant condition choosing between constants: the chosen
+            // one (NOCONDFOLD; rtl far-cond-add-crash))
+            if let (ExprKind::Const(k), ExprKind::Const(_), ExprKind::Const(_), true) = (&c.kind, &a.kind, &b.kind, std::env::var("NOCONDFOLD").is_err()) {
+                let mut r = if *k != 0 { a } else { b };
+                r.ty = ty;
+                return r;
+            }
+            let e = self.mk(ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), ty, line);
+            return crate::codegen::fold_float(&e).unwrap_or(e);
         }
         c
     }
@@ -1549,12 +1595,14 @@ impl<'a> Parser<'a> {
             Add | Sub if l.ty.is_ptr() || r.ty.is_ptr() => {
                 if op == Sub && l.ty.is_ptr() && r.ty.is_ptr() {
                     let sz = l.ty.pointee().map(|t| t.size(&self.o.model)).unwrap_or(1);
-                    let d = self.mk(ExprKind::Bin(Sub, Box::new(l), Box::new(r)), Ty::int(), line);
+                    // (far pointers: a long difference (NOFPDIFF; gold rb_far pd2))
+                    let dt = if (l.ty.is_far_ptr(&self.o.model) || r.ty.is_far_ptr(&self.o.model)) && std::env::var("NOFPDIFF").is_err() { Ty::base(Base::Long) } else { Ty::int() };
+                    let d = self.mk(ExprKind::Bin(Sub, Box::new(l), Box::new(r)), dt.clone(), line);
                     if sz == 1 {
                         return d;
                     }
-                    let c = self.mk(ExprKind::Const(sz as i64), Ty::int(), line);
-                    return self.mk(ExprKind::Bin(Div, Box::new(d), Box::new(c)), Ty::int(), line);
+                    let c = self.mk(ExprKind::Const(sz as i64), dt.clone(), line);
+                    return self.mk(ExprKind::Bin(Div, Box::new(d), Box::new(c)), dt, line);
                 }
                 let (p, i, swapped) = if l.ty.is_ptr() { (l, r, false) } else { (r, l, true) };
                 let pty = p.ty.clone();
@@ -1599,7 +1647,7 @@ impl<'a> Parser<'a> {
                     if !matches!(i.kind, ExprKind::Const(_)) {
                         // (&sym + e) + i -> &sym + (e + i): the symbol is added last
                         if let ExprKind::Bin(Add, q, e1) = &p.kind {
-                            let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                            let sym = gsym_addr(q, self.o.o0_memarr);
                             if sym && !matches!(e1.kind, ExprKind::Const(_)) && !e1.ty.is_ptr() && pty.pointee().map_or(false, |t| t.is_scalar()) {
                                 let mut ity = i.ty.clone();
                                 ity.q |= Q_ROWSUM;
@@ -1642,6 +1690,13 @@ impl<'a> Parser<'a> {
             Lt | Gt | Le | Ge | Eq | Ne => {
                 let (l, r) = if l.ty.is_arith() && r.ty.is_arith() {
                     let ct = self.common_type(&self.promote_ty(&l.ty), &self.promote_ty(&r.ty));
+                    // (a char promoted to int before it is widened to long (NOCHARL2))
+                    let (l, r) = if ct.size(&self.o.model) == 4 && ct.is_integer() && std::env::var_os("NOCHARL2").is_none() {
+                        let p = |g: &Self, x: Expr| if x.ty.is_integer() && x.ty.size(&g.o.model) == 1 { g.promote(x) } else { x };
+                        (p(self, l), p(self, r))
+                    } else {
+                        (l, r)
+                    };
                     (self.convert(l, &ct), self.convert(r, &ct))
                 } else if l.ty.is_ptr() && !r.ty.is_ptr() {
                     let t = l.ty.clone();
@@ -1649,6 +1704,30 @@ impl<'a> Parser<'a> {
                 } else if r.ty.is_ptr() && !l.ty.is_ptr() {
                     let t = r.ty.clone();
                     (self.convert(l, &t), r)
+                } else if l.ty.is_ptr() && r.ty.is_ptr() && l.ty.is_far_ptr(&self.o.model) != r.ty.is_far_ptr(&self.o.model) && std::env::var_os("NOFARNULL").is_none() && [&l, &r].iter().any(|x| matches!(x.kind, ExprKind::Const(0))) {
+                    // (a far pointer against `(void *)0`: the null made far
+                    // as a near pointer is (NOFARNULL))
+                    if l.ty.is_far_ptr(&self.o.model) {
+                        let t = l.ty.clone();
+                        (l, self.convert(r, &t))
+                    } else {
+                        let t = r.ty.clone();
+                        (self.convert(l, &t), r)
+                    }
+                } else if self.o.o0_null && l.ty.is_ptr() && r.ty.is_ptr() {
+                    // (-O 0: `p == (void *)0`: the null loaded, then compared
+                    // with the pointer (NONULLCMP; gold probe nullc, rtl
+                    // fputc); `p == 0` is a test of p)
+                    let wrap = |g: &mut Self, x: Expr| -> Expr {
+                        if matches!(x.kind, ExprKind::Const(0)) {
+                            let (t, ln) = (x.ty.unqual(), x.line);
+                            g.mk(ExprKind::Cast(Box::new(x), true), t, ln)
+                        } else {
+                            x
+                        }
+                    };
+                    let l = wrap(self, l);
+                    (l, wrap(self, r))
                 } else {
                     (l, r)
                 };
@@ -1667,6 +1746,19 @@ impl<'a> Parser<'a> {
                 };
                 let l = self.convert(l, &ct);
                 let r = self.convert(r, &ct);
+                // (x / 1: x (NODIV1; ext global.c msDelay))
+                if op == Div && ct.is_integer() && const_of_expr(&r) == Some(1) && std::env::var_os("NODIV1").is_none() {
+                    return l;
+                }
+                // (unsigned x / 2^k: x >> k; x % 2^k: x & (2^k - 1)
+                // (NOUDIV2; gold probe misc1, rtl bsearch))
+                if matches!(op, Div | Mod) && ct.is_integer() && !ct.is_signed() && std::env::var_os("NOUDIV2").is_none() {
+                    if let Some(k) = const_of_expr(&r).filter(|&k| k > 1 && k & (k - 1) == 0) {
+                        let (nop, nk) = if op == Div { (Shr, k.trailing_zeros() as i64) } else { (And, k - 1) };
+                        let rk = self.mk(ExprKind::Const(nk), if op == Div { Ty::int() } else { ct.clone() }, line);
+                        return fold_expr(self.mk(ExprKind::Bin(nop, Box::new(l), Box::new(rk)), ct, line));
+                    }
+                }
                 // k + x: made as x + k (NOKADD)
                 let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
                 // (x + k1) + k2: x + (k1 + k2), so for | & ^ (NOKREASSOC; ext
@@ -1677,6 +1769,17 @@ impl<'a> Parser<'a> {
                         if const_of_expr(&k).is_some() {
                             let _ = k2;
                             return self.mk(ExprKind::Bin(op, x.clone(), Box::new(k)), ct, line);
+                        }
+                    }
+                }
+                // (x +- k1) +- k2: x +- (k1 -+ k2), the first operator kept
+                // (NOKADDSUB; rtl tolower `c - 'A' + 'a'`, gold probe misc0)
+                if let (ExprKind::Bin(op2, x, k1), Some(_)) = (&l.kind, const_of_expr(&r)) {
+                    if matches!(op, Add | Sub) && matches!(op2, Add | Sub) && (op == Sub || *op2 == Sub) && ct.is_integer() && [&l.ty, &x.ty].iter().all(|t| t.is_integer() && t.size(&self.o.model) == ct.size(&self.o.model) && t.is_signed() == ct.is_signed()) && matches!(k1.kind, ExprKind::Const(_)) && std::env::var_os("NOKADDSUB").is_none() {
+                        let kop = if op == *op2 { Add } else { Sub };
+                        let k = fold_expr(self.mk(ExprKind::Bin(kop, k1.clone(), Box::new(r.clone())), ct.clone(), line));
+                        if const_of_expr(&k).is_some() {
+                            return self.mk(ExprKind::Bin(*op2, x.clone(), Box::new(k)), ct, line);
                         }
                     }
                 }
@@ -1703,7 +1806,9 @@ impl<'a> Parser<'a> {
                 }
                 "&" => {
                     self.i += 1;
+                    self.in_addr = true;
                     let e = self.cast_expr();
+                    self.in_addr = false;
                     return self.addr_of(e, line);
                 }
                 "*" => {
@@ -1926,6 +2031,19 @@ impl<'a> Parser<'a> {
                         v.borrow_mut().referenced = true;
                         REF_COUNT.with(|m| *m.borrow_mut().entry(Rc::as_ptr(&v) as usize).or_insert(0) += 1);
                         let ty = v.borrow().ty.clone();
+                        // (not as the operand of `&`)
+                        let in_addr = std::mem::take(&mut self.in_addr);
+                        if self.o.fold_const && !in_addr && (v.borrow().global || v.borrow().storage == Storage::Static) && !ty.is_func() && ty.is_integer() && ty.q & crate::ast::Q_CONST != 0 && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                            if let Some(Init::Expr(e)) = &v.borrow().init {
+                                if let Some(k) = const_of_expr(e) {
+                                    let bits = 8 * ty.size(&self.o.model) as u32;
+                                    let k = if bits >= 64 { k } else if ty.is_signed() { (k << (64 - bits)) >> (64 - bits) } else { k & ((1i64 << bits) - 1) };
+                                    let mut cty = ty.clone();
+                                    cty.q &= !crate::ast::Q_CONST;
+                                    return self.mk(ExprKind::Const(k), cty, line);
+                                }
+                            }
+                        }
                         return self.mk(ExprKind::Var(v), ty, line);
                     }
                     Some(Sym::EnumConst(val, ty)) => {
@@ -2017,7 +2135,9 @@ impl<'a> Parser<'a> {
         if !is_hex && (lower.contains('.') || lower.contains('e')) {
             let fl = lower.ends_with('f');
             let body = lower.trim_end_matches(|c| c == 'f' || c == 'l');
-            let v: f64 = body.parse().unwrap_or(0.0);
+            // (a float literal holds its single value: promoted to double,
+            // that value (gold probe c02_misc: 0.1f is 3FB99999A0000000))
+            let v: f64 = if fl && std::env::var("NOFLIT32").is_err() { body.parse::<f32>().map(|x| x as f64).unwrap_or(0.0) } else { body.parse().unwrap_or(0.0) };
             let ty = Ty::base(if fl { Base::Float } else { Base::Double });
             return self.mk(ExprKind::FConst(v), ty, line);
         }
@@ -2081,7 +2201,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let ExprKind::Member(b, _, off, None) = &e.kind {
-                    if *off > 0 {
+                    if *off > 0 && !(self.o.o0_memarr && gsym_member(&e) && !el.is_scalar()) {
                         // &s.m == (char *)&s + off, the offset kept as a displacement
                         let mut base = match &b.kind {
                             ExprKind::Deref(p) => (**p).clone(),
@@ -2109,7 +2229,7 @@ impl<'a> Parser<'a> {
         let rewrite = |g: &mut Self, ptr: &Expr| -> Option<Expr> {
             if let ExprKind::Bin(BinOp::Add, q0, e2) = &ptr.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
-                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    let sym = gsym_addr(q, g.o.o0_memarr);
                     if sym && const_of_expr(e1).is_none() && const_of_expr(e2).is_none() && !e1.ty.is_ptr() && !e2.ty.is_ptr() {
                         let mut ity = e2.ty.clone();
                         ity.q |= Q_ROWSUM;
@@ -2153,7 +2273,7 @@ impl<'a> Parser<'a> {
             // &sym[x][i] (an aggregate element): the symbol added last
             if let ExprKind::Bin(BinOp::Add, p, ix) = &i.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &p.kind {
-                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    let sym = gsym_addr(q, self.o.o0_memarr);
                     if sym && const_of_expr(e1).is_none() && const_of_expr(ix).is_none() && !e1.ty.is_ptr() && !ix.ty.is_ptr() {
                         let ity = ix.ty.clone();
                         let sum = self.mk(ExprKind::Bin(BinOp::Add, e1.clone(), ix.clone()), ity, line);
@@ -2234,7 +2354,7 @@ impl<'a> Parser<'a> {
         if e.ty.is_ptr() && std::env::var_os("NOFARROWSUM").is_none() {
             if let ExprKind::Bin(BinOp::Add, q0, e2) = &e.kind {
                 if let ExprKind::Bin(BinOp::Add, q, e1) = &q0.kind {
-                    let sym = matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                    let sym = gsym_addr(q, self.o.o0_memarr);
                     if sym && const_of_expr(e1).is_none() && const_of_expr(e2).is_none() && !e1.ty.is_ptr() && !e2.ty.is_ptr() {
                         let mut ity = e2.ty.clone();
                         ity.q |= Q_ROWSUM;
@@ -2266,6 +2386,12 @@ impl<'a> Parser<'a> {
             return e;
         }
         let line = e.line;
+        // (a near null pointer, `(void *)0`, made far: widened with DTB,
+        // DTB:0000, not folded to the far null (NOFARNULL; an original
+        // compiler bug, gold probe nl1))
+        if matches!(e.kind, ExprKind::Const(0)) && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.o.model) && to.is_ptr() && to.is_far_ptr(&self.o.model) && std::env::var_os("NOFARNULL").is_none() {
+            return self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line);
+        }
         fold_expr(self.mk(ExprKind::Cast(Box::new(e), true), to.unqual(), line))
     }
 
@@ -2411,6 +2537,20 @@ fn cmpu(x: i64, y: i64, uns: bool, f: fn(i64, i64) -> bool) -> i64 {
     } else {
         f(x, y) as i64
     }
+}
+
+/// s.a.m of a global s (a chain of members, no pointer)
+fn gsym_member(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Member(b, _, _, None) => gsym_member(b),
+        ExprKind::Var(v) => v.borrow().global,
+        _ => false,
+    }
+}
+
+/// &sym, or (at -O 0, o0) &sym.m: a global's constant address
+fn gsym_addr(q: &Expr, o0: bool) -> bool {
+    matches!(&q.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global) || o0 && matches!(v.kind, ExprKind::Member(..)) && gsym_member(v))
 }
 
 fn const_of_expr(e: &Expr) -> Option<i64> {
