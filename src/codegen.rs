@@ -22379,6 +22379,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let f = f.clone();
         if f.w == 1 && matches!(f.mem, Mem::Sym(..)) {
             self.emit("MOVB", &format!("A, {}:{}", f.mem.fmt_pref(), f.bo));
+            // a long's bit: 0 or 1, widened to a long (MOVB leaves AH as
+            // it was: wrong code without; a long bit is read unsigned, as
+            // gold (probe o0x/p3 bfs l1-l19))
+            if e.ty.size(&self.m) == 4 && std::env::var("NOBFLONGBIT").is_err() {
+                self.bit_narrow = false;
+                self.emit("NEG", "A");
+                // (narrowed too)
+                self.emit0("ZEXTW");
+                return;
+            }
             if f.signed {
                 // a signed bit: 0 or -1 as it is, widened (not for a byte)
                 if !std::mem::take(&mut self.bit_narrow) {
@@ -22402,7 +22412,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
             return;
         }
-        let long = e.ty.size(&self.m) == 4 && !self.narrow_field;
+        // (narrowed too, implicitly (NOBFLNARROW))
+        let long = e.ty.size(&self.m) == 4 && (!self.narrow_field || std::env::var("NOBFLNARROW").is_err());
         let bits = f.bytes * 8;
         if f.bo + f.w == bits {
             self.shift_n(if f.signed { "ASRW" } else { "LSRW" }, f.bo);
