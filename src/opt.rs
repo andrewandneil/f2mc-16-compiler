@@ -3167,6 +3167,16 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
                 continue;
             }
         }
+        // (a loop entered at its body: its test's label, not jumped to, kept
+        // when an if's end label comes just before it, the two then merged
+        // to it (NOSKIPIFL; gold probe fwi h1, ext flash.c Flash_write))
+        if matches!(&l, Line::Label(n) if n.starts_with("L_") && !used.contains(n)) && matches!(body.get(i + 1), Some(Line::Dbg(d)) if d == "\u{0}nodupi") && std::env::var("NOSKIPIFL").is_err()
+            && matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(m)) if used.contains(m))
+        {
+            dropped = false;
+            out.push(l);
+            continue;
+        }
         if matches!(&l, Line::Label(n) if n.starts_with("L_") && !used.contains(n)) {
             if matches!(body.get(i + 1), Some(Line::Dbg(d)) if d == "\u{0}dcase") {
                 dcase = true;
@@ -5051,6 +5061,11 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     // (a register's word into RW4 before a long loaded:
                     // through A as it was (NOMDLONG))
                     let rl = std::env::var("NOMDLONG").is_err() && (r == "RW4" || r == "VW4") && (src.starts_with("RW") || src.starts_with("VW")) && matches!(next, Some(Line::Ins(o, a)) if o == "MOVL" && (a.starts_with("A, RL") || a.starts_with("A, VL")));
+                    // (or a shorter value loaded and widened to a long next
+                    // (NOMDLWIDE; ext CAN.c set_boxmask_0))
+                    let rl = rl || std::env::var("NOMDLWIDE").is_err() && (r == "RW4" || r == "VW4") && (src.starts_with("RW") || src.starts_with("VW"))
+                        && matches!(next, Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVX") && a.starts_with("A, "))
+                        && matches!(ins.clone().next(), Some(Line::Ins(o, _)) if o == "ZEXTW" || o == "EXTW");
                     // (not a register to itself; not through the register written)
                     if reg && a_dead && !rl && src != r && !src.contains(&format!("@{}", r)) {
                         out.push(Line::Ins("MOVW".into(), format!("{}, {}", r, src)));
@@ -8519,7 +8534,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let nlv = |v: &VarRef| !v.borrow().name.starts_with('.');
     let brf = |v: &VarRef| std::env::var("NOBRFIRST").is_err() && leafnl && BRL.with(|m| m.borrow().contains(&vkey(v)));
     // (a named far pointer before a temporary long (NOFPFIRST; seg_digit))
-    let fpn = |v: &VarRef| std::env::var("NOFPFIRST").is_err() && { let b = v.borrow(); !b.name.starts_with('.') && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 };
+    // (a far pointer parameter's register copy so too (NOFPPFIRST; ext
+    // flash.c Flash_write))
+    let fpn = |v: &VarRef| std::env::var("NOFPFIRST").is_err() && { let b = v.borrow(); (!b.name.starts_with('.') || std::env::var("NOFPPFIRST").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v)))) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 };
     let tl = |v: &VarRef| { let b = v.borrow(); (b.name.starts_with('.') || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr()) && b.ty.size(&Default::default()) == 4 || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr() && b.ty.size(&Default::default()) <= 2 };
     // (a bitfield store's conditional value: first (NOLVBFIRST; i2c_start))
     // (in a loop of a function with calls, no kept global's address about:
@@ -16475,7 +16492,8 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let k = vkey(p);
         {
             let b = p.borrow();
-            let long_ok = std::env::var("NOLONGRV").is_err() && b.ty.size(&Default::default()) == 4 && b.ty.is_integer();
+            // (a far data pointer too (NOFPPARAM; ext flash.c Flash_write))
+            let long_ok = std::env::var("NOLONGRV").is_err() && b.ty.size(&Default::default()) == 4 && (b.ty.is_integer() || std::env::var("NOFPPARAM").is_err() && b.ty.is_ptr() && !b.ty.pointee().map_or(true, |x| x.is_func()));
             if b.addr_taken || b.ty.q & Q_VOLATILE != 0 || b.ty.is_float() || !(b.ty.is_scalar() || b.ty.is_ptr()) || b.ty.size(&Default::default()) > 2 && !long_ok {
                 continue;
             }
@@ -23292,6 +23310,7 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
     if std::env::var("NOPINLINE").is_ok() {
         return;
     }
+    inline_values(unit);
     let mut names: Vec<String> = vec![];
     for (_, w) in &unit.pragmas {
         if w.first().map_or(false, |x| x == "inline") {
@@ -23426,6 +23445,233 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
     let _ = done;
 }
 
+
+/// Optimized: a `#pragma inline` function whose body is `return E;` (no
+/// locals): each call replaced by its parameters' copies (new locals, set
+/// from the arguments in order) and E on them, cast to the return type;
+/// inlined calls inside such a body made first (NOPINLV; ext fifo.c
+/// fifo_is_full, gold probe inl).
+fn inline_values(unit: &mut crate::parse::Unit) {
+    if std::env::var("NOPINLV").is_ok() {
+        return;
+    }
+    let mut names: Vec<String> = vec![];
+    for (_, w) in &unit.pragmas {
+        if w.first().map_or(false, |x| x == "inline") {
+            for x in &w[1..] {
+                names.extend(x.split(',').filter(|n| !n.is_empty()).map(String::from));
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    // (var, params, return type, expression)
+    type Cand = (VarRef, Vec<VarRef>, Ty, Expr, u32);
+    let cands_of = |unit: &crate::parse::Unit| -> Vec<Cand> {
+        let mut out = vec![];
+        for it in &unit.items {
+            if let TopItem::Func(f) = it {
+                let vb = f.var.borrow();
+                if !names.iter().any(|n| **n == *vb.name) {
+                    continue;
+                }
+                let Some(ft) = vb.ty.func() else { continue };
+                if matches!(ft.ret.kind, TyKind::Base(Base::Void)) || ft.interrupt || f.locals.iter().any(|l| !l.borrow().name.starts_with(".inl")) || ft.ret.is_struct() || ft.ret.is_float() {
+                    continue;
+                }
+                let ret = match &f.body {
+                    Stmt::Block(v, ..) if v.len() == 1 => &v[0],
+                    _ => continue,
+                };
+                let Stmt::Return(Some(e), rl) = ret else { continue };
+                if f.params.iter().any(|p| { let b = p.borrow(); b.addr_taken || b.ty.is_struct() || b.ty.is_float() }) {
+                    continue;
+                }
+                // (writes no parameter)
+                let mut wr = false;
+                crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { wr |= matches!(&l.kind, ExprKind::Var(v) if v.borrow().param); });
+                if wr {
+                    continue;
+                }
+                out.push((f.var.clone(), f.params.clone(), ft.ret.clone(), e.clone(), *rl));
+            }
+        }
+        out
+    };
+    fn subst(e: &mut Expr, map: &[(VarRef, VarRef)]) {
+        if let ExprKind::Var(v) = &e.kind {
+            if let Some((_, n)) = map.iter().find(|(p, _)| Rc::ptr_eq(p, v)) {
+                e.kind = ExprKind::Var(n.clone());
+            }
+            return;
+        }
+        match &mut e.kind {
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { subst(a, map); subst(b, map); }
+            ExprKind::Cond(a, b, c) => { subst(a, map); subst(b, map); subst(c, map); }
+            ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => subst(x, map),
+            ExprKind::Call(g, args) => { subst(g, map); args.iter_mut().for_each(|a| subst(a, map)); }
+            ExprKind::Builtin(_, args) => args.iter_mut().for_each(|a| subst(a, map)),
+            _ => {}
+        }
+    }
+    // post-order: the arguments first
+    fn rep(e: &mut Expr, cands: &[Cand], locals: &mut Vec<VarRef>, n: &mut usize) {
+        rep0(e, cands, locals, n);
+        // (`x = inlined`: the store inside the inlined line, as gold has it
+        // (NOPINLST; gold probe inl n10))
+        if std::env::var("NOPINLST").is_ok() {
+            return;
+        }
+        if let ExprKind::Assign(None, l, r) = &e.kind {
+            fn sink(x: &Expr, l: &Expr, cast: Option<&Ty>, aty: &Ty, line: u32) -> Option<Expr> {
+                match &x.kind {
+                    ExprKind::Comma(a, b) => {
+                        let nb = sink(b, l, cast, aty, line)?;
+                        Some(Expr { kind: ExprKind::Comma(a.clone(), Box::new(nb)), ty: aty.clone(), line: x.line })
+                    }
+                    ExprKind::Builtin(nm, args) if nm == "__inl" && args.len() == 2 => {
+                        let v = args[1].clone();
+                        let v = match cast { Some(t) => Expr { kind: ExprKind::Cast(Box::new(v), true), ty: t.clone(), line }, None => v };
+                        let asg = Expr { kind: ExprKind::Assign(None, Box::new(l.clone()), Box::new(v)), ty: aty.clone(), line };
+                        Some(Expr { kind: ExprKind::Builtin(nm.clone(), vec![args[0].clone(), asg]), ty: aty.clone(), line: x.line })
+                    }
+                    _ => None,
+                }
+            }
+            let (cast, inner) = match &r.kind {
+                ExprKind::Cast(y, true) => (Some(&r.ty), &**y),
+                _ => (None, &**r),
+            };
+            if let Some(ne) = sink(inner, l, cast, &e.ty, e.line) {
+                *e = ne;
+            }
+        }
+    }
+    fn rep0(e: &mut Expr, cands: &[Cand], locals: &mut Vec<VarRef>, n: &mut usize) {
+        match &mut e.kind {
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { rep(a, cands, locals, n); rep(b, cands, locals, n); }
+            ExprKind::Cond(a, b, c) => { rep(a, cands, locals, n); rep(b, cands, locals, n); rep(c, cands, locals, n); }
+            ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => rep(x, cands, locals, n),
+            ExprKind::Call(g, args) => { rep(g, cands, locals, n); args.iter_mut().for_each(|a| rep(a, cands, locals, n)); }
+            ExprKind::Builtin(_, args) => args.iter_mut().for_each(|a| rep(a, cands, locals, n)),
+            _ => {}
+        }
+        let ExprKind::Call(g, args) = &e.kind else { return };
+        let ExprKind::Addr(x) = &g.kind else { return };
+        let ExprKind::Var(fv) = &x.kind else { return };
+        let Some((_, params, ret, body, cline)) = cands.iter().find(|c| Rc::ptr_eq(&c.0, fv)) else { return };
+        if params.len() != args.len() {
+            return;
+        }
+        let line = e.line;
+        let mut map = vec![];
+        let mut sets = vec![];
+        let mut direct: Vec<(VarRef, Expr)> = vec![];
+        for (p, a) in params.iter().zip(args.iter()) {
+            // (a constant or a constant address, or a parameter read once:
+            // the argument itself)
+            let mut uses = 0;
+            crate::ast::walk_expr(body, &mut |y| if matches!(&y.kind, ExprKind::Var(v) if Rc::ptr_eq(v, p)) { uses += 1; });
+            let kaddr = matches!(&strip_casts(a).kind, ExprKind::Const(_)) || matches!(&strip_casts(a).kind, ExprKind::Addr(z) if matches!(&z.kind, ExprKind::Var(g) if { let g = g.borrow(); g.global || g.storage == Storage::Static }));
+            // (an argument with side effects: put in directly only where it
+            // is read once and nothing else in the body reads memory; never
+            // dropped unread)
+            let se = side_effects(a);
+            let reads_mem = { let mut r = false; crate::ast::walk_expr(body, &mut |y| r |= matches!(&y.kind, ExprKind::Deref(_)) || matches!(&y.kind, ExprKind::Var(v) if !v.borrow().param)); r };
+            if kaddr || uses == 1 && !(se && reads_mem) || uses == 0 && !se {
+                let ty = p.borrow().ty.unqual();
+                let same = |x: &Ty, y: &Ty| x.size(&Default::default()) == y.size(&Default::default()) && x.is_signed() == y.is_signed() && x.is_ptr() == y.is_ptr() && x.is_integer() == y.is_integer();
+                let rv = if same(&a.ty, &ty) { a.clone() } else { Expr { kind: ExprKind::Cast(Box::new(a.clone()), true), ty: ty.clone(), line } };
+                direct.push((p.clone(), rv));
+                continue;
+            }
+            let pb = p.borrow();
+            let nv = Var { name: format!("{}{}", if std::env::var("INLNAME").is_ok() { "inl_" } else { ".inl" }, pb.name).into(), ty: pb.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0x4000_0000 + *n as u32, used: true, label: None, line: pb.line, file: pb.file, init: None, addr_taken: false, ord: pb.ord, referenced: true, implicit: false, implicit_read: 0 };
+            drop(pb);
+            *n += 1;
+            let nv: VarRef = Rc::new(std::cell::RefCell::new(nv));
+            locals.push(nv.clone());
+            let ty = p.borrow().ty.unqual();
+            let lv = Expr { kind: ExprKind::Var(nv.clone()), ty: ty.clone(), line };
+            let same = |x: &Ty, y: &Ty| x.size(&Default::default()) == y.size(&Default::default()) && x.is_signed() == y.is_signed() && x.is_ptr() == y.is_ptr() && x.is_integer() == y.is_integer();
+            let rv = if same(&a.ty, &ty) { a.clone() } else { Expr { kind: ExprKind::Cast(Box::new(a.clone()), true), ty: ty.clone(), line } };
+            sets.push(Expr { kind: ExprKind::Assign(None, Box::new(lv), Box::new(rv)), ty, line });
+            map.push((p.clone(), nv));
+        }
+        let mut b = body.clone();
+        subst(&mut b, &map);
+        fn subst_e(e: &mut Expr, d: &[(VarRef, Expr)]) {
+            if let ExprKind::Var(v) = &e.kind {
+                if let Some((_, x)) = d.iter().find(|(p, _)| Rc::ptr_eq(p, v)) {
+                    *e = x.clone();
+                }
+                return;
+            }
+            match &mut e.kind {
+                ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { subst_e(a, d); subst_e(b, d); }
+                ExprKind::Cond(a, b, c) => { subst_e(a, d); subst_e(b, d); subst_e(c, d); }
+                ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => subst_e(x, d),
+                ExprKind::Call(g, args) => { subst_e(g, d); args.iter_mut().for_each(|a| subst_e(a, d)); }
+                ExprKind::Builtin(_, args) => args.iter_mut().for_each(|a| subst_e(a, d)),
+                _ => {}
+            }
+        }
+        subst_e(&mut b, &direct);
+        // (constants put in: folded)
+        fn fold_all(e: &mut Expr) {
+            match &mut e.kind {
+                ExprKind::Bin(_, a, b) => { fold_all(a); fold_all(b); }
+                ExprKind::Un(_, x) | ExprKind::Cast(x, _) => fold_all(x),
+                ExprKind::Cond(a, b, c) => { fold_all(a); fold_all(b); fold_all(c); }
+                _ => return,
+            }
+            if matches!(e.kind, ExprKind::Bin(..) | ExprKind::Un(..) | ExprKind::Cast(..)) {
+                let x = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: e.ty.clone(), line: e.line });
+                *e = crate::parse::fold_expr(x);
+            }
+        }
+        if direct.iter().any(|(_, x)| matches!(strip_casts(x).kind, ExprKind::Const(_))) {
+            fold_all(&mut b);
+        }
+        let same = |x: &Ty, y: &Ty| x.size(&Default::default()) == y.size(&Default::default()) && x.is_signed() == y.is_signed() && x.is_ptr() == y.is_ptr() && x.is_integer() == y.is_integer();
+        // (the value converted as a return converts it: explicitly)
+        if let ExprKind::Cast(_, imp) = &mut b.kind {
+            *imp = false;
+        }
+        let mut v = if same(&b.ty, ret) { b } else { Expr { kind: ExprKind::Cast(Box::new(b), false), ty: ret.unqual(), line } };
+        if *cline != 0 && std::env::var("NOPINLL").is_err() && !matches!(strip_casts(&v).kind, ExprKind::Const(_)) {
+            let ty = v.ty.clone();
+            v = Expr { kind: ExprKind::Builtin("__inl".into(), vec![Expr { kind: ExprKind::Const(*cline as i64), ty: Ty::int(), line }, v]), ty, line };
+        }
+        for s in sets.into_iter().rev() {
+            let ty = v.ty.clone();
+            v = Expr { kind: ExprKind::Comma(Box::new(s), Box::new(v)), ty, line };
+        }
+        *e = v;
+    }
+    // inline into the candidates' own bodies first, until none is left
+    for _ in 0..4 {
+        let cands = cands_of(unit);
+        let mut changed = false;
+        for it in unit.items.iter_mut() {
+            if let TopItem::Func(f) = it {
+                let mut locals = vec![];
+                let mut n = 0;
+                let others: Vec<Cand> = cands.iter().filter(|c| !Rc::ptr_eq(&c.0, &f.var)).cloned().collect();
+                stmt_exprs_mut(&mut f.body, &mut |e| rep(e, &others, &mut locals, &mut n));
+                if n > 0 {
+                    changed = true;
+                    f.locals.extend(locals);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let _ = cands_of;
+}
 
 /// Past a step of something not A (the step itself read already): A dead
 /// if, going on over steps that leave it, it is next set without being
