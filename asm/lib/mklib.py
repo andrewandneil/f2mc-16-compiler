@@ -33,9 +33,8 @@ KIND = {'N': '__near', 'F': '__far'}
 # sources compiled with other options, to avoid compiler faults
 # (asm/LIB-NOTES.md, "Compiler issues found")
 OPTIONS = {}
-# far data only (compact, large): fcc907 miscompiles _heap.c's member
-# copies at -O 1 and above (LIB-NOTES.md, compiler issues)
-FAR_OPTIONS = {'_heap': ['-O', '0']}
+# far data only (compact, large)
+FAR_OPTIONS = {}
 
 
 def run(cmd, cwd=None, verbose=False):

@@ -240,7 +240,7 @@ is the mode data.
 |---|---|
 | The original writes only the vectors a program names with `#pragma intvect f n`: one `INTVECT` section (absolute, from the lowest vector named) with `.ORG` gaps; unnamed vectors are not in the output at all (left erased). Neither the compiler, the library (`lib905m.lib` adds no vector section) nor Softune's own prebuilt startup object (`start905m.obj`, linked as a black box: it writes no vector, not even the reset vector) fills them | probes (`none`, `one`; startup object linked with programs `v1`, `v3`) |
 | Only `#pragma defvect f` fills the rest: FCC907S then writes all 256 vectors, f in every one not named, vector 8 included. Linked with a startup file that sets the reset vector, FLNK907S warns W1308L (overlap) and the later section wins in the output, so the reset vector becomes f | probe (`v2`) |
-| Where sections overlap, both toolchains give the later object's bytes; FLNK907S warns (W1308L, W1307L for two `INTVECT` sections), flnk907 does not | probes (`edges`, `reset8`, `twofiles`, `allvec`) |
+| Where sections overlap, both toolchains give the later object's bytes and warn (W1308L, W1307L for two `INTVECT` sections; flnk907 since master ae0f834) | probes (`edges`, `reset8`, `twofiles`, `allvec`) |
 | `#pragma intvect f n m`: the original writes `.DATA.E _f` and `.DATA.B m` (m is the vector's fourth byte) | probe (`bank`) |
 
 Probe links (both toolchains, our `start907.asm`, bytes at FFFC00H–FFFFFFH
@@ -252,16 +252,15 @@ since fcc907 has `#pragma defvect` (master 4f3d8af), do `defvect`
 neither compiler writes a table, so only start907's reset vector is
 set), `defvectx` (the default handler in another file) and
 `defvect2` (defvect before intvect, a second file with its own intvect);
-only the linker's W1307L/W1308L warnings are missing on our side. Three
-still differ, all in fcc907's handling of the pragma (not changed here):
-
-- the third argument of `intvect` is ignored (`.DATA.L` is written);
-- two functions for one vector: FCC907S stops with E4224C, fcc907 takes
-  the last;
-- a function that is not `__interrupt`: FCC907S warns W1338C and drops
-  the vector, fcc907 writes it; and a vector number written `H'0C`:
-  FCC907S warns (W1376C) and drops it, fcc907 accepts it (`0x0B` is
-  accepted by both).
+and since master ae0f834 (2026-12-14) so do `dup` (two functions for
+one vector: both compilers stop with E4224C), `plainfn` (a function
+that is not `__interrupt`: W1338C and the vector dropped) and `bank`
+(`intvect`'s third argument: `.DATA.E _f` / `.DATA.B m`), with the
+same compiler and linker messages (W1307L/W1308L included), and since
+2e78d1e `hexnum` (`H'0C`: W1376C, and the open `'` swallows the rest of
+the file, `main` included, in both compilers; both linkers then report
+`start907.asm(101) E4305L` for `_main`, once for each reference as
+FLNK907S does). All 16 match.
 
 Our `start907.asm` sets the reset vector itself (RESVECT), which
 Softune's startup does not. A program therefore gets the vectors it
@@ -372,24 +371,19 @@ at `-O 0`, `-O 1` and `-O 4` in both models:
     the call's result in RL2 while `MOV R0, #2 / LSLL A, R0` scaled the
     index, and R0 is RW4's low byte (`far-call-index-store.c`; the st3
     probe's loop opening files until `fopen` fails never stopped).
-- **Still open:**
-  - Wrong code, `-O 1` and above, after 5187785: a pointer member copied
-    to another (`nb->next = p->next`, `prevp->next = p->next` in
-    `_halloc`). With `nb` in RL2 the value loaded into RL3 is dropped
-    and `nb` itself is stored (`far-member-copy-rl3.c`). The
-    heap1, heap2, heap3 and heap6 probes fail with `_heap` at `-O 1` or
-    `-O 4`, and pass with `_heap` alone at `-O 0`.
-  - Crash, `-O 1` and above (`-O 0` is fixed): `f - tp->p` (the
-    difference of struct pointers, the second a member read through a
-    pointer in a global) stops fcc907 with "MOVW RW4, A overwrites a
-    pending RW4/RW5" (`far-ptrdiff-member.c`). The library does not
-    hit it.
-  - The large model, `-O 0`: a branch out of range (E4541A) in the
-    qs1 probe (`large-bra-range/`).
+- **Fixed on master by ae0f834 (2026-12-14):**
+  - Wrong code, `-O 1` and above: a pointer member copied to another
+    (`nb->next = p->next`, `prevp->next = p->next` in `_halloc`) stored
+    `nb` itself (`far-member-copy-rl3.c`; the heap1, heap2, heap3 and
+    heap6 probes). `_heap` is no longer kept at `-O 0`.
+  - Crash, `-O 1` and above: `f - tp->p` (`far-ptrdiff-member.c`).
+  - The large model, `-O 0`: a branch out of range (E4541A) in the qs1
+    probe (`large-bra-range/`).
 
-Since 5187785 `mklib.py` builds every model, compact and large
-included, at `-O 4 -K SIZE`; with far data `FAR_OPTIONS` keeps `_heap`
-alone at `-O 0` (above).
+Since ae0f834 `mklib.py` builds every model, compact and large
+included, at `-O 4 -K SIZE`, with no module kept at another level
+(`OPTIONS` and `FAR_OPTIONS` are empty). No far-data compiler issue
+found by the library or its probes is open.
 
 Neither compiler predefines a macro for the memory model (FCC907S was
 probed with 18 likely names; only `__CPU_MB90F549G__` is defined, by
@@ -406,7 +400,7 @@ which `mklib.py` passes.
 | In the small model `setjmp` keeps no PCB (offset 14 is unused) and `longjmp` returns with `RET` | std; emu (sj1 in the small model) |
 | Softune's small library places its code in `CODE`, not `LIBCODE` | probe (FLNK907S map) |
 | Every probe gives the same result in the small model as in the medium model (71 programs: the ones that match Softune in medium match in small, the known deviations stay the same), except ex1_23 and ex1_24, which match only in the small model because what Softune's overflowing `atexit` table overwrites differs | emu (all probes, both models) |
-| Compact (near code, far data) and large (far code, far data): `mklib.py -m compact` / `-m large` build `lib905c.lib`/`lib905l.lib`, their `if` libraries and `start907c.obj`/`start907l.obj`. The assembler sources are marked for far data too (`;@nd-begin`…`;@nd-end` near data only, `;@fd` far data only); rtl907's near `memcpy`/`memset`/`memcmp` are left out and the C versions used. `-D _FARDATA` tells the C sources (neither compiler names the model). Built at `-O 4 -K SIZE`, as medium and small, except `_heap` at `-O 0` (compiler issues) | — |
+| Compact (near code, far data) and large (far code, far data): `mklib.py -m compact` / `-m large` build `lib905c.lib`/`lib905l.lib`, their `if` libraries and `start907c.obj`/`start907l.obj`. The assembler sources are marked for far data too (`;@nd-begin`…`;@nd-end` near data only, `;@fd` far data only); rtl907's near `memcpy`/`memset`/`memcmp` are left out and the C versions used. `-D _FARDATA` tells the C sources (neither compiler names the model). Built at `-O 4 -K SIZE`, as medium and small | — |
 | Far data: each module's variables are in `DATA_<mod>`/`INIT_<mod>` with values in `DCONST_<mod>`, constants in `CONST_<mod>`, listed in the DCLEAR and DTRANS tables the start file walks; in compact the library's code is in `CODE`, in large in `CODE_<mod>` | probe (FCC907S -S, both models) |
 | `setjmp` with far data takes a far `jmp_buf` (the same layout), reached through RL2 | std; emu (sj1 in compact and large) |
 | `%p` with far data prints the far pointer, 8 digits (`0x00000408`), as `%lp` does | emu (pf1, compact) |

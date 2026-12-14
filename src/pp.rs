@@ -96,6 +96,10 @@ struct Lexer {
     pos: usize,
     line: u32,
     file: u32,
+    /// a character constant left open at a line's end (W1008P)
+    unterm: bool,
+    /// in active text: an open character constant runs to the file's end
+    eof_char: bool,
 }
 
 fn is_id_start(c: u8) -> bool {
@@ -115,7 +119,7 @@ impl Lexer {
         // trigraphs and line splices are handled here, keeping a map of
         // newlines so line numbers stay right: splice removes "\\\n" but we
         // record the lost newline by tracking pending lines.
-        Lexer { src, pos: 0, line: 1, file }
+        Lexer { src, pos: 0, line: 1, file, unterm: false, eof_char: false }
     }
 
     fn peek(&self, o: usize) -> u8 {
@@ -329,6 +333,19 @@ impl Lexer {
                 continue;
             }
             if c == 0 || c == b'\n' {
+                if q == b'\'' {
+                    self.unterm = true;
+                    // (the original: the constant goes on to the file's
+                    // end, the rest of the file lost (NOCHAREOF;
+                    // docs/ORIGINAL-BUGS.md; vect probe hexnum))
+                    if self.eof_char {
+                        while self.cur() != 0 {
+                            if self.bump() == b'\n' {
+                                self.line += 1;
+                            }
+                        }
+                    }
+                }
                 break;
             }
             self.bump();
@@ -539,6 +556,7 @@ impl Pp {
         let mut line_toks: Vec<Tok> = Vec::new();
         let mut at_bol = true;
         loop {
+            lx.eof_char = conds.last().map(|c| c.active).unwrap_or(true) && std::env::var("NOCHAREOF").is_err();
             let t = lx.next();
             match t.kind {
                 TK::Eof => {
@@ -570,6 +588,12 @@ impl Pp {
         }
         if !conds.is_empty() {
             self.err(id, lx.line, "unterminated #if");
+        }
+        // (an open character constant: a warning at the file's end, as the
+        // original (NOW1008P; vect probe hexnum `#pragma intvect h12 H'0C`))
+        if lx.unterm && std::env::var("NOW1008P").is_err() {
+            let name = self.files.get(id as usize).map(|f| f.name.clone()).unwrap_or_default();
+            eprintln!("*** {}({}) W1008P: unterminated character constant: `'' expected", name, lx.line);
         }
         self.text_file = saved_file;
         self.depth -= 1;

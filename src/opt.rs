@@ -11699,7 +11699,14 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                     [] => None,
                     [i] if matches!(&body[*i], Line::Ins(o, x) if o == "MOVW" && *x == format!("RW{}, A", w)) => Some(*i),
                     _ => {
-                        eprintln!("warning: long spill: RW{} used within the run at {}", w, a);
+                        // (the word read or set again inside the run: no
+                        // save can keep both values; an internal error, not
+                        // wrong code (NOLSPILLERR; far-member-copy-rl3 f))
+                        if std::env::var("NOLSPILLERR").is_err() {
+                            ins.push((a, Line::Ins("???".into(), format!("long spill: RW{} used within the run", w))));
+                        } else {
+                            eprintln!("warning: long spill: RW{} used within the run at {}", w, a);
+                        }
                         in_slot = false;
                         continue;
                     }
