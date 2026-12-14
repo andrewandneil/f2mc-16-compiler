@@ -187,6 +187,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOSINKST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 {
         sink_store(&mut body);
     }
+    if std::env::var("NOPOSTIDX").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 {
+        post_idx_split(&mut body);
+    }
     if std::env::var("NOCONDTST").is_err() {
         CTN.with(|m| m.borrow_mut().clear());
         cond_in_test(&mut body);
@@ -3162,7 +3165,10 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
             if matches!(body.get(i + 1), Some(Line::Dbg(d)) if d == "\u{0}dcase") {
                 dcase = true;
             }
-            dropped = true;
+            // (a loop's exit label, after its closing test: the lines on
+            // both sides kept, the next statement's on the same line; probe
+            // libq1 z1, z2 (NODUPEXIT))
+            dropped = !(std::env::var("NODUPEXIT").is_err() && matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(..))) && matches!(out.last(), Some(x) if is_line(x)));
             continue;
         }
         // (the same line marker on both sides of a dropped label: once)
@@ -23518,5 +23524,77 @@ fn empty_switch(s: &mut Stmt) {
             v[j - 1] = Stmt::Empty(u32::MAX);
             j -= 1;
         }
+    }
+}
+
+/// (-O 3 and up, -K SIZE) A store whose target's index steps a global after
+/// use (`t[g++] = v`): the store made with the global, the step after it
+/// (`t[g] = v; g++;`) (NOPOSTIDX; gold probe rtl2 x1-x11, rtl atexit).
+fn post_idx_split(s: &mut Stmt) {
+    fn one(e: &Expr) -> Option<Stmt> {
+        let ExprKind::Assign(op, l, r) = &e.kind else { return None };
+        if matches!(l.kind, ExprKind::IncDec(..)) { return None; }
+        let mut found: Vec<Expr> = vec![];
+        let mut bad = false;
+        crate::ast::walk_expr(l, &mut |x| match &x.kind {
+            ExprKind::IncDec(_, false, _) => found.push(x.clone()),
+            ExprKind::IncDec(..) | ExprKind::Assign(..) | ExprKind::Call(..) | ExprKind::Cond(..) | ExprKind::Comma(..) => bad = true,
+            _ => {}
+        });
+        if bad || found.len() != 1 { return None; }
+        let inc = found.pop().unwrap();
+        let ExprKind::IncDec(is_inc, _, x) = &inc.kind else { return None };
+        let ExprKind::Var(v) = &x.kind else { return None };
+        {
+            let b = v.borrow();
+            if !(b.global || b.storage == Storage::Static) || b.param || !b.ty.is_integer() || b.ty.size(&Default::default()) < 2 || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || x.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+                return None;
+            }
+        }
+        let mut rb = false;
+        crate::ast::walk_expr(r, &mut |y| match &y.kind {
+            ExprKind::IncDec(..) | ExprKind::Assign(..) | ExprKind::Call(..) => rb = true,
+            ExprKind::Var(w) if Rc::ptr_eq(w, v) => rb = true,
+            _ => {}
+        });
+        let mut lr = 0;
+        crate::ast::walk_expr(l, &mut |y| if matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) { lr += 1; });
+        if rb || lr != 1 { return None; }
+        let is_inc = *is_inc;
+        let xv = (**x).clone();
+        let mut nl = (**l).clone();
+        let mut done = false;
+        walk_mut(&mut nl, &mut |c| {
+            if done { return true; }
+            if let ExprKind::IncDec(_, false, x) = &c.kind {
+                if matches!((&x.kind, &xv.kind), (ExprKind::Var(a), ExprKind::Var(b)) if Rc::ptr_eq(a, b)) {
+                    *c = xv.clone();
+                    done = true;
+                    return true;
+                }
+            }
+            false
+        });
+        if !done { return None; }
+        let st = Expr { kind: ExprKind::Assign(*op, Box::new(nl), r.clone()), ty: e.ty.clone(), line: e.line };
+        // (no line of its own: line 0)
+        let step = Expr { kind: ExprKind::IncDec(is_inc, false, Box::new(xv.clone())), ty: xv.ty.clone(), line: 0 };
+        Some(Stmt::Block(vec![Stmt::Expr(st), Stmt::Expr(step)], u32::MAX, u32::MAX))
+    }
+    match s {
+        Stmt::Expr(e) => {
+            if let Some(n) = one(e) {
+                *s = n;
+            }
+        }
+        Stmt::Block(v, ..) => v.iter_mut().for_each(post_idx_split),
+        Stmt::If(_, a, b, _) => {
+            post_idx_split(a);
+            if let Some(b) = b {
+                post_idx_split(b);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => post_idx_split(b),
+        _ => {}
     }
 }

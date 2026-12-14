@@ -2191,10 +2191,13 @@ impl<'a> Gen<'a> {
         }).collect();
         funcs.sort_by_key(|v| std::cmp::Reverse(v.borrow().ord));
         // -O 4 and -K SPEED (not -K SIZE): the library's mem functions after
-        // the others, memcmp, memset, memcpy (NOMEMLAST)
+        // the others, memcmp, memset, memcpy (NOMEMLAST); then strcmp, strcpy,
+        // strlen (NOSTRLAST; gold probe rtl2, rtl fputs, ext Terminal)
         if self.cfg.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOMEMLAST").is_err() {
-            const MEM: &[&str] = &["memcmp", "memset", "memcpy"];
-            funcs.sort_by_key(|v| MEM.iter().position(|m| **m == *v.borrow().name).map_or(0, |p| p + 1));
+            const MEMS: &[&str] = &["memcmp", "memset", "memcpy", "strcmp", "strcpy", "strlen"];
+            let n = if std::env::var("NOSTRLAST").is_ok() { 3 } else { MEMS.len() };
+            let mem = &MEMS[..n];
+            funcs.sort_by_key(|v| mem.iter().position(|m| **m == *v.borrow().name).map_or(0, |p| p + 1));
         }
         for v in funcs {
             let _ = writeln!(s, "\t.GLOBAL\t_{}", v.borrow().name);
@@ -3526,14 +3529,65 @@ impl<'a> Gen<'a> {
         }
         // (optimized: a ?: set to a register temporary for a narrower
         // variable: a label number still taken (NOLVLS; lcd_draw_sw_beep))
+        // (after the strings before it, in source order, a local's
+        // initializer's too (NOLVLSORD; rtl _doprnt number()))
         if std::env::var("NOLVLS").is_err() {
-            let mut n = 0;
-            crate::ast::walk_stmt(&f.body, &mut |e| if let ExprKind::Assign(None, l, r) = &e.kind {
-                if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv") && matches!(r.kind, ExprKind::Cond(..)) {
-                    n += 1;
+            fn walk_d(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
+                match s {
+                    Stmt::Decl(v, _) => {
+                        if let Some(crate::ast::Init::Expr(e)) = &v.borrow().init {
+                            crate::ast::walk_expr(e, f);
+                        }
+                    }
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| walk_d(x, f)),
+                    Stmt::If(c, a, b, _) => {
+                        crate::ast::walk_expr(c, f);
+                        walk_d(a, f);
+                        if let Some(b) = b {
+                            walk_d(b, f);
+                        }
+                    }
+                    Stmt::While(c, b, ..) => {
+                        crate::ast::walk_expr(c, f);
+                        walk_d(b, f);
+                    }
+                    Stmt::DoWhile(b, c, ..) => {
+                        walk_d(b, f);
+                        crate::ast::walk_expr(c, f);
+                    }
+                    Stmt::For(i, c, st, b, ..) => {
+                        for e in [i, c, st].into_iter().flatten() {
+                            crate::ast::walk_expr(e, f);
+                        }
+                        walk_d(b, f);
+                    }
+                    Stmt::Switch(e, b, _) => {
+                        crate::ast::walk_expr(e, f);
+                        walk_d(b, f);
+                    }
+                    x => crate::ast::walk_stmt(x, f),
                 }
+            }
+            let mut ev: Vec<Option<u32>> = vec![];
+            walk_d(&f.body, &mut |e| match &e.kind {
+                ExprKind::Str(id) => ev.push(Some(*id)),
+                ExprKind::Assign(None, l, r) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv") && matches!(r.kind, ExprKind::Cond(..)) => ev.push(None),
+                _ => {}
             });
-            for _ in 0..n { self.alloc_ls(); }
+            let ord = std::env::var("NOLVLSORD").is_err();
+            if let Some(last) = ev.iter().rposition(|x| x.is_none()) {
+                for x in &ev[..=last] {
+                    match x {
+                        Some(id) if ord => {
+                            self.ls_of(*id);
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.alloc_ls();
+                        }
+                    }
+                }
+            }
         }
 
         let mut frame: i32 = temps.iter().sum::<u32>() as i32;
@@ -3853,6 +3907,7 @@ impl<'a> Gen<'a> {
             self.ret_known = ret_known_consts(&f.body);
         }
         self.ret_same_e = None;
+        CLOSE_TAIL.with(|c| c.set(false));
         self.ret_same = self.level() >= 1 && std::env::var("NORETSAME").is_err() && ret_same_local(&f.body);
         self.fn_last = match &f.body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(std::ptr::null(), |x| x as *const Stmt), x => x as *const Stmt };
         self.stmt_t(&f.body, true);
@@ -3988,6 +4043,7 @@ impl<'a> Gen<'a> {
         // (every return the same local: loaded here)
         if let Some(e) = self.ret_same_e.take() {
             self.line(f.close_line);
+            CLOSE_TAIL.with(|c| c.set(true));
             self.ret_value(&e);
         }
         // (-O 3: unrolled copies numbered after the function's labels, each
@@ -4723,7 +4779,20 @@ impl<'a> Gen<'a> {
             None => vec![],
         };
         // (the body ending in code already under the closing line: not again)
-        let dup = std::env::var("NOXJDUP").is_err() && tail.is_empty() && {
+        // (only the closing line put there itself: a one-line function's
+        // last statement on the same line keeps its own, probe libq1 a3)
+        let dup = std::env::var("NOXJDUP").is_err() && tail.is_empty() && (std::env::var("NOXJDUP1").is_ok() || CLOSE_TAIL.with(|c| c.get()) || {
+            fn last_ln(s: &Stmt) -> u32 {
+                match s {
+                    Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(0, last_ln),
+                    Stmt::Expr(e) => e.line & !crate::opt::SUBST_MARK,
+                    Stmt::Return(_, l) | Stmt::If(_, _, _, l) | Stmt::While(_, _, l, ..) | Stmt::For(_, _, _, _, l, ..) | Stmt::Switch(_, _, l) | Stmt::Decl(_, l) => *l,
+                    _ => 0,
+                }
+            }
+            let ln = last_ln(&f.body);
+            ln != f.close_line
+        }) && {
             let mut r = false;
             for (i, l) in body.iter().enumerate().rev() {
                 match l {
@@ -12603,6 +12672,11 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Assign(op, l, r) => self.assign(*op, l, r, true),
             ExprKind::IncDec(inc, pre, x) => self.incdec_value(*inc, *pre, x),
+            ExprKind::Call(_, args) if self.memcpy_ff(e) => {
+                // (MEMCPYFF gives nothing back: the destination read again)
+                self.call(e);
+                self.ev(&args[0]);
+            }
             ExprKind::Call(..) => self.call(e),
             ExprKind::Builtin(..) => self.builtin(e),
             ExprKind::Comma(a, b) => {
@@ -24740,6 +24814,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
 
     // ------------------------------------------------------------ calls
 
+    /// (-O 4 / -K SPEED, far data: a call of an external `memcpy` made by
+    /// the helper MEMCPYFF, the arguments as pushed for it (NOMEMCPYFF; gold
+    /// probe rtl2 m1-m7, rtl realloc))
+    fn memcpy_ff(&self, e: &Expr) -> bool {
+        let ExprKind::Call(f, args) = &e.kind else { return false };
+        self.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && self.m.far_data && args.len() == 3 && std::env::var("NOMEMCPYFF").is_err()
+            && matches!(&f.kind, ExprKind::Addr(x) if matches!(&x.kind, ExprKind::Var(v) if { let b = v.borrow(); &*b.name == "memcpy" && b.global && b.storage != Storage::Static && b.ty.is_func() }))
+    }
     fn call(&mut self, e: &Expr) {
         if let ExprKind::Call(f, args) = &e.kind {
             let mut bytes = 0u32;
@@ -25390,8 +25472,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             match &f.kind {
                 ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_)) => {
                     if let ExprKind::Var(v) = &x.kind {
-                        let n = format!("_{}", v.borrow().name);
-                        self.emit(c, &n);
+                        if self.memcpy_ff(e) {
+                            self.helper("MEMCPYFF");
+                            self.emit("CALLP", "MEMCPYFF");
+                        } else {
+                            let n = format!("_{}", v.borrow().name);
+                            self.emit(c, &n);
+                        }
                     }
                 }
                 _ => {
@@ -27901,6 +27988,8 @@ thread_local! {
 thread_local! {
     /// (the line of an address just put aside)
     static PA_LINE: std::cell::Cell<Option<u32>> = Default::default();
+    /// (the closing line put before the shared return's load)
+    static CLOSE_TAIL: std::cell::Cell<bool> = Default::default();
 }
 
 /// A variable, or one reached through a kept address: its key.
