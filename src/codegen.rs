@@ -16654,7 +16654,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         }
         // (a byte register local set from a wider value: extended)
         let narrow = op.is_none() && l.ty.size(&self.m) == 1 && {
-            let c = strip_casts(r);
+            // (through a narrowing cast too: a wider value cast to a byte
+            // keeps its high bits in A until extended, for a register local
+            // (NONARCAST; wrong code
+            // without: probe nz1, nz2, ext proceedNMTerror))
+            let mut c = strip_casts(r);
+            let rv = matches!(l.kind, ExprKind::Var(_)) && matches!(self.mem_operand(l), Some(Mem::Rv(_)));
+            while rv && std::env::var("NONARCAST").is_err() {
+                match &c.kind { ExprKind::Cast(z, _) => c = strip_casts(z), _ => break }
+            }
             c.ty.size(&self.m) > 1 && (!matches!(c.kind, ExprKind::Const(_) | ExprKind::Call(..) | ExprKind::Var(_) | ExprKind::Member(_, _, _, Some(_)))
                 || std::env::var("NOLVNARROW").is_err() && matches!(&c.kind, ExprKind::Var(v) if &*v.borrow().name == ".lv")
                 // (a word local in a register: its high byte cleared (NOREGNARROW))
