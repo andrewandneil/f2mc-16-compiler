@@ -20,12 +20,12 @@ every memory model:
 | Options | Files identical | Functions exact |
 |---|---|---|
 | default (`-O 0` equivalent), MEDIUM | 35/35 | 1659/1659 |
-| `-O 0` | 35/35 | 1659/1659 |
-| `-O 1` | 35/35 | 1659/1659 |
-| `-O 3` | 35/35 | 1659/1659 |
-| `-O 4` | 35/35 | 1659/1659 |
-| `-K SIZE` | 35/35 | 1659/1659 |
-| `-K SPEED` | 35/35 | 1659/1659 |
+| `-O 0` | 65/171 | 716/846 (85%) |
+| `-O 1` | 52/171 | 386/780 (49%) |
+| `-O 3` | 56/171 | 351/780 (45%) |
+| `-O 4` | 51/170 | 336/764 (44%) |
+| `-K SIZE` | 54/171 | 384/780 (49%) |
+| `-K SPEED` | 52/170 | 336/764 (44%) |
 | `-model SMALL` | 35/35 | 1659/1659 |
 | `-model COMPACT` | 35/35 | 1659/1659 |
 | `-model LARGE` | 35/35 | 1659/1659 |
@@ -45,12 +45,12 @@ no rule was added that loses anything in the main corpus.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 36/36 | 1632/1632 |
-| `-O 1` | 33/36 | 1627/1632 |
-| `-O 3` | 33/36 | 1627/1632 |
-| `-O 4` | 33/36 | 1627/1632 |
-| `-K SIZE` | 33/36 | 1627/1632 |
-| `-K SPEED` | 33/36 | 1627/1632 |
+| `-O 0` | 65/171 | 716/846 (85%) |
+| `-O 1` | 52/171 | 386/780 (49%) |
+| `-O 3` | 56/171 | 351/780 (45%) |
+| `-O 4` | 51/170 | 336/764 (44%) |
+| `-K SIZE` | 54/171 | 384/780 (49%) |
+| `-K SPEED` | 52/170 | 336/764 (44%) |
 
 The five functions still differing at `-O 1` and above come down to register
 and stack-frame choices under register pressure, and to common `long`
@@ -63,12 +63,12 @@ README). It is compiled only, never run, and none of it is included here.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 25/171 | 715/846 (85%) |
-| `-O 1` | 21/171 | 371/780 (48%) |
-| `-O 3` | 24/171 | 337/780 (43%) |
-| `-O 4` | 22/170 | 322/764 (42%) |
-| `-K SIZE` | 23/171 | 369/780 (47%) |
-| `-K SPEED` | 23/170 | 322/764 (42%) |
+| `-O 0` | 65/171 | 716/846 (85%) |
+| `-O 1` | 52/171 | 386/780 (49%) |
+| `-O 3` | 56/171 | 351/780 (45%) |
+| `-O 4` | 51/170 | 336/764 (44%) |
+| `-K SIZE` | 54/171 | 384/780 (49%) |
+| `-K SPEED` | 52/170 | 336/764 (44%) |
 
 Every file compiles at every level, so there are no compile failures. The
 function totals differ between levels because the optimiser inlines and
@@ -89,10 +89,10 @@ far-data models):
 
 | Options | Files identical |
 |---|---|
-| `-O 0` | 194/196 |
-| `-O 1` | 118/196 |
-| `-O 4` | 102/196 |
-| `-K SIZE` | 116/196 |
+| `-O 0` | 65/171 | 716/846 (85%) |
+| `-O 1` | 52/171 | 386/780 (49%) |
+| `-O 4` | 51/170 | 336/764 (44%) |
+| `-K SIZE` | 54/171 | 384/780 (49%) |
 
 At `-O 0` only `_doscan` still differs. At the optimised levels, the largest
 remaining class is which far-pointer locals are kept in registers.

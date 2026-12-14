@@ -247,6 +247,21 @@ reordering puts side by side are folded: `((x * 3.0) * y) * 5.0` is
 `(x * 15.0) * y`, `(3.0 / x) * 5.0` is `15.0 / x`, but `(x * 3.0) * 5.0` stays
 `(x * 5.0) * 3.0` (NOFRFOLD; probes l38, l39).
 
+A chain of one commutative op whose leaves are all plain variables (or
+constants, none of them in the first two places), of any shape, follows
+one recursive rule (NOFRTREE). Let h(leaf) = [leaf], h of a pair of
+leaves = the two in source order, h of a leaf and a chain = rev(h(chain))
+then the leaf, and h of two chains = rev(h(right)) then rev(h(left)). The
+terms are rev(h(e)), worked left to right, and the first two are then put
+in declaration order, latest declared first (`double a, b, c;`: `(a * b) *
+c` is `(c * a) * b`; with `double d, c, b, a;` it is `(a * c) * b`). This
+was found by running every tree of three to six distinct variables, and
+every naming of the three- and four-term shapes, through the original at
+-O 4 (probes l42 to l46, 195 functions); the rule matches all of them, and
+`(x * y) * (2.0 * (z * 3.0))` (l41 g5) as well. Locals set just before
+(l46 k9-k12) are not covered: the original keeps the last one made on the
+stack and uses it in place.
+
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
 three deep (probe l37_fold u1, u3, u6, u9, l38 c9). These change results.
@@ -305,7 +320,7 @@ the original's departures from IEEE 754, NaNs, conversions, condition
 codes, registers) are in `asm/NOTES.md`, each learnt by running
 lib905m.lib as a black box in an emulator. Differential result: the same
 drivers linked with ours and with lib905m.lib give identical output on all
-17 data sets (about 21,000 cases) and identical condition codes on 3,248
+18 data sets (about 21,000 cases) and identical condition codes on 3,248
 comparisons and tests. There is no FSUB or FSUBL in lib905m.lib, and none
 in ours.
 
@@ -604,6 +619,32 @@ buffer for a returned double can overlap the arguments (seed 125, not
 modelled).
 
 ## Wrong code in master, found on the way
+
+Found by the float fuzzer at -O 4 (seeds 800-829), all three in integer
+or shared code:
+- A narrowing cast tested for zero, `if ((unsigned int)x)` with x a long
+  (at every level): the long was loaded with MOVL and the branch taken on
+  its flags, so all 32 bits were tested. The original adds `NEGW A` (and
+  `ZEXT` before it for a byte), testing the low word (probe l48).
+  NONARROWT. This miscompiled our own runtime: in rtlfp_fmul, `if
+  ((u16)ll) m |= 1;` set the sticky bit whenever ll was not zero, so a
+  product exactly halfway between two floats whose low 16 bits were zero
+  rounded up: 17012.0f * 17012.0f gave 0x4D8A0025, lib905m.lib 0x4D8A0024
+  (seed 829; run: `rtlfpc.c` compiled by the original links and gives the
+  library's answer, ours did not). `rtlfpc.asm` is regenerated, and the
+  data set fixed/s_multie.c added (it fails with the old runtime).
+- A loop whose body ends in an if that made no code (`for (j = 0; j < 2;
+  j++) { if (b) { } }`) at -O 3 and up: the late pass's step join renamed
+  the body's own top label, which the jump back still used, so the
+  assembly named a label that was never defined (seed 805, link error).
+  The step join now leaves the top label alone (NOSJTOP). The original
+  removes the empty loop altogether; that is not matched.
+- `ps->f = f0(1.0f, ps->d, (int)(float)guc)` (seed 814; also an integer
+  member as the target): an internal error, "RW0 live across a struct
+  copy". The double argument is copied to its slot by MOVSI (counting in
+  RW0) while a later argument is worked out; the store's pointer was in
+  RW0. Like the original, the pointer now goes in RW1 (NOHELDCOPY; probe
+  l47, matches at -O 0 and -O 1).
 
 Far data (-model LARGE or COMPACT), all three in integer code too, found
 with our own probes compiled by the original (l02_madr, l03_padd,

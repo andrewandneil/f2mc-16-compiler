@@ -203,6 +203,76 @@ fn pair(a: &Expr, c: &Expr, op2: BinOp, f: bool, top: &Expr) -> Option<Expr> {
     }
 }
 
+/// A chain of one commutative op over plain variables and constants only,
+/// of any shape: the original's order (NOFRTREE; probes l42-l46, all 195
+/// shapes and namings of three to six variables; l41 g5 with constants).
+/// With `h` of a leaf the leaf, of a pair of leaves the two in order, of a
+/// leaf and a chain `rev(h(chain)) ++ [leaf]`, and otherwise `rev(h(r)) ++
+/// rev(h(l))`, the terms are `rev(h(e))`, the first two of them then put
+/// latest-declared first. A constant among the first two: left to the
+/// rules below (not probed; NOFRTREEK keeps constants out altogether).
+fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
+    fn h<'a>(e: &'a Expr, op: BinOp, f: bool, top: &Expr, out: &mut Vec<&'a Expr>) -> bool {
+        match link(e, f, top) {
+            Some((o, a, b)) => {
+                if o != op {
+                    return false;
+                }
+                let la = link(a, f, top).is_none();
+                let lb = link(b, f, top).is_none();
+                if la && lb {
+                    if !var(a) || !var(b) {
+                        return false;
+                    }
+                    out.push(a);
+                    out.push(b);
+                    return true;
+                }
+                // (a leaf last; otherwise the right side first)
+                let (p, q) = if lb { (a, b) } else { (b, a) };
+                for s in [p, q] {
+                    let mut x = vec![];
+                    if !h(s, op, f, top, &mut x) {
+                        return false;
+                    }
+                    out.extend(x.into_iter().rev());
+                }
+                true
+            }
+            None => {
+                out.push(e);
+                var(e)
+            }
+        }
+    }
+    fn var(e: &Expr) -> bool {
+        matches!(peel(e).kind, ExprKind::Var(..)) || std::env::var("NOFRTREEK").is_err() && kval(e).is_some()
+    }
+    fn key(e: &Expr) -> u32 {
+        match &peel(e).kind {
+            ExprKind::Var(v) => v.borrow().id,
+            _ => 0,
+        }
+    }
+    let mut v = vec![];
+    if !comm(op) || !h(e, op, f, e, &mut v) || v.len() < 3 {
+        return None;
+    }
+    v.reverse();
+    // (a constant among the first two: not worked out)
+    if kval(v[0]).is_some() || kval(v[1]).is_some() || v.iter().all(|x| kval(x).is_some()) {
+        return None;
+    }
+    if key(v[1]) > key(v[0]) {
+        v.swap(0, 1);
+    }
+    let mut x = bin(op, v[0].clone(), v[1].clone(), e);
+    for y in &v[2..] {
+        x = bin(op, x, (*y).clone(), e);
+    }
+    Some(x)
+}
+
 /// The chain rooted at e, reordered (None: left alone).
 fn reorder(e: &Expr) -> Option<Expr> {
     let ExprKind::Bin(op2, l, r) = &peel(e).kind else { return None };
@@ -215,6 +285,11 @@ fn reorder(e: &Expr) -> Option<Expr> {
     crate::ast::walk_expr(e, &mut |y| z |= zero(y) && y.ty.is_float());
     if z {
         return None;
+    }
+    if std::env::var("NOFRTREE").is_err() {
+        if let Some(x) = tree(e, *op2, f) {
+            return Some(x);
+        }
     }
     let ll = link(l, f, e);
     let rl = link(r, f, e);
