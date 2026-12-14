@@ -23432,6 +23432,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.emit(&format!("{}{}", if inc { "INC" } else { "DEC" }, s), &m.fmt());
                 return;
             }
+            // (a far pointer: the whole long stepped, not its offset word:
+            // wrong code before (the bank not carried); gold probe fpinc a1)
+            if sz == 4 {
+                self.far_ptr_step(inc, step as i64, &m, &x.ty.unqual());
+                return;
+            }
             self.load_const(step as i64, 2, false);
             self.emit(if inc { "ADDW" } else { "SUBW" }, &format!("{}, A", m.fmt()));
             return;
@@ -23446,6 +23452,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.store_mem(&m, &ty);
             return;
         }
+        if step != 1 && sz == 4 {
+            self.far_ptr_step(inc, step as i64, &m, &x.ty.unqual());
+            return;
+        }
         if step != 1 {
             self.load_const(step as i64, 2, false);
             self.emit(if inc { "ADDW" } else { "SUBW" }, &format!("{}, A", m.fmt()));
@@ -23457,6 +23467,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             _ => "W",
         };
         self.emit(&format!("{}{}", if inc { "INC" } else { "DEC" }, s), &m.fmt());
+    }
+
+    /// A far pointer in memory stepped by more than one: as a long.
+    fn far_ptr_step(&mut self, inc: bool, step: i64, m: &Mem, ty: &Ty) {
+        let direct = !matches!(m, Mem::RegL(..) | Mem::AtA | Mem::InA | Mem::InAx);
+        if inc && direct {
+            self.load_const(step, 4, false);
+            self.emit("ADDL", &format!("A, {}", m.fmt()));
+        } else {
+            self.load_mem(m, ty);
+            self.emit(if inc { "ADDL" } else { "SUBL" }, &format!("A, #{}", step));
+        }
+        self.store_mem(m, ty);
     }
 
     /// A += step / A -= step on a word.
