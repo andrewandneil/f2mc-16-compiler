@@ -10331,7 +10331,9 @@ impl<'a> Gen<'a> {
                             continue;
                         }
                         // (a long just read through a far pointer: kept too)
-                        let via_ptr = std::env::var("NOVIAPTR").is_err() && matches!(out.last(), Some(Line::Ins(o, a)) if (o == "MOVL" || std::env::var("NOVIAPTRADD").is_err() && matches!(o.as_str(), "ADDL" | "SUBL")) && a.starts_with("A, ADB:@RW"));
+                        let via_ptr = std::env::var("NOVIAPTR").is_err() && matches!(out.last(), Some(Line::Ins(o, a)) if (o == "MOVL" || std::env::var("NOVIAPTRADD").is_err() && matches!(o.as_str(), "ADDL" | "SUBL") || std::env::var("NOVIAPTRBIT").is_err() && matches!(o.as_str(), "ANDL" | "ORL" | "XORL")) && a.starts_with("A, ADB:@RW"));
+                        // (NOVIAPTRBIT: ANDL, ORL, XORL likewise; wrong code
+                        // before, gold probe l24_flcall j5)
                         // (NOVIAPTRADD: a sum ending in the add from far
                         // memory kept too; wrong code before, the bank load
                         // replaced the sum (gold probe l02_madr x1))
@@ -10340,7 +10342,22 @@ impl<'a> Gen<'a> {
                         let popped = std::env::var("NOPOPBANK").is_err() && out.len() == at + 2
                             && matches!(&out[at], Line::Ins(o, a) if o == "POPW" && a == "A")
                             && matches!(&out[at + 1], Line::Ins(o, a) if o == "POPW" && a == "AH");
-                        if cur.as_ref() != Some(&key) && far && long && store_a && !popped && ((out.len() > at || ret_a) && (keep_a || std::env::var("NOLONGKEEP").is_err() && computed(&out[at..])) || via_ptr) {
+                        // (a mark for the bank, A free there, no ADB use since:
+                        // the bank at the mark, nothing kept (NOLONGHERE; was
+                        // the long kept in RL0 over a value held there: wrong
+                        // code, gold probe l24_flcall h9))
+                        let here = if cur.as_ref() != Some(&key) && far && long && std::env::var("NOLONGHERE").is_err() {
+                            out.iter().rposition(|x| matches!(x, Line::Label(_) | Line::Br(..) | Line::Raw(_)))
+                                .filter(|&k| k >= at && matches!(&out[k], Line::Raw(m) if m == BANK_HERE) && !out[k..].iter().any(|x| matches!(x, Line::Ins(_, a) if a.contains("ADB"))))
+                        } else {
+                            None
+                        };
+                        if let Some(k) = here {
+                            for (j, b) in bank(&sym).into_iter().enumerate() {
+                                out.insert(k + 1 + j, b);
+                            }
+                            cur = Some(key);
+                        } else if cur.as_ref() != Some(&key) && far && long && store_a && !popped && ((out.len() > at || ret_a) && (keep_a || std::env::var("NOLONGKEEP").is_err() && computed(&out[at..])) || via_ptr) {
                             // a long value kept in RL0 across the bank load
                             // (not again when just stored from there)
                             let n = out.len();
@@ -10535,6 +10552,12 @@ impl<'a> Gen<'a> {
                     // A given up: the bank can be loaded from here on
                     let sink = (op == "PUSHW" && args == "A")
                         || (far && op == "MOVSI")
+                        // (far data: A's value taken into a register by an
+                        // operation, as by a move (NOREGOPSINK; was the bank
+                        // set between a call and its argument's pop, the
+                        // call's value lost: wrong code, gold probe
+                        // l25_fwcall w7))
+                        || (far && matches!(op, "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW") && args.starts_with("RW") && args.ends_with(", A") && std::env::var("NOREGOPSINK").is_err())
                         || (op == "MOVW" && args.starts_with("RW") && (args.ends_with(", A") || far && args.contains(", ADB:")))
                         || (op == "MOVL" && args.starts_with("RL") && args.ends_with(", A")
                             // (not a float's sign flipped in a pair: A
@@ -16167,9 +16190,70 @@ impl<'a> Gen<'a> {
                             && g.mem_operand(x).is_none()
                     };
                     let (fa, fb) = (far(self, a), far(self, b));
-                    if fa != fb && (fb || op != BinOp::Sub) {
+                    // (a subtraction from a far long with a call on the right:
+                    // as below, the difference made from RL0 and RL2
+                    // (NOFARLCALL; gold probe l24_flcall h5))
+                    let sub_call = fa && !fb && op == BinOp::Sub && has_call(b) && std::env::var("NOFARLCALL").is_err();
+                    if fa != fb && (fb || op != BinOp::Sub || sub_call) {
                         let (f, o) = if fb { (b, a) } else { (a, b) };
                         let ExprKind::Deref(p) = &strip_casts(f).kind else { unreachable!() };
+                        // (a call in the other operand, which may set ADB: the
+                        // far long read into RL0 before it, or the call made
+                        // first and kept in RL0 (NOFARLCALL; was ADB set before
+                        // the call and read after it: wrong code; gold probe
+                        // l24_flcall))
+                        if has_call(o) && std::env::var("NOFARLCALL").is_err() {
+                            self.use_reg(0);
+                            self.use_reg(1);
+                            if fa {
+                                self.far_ptr_addr(p);
+                                self.emit("MOVW", "RW0, A");
+                                self.emit0("SWAPW");
+                                self.emit("MOV", "ADB, A");
+                                self.emit("MOVL", "A, ADB:@RW0");
+                                self.emit("MOVL", "RL0, A");
+                                let tm = self.taken_mask;
+                                self.taken_mask |= 0x03;
+                                self.ev(o);
+                                self.taken_mask = tm;
+                                if op == BinOp::Sub {
+                                    self.use_reg(4);
+                                    self.use_reg(5);
+                                    self.emit("MOVL", "RL2, A");
+                                    self.emit("MOVL", "A, RL0");
+                                    self.emit("SUBL", "A, RL2");
+                                } else {
+                                    self.emit(&format!("{}L", ins), "A, RL0");
+                                }
+                            } else {
+                                self.ev(o);
+                                self.emit("MOVL", "RL0, A");
+                                let tm = self.taken_mask;
+                                self.taken_mask |= 0x03;
+                                // (the far address made into RW4 (its bank first
+                                // where it is a pointer variable plus an
+                                // index), the call's value the operand's left)
+                                let simple = matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, q, ix) if matches!(strip_casts(q).kind, ExprKind::Var(_)) && !has_call(ix) && !calls_helper(ix) && matches!(self.mem_operand(strip_casts(q)), Some(Mem::Sym(_, 0, Space::Far))));
+                                let m = if simple {
+                                    self.far_ptr_addr(p);
+                                    self.use_reg(4);
+                                    self.emit("MOVW", "RW4, A");
+                                    self.emit0("SWAPW");
+                                    self.emit("MOV", "ADB, A");
+                                    "ADB:@RW4".to_string()
+                                } else {
+                                    let rt = self.rt;
+                                    self.rt = 4;
+                                    let m = self.address_operand(strip_casts(f));
+                                    self.rt = rt;
+                                    m.fmt()
+                                };
+                                self.taken_mask = tm;
+                                self.emit("MOVL", "A, RL0");
+                                self.emit(&format!("{}L", ins), &format!("A, {}", m));
+                            }
+                            return;
+                        }
                         self.ev(p);
                         self.use_reg(0);
                         self.emit("MOVW", "RW0, A");
@@ -21376,6 +21460,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             Line::Label(..) | Line::Br(..) => false,
                             _ => true,
                         });
+                        if sz == 4 && !ty.is_struct() && {
+                            self.out.truncate(n_addr);
+                            let done = self.far_ptr_ix_call(l, r, &ty);
+                            if !done {
+                                self.out.extend(addr.iter().cloned());
+                            }
+                            done
+                        } {
+                            return;
+                        }
                         if !clean || sz > 4 || ty.is_struct() {
                             self.emit("???", "far store with a call on the right");
                             return;

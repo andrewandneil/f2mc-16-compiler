@@ -179,7 +179,11 @@ far address, destination far address pushed in that order, then `ADDSP
 Switches: NOFARDOP (all of it), NOFARDTMP, NOFARO1CP, NOFARNEG, NOMCKIND, NOBNKHINT,
 NOVALJOIN, NOADDSPB, NOFARIXPRE, NOFARDK, NOFARDPTR, NOFARFOP, NOFARFORD,
 NONEGSINK, NOFTOBXF, NOFARIXH, NOPOPBANK, NOCALLKEEP, NORL2SINK,
-NOFARLCOMP, NOFARLVAR, NOFARLCAST, NOFARBLKCALL.
+NOFARLCOMP, NOFARLVAR, NOFARLCAST, NOFARBLKCALL, NOFARCONDO1 (-O 1: a ?:'s
+double arm popped straight into the ?:'s temporary, no slot: o12_cframe),
+NOFARPIXC (`pf[k] = f(...)`, a long or float: pointer in RL0, scaled
+index in RL3, call, value in RL2, the sum into RW0 and ADB: s09_pcall
+g6), NOFARLCALL, NOLONGHERE, NOVIAPTRBIT, NORLMEMF, NOREGOPSINK.
 
 ## Runtime helpers
 
@@ -486,6 +490,37 @@ l08_valj, l09_pst, l10_psth, l11_psts):
   correctly). NOFARBLKCALL counts every far block copy, and every double
   read from a member or through a pointer, as a call; and no RW0 save is
   made about a far copy (it does not count in RW0; NOFARNOSAVE).
+
+- Far data, a long read through a far pointer with a call in the other
+  operand (`gx = ql[k] + fl(k)`, `fl(k) + ql[k]`, `fl(k) - ql[k]`, `&`,
+  `|`; l24_flcall): master set the element's address and ADB, made the
+  call, then read `ADB:@RW0` after it; a called function sets ADB as it
+  likes (none of the original's functions saves it), so the read went to
+  whatever bank the callee left. Worse, with the call on the left its
+  result was kept in RL0 and the bank pass then kept the index in RL0 too
+  (`MOVL RL0, A` over it), so the sum used the index for the call's
+  value. The original reads the element into RL0 before the call (left)
+  or keeps the call's value in RL0 and makes the address in RW4, the bank
+  set before the index (right). NOFARLCALL; the bank at the mark in the
+  long-keep branch, NOLONGHERE. With ANDL/ORL/XORL the bank load for the
+  store also replaced the result (`ANDL A, ADB:@RW4; MOV A, #bnksym _gx`):
+  NOVIAPTRBIT.
+- Far data, a word value kept in a register over a call and then added
+  to (`gi = ps->b + fi(k) + ps->a`, l25_fwcall w7): the bank pass put the
+  next bank load straight after `CALLP`, before the argument's `POPW AH`;
+  `MOV A, #bnksym` moves AL (the call's value) into AH and the pop then
+  replaced it, so `ADDW RW0, A` added the bank number. An operation from A
+  into a register (`ADDW RW0, A`) now gives A up as a move does
+  (NOREGOPSINK).
+- `pl[k] = ql[k] + fl(k)` (a far element stored from a value with a far
+  element read and a call): master stored into `ql[k]`, not `pl[k]` (RW0,
+  the destination's address, replaced by the source's), and read `ql[k]`
+  after the call with ADB set before it. Master now stops with an internal
+  error there ("far store with a call on the right"), which is safe; the
+  original's form, with frame temporaries, is not done yet.
+- `-O 1 -model LARGE`: the reload of a far variable just stored was kept
+  (`MOVW ADB:_i, A; MOVW A, ADB:_i; BEQ`; the original tests the store's
+  flags, as with near data). Not wrong code (NORLMEMF; s05_lnot).
 
 Found in this branch's own float code and fixed (no switch kept where
 the old form was simply wrong): a far float operand's bank set between

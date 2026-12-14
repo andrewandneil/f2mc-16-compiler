@@ -762,7 +762,9 @@ impl Planner {
                 }
                 free_slot(t);
             }
-            _ if fard() && !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(strip_dcasts(l).kind, ExprKind::Var(_))) => {
+            // (-O 1: a ?:'s arm popped straight into its temporary, as
+            // into a named variable (NOFARCONDO1; gold probe o12_cframe c1))
+            _ if fard() && !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && (matches!(strip_dcasts(l).kind, ExprKind::Var(_)) || matches!(l.kind, ExprKind::Cond(..)) && std::env::var("NOFARCONDO1").is_err())) => {
                 self.push(r);
                 let t = alloc_slot();
                 free_slot(t);

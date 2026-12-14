@@ -122,6 +122,80 @@ impl<'a> Gen<'a> {
         Some((sym, d, sh))
     }
 
+    /// `p[i] = f(...)`, a long or float through a far pointer variable at
+    /// a computed index: the pointer in RL0, the scaled index in RL3, then
+    /// the call, its value in RL2, the address summed into RW0 and ADB
+    /// (NOFARPIXC; gold probe s09_pcall g6).
+    pub(super) fn far_ptr_ix_call(&mut self, l: &Expr, r: &Expr, ty: &crate::ast::Ty) -> bool {
+        if std::env::var("NOFARPIXC").is_ok() || ty.size(&self.m) != 4 || ty.is_struct() || !has_call(r) {
+            return false;
+        }
+        let ExprKind::Deref(e) = &strip_casts(l).kind else { return false };
+        let ExprKind::Bin(BinOp::Add, p, ix) = &e.kind else { return false };
+        if !p.ty.is_far_ptr(&self.m) || self.mem_operand(p).is_none() || has_call(ix) || calls_helper(ix) || const_of(ix).is_some() {
+            return false;
+        }
+        // (only a plain call, its arguments reading nothing through a
+        // pointer: RL0 and RL3 are held over it)
+        let ExprKind::Call(_, args) = &strip_casts(r).kind else { return false };
+        let mut deep = false;
+        for a in args.iter() {
+            crate::ast::walk_expr(a, &mut |x| deep |= matches!(x.kind, ExprKind::Deref(_) | ExprKind::Call(..) | ExprKind::Member(..)));
+        }
+        if deep || args.iter().any(calls_helper) {
+            return false;
+        }
+        let (p, ix) = ((**p).clone(), (**ix).clone());
+        for k in [0, 1, 4, 5, 6, 7] {
+            self.use_reg(k);
+        }
+        self.ev(&p);
+        self.emit("MOVL", "RL0, A");
+        self.ev(&ix);
+        self.emit("MOVL", "RL3, A");
+        let tm = self.taken_mask;
+        self.taken_mask |= 0xC3;
+        self.ev(r);
+        self.taken_mask = tm;
+        self.emit("MOVL", "RL2, A");
+        self.emit("MOVL", "A, RL0");
+        self.emit("ADDL", "A, RL3");
+        self.emit("MOVW", "RW0, A");
+        self.emit0("SWAPW");
+        self.emit("MOV", "ADB, A");
+        self.emit("MOVL", "A, RL2");
+        self.store_mem(&Mem::Adb(0, 0), ty);
+        true
+    }
+
+    /// A far address `q + i` (q a far pointer variable) made with q's bank
+    /// set before the index, A free there (the bank pass would otherwise
+    /// keep the index in RL0 over the bank load); any other address as it
+    /// comes. True when the first form was used (gold probe l24_flcall).
+    pub(super) fn far_ptr_addr(&mut self, p: &Expr) -> bool {
+        let pq = match &strip_casts(p).kind {
+            ExprKind::Bin(BinOp::Add, q, ix) if matches!(strip_casts(q).kind, ExprKind::Var(_)) && !has_call(ix) && !calls_helper(ix) => {
+                match self.mem_operand(strip_casts(q)) {
+                    Some(Mem::Sym(sy, 0, Space::Far)) => Some((sy, (**ix).clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match pq {
+            Some((sy, ix)) => {
+                self.out.push(Line::Raw(BANK_HERE.into()));
+                self.ev(&ix);
+                self.emit("ADDL", &format!("A, ADB:{}", sy));
+                true
+            }
+            None => {
+                self.ev(p);
+                false
+            }
+        }
+    }
+
     /// A double stored through a far pointer from a call: the pointer set
     /// aside in RL0 before the call (NOFARDPTR; gold probe l16_fdcall).
     pub(super) fn far_dst_ptr(&mut self, l: &Expr, r: &Expr) -> Option<(String, i32, u32)> {

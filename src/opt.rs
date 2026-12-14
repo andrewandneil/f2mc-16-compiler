@@ -3505,7 +3505,9 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
     for (i, l) in body.iter().enumerate() {
         if let Line::Ins(op, a) = l {
             // (a word just stored through a pointer or to a symbol: A holds it)
-            if op == "MOVW" && (a.starts_with("A, @") || a.starts_with("A, _") || a.starts_with("A, S:_")) && !a.contains("+_") && std::env::var("NORLMEM").is_err() {
+            // (far data too: a far symbol just stored, the bank unchanged
+            // (NORLMEMF; gold probe s05_lnot at -O 1 -model LARGE))
+            if op == "MOVW" && (a.starts_with("A, @") || a.starts_with("A, _") || a.starts_with("A, S:_") || a.starts_with("A, ADB:_") && std::env::var("NORLMEMF").is_err()) && !a.contains("+_") && std::env::var("NORLMEM").is_err() {
                 let src = &a[3..];
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let vol = out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}volrd"));
