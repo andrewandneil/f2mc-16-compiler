@@ -110,5 +110,5 @@ These checks run on all of the output above, and each has a regression file
 across every memory model and optimisation level. They cover register
 clobbers, far-bank handling, narrowing to bytes, increments used as values,
 and index registers changed in place. Bugs found in the original compiler
-are listed in [ORIGINAL-BUGS.md](../ORIGINAL-BUGS.md). By default we
+are listed in [ORIGINAL-BUGS.md](ORIGINAL-BUGS.md). By default we
 reproduce them, for byte-identical output.

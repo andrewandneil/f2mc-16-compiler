@@ -12396,7 +12396,7 @@ impl<'a> Gen<'a> {
     fn ev_body(&mut self, e: &Expr) {
         // (original bug: a near pointer cast to unsigned char, then widened
         // to a long: the byte cast dropped, the whole word zero-extended
-        // (NOPTRBYTEW; ORIGINAL-BUGS.md; ext EI2OS.c))
+        // (NOPTRBYTEW; docs/ORIGINAL-BUGS.md; ext EI2OS.c))
         if let ExprKind::Cast(x, _) = &e.kind {
             if let ExprKind::Cast(p, _) = &x.kind {
                 if e.ty.is_integer() && e.ty.size(&self.m) == 4 && x.ty.is_integer() && !x.ty.is_signed() && x.ty.size(&self.m) == 1
