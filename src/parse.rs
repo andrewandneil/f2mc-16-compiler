@@ -52,6 +52,8 @@ pub struct Unit {
     pub globals: Vec<VarRef>,
     pub errors: usize,
     pub intvects: Vec<(String, u32, u32)>,
+    /// `#pragma intvect f n b`: the bank byte of vector n (.DATA.E/.DATA.B)
+    pub intbanks: std::collections::HashMap<u32, u32>,
     /// `#pragma defvect f`: every vector no intvect sets
     pub defvect: Option<String>,
     pub pragmas: Vec<(u32, Vec<String>)>,
@@ -123,6 +125,7 @@ impl<'a> Parser<'a> {
                 globals: vec![],
                 errors: 0,
                 intvects: vec![],
+                intbanks: Default::default(),
                 defvect: None,
                 pragmas: vec![],
                 tok_lines: Default::default(),
@@ -246,6 +249,26 @@ impl<'a> Parser<'a> {
             }
             self.external_decl();
         }
+        // (a vector's function defined or declared, not __interrupt: a
+        // warning at the file's end, the vector dropped (NOW1338C; vect
+        // probe plainfn))
+        if std::env::var("NOW1338C").is_err() && !self.unit.intvects.is_empty() {
+            let end = self.t.last().map_or(1, |t| t.line + 1);
+            let f = self.files.first().cloned().unwrap_or_default();
+            let globals = self.unit.globals.clone();
+            let mut bad = vec![];
+            for (name, _, _) in &self.unit.intvects {
+                let plain = globals.iter().any(|v| {
+                    let b = v.borrow();
+                    &*b.name == name.as_str() && matches!(&b.ty.kind, TyKind::Func(ft) if !ft.interrupt)
+                });
+                if plain && !bad.contains(name) {
+                    eprintln!("*** {}({}) W1338C: #pragma intvect: invalid type of interrupt function `{}'", f, end, name);
+                    bad.push(name.clone());
+                }
+            }
+            self.unit.intvects.retain(|(n, _, _)| !bad.contains(n));
+        }
         self.unit
     }
 
@@ -284,8 +307,28 @@ impl<'a> Parser<'a> {
             return;
         }
         if words.first().map(|w| w == "intvect").unwrap_or(false) && words.len() >= 3 {
-            let n = crate::pp::parse_int(&words[2]).unwrap_or(0) as u32;
-            self.unit.intvects.push((words[1].clone(), n, line));
+            let f = self.files.get(self.file() as usize).cloned().unwrap_or_default();
+            // (not an unsigned number (H'0C, -1): a warning, no vector
+            // (NOW1376C; vect probe hexnum))
+            let num = crate::pp::parse_int(&words[2]).filter(|_| words[2].as_bytes()[0].is_ascii_digit());
+            let bank = words.get(3).and_then(|w| crate::pp::parse_int(w));
+            if num.is_none() && std::env::var("NOW1376C").is_err() {
+                eprintln!("*** {}({}) W1376C: #pragma intvect: vector number should be an integer value without sign", f, line);
+            } else {
+                let n = num.unwrap_or(0) as u32;
+                // (a second function on one vector: an error (NOE4224C;
+                // vect probe dup))
+                if self.unit.intvects.iter().any(|(g, m, _)| *m == n && *g != words[1]) && std::env::var("NOE4224C").is_err() {
+                    eprintln!("*** {}({}) E4224C: #pragma intvect: the same vectornumber is expected", f, line);
+                    self.unit.errors += 1;
+                } else {
+                    self.unit.intvects.push((words[1].clone(), n, line));
+                    // (a third argument: the bank byte (NOINTBANK; vect probe bank))
+                    if let (Some(b), true) = (bank, std::env::var("NOINTBANK").is_err()) {
+                        self.unit.intbanks.insert(n, b as u32);
+                    }
+                }
+            }
         }
         if words.first().map(|w| w == "defvect").unwrap_or(false) && words.len() >= 2 && std::env::var("NODEFVECT").is_err() {
             self.unit.defvect = Some(words[1].clone());

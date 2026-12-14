@@ -109,7 +109,44 @@ fn align_up(a: u32, al: u32) -> u32 {
 
 pub fn link(objs: &[Object], opt: &Options) -> Linked {
     let mut errors = Vec::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
+    // located sections: a name given twice (W1307L, once a name), then each
+    // pair that overlaps, by start address, ties in object order (W1308L)
+    // (vector probes twofiles, reset8, defvect2: FLNK907S's messages)
+    {
+        let mut loc: Vec<(u32, u32, &str)> = Vec::new();
+        for o in objs {
+            for s in &o.sections {
+                if let Some(a) = s.locate {
+                    loc.push((a, s.size, s.name.as_str()));
+                }
+            }
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut dup: Vec<&str> = Vec::new();
+        for &(_, _, n) in &loc {
+            if seen.contains(&n) {
+                if !dup.contains(&n) {
+                    dup.push(n);
+                }
+            } else {
+                seen.push(n);
+            }
+        }
+        for n in dup {
+            warnings.push(format!("*** W1307L: Duplicate section name exist ({})", n));
+        }
+        loc.sort_by_key(|x| x.0);
+        for i in 0..loc.len() {
+            for j in i + 1..loc.len() {
+                let (a, sa, na) = loc[i];
+                let (b, sb, nb) = loc[j];
+                if sa > 0 && sb > 0 && b < a + sa && a < b + sb {
+                    warnings.push(format!("*** W1308L: Overlap located section ({}, {})", na, nb));
+                }
+            }
+        }
+    }
 
     // combine sections in order of first appearance
     let mut comb: Vec<Combined> = Vec::new();

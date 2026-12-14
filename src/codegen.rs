@@ -263,6 +263,8 @@ pub struct Gen<'a> {
     far_member_small: bool,
     /// (a long member stored with a call on the right)
     fm_call: bool,
+    /// A far pointer difference being divided (its address in RW0).
+    pdiff_div: bool,
     /// (locals set only to the address of a named object)
     obj_ptrs: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     pinc_pending: Vec<(String, String, String)>,
@@ -741,6 +743,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             ta_last: vec![],
             far_member_small: false,
             fm_call: false,
+            pdiff_div: false,
             obj_ptrs: Default::default(),
             pinc_pending: vec![],
             cond_desc: 0,
@@ -1831,7 +1834,10 @@ impl<'a> Gen<'a> {
                                 let _ = writeln!(head, "\t.DATAB.L\t{}, _{}", run, d);
                                 run = 0;
                             }
-                            let _ = writeln!(head, "\t.DATA.L\t_{}", f);
+                            match unit.intbanks.get(&((0xFFFFFC - a) / 4)) {
+                                Some(b) => { let _ = writeln!(head, "\t.DATA.E\t_{}\n\t.DATA.B\t{}", f, b); }
+                                None => { let _ = writeln!(head, "\t.DATA.L\t_{}", f); }
+                            }
                         }
                         None => run += 1,
                     }
@@ -1850,7 +1856,12 @@ impl<'a> Gen<'a> {
                 if next != Some(*a) && *a != 0xFFFC00 {
                     let _ = writeln!(head, "\t.ORG\tH'{:06X}", a);
                 }
-                let _ = writeln!(head, "\t.DATA.L\t_{}", f);
+                // (a bank byte given: the address in three bytes, the bank
+                // in the fourth (NOINTBANK; vect probe bank))
+                match unit.intbanks.get(&((0xFFFFFC - a) / 4)) {
+                    Some(b) => { let _ = writeln!(head, "\t.DATA.E\t_{}\n\t.DATA.B\t{}", f, b); }
+                    None => { let _ = writeln!(head, "\t.DATA.L\t_{}", f); }
+                }
                 next = Some(a + 4);
             }
         }
@@ -15329,12 +15340,28 @@ impl<'a> Gen<'a> {
                 if sz == 4 {
                     // (-O 0: a computed long dividend first too (NODIVLL;
                     // rtl qsort `(hi - lo) / (int)size`))
-                    let o0c = self.level() == 0 && self.rt == 0 && std::env::var("NODIVLL").is_err() && matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Sub | BinOp::Add, ..)) && !has_call(b) && !calls_helper(b);
+                    // (a far pointer difference: the difference first at
+                    // every level (NOPDIFFDL); a power-of-two size at -O 1
+                    // and up: ASRL (NOPDIFFSH; gold w/pd, w/pe, bug
+                    // far-ptrdiff-member `f - tp->p`))
+                    let pdiff = std::env::var("NOPDIFFDL").is_err() && matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::Sub, l, r) if l.ty.is_ptr() && r.ty.is_ptr());
+                    if pdiff && op == BinOp::Div && ty.is_signed() && self.level() >= 1 && std::env::var("NOPDIFFSH").is_err() {
+                        if let Some(c) = const_of(b).filter(|c| *c > 1 && c & (c - 1) == 0) {
+                            let pd0 = std::mem::replace(&mut self.pdiff_div, true);
+                            self.ev(a);
+                            self.pdiff_div = pd0;
+                            self.shift_n("ASRL", c.trailing_zeros());
+                            return;
+                        }
+                    }
+                    let o0c = (self.level() == 0 || pdiff) && self.rt == 0 && std::env::var("NODIVLL").is_err() && matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Sub | BinOp::Add, ..)) && !has_call(b) && !calls_helper(b);
                     if calls_helper(a) || self.rt == 0 && touches_rl2(a) || o0c {
                         // a dividend that calls a helper: first, kept in RL0
                         // (RL3 when RW0 is taken)
                         let (lr, r0) = if self.rt == 0 { (0, 0) } else { (3, 6) };
+                        let pd0 = std::mem::replace(&mut self.pdiff_div, pdiff);
                         self.ev(a);
+                        self.pdiff_div = pd0;
                         self.use_reg(r0);
                         self.use_reg(r0 + 1);
                         self.emit("MOVL", &format!("RL{}, A", lr));
@@ -15942,6 +15969,31 @@ impl<'a> Gen<'a> {
                     // (a local array's address: the index first)
                     let frame_a = matches!(&strip_casts(a).kind, ExprKind::Addr(v) if matches!(self.mem_operand(v), Some(Mem::Frame(_))));
                     if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && !light(self, b) && !frame_a {
+                        // (a far pointer difference, the left in the frame,
+                        // the right read through a far pointer: its address
+                        // first, then the left less it (NOPDIFFADB; gold
+                        // w/pd k m, bug far-ptrdiff-member `f - tp->p`))
+                        if op == BinOp::Sub && self.m.far_data && strip_casts(a).ty.is_ptr() && strip_casts(b).ty.is_ptr()
+                            && strip_casts(b).ty.q & Q_VOLATILE == 0 && std::env::var("NOPDIFFADB").is_err()
+                            && matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_))
+                            && self.mem_operand(strip_casts(b)).is_none()
+                        {
+                            if let Some(ma @ Mem::Frame(_)) = self.mem_operand(strip_casts(a)) {
+                                let n0 = self.out.len();
+                                // (-O 1 and up, not divided: in RW4 (gold w/ptrdiff d6))
+                                let r4 = self.level() >= 1 && !self.pdiff_div && std::env::var("NOPDIFF4").is_err();
+                                let rt0 = self.rt;
+                                if r4 { self.rt = 4; }
+                                let m = self.address_operand(strip_casts(b));
+                                self.rt = rt0;
+                                if matches!(m, Mem::Adb(0, _) | Mem::Adb(4, _)) && !self.out[n0..].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+                                    self.emit("MOVL", &format!("A, {}", ma.fmt()));
+                                    self.emit("SUBL", &format!("A, {}", m.fmt()));
+                                    return;
+                                }
+                                self.out.truncate(n0);
+                            }
+                        }
                         // (-O 0, a long in the frame less a computed value:
                         // the value first, kept in RL0 (NOLSUBR; rtl ftell
                         // `p - stream->rs`))
@@ -15998,7 +16050,9 @@ impl<'a> Gen<'a> {
                             && strip_casts(b).ty.size(&self.m) == 4 && strip_casts(b).ty.q & Q_VOLATILE == 0
                             && matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_))
                             && self.mem_operand(strip_casts(b)).is_none()
-                            && ptr_disp(strip_casts(b)).map_or(false, |(pb, _)| pb.ty.is_far_ptr(&self.m) && matches!(self.mem_operand(strip_casts(pb)), Some(Mem::Frame(_))))
+                            && ptr_disp(strip_casts(b)).map_or(false, |(pb, _)| pb.ty.is_far_ptr(&self.m) && (matches!(self.mem_operand(strip_casts(pb)), Some(Mem::Frame(_)))
+                                // (a pointer difference: a base pointer in any memory (NOPDIFFADB; gold w/ptrdiff d7))
+                                || strip_casts(b).ty.is_ptr() && strip_casts(a).ty.is_ptr() && self.mem_operand(strip_casts(pb)).is_some() && std::env::var("NOPDIFFADB").is_err()))
                         {
                             let n0 = self.out.len();
                             let m = self.address_operand(strip_casts(b));
@@ -20472,7 +20526,23 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     // change ADB (was ADB set before the call: wrong code;
                     // rtl _fsetup `f->bptr = malloc(BUFSIZ)`))
                     let call = sz == 4 && matches!(&sr.kind, ExprKind::Call(_, args) if args.iter().all(|a| matches!(strip_casts(a).kind, ExprKind::Const(_) | ExprKind::Var(_))));
-                    if self.rt == 0 && sz == 4 && (!want || call) && n >= 3 && (call || std::env::var("NOFARLPTR").is_err())
+                    // (-O 1 and up, the value read through a register
+                    // variable: not here, as the allocator may have put
+                    // the variable in RL0 (NOFARLPTRV; the value first
+                    // instead (NOADBVAL); an/farmemb ns_halloc, rtl _heap
+                    // _halloc `nb->next = p->next`: wrong code))
+                    let regv = !call && self.level() >= 1 && std::env::var("NOFARLPTRV").is_err() && {
+                        let mut c = sr.clone();
+                        let mut hit = false;
+                        crate::opt::walk_mut(&mut c, &mut |x| {
+                            if let ExprKind::Var(v) = &x.kind {
+                                if self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)) { hit = true; }
+                            }
+                            false
+                        });
+                        hit
+                    };
+                    if self.rt == 0 && sz == 4 && (!want || call) && n >= 3 && !regv && (call || std::env::var("NOFARLPTR").is_err())
                         && matches!(&self.out[n - 3], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A")
                         && matches!(&self.out[n - 2], Line::Ins(o, _) if o == "SWAPW")
                         && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A")
@@ -20618,23 +20688,43 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // first and kept in RL2 (RL3), the address made after it
                 // (NOADBVAL; rtl _heap `b->next = up->next == up ? b :
                 // up->next` at -O 1: the store went to up's bank))
-                if let Mem::Adb(ar, _) = m {
+                // (far data, a long stored through the pointer held whole in
+                // RL0: the same, where the value's code reads a register
+                // variable, sets ADB or calls (NOFMTEMPV; an/farmemb
+                // ns_halloc, rtl _heap _halloc `nb->next = p->next`: the
+                // allocator moved RL0 off the variable, the bank and offset
+                // words of the store were not moved with it))
+                let temp_l0 = matches!(m, Mem::RegL(0, _)) && self.m.far_data && sz == 4 && self.level() >= 1 && std::env::var("NOFMTEMPV").is_err();
+                let adb_r = match m { Mem::Adb(ar, _) => Some(ar), _ if temp_l0 => Some(0), _ => None };
+                if let Some(ar) = adb_r {
                     if !want && sz <= 4 && !ty.is_struct() && self.out.len() > n_val && std::env::var("NOADBVAL").is_err() {
                         let toks = |a: &str| a.split(|c: char| !c.is_ascii_alphanumeric()).map(|t| t.to_string()).collect::<Vec<_>>();
                         let aw = format!("RW{}", ar);
                         let al = format!("RL{}", ar / 2);
-                        let val = &self.out[n_val..self.out.len() - 1];
+                        let mut ve = self.out.len() - 1;
+                        if temp_l0 {
+                            // (the store's own lowering: not the value's code)
+                            while ve > n_val && matches!(&self.out[ve - 1], Line::Ins(o, a) if matches!((o.as_str(), a.as_str()), ("MOVL", "A, RL2") | ("MOV", "ADB, A") | ("MOVW", "A, RW1") | ("MOVL", "RL2, A"))) {
+                                ve -= 1;
+                            }
+                        }
+                        let val = &self.out[n_val..ve];
                         let hazard = val.iter().any(|x| match x {
                             Line::Ins(o, a) => o.starts_with("CALL") || a == "ADB, A" || a.starts_with(&format!("{}, ", aw)) || a.starts_with(&format!("{}, ", al))
-                                || o.starts_with("XCH") && (a.contains(&aw) || a.contains(&al)),
+                                || o.starts_with("XCH") && (a.contains(&aw) || a.contains(&al))
+                                || temp_l0 && toks(a).iter().any(|t| t.starts_with("VL") || t.starts_with("VW")),
                             _ => false,
                         });
                         let k = n_val;
-                        let tail0 = ar == 0 && k >= n_addr + 3
+                        let tail0 = !temp_l0 && ar == 0 && k >= n_addr + 3
                             && matches!(&self.out[k - 3], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A")
                             && matches!(&self.out[k - 2], Line::Ins(o, _) if o == "SWAPW")
                             && matches!(&self.out[k - 1], Line::Ins(o, a) if o == "MOV" && a == "ADB, A");
-                        if hazard && tail0 && std::env::var("NOADBVAL0").is_err() {
+                        // (only where the address itself calls a helper: else the value
+                        // first, as gold (far-member-copy-rl3 f: the
+                        // destination in RL0 met a variable there))
+                        let acall = self.out[n_addr..n_val].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                        if hazard && tail0 && acall && std::env::var("NOADBVAL0").is_err() {
                             // (gold: the destination kept whole in RL0, the
                             // value made past it (RW4 its address), the bank
                             // set from RW1 at the store (NOADBVAL0; gold
