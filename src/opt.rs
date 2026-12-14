@@ -8642,7 +8642,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         };
         // (not a parameter's stand-in live across a call (NOPSMULAC; mod
         // i2c_read))
-        let fa = |v: &VarRef| !st_only(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v)))) && !(std::env::var("NOPSMULAC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)));
+        // (a far pointer: not weighted up (NOFPMUL1; runtime library strpbrk))
+        let fa = |v: &VarRef| !(std::env::var("NOFPMUL1").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&crate::ast::cur_model()) == 4) && !st_only(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v)))) && !(std::env::var("NOPSMULAC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
         // (a parameter's stand-in live across a call, or in a function with
@@ -10241,6 +10242,41 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     Line::Ins(_, a) if a.contains("RL2") || a.contains("RW4") || a.contains("RW5") => break,
                     Line::Label(_) | Line::Br(..) => break,
                     _ => {}
+                }
+            }
+        }
+    }
+    // (-O 1, far data: the code's first long, RL0, taken by a long local, the
+    // code's RL2 used after it: each moved up a pair in turn, RL0 to RL2
+    // and RL2 to RL3, a word within RL2 to RW7 (RW5 to RW6) (NOFARUP;
+    // runtime library strcpy, strcat))
+    if std::env::var("NOFARUP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !KSIZE_ON.with(|c| c.get()) && crate::ast::cur_model().far_data && vars.contains(&0) && vars.contains(&1) && !(2..8).any(|w| vars.contains(&w)) {
+        let toks = |l: &Line| -> Vec<Reg> { match l { Line::Ins(_, a) | Line::Br(_, a, _) => reg_tokens(a).into_iter().map(|t| t.2).collect(), _ => vec![] } };
+        let mut first: Vec<Reg> = vec![];
+        for (i, l) in body.iter().enumerate() {
+            if fixed[i] { continue; }
+            for r in toks(l) { if !matches!(r, Reg::V(_)) && r != Reg::W(3) && !first.contains(&r) { first.push(r); } }
+        }
+        let ok = first.first() == Some(&Reg::L(0)) && first.contains(&Reg::L(2))
+            && first.iter().all(|r| matches!(r, Reg::L(0) | Reg::L(2) | Reg::W(4) | Reg::W(5)))
+            && first.iter().position(|r| *r == Reg::L(2)) < first.iter().position(|r| matches!(r, Reg::W(4) | Reg::W(5)))
+            .or(Some(usize::MAX));
+        if ok {
+            for (i, l) in body.iter_mut().enumerate() {
+                if fixed[i] { continue; }
+                if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+                    let ts = reg_tokens(a);
+                    if ts.iter().all(|t| matches!(t.2, Reg::V(_)) || t.2 == Reg::W(3)) { continue; }
+                    let mut o = String::new();
+                    let mut at = 0;
+                    for (x, y, r) in ts {
+                        o.push_str(&a[at..x]);
+                        let n = match r { Reg::L(0) => "RL2".to_string(), Reg::L(2) => "RL3".to_string(), Reg::W(4) => "RW7".to_string(), Reg::W(5) => "RW6".to_string(), _ => a[x..y].to_string() };
+                        o.push_str(&n);
+                        at = y;
+                    }
+                    o.push_str(&a[at..]);
+                    *a = o;
                 }
             }
         }

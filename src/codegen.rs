@@ -938,6 +938,7 @@ impl<'a> Gen<'a> {
             return;
         }
         self.n_emit += 1;
+        if let Ok(t) = std::env::var("DBGBT") { if format!("{} {}", op, args) == t { eprintln!("BT {} {}\n{}", op, args, std::backtrace::Backtrace::force_capture()); } }
         // (a far pointer's deferred step: after the access through its copy)
         if !self.pinc_pending.is_empty() {
             if let Some(i) = self.pinc_pending.iter().position(|p| args.contains(&p.0)) {
@@ -8084,7 +8085,9 @@ impl<'a> Gen<'a> {
                 let body_first = self.out[at_body + 1..b].iter().all(|l| matches!(l, Line::Dbg(_)));
                 if let Some(t) = first_ins(&self.out, top + 1) {
                     let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && (a.starts_with("A, #") || std::env::var("NOKEEPAVW").is_err() && self.level() >= 1 && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
-                    let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))));
+                    let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))) && !(std::env::var("NOKEEPAGL").is_err() && (a.starts_with("A, @RL") || a.starts_with("A, @VL"))));
+                    // (nor through a far pointer kept in a long register
+                    // (NOKEEPAGL; gold probe lblreto1 t3))
                     // (a register local's value copied into another register
                     // at once: the load kept (NOKEEPACP; af_sort_list))
                     let cp = std::env::var("NOKEEPACP").is_err() && matches!(&self.out[b], Line::Ins(_, a) if a.starts_with("A, VW")) && matches!(self.out[b + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A") && a.len() == 6);
@@ -11363,6 +11366,16 @@ impl<'a> Gen<'a> {
                     return;
                 }
             }
+        }
+        if let Some(kept) = self.far_bytes_lfirst(a, b) {
+            if kept {
+                self.emit("CMPW", "A, RW4");
+                self.br(branch_op(swap(op), uns), target);
+            } else {
+                self.emit("CMPW", "A");
+                self.br(branch_op(op, uns), target);
+            }
+            return;
         }
         // (far data: a word at a pointer itself: read and kept first)
         let far_word0 = self.m.far_data && std::env::var("NOFARW0PP").is_err() && strip_casts(a).ty.size(&self.m) == 2
@@ -16609,6 +16622,17 @@ impl<'a> Gen<'a> {
                     self.emit("ORW", "A");
                     return;
                 }
+                if op == BinOp::Sub && sz == 2 {
+                    if let Some(kept) = self.far_bytes_lfirst(a, b) {
+                        if kept {
+                            self.emit("SUBW", "A, RW4");
+                            self.emit("NEGW", "A");
+                        } else {
+                            self.emit("SUBW", "A");
+                        }
+                        return;
+                    }
+                }
                 if !self.is_simple(b) {
                     // (a short re-typed as int is the same operand (NOSHORTOP;
                     // ext GLOBAL.C program.Error & (1 << 15 - i)))
@@ -17031,6 +17055,62 @@ impl<'a> Gen<'a> {
         }
         self.store_mem(m, ty);
         self.emit("MOVW", &format!("A, RW{}", reg));
+    }
+
+    /// Optimized, far data: two bytes each at a far pointer variable (kept
+    /// in a long register or in memory): the left read first (its pointer
+    /// in RL2 when in memory), then the right, read straight after it when
+    /// its pointer is kept (Some(false): the left in AH), else the left
+    /// kept in RW4 and the right's pointer in RL3 (Some(true): the right in
+    /// A) (NOFARLF; runtime library strcmp, memcmp).
+    fn far_bytes_lfirst(&mut self, a: &Expr, b: &Expr) -> Option<bool> {
+        if self.level() == 0 || !self.m.far_data || self.f16 || self.rt != 0 || std::env::var("NOFARLF").is_ok() {
+            return None;
+        }
+        let (sa, sb) = (strip_casts(a), strip_casts(b));
+        let part = |g: &mut Self, x: &Expr| -> Option<Result<Mem, Mem>> {
+            if x.ty.size(&g.m) != 1 || x.ty.q & Q_VOLATILE != 0 || !matches!(x.kind, ExprKind::Deref(_)) {
+                return None;
+            }
+            let (pb, d) = ptr_disp(x)?;
+            let ExprKind::Var(v) = &strip_casts(pb).kind else { return None };
+            if d != 0 || !pb.ty.is_far_ptr(&g.m) || v.borrow().name.starts_with('.') && g.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)) {
+                return None;
+            }
+            if g.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)) {
+                return Some(Ok(Mem::RegL(0x80 | g.reg_vars[&std::rc::Rc::as_ptr(v)], 0)));
+            }
+            match g.mem_operand(pb) {
+                Some(m @ (Mem::Frame(_) | Mem::Sym(..))) => Some(Err(m)),
+                _ => None,
+            }
+        };
+        let pa = part(self, sa)?;
+        let pb = part(self, sb)?;
+        let mut reg = |g: &mut Self, m: &Mem| if let Mem::RegL(r, _) = m { g.use_reg((r & 0x7f) as usize); g.use_reg((r & 0x7f) as usize + 1); };
+        match &pa {
+            Ok(m) => { reg(self, m); self.load_mem(m, &sa.ty); }
+            Err(m) => {
+                self.emit("MOVL", &format!("A, {}", m.fmt()));
+                self.use_reg(4);
+                self.use_reg(5);
+                self.emit("MOVL", "RL2, A");
+                self.load_mem(&Mem::RegL(2, 0), &sa.ty);
+            }
+        }
+        match &pb {
+            Ok(m) => { reg(self, m); self.load_mem(m, &sb.ty); Some(false) }
+            Err(m) => {
+                self.use_reg(4);
+                self.emit("MOVW", "RW4, A");
+                self.emit("MOVL", &format!("A, {}", m.fmt()));
+                self.use_reg(6);
+                self.use_reg(7);
+                self.emit("MOVL", "RL3, A");
+                self.load_mem(&Mem::RegL(3, 0), &sb.ty);
+                Some(true)
+            }
+        }
     }
 
     /// Two operands both reached through pointers held in memory: the
