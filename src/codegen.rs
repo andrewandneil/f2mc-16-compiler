@@ -381,6 +381,7 @@ pub struct Gen<'a> {
     rv_narrow: bool,
     /// (a long's explicit narrowing stored as a byte: not extended (NOLNARST))
     byte_dest: bool,
+    o0_wnarrow: bool,
     /// (a far struct's member offset for the element address being made)
     far_member_off: Option<i32>,
     far_member_used: bool,
@@ -836,6 +837,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             last_real: false,
             rv_narrow: false,
             byte_dest: false,
+            o0_wnarrow: false,
             far_member_off: None,
             far_member_used: false,
             ix_var: None,
@@ -14047,6 +14049,15 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Cast(x, implicit) => {
                 let bdest = std::mem::take(&mut self.byte_dest);
+                // (-O 0, a byte stored through a pointer made after the value:
+                // a word in memory narrowed read whole (NOO0NARW8; ext udp.c
+                // udp_send, gold probe nc n1, n2, n5-n7))
+                if std::mem::take(&mut self.o0_wnarrow) && !*implicit && sz == 1 && x.ty.size(&self.m) == 2 && x.ty.is_integer() {
+                    if let Some(m) = self.mem_operand(x).filter(|m| !matches!(m, Mem::Rv(_) | Mem::RvL(_))) {
+                        self.load_mem(&m, &x.ty);
+                        return;
+                    }
+                }
                 if !*implicit && sz == 1 && x.ty.size(&self.m) >= 2 && const_of(x).is_none() {
                     // an explicit narrowing used as a value
                     let xs = x.ty.size(&self.m);
@@ -15837,6 +15848,15 @@ impl<'a> Gen<'a> {
                 self.load_mem(&m, to);
                 return;
             }
+            // (at a computed address too (NOBYTESX; ext tcp.c tcp_getstate,
+            // gold probe mx m1, m4))
+            if matches!(x.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && x.ty.is_integer() && x.ty.q & Q_VOLATILE == 0 && !x.ty.is_far_ptr(&self.m) && std::env::var("NOBYTESX").is_err() {
+                if ptr_disp(x).map_or(false, |(pb, _)| !pb.ty.is_far_ptr(&self.m)) {
+                    let am = self.address_operand(x);
+                    self.load_mem(&am, to);
+                    return;
+                }
+            }
         }
         // optimized: an unsigned byte promoted to int, then to a long: zero-extended
         if self.level() >= 1 && fs == 2 && ts == 4 && std::env::var("NOZXL").is_err() {
@@ -16039,6 +16059,50 @@ impl<'a> Gen<'a> {
             let mut y = a;
             while let ExprKind::Cast(z, _) = &y.kind { y = z; }
             if let Some(pp) = self.pend_ptr.as_mut() { pp.0 = y as *const Expr; }
+        }
+        // (-O 0: a long member through a pointer variable plus a constant
+        // below 65536: the pointer, the constant made long, ADDL A, @RWn+d
+        // (NOLKFIRST; gold probe lk k1-k3, k5, k8, k9; not k7; ext tcp.c
+        // tcp_sendreset))
+        if self.level() == 0 && sz == 4 && op == BinOp::Add && self.rt <= 1 && !self.m.far_data && !ty.is_float() && ty.is_integer() && std::env::var("NOLKFIRST").is_err() {
+            let sa = strip_casts(a);
+            let m = self.m.clone();
+            if let Some(k) = const_of(b).filter(|k| (1..65536).contains(k)) {
+                if sa.ty.size(&m) == 4 && sa.ty.is_integer() && a.ty.size(&m) == 4 && !vacc(sa) && matches!(sa.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && self.mem_operand(sa).is_none() {
+                    if let Some((pb, d)) = ptr_disp(sa).filter(|(pb, d)| !pb.ty.is_far_ptr(&m) && matches!(strip_casts(pb).kind, ExprKind::Var(_)) && (0..=127).contains(d)) {
+                        if let Some(pm @ (Mem::Frame(_) | Mem::Sym(_, _, Space::Near))) = self.mem_operand(strip_casts(pb)) {
+                            let r = self.rt;
+                            self.use_reg(r);
+                            self.emit("MOVW", &format!("RW{}, {}", r, pm.fmt()));
+                            self.load_const(k, 4, false);
+                            self.emit("ADDL", &format!("A, {}", Mem::Reg(r as u8, d).fmt()));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // (-O 0: a long operation with a long member through a pointer
+        // variable on the right: the left made in A, the pointer in RWn,
+        // OPL A, @RWn+d (NOLPMEMR; gold probe lm l1-l7, l9; ext arp.c
+        // is_subnet))
+        if self.level() == 0 && sz == 4 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && self.rt <= 1 && !self.m.far_data && !ty.is_float() && std::env::var("NOLPMEMR").is_err() {
+            let sb = strip_casts(b);
+            let m = self.m.clone();
+            let bad = |e: &Expr| { let mut v = false; crate::ast::walk_expr(e, &mut |y| v |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..) | ExprKind::Comma(..)) || y.ty.is_float()); v };
+            if sb.ty.size(&m) == 4 && sb.ty.is_integer() && b.ty.size(&m) == 4 && !vacc(sb) && matches!(sb.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && self.mem_operand(sb).is_none() && !bad(a) && !calls_helper(a) && a.ty.size(&m) == 4 && a.ty.is_integer() {
+                if let Some((pb, d)) = ptr_disp(sb).filter(|(pb, d)| !pb.ty.is_far_ptr(&m) && matches!(strip_casts(pb).kind, ExprKind::Var(_)) && (0..=127).contains(d)) {
+                    if let Some(pm @ (Mem::Frame(_) | Mem::Sym(_, _, Space::Near))) = self.mem_operand(strip_casts(pb)) {
+                        self.ev(a);
+                        let r = self.rt;
+                        self.use_reg(r);
+                        self.emit("MOVW", &format!("RW{}, {}", r, pm.fmt()));
+                        let opn = match op { BinOp::Add => "ADDL", BinOp::Sub => "SUBL", BinOp::And => "ANDL", BinOp::Or => "ORL", _ => "XORL" };
+                        self.emit(opn, &format!("A, {}", Mem::Reg(r as u8, d).fmt()));
+                        return;
+                    }
+                }
+            }
         }
         // (-O 0: a volatile word read on the right, a variable or a member
         // through a pointer variable, the left reading no volatile: the
@@ -21413,6 +21477,31 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     return;
                 }
             }
+            // (deeper, x = y = z = k, all in memory: the constant stored
+            // into each, the innermost first (NOCHAINK3; ext util.c putD,
+            // gold probe ch c1, c2))
+            if std::env::var("NOCHAINK3").is_err() && sz <= 2 && plain(l) && self.mem_operand(l).is_some() {
+                let mut chain: Vec<&Expr> = vec![l];
+                let mut src: &Expr = strip_casts(r);
+                while let ExprKind::Assign(None, li, ri) = &src.kind {
+                    chain.push(li);
+                    src = strip_casts(ri);
+                }
+                if chain.len() >= 3 && const_of(src).is_some() && chain.iter().all(|x| plain(x) && x.ty.size(&self.m) == sz && x.ty.is_integer() && x.ty.q & Q_VOLATILE == 0 && self.mem_operand(x).is_some()) {
+                    // (the constant as each link's own: its innermost value)
+                    let mut rr: &Expr = r;
+                    let mut vals: Vec<&Expr> = vec![];
+                    while let ExprKind::Assign(None, _, ri) = &strip_casts(rr).kind {
+                        vals.push(ri);
+                        rr = ri;
+                    }
+                    let k = vals.last().copied().unwrap();
+                    for x in chain.iter().rev() {
+                        self.assign(None, x, k, false);
+                    }
+                    return;
+                }
+            }
         }
         if let (Some(_), false, None) = (op, want, &self.ptr_reg) {
             // x op= y through a pointer in memory that y also uses: the
@@ -22378,8 +22467,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         // value, then address: MOVW @AL, AH (no long form)
                         // (-O 0 too, a long narrowed (NOLNAR0; gold probe zx z1, z2, z4))
                         self.byte_dest = sz == 1 && (self.level() >= 1 || std::env::var("NOLNAR0").is_err() && matches!(&r.kind, ExprKind::Cast(x, false) if x.ty.size(&self.m) == 4 && x.ty.is_integer())) && matches!(r.kind, ExprKind::Cast(_, false)) && std::env::var("NOLNARST").is_err();
+                        self.o0_wnarrow = sz == 1 && self.level() == 0 && matches!(r.kind, ExprKind::Cast(_, false)) && std::env::var("NOO0NARW8").is_err();
                         self.ev(r);
                         self.byte_dest = false;
+                        self.o0_wnarrow = false;
                         let m = self.mem_operand(pb).unwrap();
                         self.load_mem(&m, &pb.ty);
                         let s = match sz {
