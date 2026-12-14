@@ -311,13 +311,18 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             _ => std::env::var("NOFRTREEHC").is_err() && matches!(&e.kind, ExprKind::Cast(x, _) if !(x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 8) && matches!(x.kind, ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..)))
                 // (an operation of the other family, double, of plain
                 // objects (NOFRTREEHB; probe l60 a2, fuzz seed 958))
-                || std::env::var("NOFRTREEHB").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if simple(x) && simple(y)),
+                || std::env::var("NOFRTREEHB").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if arith(x) && arith(y)),
         }
     }
     fn simple(e: &Expr) -> bool {
         let x = peel(e);
         matches!(x.kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(..))
             || matches!(&x.kind, ExprKind::Cast(y, _) if matches!(peel(y).kind, ExprKind::Var(..) | ExprKind::Member(..) | ExprKind::Deref(..)))
+    }
+    // (plain objects, or operations of them at any depth (probe t8);
+    // NOFROPDEEP: one level)
+    fn arith(e: &Expr) -> bool {
+        simple(e) || std::env::var("NOFROPDEEP").is_err() && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if arith(x) && arith(y))
     }
     fn key(e: &Expr) -> u32 {
         match &peel(e).kind {
@@ -346,10 +351,15 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         // (two or more with `/` or `-`: not under a compound assignment
         // (probe s14_pend h5; wc3 a1, a6: elsewhere as for `*` alone))
         let nh = v.iter().filter(|x| !var(x.0)).count();
-        // (an operation as the one worked-out leaf of a chain of `*` or `+`
-        // with two plain terms: left to the other rules (probe l64 m1, m31,
-        // m46; three: reordered, m57))
-        if nh == 1 && v.len() < 4 && comm(op) && v.iter().all(|x| x.1) && v.iter().any(|x| !var(x.0) && matches!(peel(x.0).kind, ExprKind::Bin(..))) {
+        if std::env::var("NOFROPLEAF").is_err() {
+            // (leaves worked out only by operations, fewer than three plain
+            // ones: left as written; three or more: reordered (probe l64
+            // m1-m6, m13, m23-m26, m31, m43, m46; m57-m59))
+            let ops = v.iter().filter(|x| !var(x.0)).all(|x| matches!(peel(x.0).kind, ExprKind::Bin(..)));
+            if nh >= 1 && ops && v.len() - nh < 3 {
+                return None;
+            }
+        } else if nh == 1 && v.len() < 4 && comm(op) && v.iter().all(|x| x.1) && v.iter().any(|x| !var(x.0) && matches!(peel(x.0).kind, ExprKind::Bin(..))) {
             return None;
         }
         let signed = !comm(op) || v.iter().any(|x| !x.1);
@@ -434,12 +444,38 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         let mut all = vec![];
         order(e, f, e, &mut all);
         let idx: Vec<usize> = all.iter().filter_map(|y| hv.iter().position(|h| std::ptr::eq(h.0, *y))).collect();
-        let src: Vec<Expr> = idx.iter().map(|&i| hv[i].0.clone()).collect();
+        let mut src: Vec<Expr> = idx.iter().map(|&i| hv[i].0.clone()).collect();
+        // (in an operation copied, a commutative pair of plain variables
+        // made latest-declared first (probe l64 m60, t4, t7, t8))
+        fn kswap(y: &mut Expr) {
+            if let ExprKind::Bin(o, a, b) = &mut y.kind {
+                kswap(a);
+                kswap(b);
+                if comm(*o) && matches!(peel(a).kind, ExprKind::Var(..)) && matches!(peel(b).kind, ExprKind::Var(..)) && key(b) > key(a) {
+                    std::mem::swap(a, b);
+                }
+            }
+        }
+        if std::env::var("NOFROPKEY").is_err() {
+            src.iter_mut().filter(|y| matches!(y.kind, ExprKind::Bin(..))).for_each(kswap);
+        }
         // (with `/` or `-`: applied in the reverse of the order made (probe
         // l60 a2, a6))
         let signed = !comm(op) || hv.iter().any(|x| !x.1) || v.iter().any(|x| !x.1);
         if signed && idx.len() == hv.len() && std::env::var("NOFRTREEHR").is_err() {
-            for &i in idx.iter().rev() {
+            // (`-`, all of them subtracted: in the order made (probe l64
+            // m45, m60; added: reversed, l37_fold u4))
+            let isop = |i: &usize| matches!(peel(hv[*i].0).kind, ExprKind::Bin(..));
+            let nonop: Vec<usize> = idx.iter().copied().filter(|i| !isop(i)).collect();
+            let mut it: Vec<usize> = if f || hv.iter().any(|x| x.1) || std::env::var("NOFRTREEHRA").is_ok() { nonop.into_iter().rev().collect() } else { nonop };
+            // (operations after the others, in the order made (probe l60
+            // a2, l64 m60, t8))
+            if std::env::var("NOFROPLAST").is_err() {
+                it.extend(idx.iter().copied().filter(isop));
+            } else {
+                it = if f || hv.iter().any(|x| x.1) { idx.iter().rev().copied().collect() } else { idx.clone() };
+            }
+            for i in it {
                 x = apply(x, &hv[i]);
             }
             HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
@@ -503,6 +539,14 @@ pub(crate) fn hgroups(line: u32) -> Vec<Vec<Expr>> {
     HGROUPS.with(|g| g.borrow().iter().filter(|x| x.0 == line).map(|x| x.1.clone()).collect())
 }
 
+/// Any leaf of the chain at e an operation of the other family.
+fn opleaf(e: &Expr, f: bool, top: &Expr) -> bool {
+    match link(e, f, top) {
+        Some((_, a, b)) => opleaf(a, f, top) || opleaf(b, f, top),
+        None => !std::ptr::eq(e, top) && matches!(peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, ..)),
+    }
+}
+
 /// The chain rooted at e, reordered (None: left alone).
 fn reorder(e: &Expr) -> Option<Expr> {
     let ExprKind::Bin(op2, l, r) = &peel(e).kind else { return None };
@@ -520,6 +564,12 @@ fn reorder(e: &Expr) -> Option<Expr> {
         if let Some(x) = tree(e, *op2, f) {
             return Some(x);
         }
+    }
+    // (a leaf that is an operation of the other family, the chain not one
+    // `tree` takes: left as written (NOFROPLEAF; probe l64 m2-m6, m13,
+    // m23-m26))
+    if std::env::var("NOFROPLEAF").is_err() && opleaf(e, f, e) {
+        return None;
     }
     let ll = link(l, f, e);
     let rl = link(r, f, e);

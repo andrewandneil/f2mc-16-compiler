@@ -486,7 +486,7 @@ fn eq_expr(x: &Expr, e: &Expr) -> bool {
         return false;
     }
     match (&x.kind, &e.kind) {
-        (ExprKind::Bin(o1, a1, b1), ExprKind::Bin(o2, a2, b2)) => o1 == o2 && eq_expr(a1, a2) && eq_expr(b1, b2),
+        (ExprKind::Bin(o1, a1, b1), ExprKind::Bin(o2, a2, b2)) => o1 == o2 && (eq_expr(a1, a2) && eq_expr(b1, b2) || matches!(o1, BinOp::Add | BinOp::Mul) && eq_expr(a1, b2) && eq_expr(b1, a2)),
         (ExprKind::Un(o1, a1), ExprKind::Un(o2, a2)) => o1 == o2 && eq_expr(a1, a2),
         (ExprKind::Cast(a1, _), ExprKind::Cast(a2, _)) => eq_expr(a1, a2),
         (ExprKind::FConst(v1), ExprKind::FConst(v2)) => v1.to_bits() == v2.to_bits(),
@@ -721,8 +721,13 @@ impl Planner {
     fn stmt(&mut self, s: &Stmt) {
         let items = dcse_items(s);
         let cse: Vec<usize> = items.iter().map(|x| {
+            // (a worked-out one: made into it, as the code does; an
+            // operation before its slot is taken)
+            if matches!(x.kind, ExprKind::Bin(..)) && std::env::var("NOFOPSLOT").is_err() {
+                self.push(x);
+                return alloc_slot();
+            }
             let t = alloc_slot();
-            // (a worked-out one: made into it, as the code does)
             if citem(x) {
                 self.push(x);
             }
@@ -2733,11 +2738,19 @@ impl<'a> Gen<'a> {
             PA_LINE.with(|p| p.set(Some(n)));
         }
         for x in items {
-            let t = self.d_alloc();
+            // (an operation: made first, its slot taken after the ones it
+            // takes (NOFOPSLOT; probe t8))
+            let late = matches!(x.kind, ExprKind::Bin(..)) && std::env::var("NOFOPSLOT").is_err();
             let was = self.rw0_skip;
             self.rw0_skip = true;
+            if late {
+                self.d_push(&x);
+            }
+            let t = self.d_alloc();
             let m = self.d_tmem(t);
-            if citem(&x) {
+            if late {
+                self.d_pop_mem(&m);
+            } else if citem(&x) {
                 // (a converted leaf: converted, popped into its slot)
                 self.d_push(&x);
                 self.d_pop_mem(&m);

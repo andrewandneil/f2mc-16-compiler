@@ -327,17 +327,30 @@ RL3` (or `MOVL RL2, A; MOVL A, RL0` for `*` and `+`) (NOFCVTFIRST); an
 element through a pointer is read last as it stands. Fuzz seeds 879 (f1
 at -O 4) and 901 (f1 at -K SIZE) now run the same.
 
-An operation of the other family over plain objects (`(gs.f - b)` in a
-chain of `/`) is a worked-out leaf too, made first into a slot like a
-conversion; of a leaf and a chain it goes first as a conversion does
-(NOFRTREEHB; probe l60 a2, fuzz seed 958 f2 at -K SPEED). With `/` or
-`-`, two or more worked-out leaves are applied in the reverse of the
-order made (NOFRTREEHR; l60 a2, a6). The one such leaf of a chain of `*`
-or `+` with two plain terms is left to the other rules: the original keeps
-the plain pair as written there (`(a + b) * (c * d)` pushes c, d; l64 m1,
-m31, m46); with three it reorders (m57). Probe l64 (60 functions) still
-has 23 differing at -O 4, as many as before this rule and the same ones:
-operation leaves elsewhere in a chain are not worked out yet.
+An operation of the other family over plain objects, at any depth
+(`(gs.f - b)` in a chain of `/`, `(a + b) * (c * d)` in a chain of `-`),
+is a worked-out leaf too (NOFRTREEHB, NOFROPDEEP; probe l60 a2, fuzz seed
+958 f2 at -K SPEED; probe t8 below). What the original does with them,
+from probes l64 (60 functions), l65 (80 random chains) and t1-t8:
+
+- Only operations worked out, with fewer than three plain terms: the
+  chain is left as written (`c * ((a + b) * d)` is `(a + b) * d * c`;
+  `(c * (a + b)) * (d * (a - b))` as written) (NOFROPLEAF; l64 m1-m6,
+  m13, m23-m26, m31, m43, m46). With three or more plain terms it is
+  reordered as with a conversion (m57-m59).
+- Copied first into its slot like a conversion; in the copy each
+  commutative pair of plain variables is put latest-declared first (`a *
+  b` is made `b a`, `b * a` too) though the same pair alone is not
+  (NOFROPKEY; l64 m60, t4, t7, t8). An operation that takes a temporary
+  of its own takes it before its slot (NOFOPSLOT; t8).
+- Applied after the other worked-out leaves, in the order made
+  (NOFROPLAST; l60 a2, l64 m60, t8). The others: with `/`, or any of
+  them added, in the reverse of the order made; in a chain of `-` where
+  all are subtracted, in the order made (NOFRTREEHR, NOFRTREEHRA; l60 a2,
+  a6, l37_fold u4, l64 m45).
+
+l64 now matches entirely at -O 4; l65 has 29 of 80 differing at -O 4
+(42 before these rules; none made worse); not looked at yet.
 
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
