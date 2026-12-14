@@ -3296,6 +3296,10 @@ impl<'a> Gen<'a> {
                     // (-O 4 as -K SIZE: the pointer read again (NORAO4))
                     tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE") && (self.level() < 4 || std::env::var("NORAO4").is_ok())));
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
+                    tmps.extend(crate::opt::cse_bnot(&mut b2));
+                    for k in crate::opt::CN_GONE.with(|m| m.borrow().clone()) {
+                        self.dead_locals.insert(k);
+                    }
                     if self.level() >= 4 && self.cfg.kopts.iter().any(|k| k == "SPEED") {
                         tmps.extend(crate::opt::kspeed_div(&mut b2));
                         tmps.extend(crate::opt::kspeed_mod(&mut b2));

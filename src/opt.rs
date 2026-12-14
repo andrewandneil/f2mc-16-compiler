@@ -7994,6 +7994,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             inter.insert((src, c));
         }
     }
+    // (a kept `~x`: apart from x (NOCNINT; gold probe nt n2))
+    if std::env::var("NOCNINT").is_err() {
+        for (c, x) in CN_PAIRS.with(|m| m.borrow().clone()) {
+            inter.insert((c, x));
+            inter.insert((x, c));
+        }
+    }
     // (a switch's temporary: live with all live at its switch, and its
     // other)
     for (k, e, _) in &swt {
@@ -15073,6 +15080,135 @@ pub fn cse_crmw(body: &mut Stmt, keep_ptr: bool) -> Vec<VarRef> {
         }
     }
     go(body, &mut out, keep_ptr);
+    out
+}
+
+/// Optimized: `~x` (x a word variable of the function's own) in two or
+/// more statements of a run of expression statements, x not written
+/// between: set into a temporary at its first, read from it after
+/// (NOCSENOT; gold probe nt, ext CAN.c configure_msgbox_0).
+thread_local! {
+    /// cse_bnot's temporaries with the variable each is made from
+    pub static CN_PAIRS: std::cell::RefCell<Vec<(VKey, VKey)>> = std::cell::RefCell::new(vec![]);
+    static WHOLE_COUNT: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = std::cell::RefCell::new(Default::default());
+    /// variables cse_bnot left unmentioned (their value in A)
+    pub static CN_GONE: std::cell::RefCell<Vec<VKey>> = std::cell::RefCell::new(vec![]);
+}
+pub fn cse_bnot(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    CN_PAIRS.with(|m| m.borrow_mut().clear());
+    CN_GONE.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOCSENOT").is_ok() {
+        return out;
+    }
+    // (each variable's mentions in the whole function)
+    {
+        let mut cnt: std::collections::HashMap<VKey, usize> = Default::default();
+        stmts_ref(body, &mut |s| { let mut f = |e: &Expr| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Var(w) = &y.kind { *cnt.entry(vkey(w)).or_insert(0) += 1; }); match s {
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => f(e),
+            Stmt::If(c, ..) | Stmt::While(c, ..) | Stmt::DoWhile(_, c, ..) | Stmt::Switch(c, ..) => f(c),
+            Stmt::For(a, b, c, ..) => { if let Some(a) = a { f(a); } if let Some(b) = b { f(b); } if let Some(c) = c { f(c); } }
+            _ => {}
+        } });
+        WHOLE_COUNT.with(|m| *m.borrow_mut() = cnt);
+    }
+    fn is_not_of(e: &Expr) -> Option<VKey> {
+        if let ExprKind::Un(UnOp::Not, x) = &e.kind {
+            if let ExprKind::Var(v) = &strip_casts(x).kind {
+                let b = v.borrow();
+                if !b.global && !b.addr_taken && b.ty.q & Q_VOLATILE == 0 && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 && strip_casts(x).ty.size(&Default::default()) == 2 && e.ty.size(&Default::default()) == 2 {
+                    return Some(vkey(v));
+                }
+            }
+        }
+        None
+    }
+    fn writes(e: &Expr, k: VKey) -> bool {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |y| w |= matches!(&y.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(x) if vkey(x) == k)));
+        w
+    }
+    fn nots(e: &Expr) -> Vec<VKey> {
+        let mut v = vec![];
+        crate::ast::walk_expr(e, &mut |y| if let Some(k) = is_not_of(y) { if !v.contains(&k) { v.push(k); } });
+        v
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => {
+                let mut i = 0;
+                while i < v.len() {
+                    let Stmt::Expr(e) = &v[i] else { go(&mut v[i], out); i += 1; continue };
+                    let ks = nots(e);
+                    let mut did = false;
+                    for k in ks {
+                        if writes(e, k) { continue; }
+                        // (the run of statements after it reading ~x, none writing x)
+                        let mut uses = vec![i];
+                        let mut j = i + 1;
+                        while j < v.len() {
+                            let Stmt::Expr(e2) = &v[j] else { break };
+                            let w = writes(e2, k);
+                            if nots(e2).contains(&k) && !w { uses.push(j); }
+                            if w { break; }
+                            j += 1;
+                        }
+                        if uses.len() < 2 { continue; }
+                        let Stmt::Expr(e0) = &v[i] else { unreachable!() };
+                        let mut ty = None;
+                        crate::ast::walk_expr(e0, &mut |y| if ty.is_none() && is_not_of(y) == Some(k) { ty = Some(y.ty.clone()); });
+                        let ty = ty.unwrap();
+                        let mut tv = atemp(&ty);
+                        if let ExprKind::Var(x) = &tv.kind { x.borrow_mut().name = ".cn".into(); }
+                        tv.line = e0.line;
+                        for (n, &u) in uses.iter().enumerate() {
+                            let Stmt::Expr(eu) = &mut v[u] else { unreachable!() };
+                            let mut first = n == 0;
+                            walk_mut(eu, &mut |y| {
+                                if is_not_of(y) == Some(k) {
+                                    let line = y.line;
+                                    if first {
+                                        first = false;
+                                        *y = Expr { kind: ExprKind::Assign(None, Box::new(tv.clone()), Box::new(y.clone())), ty: ty.clone(), line };
+                                    } else {
+                                        *y = Expr { line, ..tv.clone() };
+                                    }
+                                    return true;
+                                }
+                                false
+                            });
+                        }
+                        if let ExprKind::Var(x) = &tv.kind { out.push(x.clone()); CN_PAIRS.with(|m| m.borrow_mut().push((vkey(x), k))); }
+                        // (x set by the statement just before, read nowhere
+                        // else now: its value left in A (NOCNINA; gold probe nt n1))
+                        if std::env::var("NOCNINA").is_err() && uses[0] >= 1 {
+                            // (x in the whole function: its set and the uses rewritten only)
+                            let total = WHOLE_COUNT.with(|m| m.borrow().get(&k).copied().unwrap_or(0));
+                            let in_first = { let Stmt::Expr(eu) = &v[uses[0]] else { unreachable!() }; let mut c = 0; crate::ast::walk_expr(eu, &mut |y| if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k) { c += 1; }); c };
+                            let prev_set = matches!(&v[uses[0] - 1], Stmt::Expr(pe) if matches!(&pe.kind, ExprKind::Assign(None, l, r) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k && !w.borrow().param) && { let mut m = false; crate::ast::walk_expr(r, &mut |y| m |= matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k)); !m }));
+                            if prev_set && in_first == 1 && total == 1 + uses.len() {
+                                let Stmt::Expr(pe) = &mut v[uses[0] - 1] else { unreachable!() };
+                                let ExprKind::Assign(None, l, _) = &mut pe.kind else { unreachable!() };
+                                let xty = l.ty.clone();
+                                let at = atemp(&xty);
+                                **l = Expr { line: l.line, ..at.clone() };
+                                let Stmt::Expr(eu) = &mut v[uses[0]] else { unreachable!() };
+                                walk_mut(eu, &mut |y| { if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k) { let line = y.line; *y = Expr { line, ..at.clone() }; return true; } false });
+                                CN_GONE.with(|m| m.borrow_mut().push(k));
+                            }
+                        }
+                        did = true;
+                        break;
+                    }
+                    if !did { i += 1; }
+                }
+            }
+            Stmt::If(_, a, b, _) => { go(a, out); if let Some(b) = b { go(b, out); } }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
     out
 }
 
