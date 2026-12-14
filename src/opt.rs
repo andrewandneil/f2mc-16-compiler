@@ -2320,7 +2320,7 @@ fn cond_temp(s: &mut Stmt) {
     // (a conditional's value returned: through a register temporary (NOCONDRET))
     if let Stmt::Return(Some(e), rl) = s {
         let cv = strip_casts(e);
-        if OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOCONDRET").is_err() && matches!(cv.kind, ExprKind::Cond(..)) && cv.ty.is_integer() && cv.ty.size(&Default::default()) <= 2
+        if OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOCONDRET").is_err() && matches!(cv.kind, ExprKind::Cond(..)) && cv.ty.is_integer() && (cv.ty.size(&Default::default()) <= 2 || std::env::var("NOCONDRETL").is_err() && cv.ty.size(&Default::default()) == 4)
             || OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOCONDRET").is_err() && matches!(cv.kind, ExprKind::Cond(..)) && cv.ty.is_ptr() && cv.ty.size(&Default::default()) == 2
         {
             let line = e.line;
@@ -3525,7 +3525,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let used = |lab: &str| body.iter().any(|x| matches!(x, Line::Br(_, _, t) if t == lab));
                 let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)) && !matches!(x, Line::Label(l) if !used(l)));
                 let ok = matches!(it.next(), Some(Line::Br(o, p, _)) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"))
-                    && matches!(it.next(), Some(Line::Ins(o, p)) if o == "CMPL" && p.starts_with("A, ") && &p[3..] != r)
+                    && matches!(it.next(), Some(Line::Ins(o, p)) if o == "CMPL" && p.starts_with("A, ") && &p[3..] != r || std::env::var("NORLLCC").is_err() && o == "AND" && p == "CCR, #124")
                     && matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVL" && (*p == format!("A, {}", r) || *p == format!("{}, A", r)));
                 if ok {
                     continue;
@@ -3540,8 +3540,37 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     continue;
                 }
             }
+            // (a long at a label reached only by a sign test's branch on
+            // it, the code before the label jumping away: A holds it
+            // (NORLLABCC; labs))
+            if op == "MOVL" && (a.starts_with("A, VL") || a.starts_with("A, RL")) && std::env::var("NORLLABCC").is_err() {
+                if let Some(Line::Label(lab)) = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))) {
+                    let li = out.iter().rposition(|x| matches!(x, Line::Label(y) if y == lab)).unwrap();
+                    let before = out[..li].iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
+                    let jumps_away = matches!(before, Some(Line::Br(o, _, _)) if o == "BRA" || o == "BRA16");
+                    let refs: Vec<usize> = out.iter().enumerate().filter(|(_, x)| matches!(x, Line::Br(_, _, t) if t == lab)).map(|(k, _)| k).collect();
+                    if jumps_away && refs.len() == 1 && !body[i + 1..].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == lab)) {
+                        let bi = refs[0];
+                        let conditional = matches!(&out[bi], Line::Br(o, p, _) if o != "BRA" && o != "BRA16" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
+                        let mut it = out[..bi].iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                        if conditional && matches!(it.next(), Some(Line::Ins(o, p)) if o == "AND" && p == "CCR, #124" || std::env::var("NORLLABCMP").is_err() && o == "CMPL" && p.starts_with("A, #")) && matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVL" && p == a) {
+                            continue;
+                        }
+                    }
+                }
+            }
             // (a long just stored to a symbol: A holds it)
-            if op == "MOVL" && (a.starts_with("A, _") || std::env::var("NORLLADB").is_err() && a.starts_with("A, ADB:_") || std::env::var("NORLLADB").is_err() && a.starts_with("A, ADB:LI_") || a.starts_with("A, VL") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
+            // (not a parameter's prologue copy into a register: read again
+            // (NOPRORELL; labs))
+            let pro_copyl = op == "MOVL" && (a.starts_with("A, VL") || a.starts_with("A, RL")) && std::env::var("NOPRORELL").is_err() && {
+                let mut it = out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_)));
+                matches!(it.next(), Some(Line::Ins(_, q)) if *q == format!("{}, A", &a[3..]))
+                    && matches!(it.next(), Some(Line::Ins(o, q)) if o == "MOVL" && q.starts_with("A, @RW3+") && !q.starts_with("A, @RW3+-"))
+                    && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)))
+                    && (matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, q)) if o == "AND" && q == "CCR, #124")
+                        || std::env::var("NOPRORELLZ").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, p, _)) if (o == "BNE" || o == "BEQ") && p.is_empty()))
+            };
+            if op == "MOVL" && !pro_copyl && (a.starts_with("A, _") || std::env::var("NORLLADB").is_err() && a.starts_with("A, ADB:_") || std::env::var("NORLLADB").is_err() && a.starts_with("A, ADB:LI_") || a.starts_with("A, VL") || std::env::var("NORLLP").is_err() && a.starts_with("A, @") && !a.contains("+_")) && std::env::var("NORLL").is_err() {
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 if matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) {
                     continue;
@@ -3579,6 +3608,10 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 // (or a zero test of the register just loaded)
                 let zt_between = std::env::var("NORLZT").is_err() && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, a) if o == "MOVW" && (*a == format!("A, {}", r) || std::env::var("NOZTST").is_err() && !swk && *a == format!("{}, A", r))) && out[p + 1..].iter().any(|x| matches!(x, Line::Br(..))));
                 let prev = if cmp_between || bb_between || zt_between { pi.map(|p| &out[p]) } else { prev };
+                // (a word variable compared with a constant again: read
+                // again (NOWVCMP))
+                let wvc = std::env::var("NOWVCMP").is_err() && out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}wvc"));
+                let prev = if wvc && cmp_between && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, q)) if o == "CMPW" && q.starts_with("A, #")) || wvc && cmp_between && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, q, _)) if o.starts_with("CWB") && q.starts_with("A, #")) { None } else { prev };
                 // (a switch's first read of its value: kept)
                 // (unless the value was stored in the prologue)
                 let in_prologue = std::env::var("NORLPRO").is_err() && !matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(..))) && out.iter().rposition(|x| !matches!(x, Line::Dbg(_))).map_or(false, |p| !out[..p].iter().any(|x| is_line(x)) && !matches!(out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, @RW3+")));
@@ -5086,7 +5119,15 @@ fn loop_exit_jump(mut body: Vec<Line>) -> Vec<Line> {
                         // (but a loop a break directly follows, the break out of the
                         // enclosing loop: made the test's jump out (NOLXBRK))
                         let lxb = std::env::var("NOLXBRK").is_err() && encl && LXSW.with(|m| m.borrow().contains(l1));
-                        let entered = if lxb { false } else if std::env::var("NOLXENC").is_err() { encl } else { entered };
+                        // (or the jump the entry of the next loop, at its
+                        // test, its body right after the jump (NOLXNEXT; rtl
+                        // strncat))
+                        let next_loop = std::env::var("NOLXNEXT").is_err() && entered && pos.get(l2).map_or(false, |&q| q > k && {
+                            let mut m = k + 1;
+                            while m < body.len() && matches!(body[m], Line::Dbg(_)) { m += 1; }
+                            matches!(body.get(m), Some(Line::Label(top)) if body[q..].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == top)))
+                        });
+                        let entered = if lxb { false } else if std::env::var("NOLXENC").is_err() { encl || next_loop } else { entered };
                         if b == "BRA" && bp.is_empty() && pos.get(l2).map_or(false, |&p| p > k) && !entered {
                             let (l1, l2) = (l1.clone(), l2.clone());
                             body[i] = Line::Br(inv.to_string(), String::new(), l2);
@@ -8703,7 +8744,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // live past a call; a pointer's, or one read in a loop (NOPXNP;
         // probe sp w1, i2c_write))
         let pxm = std::env::var("NOPACROSS").err();
-        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
+        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o))
+            && !(std::env::var("PXWT").is_ok() && w.get(&vkey(o)).copied().unwrap_or(0) > std::env::var("PXWT").unwrap().parse::<u64>().unwrap_or(1) * w.get(&vkey(v)).copied().unwrap_or(0) / 10);
         let pxa = px(a.1, b.1);
         let pxb = px(b.1, a.1);
         // (a switch's held value before named locals; so too a parameter's
@@ -16395,16 +16437,25 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         if std::env::var("NOPGUARD").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && casts.is_empty() {
             let mut b1 = body.clone();
             let mut extra = 0usize;
+            let mut less = 0usize;
             stmts(&mut b1, &mut |y| {
-                if let Stmt::For(Some(_), Some(c), ..) = y {
+                if let Stmt::For(Some(i), Some(c), _, fb, ..) = y {
+                    // (unrolled counting a variable down: its test not made
+                    // again (NOPUNRFV))
+                    let fv = std::env::var("NOPUNRFV").is_err() && crate::codegen::unr_of(Some(i)).map_or(false, |(_, p)| p.n == -2);
+                    // (its body made nine times: read in each)
+                    if fv {
+                        each_expr(fb, &mut |e| crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) { extra += 8; }));
+                    }
                     crate::ast::walk_expr(c, &mut |x| {
                         if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) {
-                            extra += 1;
+                            if fv { less += 1; } else { extra += 1; }
                         }
                     });
                 }
             });
             plain += extra;
+            plain = plain.saturating_sub(less);
         }
         if std::env::var("DBGP").is_ok() {
             eprintln!("PARAM {} written={} plain={} casts={}", p.borrow().name, written, plain, casts.len());
@@ -16419,6 +16470,19 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         };
         if std::env::var("NOPREPAR").is_err() && psz == 1 && pre_n > 0 && plain == pre_n && casts.is_empty() && !wtest {
             continue;
+        }
+        // (-O 3: written, read through a cast too, but the counter of a
+        // loop the original unrolls: its copies' reads counted, kept
+        // (NOPUNRW; ext NE2000SendFrame))
+        let unrw = written && !casts.is_empty() && std::env::var("NOPUNRW").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && {
+            let mut hit = false;
+            stmts_ref(body, &mut |y| if let Stmt::For(init, Some(c), ..) = y {
+                if crate::codegen::unr_of(init.as_ref()).map_or(false, |(_, p)| p.n < 0) && mentions(c, k) { hit = true; }
+            });
+            hit
+        };
+        if unrw {
+            casts.clear();
         }
         let narrow = plain == 0 && casts.len() >= 3 && casts.iter().all(|t| t.size(&Default::default()) == casts[0].size(&Default::default()) && t.is_signed() == casts[0].is_signed());
         let wmin = std::env::var("PWMIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1);
@@ -16653,10 +16717,21 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let b = v.borrow();
         !b.ty.is_func() && (b.global || matches!(b.storage, Storage::Extern | Storage::Static))
     };
+    // (-O 3: the statements of a loop unrolled by a variable count: made
+    // nine times, eight copies and the rest (NOGUNR))
+    let mut unr_x: std::collections::HashSet<*const Expr> = Default::default();
+    if std::env::var("NOGUNR").is_err() {
+        stmts_ref(pre, &mut |y| if let Stmt::For(init, _, _, b, ..) = y {
+            if crate::codegen::unr_of(init.as_ref()).map_or(false, |(_, p)| p.n == -2) {
+                each_expr(b, &mut |e| { unr_x.insert(e as *const Expr); });
+            }
+        });
+    }
     for n in &fl.nodes {
         let Some(e) = n.expr else { continue };
         let e = unsafe { &*e };
         let f = std::env::var("GWB").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(1).pow(n.depth.min(6));
+        let f = if unr_x.contains(&(e as *const Expr)) { f * 9 } else { f };
         let mut inside: std::collections::HashSet<*const Expr> = Default::default();
         let dbgv = std::env::var("DBGGV").ok();
         let mut rec = |w: &mut Vec<(VarRef, u64, bool)>, v: &VarRef, k: u64, bad: bool| {
@@ -19704,7 +19779,8 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
             }
         }
         // (or a value loaded and tested for zero)
-        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_") || std::env::var("NOSTZREG").is_err() && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
+        let zt = std::env::var("NOSTZERO").is_err() && (op == "BNE" || op == "BEQ") && matches!(seq.first(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW") && (a.starts_with("A, _") || a.starts_with("A, S:_") || std::env::var("NOSTZREG").is_err() && (a.starts_with("A, VW") || a.starts_with("A, RW")))
+            || std::env::var("NOSTZL").is_err() && o == "MOVL" && (a.starts_with("A, VL") || a.starts_with("A, RL")));
         if zt {
             seq.truncate(1);
         } else if !matches!(seq.first(), Some(Line::Ins(o, _)) if o.starts_with("CMP")) {
