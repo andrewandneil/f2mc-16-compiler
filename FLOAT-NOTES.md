@@ -620,6 +620,16 @@ All learnt by running the original on the probes named.
 
 ## -O 1 differences found outside floats (not fixed here)
 
+- An `if` whose arms hold only dead stores to an int local is not
+  dropped: ours makes its test and branch (probe l71r r3: `int x0 = b * 3;
+  if (k) x0 = b;` at -O 1 and -O 4; the original makes nothing of it).
+- A global's store overwritten after a loop with no call in it: dropped by
+  the original inside the loop (probe l71t t1: `while (k--) if (gi) gj =
+  2; gj = 3;` leaves an empty loop); ours keeps it.
+- -O 4: loops that do nothing are deleted by the original (probes l73y,
+  l73y2: `while (k--) ;` leaves one `DECW @RW3+6`); ours
+  keeps them.
+
 Found with the probes t05_leaf, t06_loop, i05_lv, i06_lv, i07_wdec (in
 master too):
 - A constant-bound `for` loop at -O 1: one `._LINE` fewer than the original
@@ -814,6 +824,65 @@ flipped there (`MOVEA RW0, @RW3+-8; MOV A, #128; XOR @RW0+7, A`), at -O
 0, -O 1 and -K SPEED alike; ours pushed it negated and popped it back
 (NODSPILLNEG; probe l68n n1-n12, l66h h12, l34 t8). `(c * d) - -(a *
 b)` stops the original (section 3).
+
+### Constants carried along the code (src/fprop.rs, -O 1 and up)
+
+Learnt from the original's output on our probes (wc8 e, p, z; l70e,
+l70p, l70z; l71v, l71r, l71q, l71t; l72a-m) and fuzz seed 1021, and
+checked in the emulator there.
+
+- A float or double local's known constant is read in its place in `if`
+  and `switch` arms, in loops that do not set it, and after an `if`
+  whose arms do not set it (e1-e3, e10-e14). A local set in either arm
+  is not known after the `if`, even to the same constant (e7-e9); one set
+  anywhere in a loop is not known in it (e5). At a case label: what was
+  known on entering the switch. Parameters are not carried. A goto or a
+  label anywhere: nothing is carried (NOFPROP).
+- At -O 4 the constants are carried before the chains are put in order
+  (freassoc), so `x0 = 53.0; if (k) gd[2] += (x0 * gs.d) * b;` becomes
+  `(b * 53.0) * gs.d` with gs.d copied, as the original's (seed 1021 f3,
+  a 1-ulp difference before; NOFPROPEARLY).
+- A constant store whose next store in the same list comes before any
+  read: dropped (e6), unless an `if` or a loop lies between (l72e e3 at
+  -O 1; NOFDEADCF).
+- Below -O 3 a local whose reads were carried keeps its slot and its
+  constant store though nothing reads it now (z3 at -O 1 and -O 2); from
+  -O 3 and -K SIZE up it goes (NOFPIN).
+- Dead stores (src/fprop.rs dse): a pure store to a float or double
+  local that nothing reads before the next store or the end goes, again
+  until none is left (z3, z7, z9, z10; NOFDSE). A value with a call stays
+  (z4). In a loop or a switch, a local read anywhere in it is live all
+  through it. Locals never read as written go first (early), then the
+  others (late); the difference shows in the `if`s they leave empty
+  (below).
+- -O 4 only: a local read only by pure stores to itself (`x = x * b` in a
+  loop) loses every store (z5; NOFSELF). The original also deletes the
+  loop itself (`while (k--) ;` leaves one `DECW` of k, `while (k > 0)
+  k--;` nothing; probes l73y, l73y2): an integer optimisation, not done.
+- A local vanishes, with no symbol and no line for its declaration
+  (NOFVANISH; v1-v3, v8, v10, q1-q4, q6, q7, q10, r1, r5, z8), when it is
+  never read (`x += e` counts as a store), every store is pure, none is
+  in a loop or a switch, one at least is in an `if`'s arm, and each such
+  `if` has a pure test and nothing but stores to it. Its `if`s are gone
+  with their lines; a store outside them keeps its line (v3). A call
+  setting it (v4), a test with a side effect (v5), a call in the arm (v6),
+  other code in the `if` (r4, r6) or a loop (v9, r2) keep it. Its labels
+  are still taken: two for an `if`, three for an `if`/`else`.
+- An `if` left with no code by dropped stores goes too (NOFDEADIF), its
+  labels taken, its line kept and its test made when it has a side
+  effect (v4, v5); a then arm's dropped stores lose their lines. When the
+  stores went late (their local was read as written) and the `if` was
+  in an else arm in braces, the outer `if` is made as one with no else,
+  jumping to its first label, the else's label still taken (l72f-i, m
+  f1; seed 1021 f3; NOFELSEGONE); an early one (l72a-c, j) or an `else
+  if` (m f2) leaves the else as it was. At -O 1 the original also keeps
+  `BRA L_24; L_23: L_24:` there (m f1, l72g, l72i at -O 1): not matched.
+- A dropped store that was a loop's whole body: its line made once (the
+  mark used to leak into `._LINE` as 0x40000000 + line; r2).
+- Not matched: the lines and register of a loop whose body was a dead
+  `if` (v9, t2, t3: the original ends it on the next token's line and
+  puts k in RW0); e1, e7, e8 at -O 3 and up (the constant's store put in
+  the arm that reads it).
 
 ## Wrong code in master, found on the way
 

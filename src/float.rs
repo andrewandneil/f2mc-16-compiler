@@ -3591,19 +3591,86 @@ fn dead_flocals(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
     gone
 }
 
+/// One node of a walk replacing reads of k by src (a copy or a constant):
+/// true when replaced (its inside not walked again).
+pub(super) fn subst_read(x: &mut Expr, k: VK, src: &Expr) -> bool {
+    if let Some(y) = matches!(&x.kind, ExprKind::Bin(_, a, _) if is_var(a, k) && dconst_bits(src).is_some()).then(|| {
+        let ExprKind::Bin(op, a, b) = &x.kind else { unreachable!() };
+        let mut a = (**a).clone();
+        a.kind = ExprKind::FConst(dconst_value(src).unwrap_or(0.0));
+        kswap(&Expr { kind: ExprKind::Bin(*op, Box::new(a), b.clone()), ty: x.ty.clone(), line: x.line })
+    }).flatten() {
+        *x = y;
+        crate::opt::walk_mut(x, &mut |z| {
+            if matches!(&z.kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) == k) {
+                *z = src.clone();
+                return true;
+            }
+            false
+        });
+        return true;
+    }
+    if matches!(&x.kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) == k) {
+        let ty = x.ty.clone();
+        *x = src.clone();
+        if !dbl(&x.ty) {
+            *x = Expr { kind: ExprKind::Cast(Box::new(x.clone()), true), ty, line: x.line };
+        }
+        return true;
+    }
+    false
+}
+
 pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
     let mut gone = vec![];
     if std::env::var("NODCOPY").is_ok() {
         return gone;
     }
+    // (constants carried first; a local left unread then dropped; then
+    // dead stores; then unread locals again, below -O 3 not one whose
+    // reads were carried (probe l70z z3: its constant store kept at -O 1
+    // and -O 2, dropped from -O 3 and -K SIZE up))
+    let touched = super::fprop::run(body, locals);
+    super::fprop::vanish(body, locals);
+
+    // (a local whose reads were all carried: gone; an `if` it leaves with
+    // no code dropped as by a dead store, the local read as written
+    // (probe l72g at -O 3))
+    if !touched.is_empty() {
+        let tl: Vec<VarRef> = locals.iter().filter(|l| touched.contains(&std::rc::Rc::as_ptr(l))).cloned().collect();
+        gone.extend(dead_flocals(body, &tl));
+        if !has_labels_any(body) {
+            super::fprop::drop_dead_ifs(body, true);
+        }
+    }
     ddead_stores(body);
-    gone.extend(dead_flocals(body, locals));
+    let lab = has_labels_any(body);
+    super::fprop::dse(body, locals, true);
+    if !lab {
+        super::fprop::drop_dead_ifs(body, false);
+    }
+    super::fprop::dse(body, locals, false);
+    if !lab {
+        super::fprop::drop_dead_ifs(body, true);
+    }
+    let lv = crate::opt::OPT_LEVEL.with(|l| l.get());
+    let rest: Vec<VarRef> = locals.iter().filter(|l| lv >= 3 || !touched.contains(&std::rc::Rc::as_ptr(l))).cloned().collect();
+    gone.extend(dead_flocals(body, &rest));
+    if !has_labels_any(body) {
+        super::fprop::drop_dead_ifs(body, false);
+    }
+    // (below -O 3 such a local keeps its place and its constant store,
+    // though nothing reads it now (z3 at -O 1))
+    PINNED.with(|p| *p.borrow_mut() = if lv < 3 && std::env::var("NOFPIN").is_err() { touched.clone() } else { vec![] });
     for l in locals {
         let ok = { let b = l.borrow(); dbl(&b.ty) && !b.addr_taken && b.ty.q & crate::ast::Q_VOLATILE == 0 && b.storage != crate::ast::Storage::Static && !b.name.starts_with('.') };
         if !ok {
             continue;
         }
         let k = std::rc::Rc::as_ptr(l);
+        if kept_local(k) || VANISHED.with(|m| m.borrow().contains(&k)) {
+            continue;
+        }
         let Some(total) = stmt_reads(body, k) else { continue };
         // the plans of every list, and the reads they cover
         let mut covered = 0usize;
@@ -3633,33 +3700,7 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
             let Some(p) = plan_list(v, k) else { return };
             for (i, j, src) in p.iter().rev() {
                 for s in &mut v[i + 1..*j] {
-                    crate::opt::stmt_exprs_mut(s, &mut |e| crate::opt::walk_mut(e, &mut |x| {
-                        if let Some(y) = matches!(&x.kind, ExprKind::Bin(_, a, _) if is_var(a, k) && dconst_bits(src).is_some()).then(|| {
-                            let ExprKind::Bin(op, a, b) = &x.kind else { unreachable!() };
-                            let mut a = (**a).clone();
-                            a.kind = ExprKind::FConst(dconst_value(src).unwrap_or(0.0));
-                            kswap(&Expr { kind: ExprKind::Bin(*op, Box::new(a), b.clone()), ty: x.ty.clone(), line: x.line })
-                        }).flatten() {
-                            *x = y;
-                            crate::opt::walk_mut(x, &mut |z| {
-                                if matches!(&z.kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) == k) {
-                                    *z = src.clone();
-                                    return true;
-                                }
-                                false
-                            });
-                            return true;
-                        }
-                        if matches!(&x.kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) == k) {
-                            let ty = x.ty.clone();
-                            *x = src.clone();
-                            if !dbl(&x.ty) {
-                                *x = Expr { kind: ExprKind::Cast(Box::new(x.clone()), true), ty, line: x.line };
-                            }
-                            return true;
-                        }
-                        false
-                    }));
+                    crate::opt::stmt_exprs_mut(s, &mut |e| crate::opt::walk_mut(e, &mut |x| subst_read(x, k, src)));
                 }
                 // (the store's line stays)
                 let mark: u32 = 0x4000_0000;
@@ -4374,6 +4415,63 @@ thread_local! {
     static DEAD_DECL: RefCell<Vec<*const RefCell<crate::ast::Var>>> = const { RefCell::new(vec![]) };
 }
 
+thread_local! {
+    static PINNED: RefCell<Vec<VK>> = const { RefCell::new(vec![]) };
+}
+
+/// A local kept with its stores though unread (dcopy_prop, below -O 3).
+pub(super) fn kept_local(k: VK) -> bool {
+    PINNED.with(|p| p.borrow().contains(&k))
+}
+
+/// A loop's body that is empty and not a dropped store (fprop's mark,
+/// whose line comes with the body itself): its line word.
+pub(super) fn unmarked_empty(body: &Stmt) -> Option<u32> {
+    match body {
+        Stmt::Empty(l) if *l == u32::MAX || *l & 0x4000_0000 == 0 || *l >= 0xC000_0000 => Some(*l),
+        _ => None,
+    }
+}
+
+/// An `if` dropped (fprop): the labels it would have taken, two or three.
+pub(super) const IF_GONE2: u32 = u32::MAX - 40;
+pub(super) const IF_GONE3: u32 = u32::MAX - 41;
+/// An else arm left with no code by dead stores: its label.
+pub(super) const ELSE_GONE: u32 = u32::MAX - 43;
+
+/// As IF_GONE2, IF_GONE3, for an `if` emptied by dead stores.
+pub(super) const IF_DROP2: u32 = u32::MAX - 44;
+pub(super) const IF_DROP3: u32 = u32::MAX - 45;
+
+pub(super) fn if_gone_labels(l: u32) -> u32 {
+    match l {
+        ELSE_GONE => 1,
+        IF_DROP2 => 2,
+        IF_DROP3 => 3,
+        IF_GONE2 => 2,
+        IF_GONE3 => 3,
+        _ => 0,
+    }
+}
+
+thread_local! {
+    static VANISHED: RefCell<Vec<VK>> = const { RefCell::new(vec![]) };
+}
+
+/// A local gone with its declaration: no symbol, no line (fprop::vanish).
+pub(super) fn set_vanished(v: Vec<VK>) {
+    VANISHED.with(|m| *m.borrow_mut() = v);
+}
+
+pub(super) fn vanished(v: &VarRef) -> bool {
+    VANISHED.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))
+}
+
+/// A declaration's initializer marked dropped (fprop).
+pub(super) fn mark_dead_decl(v: &VarRef) {
+    DEAD_DECL.with(|m| m.borrow_mut().push(std::rc::Rc::as_ptr(v)));
+}
+
 /// A declaration's initializer dropped (drop_dead_fconst).
 pub(super) fn dead_decl(v: &VarRef) -> bool {
     DEAD_DECL.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))
@@ -4913,4 +5011,14 @@ fn fhold_ok(e: &Expr, a: &Expr, b: &Expr) -> bool {
 
 fn fhold_test(e: &Expr, a: &Expr, b: &Expr) -> bool {
     !FHOLD_IN_B.with(|c| c.get()) && fhold_ok(e, a, b)
+}
+
+fn has_labels_any(s: &Stmt) -> bool {
+    match s {
+        Stmt::Label(..) | Stmt::Goto(..) => true,
+        Stmt::Block(v, ..) => v.iter().any(has_labels_any),
+        Stmt::If(_, a, b, _) => has_labels_any(a) || b.as_deref().map_or(false, has_labels_any),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => has_labels_any(b),
+        _ => false,
+    }
 }

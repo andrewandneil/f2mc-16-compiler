@@ -104,6 +104,18 @@ probes, or the library's emulator runs.
   * a;`) is not reordered against itself, as in the original. Gold probes
   b4/pv (g, k, q1, p4, p6) at -O 4.
 
+### 11. A near pointer cast to a word integer, then widened, keeps the data bank (every level)
+- **Wrong:** in `unsigned long t = (unsigned long)(unsigned int)p;` (p a
+  near data pointer), the original drops the cast to `unsigned int` (both
+  are one word) and widens the pointer as a pointer: `MOV A, DTB` and then
+  the word, so the high word of t is DTB, not 0.
+- **Right:** the `unsigned int` value converted to `unsigned long` keeps
+  its value: the high word is 0 (`ZEXTW`).
+- **Ours:** matched (rule NOPTRWDTB turns it off and gives the correct
+  code). Without the word cast, `(unsigned long)p` giving DTB:offset is the
+  original's chosen pointer-to-integer mapping, not a bug; we follow it
+  (NONEARLONG). Gold probe pl (l1-l7) at -O 0 and -O 1.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.
