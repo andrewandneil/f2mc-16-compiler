@@ -5820,7 +5820,7 @@ pub fn each_expr(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn side_effects(e: &Expr) -> bool {
+pub(crate) fn side_effects(e: &Expr) -> bool {
     let mut b = false;
     walk_expr(e, &mut |x| {
         b |= matches!(x.kind, ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) | ExprKind::Builtin(..))

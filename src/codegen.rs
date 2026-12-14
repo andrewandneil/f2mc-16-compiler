@@ -459,6 +459,9 @@ pub struct Gen<'a> {
     sw_cur: Option<u32>,
     /// the false target of the next leaf test (a chain's shared lead)
     lead_fail: Option<String>,
+    /// instructions emitted so far (monotonic: the guard against an
+    /// expression with a side effect made as no code)
+    n_emit: u64,
     /// a loop's break label placed at its end
     end_brk: Option<(*const Stmt, String)>,
     /// loops whose first test is made (by their bodies)
@@ -663,6 +666,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             brk_aft: false,
             sw_cur: None,
             lead_fail: None,
+            n_emit: 0,
             end_brk: None,
             tail_loops: Default::default(),
             fn_last: std::ptr::null(),
@@ -909,6 +913,7 @@ impl<'a> Gen<'a> {
     }
 
     fn emit(&mut self, op: &str, args: &str) {
+        self.n_emit += 1;
         // (a far pointer's deferred step: after the access through its copy)
         if !self.pinc_pending.is_empty() {
             if let Some(i) = self.pinc_pending.iter().position(|p| args.contains(&p.0)) {
@@ -1090,6 +1095,7 @@ impl<'a> Gen<'a> {
     }
 
     fn emit0(&mut self, op: &str) {
+        self.n_emit += 1;
         if std::env::var("TRAP0").map_or(false, |t| t == op) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
         // (a byte's plain load extends it already: no ZEXT after (NOAXZB))
         if op == "ZEXT" && std::env::var("NOAXZB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOV" && a.starts_with("A, ") && !a[3..].starts_with('#') && !a[3..].starts_with('R') && !a[3..].starts_with('V')) {
@@ -11229,6 +11235,12 @@ impl<'a> Gen<'a> {
 
     /// Evaluate for side effects only.
     fn effect(&mut self, e: &Expr) {
+        let n0 = self.n_emit;
+        self.effect_body(e);
+        self.no_code_guard(n0, e, "statement");
+    }
+
+    fn effect_body(&mut self, e: &Expr) {
         // (optimized: `*p++ = v`, p a byte pointer in a register: the store
         // through it, then INCW (NOPINCST; ext pop3_client.c))
         if self.level() >= 1 && std::env::var("NOPINCST").is_err() {
@@ -11429,6 +11441,7 @@ impl<'a> Gen<'a> {
         if let ExprKind::Builtin(name, args) = &e.kind {
             if let Some(t) = name.strip_prefix("__asm\u{0}") {
                 self.out.push(Line::Raw(t.to_string()));
+                self.n_emit += 1;
                 return;
             }
             match name.as_str() {
@@ -11809,6 +11822,26 @@ impl<'a> Gen<'a> {
     }
 
     fn ev(&mut self, e: &Expr) {
+        let n0 = self.n_emit;
+        self.ev_body(e);
+        self.no_code_guard(n0, e, "value");
+    }
+
+    /// An expression with a side effect made as no code at all: an internal
+    /// error, never silently nothing (NOEVGUARD; EVGUARDLOG=1 reports only;
+    /// was ++*p on a long: an/longincval)
+    fn no_code_guard(&mut self, n0: u64, e: &Expr, what: &str) {
+        if self.n_emit != n0 || std::env::var("NOEVGUARD").is_ok() || !crate::opt::side_effects(e) {
+            return;
+        }
+        if std::env::var("EVGUARDLOG").is_ok() {
+            eprintln!("EVGUARD {} line {}: {}", what, e.line, format!("{:?}", e.kind).chars().take(160).collect::<String>());
+            return;
+        }
+        self.emit("???", &format!("{} with a side effect made as no code", what));
+    }
+
+    fn ev_body(&mut self, e: &Expr) {
         // (the kept row's first read after its set: put in the frame first)
         if self.lc_phase == 1 && !self.lc_read {
             if let ExprKind::Var(v) = &e.kind {
@@ -19537,6 +19570,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if !want && (sz <= 2 || sz == 4 && !l.ty.is_struct()) && self.indexed_rmw(bop, l, r) {
                     return;
                 }
+                // (its value wanted: the forms below only step memory;
+                // made, then the target read again (was no value at all:
+                // wrong code; an/longincval). A target whose address has
+                // side effects or which is volatile: an internal error)
+                if want && std::env::var("NORMWVAL").is_err() {
+                    if crate::opt::side_effects(l) {
+                        self.emit("???", "compound assignment value through a pointer with side effects");
+                        return;
+                    }
+                    self.assign(Some(bop), l, r, false);
+                    self.ev(l);
+                    return;
+                }
                 let m = self.rmw_address(l);
                 if sz <= 2 && matches!(bop, BinOp::Mul | BinOp::Div | BinOp::Mod) {
                     self.muldiv_at(bop, &m, &ty, r);
@@ -24025,7 +24071,25 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.store_mem(&m, &x.ty);
             self.emit("MOVW", &format!("A, RW{}", r));
             let _ = pre;
+            return;
         }
+        // (anything else, a long or far pointer through a pointer: made as
+        // `x += step` with its value, the old value got back from it (was
+        // no code at all: wrong code; an/longincval))
+        if sz == 4 && (x.ty.is_integer() || x.ty.is_ptr()) {
+            let one = Expr { kind: ExprKind::Const(step), ty: if x.ty.is_ptr() { Ty::base(Base::ULong) } else { x.ty.unqual() }, line: x.line };
+            self.assign(Some(if inc { BinOp::Add } else { BinOp::Sub }), x, &one, true);
+            if !pre {
+                if inc {
+                    self.emit("SUBL", &format!("A, #{}", step));
+                } else {
+                    self.emit("ADDL", &format!("A, #{}", step));
+                }
+            }
+            return;
+        }
+        // (no form for it: an internal error, never silently nothing)
+        self.emit("???", "incdec value form");
     }
 
     // ------------------------------------------------------------ calls
