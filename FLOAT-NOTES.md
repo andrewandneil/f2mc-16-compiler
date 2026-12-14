@@ -24,8 +24,20 @@ small hooks in `src/codegen.rs` and `src/parse.rs`.
   `.FRES.D 1` in INIT, `.RES.B 4` / `.RES.B 8` in DATA. (run: c01_data)
 - Decimal literals round to nearest (`0.1` is `3FB999999999999A`,
   `16777217` as a float is `4B800000`). (run: c01_data)
-- **-0.0 is never kept**: `-0.0` in data and in code is `+0.0`.
-  (run: c01_data `fa[2]`, d07_args `g1(-0.0)`)
+- **-0.0 is never kept in a double**: `-0.0` in double data and in code
+  is `+0.0`, and a double's value is flushed before it is converted to a
+  float (`float x = -0.0;`, `(float)-0.0`, `1.0 * -0.0` give
+  `H'00000000`). A float constant keeps it: `float x = -0.0f;` and
+  `-(0.0f)` give `H'80000000`, as does `return -0.0f;`. (run: c01_data
+  `fa[2]`, d07_args `g1(-0.0)`, c03_negz, c04_negz2; NOFNEGZ)
+- **-K FCONST**: a real constant with no suffix is a `float` (doc: the
+  option's help text, "the type of the real number constant without the
+  suffix"); `1.0/3.0` is folded in single precision (`H'3FD5555560000000`
+  when stored to a double), `1e300` is infinity, `1e-300` zero, and `-0.0`
+  is kept in float data. `-K DCONST` (the default) undoes it; the last
+  one given wins. (run: c01_data, c04_negz2 at -K FCONST)
+- A braced scalar initialiser (`float x = { 2.5 };`) is its one value
+  (NOFBRACE; it was emitted as zero before: wrong data).
 - **A double below the normal range is zero**: `1e-310` gives 0 (in code and
   data). A float denormal is kept: `1e-40f` is `H'000116C2`.
   (run: d02_const f6, f14)
@@ -133,6 +145,9 @@ such call (NOCALL45).
 
 - `x = -fd()` (fd returning double) and `x = y - -z` stop the original with
   `Internal Error at BE4@r_table.c@create_rn_inf()@443`. (run: d06_order)
+  So does `a - (k ? -gd[0] : x)` at -O 1 when k is a constant that is
+  true (`2.0f && 105.0`): the `?:` folds to `a - -gd[0]`. (run: fuzz seed
+  278 at -O 1; ours compiles it)
 
 ## 4. Fixes outside floats found on the way
 
@@ -333,19 +348,58 @@ a reduced probe (named); each rule has a switch that turns it off.
 - `(long)(float)k`, k an int or unsigned int: `(long)k` (NOFRTRIPL;
   o34_znest z5).
 
+- An integer return whose value holds a float `?:` numbers its exit
+  label after the `?:`'s labels (NORETFCQI), and the closing `._LINE` is
+  repeated after a float `?:`'s join whose value a helper converts
+  (NOXJDUPF). (o25_ci, o39_rlbl)
+- A float `?:`'s temporary, stored at the join, is read again before
+  FTOI, FTOL or FTOD, as before FTEST (NOFCQRELDC; o40_fqr).
+- A double `?:` on the right of an operator is made first, then the left
+  pushed (from a slot if it is computed) (NODCONDF; o43_dq). At -O 0 that
+  slot is at the frame's top, above the `?:` ones, and no other value
+  takes it (NODCONDFF, NODCONDFH). The integer spill after a `?:`
+  (`cond_spill_left`) is not used for doubles (NODQSPILL).
+- At -O 1 the `?:` temporaries go after the locals only when the function
+  has a local of the program's own; with temporaries alone they come
+  first (NODCTLATEU; o43_dq, o04_condmul, d17_seed4 h5, d18_order h3).
+- -O 0, `x op (int)(c ? d1 : d2)` on words with x computed: x stored in a
+  word after the `?:`'s temporary, the operation done on it (NOFQSPILL;
+  o25_ci).
+- -O 0, `*p op= r` (float or double, through a plain pointer variable or
+  member) with a double `?:` in r, whose copies count in RW0: the pointer
+  is kept in a word at the frame's top (`MOVW A, _p; MOVW @RW3+-2, A`),
+  RW0 is loaded from it for the read and again for the store; a float's
+  old value is kept in a long word below it, a double's copied from the
+  word's address (NOPINW; o42_pfq, o44_pfq2, fuzz seeds 116, 131).
+
 Not matched yet (layout only, the values agree): label numbers after a
 folded test, the order slots are reused in, some register choices
 (o25 c1, o27 p1 at -O 4, o33), `(double)a` reused across statements (o26
 r5), a loop-invariant conversion hoisted (o26 r4). At -O 0 the original
 keeps the left int of an operator in a frame word when the right side
 copies a struct (fuzz seeds 116, 131: ours stops with an internal error,
-no wrong code).
+no wrong code; fixed since by NOFQSPILL and NOPINW).
+- Integer layout differences in master met by the float probes: a long
+  `?:` as the left operand of MULL/DIVL is made first by the original
+  (kept in RL0 at -O 1, in its temporary at -O 0) while ours loads RL2
+  first, and at -O 1 keeps a needless temporary (o40_fqr f4, f5); in
+  `gi + (k ? 1 : 2) + (int)(k ? b : 1.0)` the original makes the left sum
+  first (o39_rlbl r5). At -O 3 the original folds `if (k) ... (k ? b :
+  1.0)` to b and `k ? x0 : x0` to x0 (o39_rlbl r6, o25_ci c2). -O 0
+  `gf[i] op= r` with a double `?:` in r keeps the scaled index in the
+  frame word (o42_pfq q3; ours recomputes it, same value).
 
 The original makes no output for O1 seed 278 (GERR); and at -O 1 its
 buffer for a returned double can overlap the arguments (seed 125, not
 modelled).
 
 ## Wrong code in master, found on the way
+
+- A block copy whose count register RW0 holds a parameter, first thing in
+  the function at -O 1 (`gs.t = gt; gl = k;`, o41_r0cp): master counts
+  the copy in RW1 (MOVSI counts in RW0), so the copy's length is the
+  parameter's value. On this branch the value is saved about the copy
+  and restored into VW0 (NOVW0REST), as the original does.
 
 Each is fixed on this branch with the switch named; master still has it:
 - NOFNEGFIX, NOFNEGHELD (opt.rs finalize_regs): a register live across the

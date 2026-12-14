@@ -156,6 +156,9 @@ struct DtState {
     max: usize,
     // planning: the slots at the frame's top
     front: Vec<usize>,
+    // -O 0: front slots of a left operand spilled past a ?:, never taken
+    // for anything else (kept for the code generation too) (NODCONDFH)
+    hold: Vec<usize>,
 }
 
 thread_local! {
@@ -163,6 +166,15 @@ thread_local! {
     /// no member snapshot by MOVSI, which counts in RW0 (NOSNAPHELD; gold
     /// probe o21_held h4)
     static HELD4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// -O 0: the next front slot goes before the others (NODCONDFF)
+    static FRONT_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// -O 0: a pointer word at the frame's top planned (NOPINW)
+    static PLAN_PINW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// -O 0: with it a float's old value in a long word below it
+    static PLAN_PINWF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// -O 0: the pinned address kept in that word: its offset, and where
+    /// RW0 was last loaded from it (NOPINW)
+    static PINW: std::cell::Cell<Option<(i32, usize)>> = const { std::cell::Cell::new(None) };
     /// x * 0.0 nested: the inner zero's slots kept until the whole product
     /// is done (NOZNEST)
     static ZHOLD: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
@@ -280,15 +292,31 @@ pub(super) fn dtb_copy() -> bool {
 fn alloc_slot() -> usize {
     DT.with(|d| {
         let mut d = d.borrow_mut();
-        let i = d.busy.iter().position(|b| !b).unwrap_or(d.busy.len());
-        if i == d.busy.len() {
+        // (a held front slot: only for its own value (NODCONDFH))
+        let mine = FRONT_FIRST.with(|c| c.get());
+        let free = |k: usize| d.busy.get(k).map_or(true, |b| !b);
+        // (planned: a held slot is one no other value had before, so the
+        // code generation, which knows them all from the start, skips
+        // the same ones (fuzz seed 46 at -O 0))
+        let fresh = d.busy.len();
+        let i = mine.then(|| d.hold.iter().copied().find(|&k| free(k))).flatten()
+            .or_else(|| (mine && d.plan).then_some(fresh))
+            .unwrap_or_else(|| (0..).find(|&k| free(k) && !d.hold.contains(&k)).unwrap());
+        while d.busy.len() <= i {
             d.busy.push(false);
         }
         d.busy[i] = true;
         if d.plan {
             d.max = d.max.max(i + 1);
             if FRONT_NEXT.with(|c| c.replace(false)) && !d.front.contains(&i) {
-                d.front.push(i);
+                if FRONT_FIRST.with(|c| c.replace(false)) {
+                    d.front.insert(0, i);
+                    if std::env::var("NODCONDFH").is_err() {
+                        d.hold.push(i);
+                    }
+                } else {
+                    d.front.push(i);
+                }
             }
         }
         i
@@ -350,12 +378,15 @@ pub(super) fn plan_dtemps(body: &Stmt) -> Vec<VarRef> {
 /// The double temporaries, and which of them go at the frame's top.
 pub(super) fn plan_dtemps_f(body: &Stmt) -> (Vec<VarRef>, Vec<usize>) {
     DT.with(|d| *d.borrow_mut() = DtState { plan: true, ..Default::default() });
+    PLAN_PINW.with(|c| c.set(false));
+    PLAN_PINWF.with(|c| c.set(false));
     let mut p = Planner;
     p.stmt(body);
     let n = DT.with(|d| d.borrow().max);
     let front = DT.with(|d| d.borrow().front.clone());
+    let hold = DT.with(|d| d.borrow().hold.clone());
     let slots: Vec<VarRef> = (0..n).map(|k| new_dtemp(0, k)).collect();
-    DT.with(|d| *d.borrow_mut() = DtState { slots: slots.clone(), busy: vec![false; n], plan: false, max: 0, front: vec![] });
+    DT.with(|d| *d.borrow_mut() = DtState { slots: slots.clone(), busy: vec![false; n], plan: false, max: 0, front: vec![], hold });
     (slots, front)
 }
 
@@ -476,6 +507,12 @@ impl Planner {
 
     fn effect(&mut self, e: &Expr) {
         if let ExprKind::Assign(Some(op), l, r) = &e.kind {
+            if pinw_case(l, r) {
+                PLAN_PINW.with(|c| c.set(true));
+                if pinw_float(l, r) {
+                    PLAN_PINWF.with(|c| c.set(true));
+                }
+            }
             if let Some(t) = mixed_compound(*op, l, r) {
                 self.scan(l);
                 // (the left operand's copy: a temporary at the frame's top,
@@ -639,7 +676,27 @@ impl Planner {
             ExprKind::Cast(x, _) => self.scan(x),
             ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), a, b) => {
                 let comm = matches!(op, BinOp::Add | BinOp::Mul);
-                if !heavy(b) {
+                // (a ?: on the right first, the left in a slot if it is
+                // computed (NODCONDF), as d_bin)
+                let qf = std::env::var("NODCONDF").is_err() && dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err());
+                if qf && !heavy(b) {
+                    let ta = (heavy(a) || snap(a)).then(|| {
+                        self.push(a);
+                        // (-O 0: at the frame's top, above the ?:'s
+                        // (gold probe o43_dq g1))
+                        let o0 = crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && std::env::var("NODCONDFF").is_err();
+                        FRONT_NEXT.with(|c| c.set(o0));
+                        FRONT_FIRST.with(|c| c.set(o0));
+                        let t = alloc_slot();
+                        FRONT_NEXT.with(|c| c.set(false));
+                        FRONT_FIRST.with(|c| c.set(false));
+                        t
+                    });
+                    self.push(b);
+                    if let Some(t) = ta {
+                        free_slot(t);
+                    }
+                } else if !heavy(b) {
                     self.push(a);
                     self.push(b);
                 } else if comm {
@@ -1177,16 +1234,34 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        // (a ?: on the right: made first, whatever it calls (NODCONDF;
+        // gold probe o43_dq))
+        let qf = std::env::var("NODCONDF").is_err() && dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err());
         if comm && !heavy(a) && !heavy(b) && kept(self, b) && !kept(self, a) {
             self.d_push(b);
             self.d_push(a);
-        } else if !heavy(b) {
+        } else if !heavy(b) && !qf {
             self.d_push(a);
             self.d_push_n(b, neg);
         } else if dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err()) {
             // (a ?: on the right: pushed from its own temporary, negated
             // for a subtraction (NODCONDOP; gold probe o11_ice q6))
-            let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap(a).then(|| self.d_snap(a)));
+            // (-O 0, the planner's held front slot (NODCONDFF))
+            let o0 = qf && !heavy(b) && self.level() == 0 && std::env::var("NODCONDFF").is_err();
+            let ta = if o0 && heavy(a) && negcond(a).is_none() {
+                self.d_push(a);
+                FRONT_FIRST.with(|c| c.set(true));
+                let t = self.d_alloc();
+                FRONT_FIRST.with(|c| c.set(false));
+                let m = self.d_tmem(t);
+                self.d_pop_mem(&m);
+                Some(t)
+            } else {
+                FRONT_FIRST.with(|c| c.set(o0));
+                let t = heavy(a).then(|| self.d_spill(a)).or_else(|| snap(a).then(|| self.d_snap(a)));
+                FRONT_FIRST.with(|c| c.set(false));
+                t
+            };
             let mb = self.d_cond_temp(strip_dcasts(b));
             match ta {
                 Some(t) => self.d_push_temp(t, false),
@@ -2918,6 +2993,65 @@ thread_local! {
     static PIN: RefCell<Option<(Expr, Mem)>> = RefCell::new(None);
 }
 
+/// -O 0, `*p op= r` mixed (a float through a plain pointer, r a double
+/// holding a ?: of doubles, whose copies count in RW0): the pointer kept
+/// in a word at the frame's top, RW0 loaded from it for the read and
+/// again for the store (NOPINW; gold probe o42_pfq, fuzz seed 116).
+pub(super) fn pinw_case(l: &Expr, r: &Expr) -> bool {
+    if crate::opt::OPT_LEVEL.with(|l| l.get()) != 0 || std::env::var("NOPINW").is_ok() {
+        return false;
+    }
+    if !l.ty.is_float() {
+        return false;
+    }
+    let sl = strip_casts(l);
+    if !matches!(sl.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) {
+        return false;
+    }
+    let Some((pb, _)) = super::ptr_disp(sl) else { return false };
+    if !matches!(strip_casts(pb).kind, ExprKind::Var(_)) {
+        return false;
+    }
+    let mut q = false;
+    crate::ast::walk_expr(r, &mut |x| q |= matches!(x.kind, ExprKind::Cond(..)) && dbl(&x.ty));
+    q
+}
+
+impl<'a> Gen<'a> {
+    /// The pinned address in RW0 again from its word, when RW0 was
+    /// written since it was loaded (NOPINW).
+    pub(super) fn pinw_reload(&mut self) {
+        let Some((off, at)) = PINW.with(|c| c.get()) else { return };
+        let w = Mem::Frame(off);
+        let clob = at == usize::MAX || self.out[at.min(self.out.len())..].iter().any(|l| matches!(l, Line::Ins(o, a) if a.starts_with("RW0,") || a.starts_with("RL0,") || o.starts_with("MOVS") || o.starts_with("CALL")));
+        if clob {
+            self.emit("MOVW", &format!("RW0, {}", w.fmt()));
+            PINW.with(|c| c.set(Some((off, self.out.len()))));
+        }
+    }
+}
+
+/// The pointer word of the pin in force (NOPINW).
+pub(super) fn pinw_word() -> Option<Mem> {
+    PINW.with(|c| c.get()).map(|(off, _)| Mem::Frame(off))
+}
+
+/// The last planning's pointer word (NOPINW).
+pub(super) fn pinw_planned() -> bool {
+    PLAN_PINW.with(|c| c.get())
+}
+
+/// The pointer word's case on a float (single, not mixed): its old value
+/// read first, kept in a long word (NOPINW; gold probe o44_pfq2 w1-w3).
+pub(super) fn pinw_float(l: &Expr, r: &Expr) -> bool {
+    !dbl(&l.ty) && !dbl(&r.ty) && pinw_case(l, r)
+}
+
+/// The last planning's float old-value word.
+pub(super) fn pinwf_planned() -> bool {
+    PLAN_PINWF.with(|c| c.get())
+}
+
 /// The register-held address of `e`, when it is the pinned lvalue.
 pub(super) fn pinned(e: &Expr) -> Option<Mem> {
     PIN.with(|p| match &*p.borrow() {
@@ -2929,6 +3063,7 @@ pub(super) fn pinned(e: &Expr) -> Option<Mem> {
 pub(super) fn unpin(pin: bool) {
     if pin {
         PIN.with(|p| *p.borrow_mut() = None);
+        PINW.with(|c| c.set(None));
     }
 }
 
@@ -2977,6 +3112,30 @@ impl<'a> Gen<'a> {
             return false;
         }
         let Some(pm) = self.mem_operand(strip_casts(pb)) else { return false };
+        let _ = mixed;
+        if pinw_case(l, r) && pinw_planned() {
+            if pb.ty.size(&self.m) != 2 {
+                return false;
+            }
+            let w = Mem::Frame(-2);
+            self.emit("MOVW", &format!("A, {}", pm.fmt()));
+            self.emit("MOVW", &format!("{}, A", w.fmt()));
+            self.use_reg(0);
+            // (a double: RW0 loaded when first used; its old value copied
+            // from the word's address)
+            let at = if dbl(&l.ty) {
+                usize::MAX
+            } else {
+                self.emit("MOVW", &format!("RW0, {}", w.fmt()));
+                self.out.len()
+            };
+            PIN.with(|p| *p.borrow_mut() = Some((sl.clone(), Mem::Reg(0, d))));
+            PINW.with(|c| c.set(Some((-2, at))));
+            PIN_RT.with(|c| c.set(self.rt));
+            PIN_SKIP.with(|c| c.set(RW1_KEPT.with(|k| k.get())));
+            PIN_AT.with(|c| c.set(self.out.len()));
+            return true;
+        }
         let reg = if !mixed && snap(sl) && heavy(r) { 1 } else { 0 };
         self.use_reg(reg);
         self.emit("MOVW", &format!("RW{}, {}", reg, pm.fmt()));
@@ -3268,6 +3427,34 @@ pub(super) fn zmul(e: &Expr) -> Option<&Expr> {
     let pure = dconst_bits(sx).is_some() || matches!(&sx.kind, ExprKind::Var(v) if v.borrow().ty.q & crate::ast::Q_VOLATILE == 0)
         || is_lvalue(sx) && !{ let mut f = false; crate::ast::walk_expr(sx, &mut |y| f |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); f } && sx.ty.q & crate::ast::Q_VOLATILE == 0;
     (pure || mul_pure(sx)).then_some(x).or_else(|| zcomp(x).then_some(x))
+}
+
+/// -O 0, `x op (int)(c ? d1 : d2)` on words, x computed and the ?: on
+/// doubles: the ?: (its copies count in RW0), x spilled to the slot after
+/// its temporary (NOFQSPILL).
+pub(crate) fn cond_spill_left_f<'a>(op: BinOp, a: &Expr, b: &'a Expr) -> Option<&'a Expr> {
+    if crate::opt::OPT_LEVEL.with(|l| l.get()) != 0 || std::env::var("NOFQSPILL").is_ok() {
+        return None;
+    }
+    if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) {
+        return None;
+    }
+    let m = crate::ast::Model::default();
+    if a.ty.is_float() || b.ty.is_float() || a.ty.size(&m) != 2 || b.ty.size(&m) != 2 {
+        return None;
+    }
+    let mut c = b;
+    while let ExprKind::Cast(x, _) = &c.kind {
+        c = x;
+    }
+    if !matches!(c.kind, ExprKind::Cond(..)) || !dbl(&c.ty) {
+        return None;
+    }
+    let sa = crate::codegen::strip_casts(a);
+    if matches!(sa.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(_, _, _, None) | ExprKind::Cond(..)) {
+        return None;
+    }
+    Some(c)
 }
 
 /// The zero operand of x * 0.0 when it is itself y * 0.0 (NOZNEST).
