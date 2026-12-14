@@ -365,7 +365,20 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     if cfg.level() >= 1 {
         opt::inline_pragma(&mut unit);
     }
-    let asm = codegen::generate(cfg, &unit, &files, &stem, &model);
+    // (the module name: lower case, each character but a letter, digit or
+    // `_` made `_`, as a leading digit; FCC907S warns W1003D for each such
+    // name (NOMODNAME; probe hy: a-b, 9c, a$b, x+y, `a b`, A_Z9 -> a_z9))
+    let modname = if std::env::var("NOMODNAME").is_err() {
+        let low = stem.to_lowercase();
+        let m: String = low.chars().enumerate().map(|(i, c)| if c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit() && i > 0 { c } else { '_' }).collect();
+        if m != low {
+            eprintln!("*** W1003D : Using the character not permitted as a module name.({})", stem);
+        }
+        m
+    } else {
+        stem.clone()
+    };
+    let asm = codegen::generate(cfg, &unit, &files, &modname, &model);
     // a construct the code generator does not handle: refuse rather than
     // write code that is wrong
     if let Some(l) = asm.lines().find(|l| l.contains("???")) {

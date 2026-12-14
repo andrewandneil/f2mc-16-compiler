@@ -255,6 +255,9 @@ pub struct Gen<'a> {
     nlab: u32,
     /// RW0 was passed over for a held value (free for a struct copy)
     rw0_skip: bool,
+    /// a statement whose pointer may go in RW4 (NOLEAFP4), and whether it did
+    t4p_ok: bool,
+    t4p_used: bool,
     /// the next ?: temporary after its one inner ?:'s
     cond_swap: usize,
     pinc_defer: bool,
@@ -737,6 +740,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             then_first: Default::default(),
             aw_pend: vec![],
             rw0_skip: false,
+            t4p_ok: false,
+            t4p_used: false,
             cond_swap: 0,
             pinc_defer: false,
             loop_do: vec![],
@@ -4688,6 +4693,42 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (statements' pointers put in RW4 (marked t4m..t4n): kept there
+        // when one statement so and nothing else in the function uses RW0,
+        // RW4 or their parts; else RW0 (NOLEAFP4; gold probe lf h1-h10))
+        if body.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}t4m")) {
+            let mut spans = vec![];
+            let mut open = None;
+            for (i, l) in body.iter().enumerate() {
+                match l {
+                    Line::Dbg(d) if d == "\u{0}t4m" => open = Some(i),
+                    Line::Dbg(d) if d == "\u{0}t4n" => if let Some(a) = open.take() { spans.push((a, i)); },
+                    _ => {}
+                }
+            }
+            let tok = |a: &str, names: &[&str]| a.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| names.contains(&w));
+            let inside = |i: usize| spans.iter().any(|&(a, b)| a <= i && i <= b);
+            let other = body.iter().enumerate().any(|(i, l)| !inside(i) && matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if tok(a, &["RW0", "RL0", "RW4", "RL2", "R0", "R1"])) || matches!(l, Line::Dbg(d) if d.contains("\"RW4\"") || d.contains("\"RW0\"")));
+            let in4 = spans.iter().any(|&(a, b)| body[a..=b].iter().any(|l| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if tok(x, &["RW0", "RL0", "RL2", "R0", "R1"]))));
+            let back = spans.len() > 1 || other || in4;
+            if back {
+                for &(a, b) in &spans {
+                    for l in body[a..=b].iter_mut() {
+                        if let Line::Ins(_, x) = l {
+                            *x = x.replace("RW4", "RW0");
+                        }
+                    }
+                }
+            }
+            let any = |body: &Vec<Line>, names: &[&str]| body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if tok(a, names)));
+            let u0 = any(&body, &["RW0", "RL0"]);
+            let u4 = any(&body, &["RW4", "RL2", "R0", "R1"]);
+            if let Some(f) = self.f.as_mut() {
+                f.used[0] = u0;
+                f.used[4] = u4;
+            }
+            body.retain(|l| !matches!(l, Line::Dbg(d) if d == "\u{0}t4m" || d == "\u{0}t4n"));
+        }
         // (a leaf's temporary in RW4 (marked spans) in a function using RW0
         // anyway: RW0, when free there (NOT4R0; probe irq1 p5))
         if body.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}t4s")) {
@@ -5014,6 +5055,31 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
+        // (a statement's own string literals numbered in source order, not
+        // as their code is made: `get("m", "w")` is LS_0 "m", LS_1 "w"
+        // though "w" is pushed first; a for's init, test and step in that
+        // order (NOLSORDER; gold w/ls, bug far-call-index-store))
+        if std::env::var("NOLSORDER").is_err() {
+            let own: Vec<&Expr> = match s {
+                Stmt::Expr(e) | Stmt::Return(Some(e), _) | Stmt::If(e, ..) | Stmt::While(e, ..) | Stmt::Switch(e, ..) => vec![e],
+                Stmt::For(i, c, st, ..) => [i, c, st].into_iter().flatten().collect(),
+                _ => vec![],
+            };
+            let mut ids: Vec<u32> = vec![];
+            for e in own {
+                crate::ast::walk_expr(e, &mut |x| {
+                    if let ExprKind::Str(id) = x.kind {
+                        ids.push(id);
+                    }
+                });
+            }
+            if ids.len() > 1 {
+                ids.sort_unstable();
+                for id in ids {
+                    self.ls_of(id);
+                }
+            }
+        }
         // (an inlined body last in a loop's: its closing line past the jump back)
         fn last_ie(s: &Stmt) -> Option<u32> {
             match s {
@@ -5366,7 +5432,17 @@ impl<'a> Gen<'a> {
                 } else {
                     let at = self.out.len();
                     self.pinc_defer = self.level() >= 1 && self.m.far_data && std::env::var("NOPINCDEFER").is_err();
+                    // (optimized, a function calling nothing, no register
+                    // variables: a statement's pointer in RW4 (NOLEAFP4))
+                    self.t4p_ok = self.level() >= 1 && self.fn_leaf && self.rt == 0 && self.reg_vars.is_empty() && !self.m.far_data && std::env::var("NOLEAFP4").is_err()
+                        && !needs_r0(e) && { let mut bf = false; crate::ast::walk_expr(e, &mut |x| bf |= matches!(&x.kind, ExprKind::Member(_, _, _, Some((_, w))) if *w > 1) || (x.ty.is_integer() || x.ty.is_float()) && x.ty.size(&self.m) > 2); !bf };
+                    self.t4p_used = false;
                     self.effect(e);
+                    self.t4p_ok = false;
+                    if std::mem::take(&mut self.t4p_used) {
+                        self.out.insert(at, Line::Dbg("\u{0}t4m".into()));
+                        self.out.push(Line::Dbg("\u{0}t4n".into()));
+                    }
                     self.pinc_defer = false;
                     for (_, o, a) in std::mem::take(&mut self.pinc_pending) {
                         self.emit(&o, &a);
@@ -14193,7 +14269,7 @@ impl<'a> Gen<'a> {
                 if let Some((pb, d)) = ptr_disp(b) {
                     if !pb.ty.is_far_ptr(&self.m) && *off as i32 + d != 0 && self.mem_operand(b).is_none() {
                         if let Some(pm) = self.mem_operand(pb) {
-                            let r = self.rt;
+                            let r = if self.t4p_ok && self.rt == 0 && !matches!(pm, Mem::Rv(_)) { self.t4p_used = true; self.t4p_ok = false; 4 } else { self.rt };
                             self.use_reg(r);
                             self.emit("MOVW", &format!("RW{}, {}", r, pm.fmt()));
                             return Mem::Reg(r as u8, *off as i32 + d);
@@ -22670,7 +22746,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             if let Some((pb, d)) = ptr_disp(l) {
                 if !pb.ty.is_far_ptr(&self.m) && self.mem_operand(l).is_none() {
                     if let Some(pm) = self.mem_operand(pb) {
-                        let r = self.rt;
+                        let r = if self.t4p_ok && self.rt == 0 && !matches!(pm, Mem::Rv(_)) { self.t4p_used = true; self.t4p_ok = false; 4 } else { self.rt };
                         self.use_reg(r);
                         self.emit("MOVW", &format!("RW{}, {}", r, pm.fmt()));
                         return Mem::Reg(r as u8, d);
