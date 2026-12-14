@@ -1,0 +1,114 @@
+# Progress: 1:1 output parity
+
+How closely this compiler's output matches the original Softune FCC907S
+V30L10. Each source file is compiled by both compilers with the same options,
+and the `.asm` output is compared. A function counts as **exact** only when
+every line of it is byte-identical, including debug directives (`._LINE`,
+`._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
+whole file is byte-identical.
+
+Snapshot taken on **14 December 2026**, at commit `2fa15d0`.
+
+## Main corpus (target firmware, 35 files, 1659 functions)
+
+These are the decompiled sources of the firmware the project targets. The
+corpus is private and is not included in this repository.
+
+Every function of every file is exact at every optimisation level and in
+every memory model:
+
+| Options | Files identical | Functions exact |
+|---|---|---|
+| default (`-O 0` equivalent), MEDIUM | 35/35 | 1659/1659 |
+| `-O 0` | 35/35 | 1659/1659 |
+| `-O 1` | 35/35 | 1659/1659 |
+| `-O 3` | 35/35 | 1659/1659 |
+| `-O 4` | 35/35 | 1659/1659 |
+| `-K SIZE` | 35/35 | 1659/1659 |
+| `-K SPEED` | 35/35 | 1659/1659 |
+| `-model SMALL` | 35/35 | 1659/1659 |
+| `-model COMPACT` | 35/35 | 1659/1659 |
+| `-model LARGE` | 35/35 | 1659/1659 |
+
+The corpus is also compiled with each of these options. Every file is
+byte-identical and every function exact under every one: `-cpu` variants (16,
+16F, 16H, 16L), `-K ADDSP`, `-K EOPT`, `-K FCONST`, `-K LIB`, `-K NOALIAS`,
+`-K NOUNROLL`, `-K NOVOLATILE`, `-K SBIT`, `-K SCHAR`, `-J c`, `-INF line`,
+`-INF src`, `-ramconst`, `-regbank`, `-ssb`, `-xauto`, `-ilm`, exception
+handling, and no `-g`.
+
+## Modified firmware (36 files, 1632 functions)
+
+A privately modified version of the same firmware, used as a second test set.
+Its remaining differences have been studied through small probe files, and
+no rule was added that loses anything in the main corpus.
+
+| Options | Files identical | Functions exact |
+|---|---|---|
+| `-O 0` | 36/36 | 1632/1632 |
+| `-O 1` | 33/36 | 1627/1632 |
+| `-O 3` | 33/36 | 1627/1632 |
+| `-O 4` | 33/36 | 1627/1632 |
+| `-K SIZE` | 33/36 | 1627/1632 |
+| `-K SPEED` | 33/36 | 1627/1632 |
+
+The five functions still differing at `-O 1` and above come down to register
+and stack-frame choices under register pressure, and to common `long`
+values kept across a whole function.
+
+## Public repositories (6 repositories, 171 files)
+
+F2MC-16 C code published on GitHub by others (see the Acknowledgements in the
+README). It is compiled only, never run, and none of it is included here.
+
+| Options | Files identical | Functions exact |
+|---|---|---|
+| `-O 0` | 23/171 | 670/846 (79%) |
+| `-O 1` | 20/171 | 371/780 (48%) |
+| `-O 3` | 23/171 | 337/780 (43%) |
+| `-O 4` | 21/170 | 322/764 (42%) |
+| `-K SIZE` | 23/171 | 369/780 (47%) |
+| `-K SPEED` | 22/170 | 322/764 (42%) |
+
+Every file compiles at every level, so there are no compile failures. The
+function totals differ between levels because the optimiser inlines and
+removes functions. At `-O 4` and `-K SPEED` the original rejects one file: it
+calls `strlen` with two arguments, which is an error once `strlen` becomes a
+built-in. That file is left out at those two levels.
+
+At `-O 0` the remaining differences are mostly addressing order and the
+treatment of `volatile` operands. At `-O 1` and above, they are mostly register
+choice and label numbering. A difference early in a file often shifts the
+label numbers of every later function in it.
+
+## Runtime library (98 files, COMPACT and LARGE models)
+
+The C runtime library written for this project, compiled by both compilers.
+The counts are files identical, out of 196 (98 files in each of the two
+far-data models):
+
+| Options | Files identical |
+|---|---|
+| `-O 0` | 194/196 |
+| `-O 1` | 118/196 |
+| `-O 4` | 102/196 |
+| `-K SIZE` | 116/196 |
+
+At `-O 0` only `_doscan` still differs. At the optimised levels, the largest
+remaining class is which far-pointer locals are kept in registers.
+
+## Regression probes
+
+There are 86 small probe files, each checked against the original's output
+for one or more memory models. 85 are exact. The one that differs (`leaf4`) is
+a known case kept as a marker.
+
+## Wrong-code checks
+
+Every change is also checked for code that is wrong, not merely different.
+These checks run on all of the output above, and each has a regression file
+across every memory model and optimisation level. They cover register
+clobbers, far-bank handling, narrowing to bytes, increments used as values,
+and index registers changed in place. Bugs found in the original compiler
+are listed in [ORIGINAL-BUGS.md](../ORIGINAL-BUGS.md). By default we
+reproduce them, for byte-identical output.
