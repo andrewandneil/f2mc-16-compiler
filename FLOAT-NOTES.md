@@ -782,10 +782,38 @@ conversion (NOFNEGHID): two slots taken and given back, so that the next
 slot taken, the result's, is the higher of them (NOLVHID). Fixes l65 q5,
 q23, q37 at -O 0.
 
-Not done: at -O 1 and up, the statement's copy of an object read twice
-is made at its first read, after a product worked out before it, which
-is then spilled (`((d * c) - gd[1]) - (gd[1] + d)`: d * c to -8, gd[1]
-to -16; ours copies gd[1] first) (l66h h1, h2, h5, h6, h8, h10-h12).
+### When a statement copy is made (-O 1 and up)
+
+A double object read twice in a statement is copied to a slot first
+(DCSE). The original makes the copy at the object's first read: at the
+statement's start when nothing is worked out before it (`(gd[1] - d) -
+(gd[1] + c)`, `(d - gd[1]) - ...`, `(d - (c * gd[1])) - gd[1]`: probes
+l67c c2, c3, c11), but after a left operand worked out before it, which
+is spilled first (`((d * c) - gd[1]) - (gd[1] + d)`: d * c to -8, gd[1]
+copied to -16, then -8 and -16 read; c1, c4-c8, c10, c12), and after a
+right operand of `-` or `/` worked out first (`(gd[1] - (d * c)) -
+...`: l66h h1, h2, h5, h6, h11) (NODCSELAZY, NODCSELAZYB). Not for the
+worked-out leaves a -O 4 chain copies (those at the start, h3, h7), nor
+for conversions. Not known: a commutative operation whose right operand
+is worked out first.
+
+A call at the statement's root (`return g(gd[1] - (d * c), gd[1] + d)`,
+`gv(gd[1], gd[2], gd[1])`) has its arguments' objects copied the same
+way, no call, assignment or `++` inside them (NODCSECALL; probes l66h
+h8, l69f f1-f12, all twelve differing before). The arguments are made
+left to right; an object first read after an argument worked out is
+copied after it (after the held arguments when it is read in one pushed
+at once: `gv(a * b, gd[1], gd[1])`, f7) (NODCSELAZYARG). A held argument
+that is such a copy is pushed from it in its turn, not copied again
+(NODCSEARG; f3, f5, f10).
+
+### A negated value worked out, spilled (all levels)
+
+`-(a * b) - (c * d)`: the product goes to its slot and its sign is
+flipped there (`MOVEA RW0, @RW3+-8; MOV A, #128; XOR @RW0+7, A`), at -O
+0, -O 1 and -K SPEED alike; ours pushed it negated and popped it back
+(NODSPILLNEG; probe l68n n1-n12, l66h h12, l34 t8). `(c * d) - -(a *
+b)` stops the original (section 3).
 
 ## Wrong code in master, found on the way
 

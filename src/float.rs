@@ -410,7 +410,12 @@ fn dcse_items(s: &Stmt) -> Vec<Expr> {
         crate::ast::walk_expr(r2, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)));
     }
     if !matches!(&e.kind, ExprKind::Assign(Some(_), ..)) {
-        crate::ast::walk_expr(r, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)));
+        // (a call at the root: its arguments copied as one statement,
+        // before it is made (NODCSECALL; probe l66h h8 at -O 1))
+        match &r.kind {
+            ExprKind::Call(_, args) if std::env::var("NODCSECALL").is_err() => args.iter().for_each(|a| crate::ast::walk_expr(a, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)))),
+            _ => crate::ast::walk_expr(r, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))),
+        }
     }
     if bad {
         return vec![];
@@ -451,6 +456,150 @@ fn dcse_items(s: &Stmt) -> Vec<Expr> {
         }
     }
     items
+}
+
+thread_local! {
+    /// Statement copies made at their first read, not at the start, with
+    /// their reads (code generation; planning).
+    static DLAZY: RefCell<Vec<(Expr, usize)>> = const { RefCell::new(vec![]) };
+    static PLAZY: RefCell<Vec<(Expr, usize)>> = const { RefCell::new(vec![]) };
+    /// their slots, once made
+    static DLAZY_TS: RefCell<Vec<usize>> = const { RefCell::new(vec![]) };
+    static PLAZY_TS: RefCell<Vec<usize>> = const { RefCell::new(vec![]) };
+}
+
+fn has_item(e: &Expr, x: &Expr) -> bool {
+    let mut f = false;
+    crate::ast::walk_expr(e, &mut |y| f |= dbl(&y.ty) && dsame(x, y));
+    f
+}
+
+/// A statement copy of an object whose first read comes after a left
+/// operand worked out: made there, that operand spilled first
+/// (NODCSELAZY; probes wc7 c1, c4-c8, c10, c12 at -O 1: `((d * c) -
+/// gd[1]) - (gd[1] + d)` is d * c to -8, gd[1] to -16; first read before
+/// any: at the start, c2, c3, c11).
+fn dcse_lazy(s: &Stmt, x: &Expr) -> bool {
+    if std::env::var("NODCSELAZY").is_ok() || citem(x) {
+        return false;
+    }
+    fn lz(e: &Expr, x: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), a, b) if dbl(&e.ty) => {
+                if has_item(a, x) {
+                    // (a right operand of `-` or `/` worked out first: made
+                    // after it (probe wc6 h1, h2, h11))
+                    if bfirst(*op, a, b) && !has_item(b, x) {
+                        return true;
+                    }
+                    return lz(a, x);
+                }
+                if !has_item(b, x) {
+                    return false;
+                }
+                if heavy(a) && !hoist_b(*op, a, b) {
+                    return true;
+                }
+                lz(b, x)
+            }
+            ExprKind::Un(_, y) | ExprKind::Cast(y, _) => lz(y, x),
+            ExprKind::Assign(None, _, r) => lz(r, x),
+            // (arguments made left to right (probe l66h h8); one worked
+            // out before the first read: not known, at the start)
+            // (after an argument worked out, made in turn when it is held:
+            // l69f f7)
+            ExprKind::Call(_, args) => match args.iter().position(|a| has_item(a, x)) {
+                Some(i) if !args[..i].iter().any(|a| dbl(&a.ty) && heavy(a)) => lz(&args[i], x),
+                Some(_) => std::env::var("NODCSELAZYARG").is_err(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    // (a reordered chain's worked-out leaf: at the start (probe wc6 h3,
+    // h7 at -K SPEED))
+    match s {
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => !crate::freassoc::hgroups(e.line).iter().flatten().any(|y| dsame(y, x)) && lz(e, x),
+        _ => false,
+    }
+}
+
+/// The lazy copies to make before a held argument: read in it, not in the
+/// ones before, one of which is worked out.
+fn lazy_take_arg(list: &'static std::thread::LocalKey<RefCell<Vec<(Expr, usize)>>>, before: &[Expr], a: &Expr) -> Vec<(Expr, usize)> {
+    lazy_take_args(list, before, std::slice::from_ref(a))
+}
+
+fn lazy_take_args(list: &'static std::thread::LocalKey<RefCell<Vec<(Expr, usize)>>>, before: &[Expr], these: &[Expr]) -> Vec<(Expr, usize)> {
+    if !before.iter().any(|y| dbl(&y.ty) && heavy(y)) {
+        return vec![];
+    }
+    list.with(|l| {
+        let mut l = l.borrow_mut();
+        let mut out = vec![];
+        let mut i = 0;
+        while i < l.len() {
+            if these.iter().any(|a| has_item(a, &l[i].0)) && !before.iter().any(|y| has_item(y, &l[i].0)) {
+                out.push(l.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    })
+}
+
+/// A held argument the statement copied: pushed from the copy in its turn
+/// (NODCSEARG; probe l69f f3, f5, f10).
+fn dcse_arg(a: &Expr) -> bool {
+    std::env::var("NODCSEARG").is_err() && dbl(&a.ty) && is_lvalue(a) && held_any(a)
+}
+
+/// `a op b`, op `-` or `/`: b worked out before a.
+fn bfirst(op: BinOp, a: &Expr, b: &Expr) -> bool {
+    matches!(op, BinOp::Sub | BinOp::Div) && heavy(b) && (!heavy(a) || hoist_b(op, a, b)) && std::env::var("NODCSELAZYB").is_err()
+}
+
+/// The lazy copies to make at `a op b` with b worked out first: read in
+/// a, not in b.
+fn lazy_take_b(list: &'static std::thread::LocalKey<RefCell<Vec<(Expr, usize)>>>, op: BinOp, a: &Expr, b: &Expr) -> Vec<(Expr, usize)> {
+    if !bfirst(op, a, b) {
+        return vec![];
+    }
+    list.with(|l| {
+        let mut l = l.borrow_mut();
+        let mut out = vec![];
+        let mut i = 0;
+        while i < l.len() {
+            if has_item(a, &l[i].0) && !has_item(b, &l[i].0) {
+                out.push(l.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    })
+}
+
+/// The lazy copies to make at `a op b`: read in b, not in a, a worked out
+/// first.
+fn lazy_take(list: &'static std::thread::LocalKey<RefCell<Vec<(Expr, usize)>>>, op: BinOp, a: &Expr, b: &Expr) -> Vec<(Expr, usize)> {
+    if !heavy(a) || hoist_b(op, a, b) {
+        return vec![];
+    }
+    list.with(|l| {
+        let mut l = l.borrow_mut();
+        let mut out = vec![];
+        let mut i = 0;
+        while i < l.len() {
+            if has_item(b, &l[i].0) && !has_item(a, &l[i].0) {
+                out.push(l.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    })
 }
 
 /// Anything the statement copied first, still in its slot.
@@ -761,7 +910,10 @@ struct Planner;
 
 impl Planner {
     fn stmt(&mut self, s: &Stmt) {
-        let items = dcse_items(s);
+        let mut items = dcse_items(s);
+        let lazy: Vec<(Expr, usize)> = items.iter().filter(|x| dcse_lazy(s, x)).map(|x| (x.clone(), dcse_reads(s, x))).collect();
+        items.retain(|x| !dcse_lazy(s, x));
+        PLAZY.with(|l| *l.borrow_mut() = lazy);
         let cse: Vec<usize> = items.iter().map(|x| {
             // (a worked-out one: made into it, as the code does; an
             // operation before its slot is taken)
@@ -778,6 +930,9 @@ impl Planner {
         DCSE_PLAN.with(|d| *d.borrow_mut() = items.iter().zip(&cse).map(|(x, t)| (x.clone(), *t, dcse_reads(s, x))).collect());
         self.stmt0(s);
         flush_pend();
+        PLAZY.with(|l| l.borrow_mut().clear());
+        let mut cse = cse;
+        cse.extend(PLAZY_TS.with(|l| std::mem::take(&mut *l.borrow_mut())));
         let left: Vec<usize> = DCSE_PLAN.with(|d| d.borrow_mut().drain(..).map(|x| x.1).collect());
         for t in cse {
             if left.contains(&t) {
@@ -1131,7 +1286,40 @@ impl Planner {
                 // (a ?: on the right first, the left in a slot if it is
                 // computed (NODCONDF), as d_bin)
                 let qf = std::env::var("NODCONDF").is_err() && dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err());
-                if qf && !heavy(b) {
+                let lzb = lazy_take_b(&PLAZY, *op, a, b);
+                let lzy = lazy_take(&PLAZY, *op, a, b);
+                if !lzb.is_empty() {
+                    self.push(b);
+                    let tb = alloc_slot();
+                    for (x, n) in lzb {
+                        let t = alloc_slot();
+                        DCSE_PLAN.with(|d| d.borrow_mut().push((x, t, n)));
+                        PLAZY_TS.with(|l| l.borrow_mut().push(t));
+                    }
+                    self.push(a);
+                    free_slot(tb);
+                } else if !lzy.is_empty() {
+                    // (as d_bin: the left spilled, the copies made)
+                    self.push(a);
+                    let ta = alloc_slot();
+                    for (x, n) in lzy {
+                        let t = alloc_slot();
+                        DCSE_PLAN.with(|d| d.borrow_mut().push((x, t, n)));
+                        PLAZY_TS.with(|l| l.borrow_mut().push(t));
+                    }
+                    if !heavy(b) {
+                        free_slot(ta);
+                        self.push(b);
+                    } else if comm {
+                        self.push(b);
+                        free_slot(ta);
+                    } else {
+                        self.push(b);
+                        let tb = alloc_slot();
+                        free_slot(ta);
+                        free_slot(tb);
+                    }
+                } else if qf && !heavy(b) {
                     let ta = (heavy(a) || snap(a)).then(|| {
                         self.push(a);
                         // (-O 0: at the frame's top, above the ?:'s
@@ -1256,9 +1444,17 @@ impl Planner {
         let args: Vec<Expr> = args.iter().enumerate().map(|(i, a)| if sgl(&a.ty) && promoted(ft.as_deref(), i) { dcast(a) } else { a.clone() }).collect();
         let saved = held_count(&args);
         let mut held = vec![];
+        let mut dargs = vec![];
         let h0 = HELD4.with(|h| h.get());
-        for a in &args[..saved] {
+        for (ai, a) in args[..saved].iter().enumerate() {
+            for (x, n) in lazy_take_arg(&PLAZY, &args[..ai], a) {
+                let t = alloc_slot();
+                DCSE_PLAN.with(|d| d.borrow_mut().push((x, t, n)));
+                PLAZY_TS.with(|l| l.borrow_mut().push(t));
+            }
             if const_of(a).is_some() || dconst_bits(a).is_some() || loc_arg(a) {
+            } else if dcse_arg(a) {
+                dargs.push(a.clone());
             } else if dbl(&a.ty) {
                 if !is_lvalue(a) {
                     self.push(a);
@@ -1271,6 +1467,13 @@ impl Planner {
                 }
             }
         }
+        // (lazy copies read in the arguments pushed at once: made now, after
+        // the held ones (l69f f7))
+        for (x, n) in lazy_take_args(&PLAZY, &args[..saved], &args[saved..]) {
+            let t = alloc_slot();
+            DCSE_PLAN.with(|d| d.borrow_mut().push((x, t, n)));
+            PLAZY_TS.with(|l| l.borrow_mut().push(t));
+        }
         for a in args[saved..].iter().rev() {
             if dbl(&a.ty) {
                 self.push(a);
@@ -1279,6 +1482,9 @@ impl Planner {
             }
         }
         HELD4.with(|h| h.set(h0));
+        for a in dargs.iter().rev() {
+            self.lv_read(a);
+        }
         for t in held {
             pend_free(t);
         }
@@ -1694,6 +1900,20 @@ impl<'a> Gen<'a> {
             self.d_neg_copy(&tv, mx);
             return t;
         }
+        // (-x, x worked out: x into the slot, its sign flipped there
+        // (NODSPILLNEG; probe l66h h12 at -O 0))
+        if let ExprKind::Un(UnOp::Neg, x) = &e.kind {
+            let x = strip_dcasts(x);
+            if std::env::var("NODSPILLNEG").is_err() && heavy(x) && !is_lvalue(x) && dconst_bits(x).is_none() && dbl(&x.ty) && !dcondop(x) {
+                let t = self.d_spill(x);
+                let m = self.d_tmem(t);
+                self.use_reg(0);
+                self.d_addr_to(0, &m);
+                self.emit("MOV", "A, #128");
+                self.emit("XOR", "@RW0+7, A");
+                return t;
+            }
+        }
         self.d_push(e);
         let t = self.d_alloc();
         let m = self.d_tmem(t);
@@ -1764,7 +1984,37 @@ impl<'a> Gen<'a> {
         // (a ?: on the right: made first, whatever it calls (NODCONDF;
         // gold probe o43_dq))
         let qf = std::env::var("NODCONDF").is_err() && dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err());
-        if comm && !heavy(a) && !heavy(b) && kept(self, b) && !kept(self, a) {
+        let lzb = lazy_take_b(&DLAZY, op, a, b);
+        let lzy = lazy_take(&DLAZY, op, a, b);
+        if !lzb.is_empty() {
+            // (b worked out first, then the copies read in a)
+            let tb = self.d_spill(b);
+            for (x, n) in lzb {
+                let t = self.dcse_copy(x, n);
+                DLAZY_TS.with(|l| l.borrow_mut().push(t));
+            }
+            self.d_push(a);
+            self.d_push_temp(tb, neg);
+        } else if !lzy.is_empty() {
+            // (statement copies first read in b: a spilled, the copies
+            // made, then as for a left operand in a slot (dcse_lazy))
+            let ta = self.d_spill(a);
+            for (x, n) in lzy {
+                let t = self.dcse_copy(x, n);
+                DLAZY_TS.with(|l| l.borrow_mut().push(t));
+            }
+            if !heavy(b) {
+                self.d_push_temp(ta, false);
+                self.d_push_n(b, neg);
+            } else if comm {
+                self.d_push(b);
+                self.d_push_temp(ta, false);
+            } else {
+                let tb = self.d_spill(b);
+                self.d_push_temp(ta, false);
+                self.d_push_temp(tb, neg);
+            }
+        } else if comm && !heavy(a) && !heavy(b) && kept(self, b) && !kept(self, a) {
             self.d_push(b);
             self.d_push(a);
         } else if !heavy(b) && !qf {
@@ -2389,7 +2639,15 @@ impl<'a> Gen<'a> {
         let _h4 = HeldReset(h0);
         let ca0 = CONV_AVAIL.with(|c| c.borrow().len());
         for (ai, a) in args[..saved].iter().enumerate() {
+            for (x, n) in lazy_take_arg(&DLAZY, &args[..ai], a) {
+                let t = self.dcse_copy(x, n);
+                DLAZY_TS.with(|l| l.borrow_mut().push(t));
+            }
             let sz = a.ty.size(&self.m);
+            if dcse_arg(a) {
+                held.push(Held::Arg(a.clone()));
+                continue;
+            }
             if const_of(a).is_some() || dconst_bits(a).is_some()
                 || (!dbl(&a.ty) && is_lvalue(a) && std::env::var("NOHELDLV").is_err() && self.mem_operand(a).is_some())
                 // (a float object reached through a pointer or an index:
@@ -2498,6 +2756,10 @@ impl<'a> Gen<'a> {
         let ret_d = dbl(&e.ty);
         if ret_d && bytes < 8 {
             self.emit("ADDSP", &format!("#-{}", 8 - bytes));
+        }
+        for (x, n) in lazy_take_args(&DLAZY, &args[..saved], &args[saved..]) {
+            let t = self.dcse_copy(x, n);
+            DLAZY_TS.with(|l| l.borrow_mut().push(t));
         }
         for a in args[saved..].iter().rev() {
             self.d_push_arg(a);
@@ -2806,7 +3068,18 @@ impl<'a> Gen<'a> {
             self.line(n);
             PA_LINE.with(|p| p.set(Some(n)));
         }
-        for x in items {
+        let lazy: Vec<(Expr, usize)> = items.iter().filter(|x| dcse_lazy(s, x)).map(|x| (x.clone(), dcse_reads(s, x))).collect();
+        DLAZY.with(|l| *l.borrow_mut() = lazy);
+        for x in items.into_iter().filter(|x| !dcse_lazy(s, x)) {
+            let n = dcse_reads(s, &x);
+            ts.push(self.dcse_copy(x, n));
+        }
+        ts
+    }
+
+    /// A statement copy made: its slot.
+    fn dcse_copy(&mut self, x: Expr, n: usize) -> usize {
+        {
             // (an operation: made first, its slot taken after the ones it
             // takes (NOFOPSLOT; probe t8))
             let late = matches!(x.kind, ExprKind::Bin(..)) && std::env::var("NOFOPSLOT").is_err();
@@ -2827,11 +3100,10 @@ impl<'a> Gen<'a> {
                 self.d_copy_temp_from(t, &x);
             }
             self.rw0_skip = was;
-            DCSE_LEFT.with(|d| d.borrow_mut().push((t, dcse_reads(s, &x))));
+            DCSE_LEFT.with(|d| d.borrow_mut().push((t, n)));
             DCSE.with(|d| d.borrow_mut().push((x, m)));
-            ts.push(t);
+            t
         }
-        ts
     }
 
     fn dcse_used(&mut self, e: &Expr) {
@@ -2856,6 +3128,9 @@ impl<'a> Gen<'a> {
 
     pub(super) fn dcse_end(&mut self, ts: Vec<usize>) {
         flush_pend();
+        DLAZY.with(|l| l.borrow_mut().clear());
+        let mut ts = ts;
+        ts.extend(DLAZY_TS.with(|l| std::mem::take(&mut *l.borrow_mut())));
         if ts.is_empty() {
             return;
         }
