@@ -36,6 +36,7 @@ pub enum Space {
     Far,
 }
 
+thread_local! { static PTR0Z: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
 thread_local! { static NO_IXMEMB: std::cell::Cell<bool> = std::cell::Cell::new(false); }
 
 /// A memory operand reachable by one instruction.
@@ -11960,7 +11961,7 @@ impl<'a> Gen<'a> {
         }
         match &e.kind {
             // (a far pointer constant: an int widened with its sign)
-            ExprKind::Const(k) if sz == 4 && e.ty.is_ptr() && (0..=255).contains(k) => {
+            ExprKind::Const(k) if sz == 4 && e.ty.is_ptr() && (0..=255).contains(k) && !PTR0Z.with(|c| std::ptr::eq(c.get(), e)) => {
                 self.load_const(*k, 2, false);
                 self.emit0("EXTW");
             }
@@ -14881,6 +14882,10 @@ impl<'a> Gen<'a> {
                             }
                         }
                         // both computed: the left one first, kept in RL0
+                        // (optimized: a widened column plus a scaled row, the
+                        // row first (NOROWFIRST; mod gold))
+                        let scaled = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, _, k) if const_of(k).is_some());
+                        let (a, b) = if op == BinOp::Add && self.level() >= 1 && scaled(b) && !scaled(a) && matches!(&a.kind, ExprKind::Cast(..)) && matches!(&strip_casts(a).kind, ExprKind::Var(_)) && std::env::var("NOROWFIRST").is_err() { (b, a) } else { (a, b) };
                         self.ev(a);
                         self.use_reg(0);
                         self.use_reg(1);
@@ -16574,6 +16579,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a constant stored to a far pointer: zero-extended (NOPTR0Z))
+        let pz = PTR0Z.with(|c| c.replace(if op.is_none() && self.level() >= 1 && l.ty.is_ptr() && l.ty.size(&self.m) == 4 && std::env::var("NOPTR0Z").is_err() { strip_casts(r) as *const Expr } else { std::ptr::null() }));
+        self.assign0(op, l, r, want);
+        PTR0Z.with(|c| c.set(pz));
+    }
+
+    fn assign0(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
         // (a word in a register times -1: NEGW in place (NOMULNEG))
         if !want && std::env::var("NOMULNEG").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && l.ty.is_integer() {
             let neg = match (op, &strip_casts(r).kind) {

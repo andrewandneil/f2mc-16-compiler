@@ -8461,7 +8461,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
-        let isl = |v: &VarRef| { let b = v.borrow(); b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() };
+        // (a named far pointer likewise (NOFPLFIRST))
+        let isl = |v: &VarRef| { let b = v.borrow(); b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() || std::env::var("NOFPLFIRST").is_err() && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 && !b.name.starts_with('.') };
         let lmin = std::env::var("LONGMIN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(4);
         let l4a = lf && isl(a.1) && w.get(&vkey(a.1)).copied().unwrap_or(0) >= lmin;
         let l4b = lf && isl(b.1) && w.get(&vkey(b.1)).copied().unwrap_or(0) >= lmin;
@@ -10838,6 +10839,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         let vl = format!("VL{}", w & !1);
                         let Some(last) = body.iter().rposition(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vl))) else { return false };
                         if last >= s.0 || held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) {
+                            return false;
+                        }
+                        // (nor its last read in the same statement (NOLDLSAME))
+                        if std::env::var("NOLDLSAME").is_err() && !body[last..s.0].iter().any(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))) {
                             return false;
                         }
                         // (nor its word set as a word local later in the same statement (NOLDLSTMT))
