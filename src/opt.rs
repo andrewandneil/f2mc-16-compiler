@@ -16476,7 +16476,8 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 continue;
             }
             // (a pointer to a long: left in the frame)
-            if std::env::var("NOPLPTR").is_err() && b.ty.is_ptr() && b.ty.pointee().map_or(false, |t| t.size(&Default::default()) == 4) {
+            // (not a struct of four bytes (NOPLPTRS; gold probe lf h2))
+            if std::env::var("NOPLPTR").is_err() && b.ty.is_ptr() && b.ty.pointee().map_or(false, |t| t.size(&Default::default()) == 4 && !(t.is_struct() && std::env::var("NOPLPTRS").is_err())) {
                 continue;
             }
         }
@@ -16501,6 +16502,39 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 }
             });
         }
+        // (a statement casting it, or the struct it points to, to void:
+        // nothing read, not counted (NOPVOID; ext OSv4 os.c
+        // (T_void)TASK_THIS, gold probes vc2/vc4))
+        if std::env::var("NOPVOID").is_err() {
+            stmts(&mut b0, &mut |y| {
+                if let Stmt::Expr(e) = y {
+                    if let ExprKind::Cast(x, _) = &e.kind {
+                        if e.ty.is_void() && x.ty.q & Q_VOLATILE == 0 && (matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) || x.ty.is_struct() && matches!(&x.kind, ExprKind::Deref(q) if matches!(&strip_casts(q).kind, ExprKind::Var(v) if vkey(v) == k))) {
+                            *y = Stmt::Empty(e.line);
+                        }
+                    }
+                }
+            });
+        }
+        // (`p->m op= k`: read for the value and again for the store
+        // (NOPRMW2; gold probe vc3 e2/e4))
+        let mut rmw = 0usize;
+        if std::env::var("NOPRMW2").is_err() {
+            stmt_exprs_mut(&mut b0, &mut |e| {
+                walk_mut(e, &mut |x| {
+                    if let ExprKind::Assign(Some(_), l, _) = &x.kind {
+                        if let ExprKind::Member(b, _, _, None) = &l.kind {
+                            if let ExprKind::Deref(q) = &b.kind {
+                                if matches!(&strip_casts(q).kind, ExprKind::Var(v) if vkey(v) == k) && l.ty.q & Q_VOLATILE == 0 {
+                                    rmw += 1;
+                                }
+                            }
+                        }
+                    }
+                    false
+                })
+            });
+        }
         stmt_exprs_mut(&mut b0, &mut |e| {
             walk_mut(e, &mut |x| {
                 if matches!(&x.kind, ExprKind::IncDec(_, true, l) if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == k)) {
@@ -16518,6 +16552,9 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 false
             })
         });
+        if casts.is_empty() {
+            plain += rmw;
+        }
         // (a switch on it compares in turn, reading it for each case)
         if std::env::var("NOSWP").is_err() {
             let extra = switch_reads_of(body, k);
