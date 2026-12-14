@@ -8536,7 +8536,24 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (a named far pointer before a temporary long (NOFPFIRST; seg_digit))
     // (a far pointer parameter's register copy so too (NOFPPFIRST; ext
     // flash.c Flash_write))
-    let fpn = |v: &VarRef| std::env::var("NOFPFIRST").is_err() && { let b = v.borrow(); (!b.name.starts_with('.') || std::env::var("NOFPPFIRST").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v)))) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 };
+    // (a long parameter's copy first: not one shifted, nor beside a named
+    // long (NOLPPFIRST; ext util.c PrHexD, system.c ltoa))
+    let named_long = live.iter().any(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.size(&Default::default()) == 4 && b.ty.as_base().is_some() });
+    let lpp_ok = |v: &VarRef| -> bool {
+        if named_long { return false; }
+        let k = vkey(v);
+        // (and set from a call's value somewhere (ext http_server.c
+        // https_calculatehash: set to a constant only, left in the frame))
+        let from_call = fl.nodes.iter().any(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= matches!(&y.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k) && matches!(strip_casts(r).kind, ExprKind::Call(..)))); h }));
+        if !from_call { return false; }
+        !fl.nodes.iter().any(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= match &y.kind {
+            ExprKind::Assign(Some(BinOp::Shl | BinOp::Shr), l, _) | ExprKind::Bin(BinOp::Shl | BinOp::Shr, l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
+            _ => false }); h }))
+    };
+    let fpn = |v: &VarRef| std::env::var("NOFPFIRST").is_err() && { let b = v.borrow(); (!b.name.starts_with('.') || std::env::var("NOFPPFIRST").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v)))) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4
+        // (a long parameter's register copy so too (NOLPPFIRST; ext
+        // bootloader.c putdec_))
+        || std::env::var("NOLPPFIRST").is_err() && b.name.starts_with('.') && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && b.ty.is_integer() && b.ty.size(&Default::default()) == 4 && lpp_ok(v) };
     let tl = |v: &VarRef| { let b = v.borrow(); (b.name.starts_with('.') || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr()) && b.ty.size(&Default::default()) == 4 || std::env::var("NOFPNAMED").is_err() && !b.ty.is_ptr() && b.ty.size(&Default::default()) <= 2 };
     // (a bitfield store's conditional value: first (NOLVBFIRST; i2c_start))
     // (in a loop of a function with calls, no kept global's address about:
