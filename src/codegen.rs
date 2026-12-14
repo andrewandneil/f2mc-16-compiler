@@ -5014,6 +5014,31 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
+        // (a statement's own string literals numbered in source order, not
+        // as their code is made: `get("m", "w")` is LS_0 "m", LS_1 "w"
+        // though "w" is pushed first; a for's init, test and step in that
+        // order (NOLSORDER; gold w/ls, bug far-call-index-store))
+        if std::env::var("NOLSORDER").is_err() {
+            let own: Vec<&Expr> = match s {
+                Stmt::Expr(e) | Stmt::Return(Some(e), _) | Stmt::If(e, ..) | Stmt::While(e, ..) | Stmt::Switch(e, ..) => vec![e],
+                Stmt::For(i, c, st, ..) => [i, c, st].into_iter().flatten().collect(),
+                _ => vec![],
+            };
+            let mut ids: Vec<u32> = vec![];
+            for e in own {
+                crate::ast::walk_expr(e, &mut |x| {
+                    if let ExprKind::Str(id) = x.kind {
+                        ids.push(id);
+                    }
+                });
+            }
+            if ids.len() > 1 {
+                ids.sort_unstable();
+                for id in ids {
+                    self.ls_of(id);
+                }
+            }
+        }
         // (an inlined body last in a loop's: its closing line past the jump back)
         fn last_ie(s: &Stmt) -> Option<u32> {
             match s {
