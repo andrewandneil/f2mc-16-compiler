@@ -3265,11 +3265,60 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
             _ => false,
         }
     }
-    fn reads(e: &Expr, l: &Expr) -> usize {
+    // (the same object read as the double stored: `u.w` at u's offset 0
+    // is not `u.d` (NODSTFWDTY; mrc-rtl union-copy-store-to-source))
+    let tyck = std::env::var("NODSTFWDTY").is_err();
+    let same = move |x: &Expr, l: &Expr| crate::codegen::same_lvalue(x, l) && (!tyck || dbl(&x.ty) && x.ty.size(&Default::default()) == l.ty.size(&Default::default()));
+    let reads = move |e: &Expr, l: &Expr| -> usize {
         let mut n = 0;
-        crate::ast::walk_expr(e, &mut |x| if crate::codegen::same_lvalue(x, l) { n += 1 });
+        crate::ast::walk_expr(e, &mut |x| if same(x, l) { n += 1 });
         n
+    };
+    // (the variable an lvalue lies in; None: reached through a pointer)
+    fn root(e: &Expr) -> Option<*const std::cell::RefCell<crate::ast::Var>> {
+        match &e.kind {
+            ExprKind::Var(v) => Some(std::rc::Rc::as_ptr(v)),
+            ExprKind::Member(x, ..) | ExprKind::Cast(x, _) | ExprKind::Addr(x) => root(x),
+            ExprKind::Deref(x) => match &x.kind {
+                ExprKind::Addr(y) => root(y),
+                ExprKind::Cast(y, _) => root(&Expr { kind: ExprKind::Deref(y.clone()), ty: e.ty.clone(), line: 0 }),
+                ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) => {
+                    let p = if a.ty.is_ptr() || a.ty.is_array() { a } else { b };
+                    match &p.kind {
+                        ExprKind::Addr(y) => root(y),
+                        ExprKind::Var(v) if v.borrow().ty.is_array() => Some(std::rc::Rc::as_ptr(v)),
+                        ExprKind::Member(..) => root(p),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
+    // (the next statement storing into the object stored to: not
+    // forwarded, its store would go to the source (NODSTFWDST; mrc-rtl
+    // union-copy-store-to-source))
+    let stores_into = |e: &Expr, l: &Expr| -> bool {
+        if std::env::var("NODSTFWDST").is_ok() {
+            return false;
+        }
+        let lr = root(l);
+        let mut hit = false;
+        crate::ast::walk_expr(e, &mut |x| {
+            let t = match &x.kind {
+                ExprKind::Assign(_, t, _) | ExprKind::IncDec(_, _, t) => t,
+                _ => return,
+            };
+            match (lr, root(t)) {
+                (Some(a), Some(b)) => hit |= a == b,
+                (None, Some(b)) => hit |= unsafe { (*b).borrow().addr_taken || (*b).borrow().global },
+                (Some(a), None) => hit |= unsafe { (*a).borrow().addr_taken || (*a).borrow().global },
+                (None, None) => hit = true,
+            }
+        });
+        hit
+    };
     visit_lists_mut(body, &mut |v| {
         let mut i = 0;
         while i + 1 < v.len() {
@@ -3279,7 +3328,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                         let r = strip_dcasts(r);
                         dbl(&l.ty) && !matches!(l.kind, ExprKind::Var(_)) && l.ty.q & crate::ast::Q_VOLATILE == 0
                             && (!is_lvalue(r) || matches!(r.kind, ExprKind::Var(_)) && fixed(r, true) && r.ty.q & crate::ast::Q_VOLATILE == 0 && std::env::var("NODSTFWDV").is_err()) && dconst_bits(r).is_none() && fixed(l, true)
-                            && reads(e2, l) > 0
+                            && reads(e2, l) > 0 && !stores_into(e2, l)
                             && !matches!(&e2.kind, ExprKind::Assign(_, l2, _) if crate::codegen::same_lvalue(l2, l))
                     }
                     _ => false,
@@ -3295,7 +3344,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                     let src = strip_dcasts(&r).clone();
                     if let Stmt::Expr(e2) = &mut v[i + 1] {
                         crate::opt::walk_mut(e2, &mut |x| {
-                            if crate::codegen::same_lvalue(x, &l) {
+                            if same(x, &l) {
                                 *x = Expr { line: x.line, ..src.clone() };
                                 true
                             } else {
@@ -3319,7 +3368,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                     if std::env::var("NODSTFWDSW").is_err() {
                         crate::opt::walk_mut(e2, &mut |x| {
                             if let ExprKind::Bin(BinOp::Add | BinOp::Mul, a, b) = &mut x.kind {
-                                if crate::codegen::same_lvalue(strip_dcasts(b), &l) && !crate::codegen::same_lvalue(strip_dcasts(a), &l) {
+                                if same(strip_dcasts(b), &l) && !same(strip_dcasts(a), &l) {
                                     std::mem::swap(a, b);
                                 }
                             }
@@ -3327,7 +3376,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                         });
                     }
                     crate::opt::walk_mut(e2, &mut |x| {
-                        if crate::codegen::same_lvalue(x, &l) {
+                        if same(x, &l) {
                             *x = Expr { line: x.line, ..t.clone() };
                             true
                         } else {

@@ -16389,6 +16389,21 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+                // (-O 0, a volatile word times a constant: the word first
+                // into a register (NOVMULR; gold probe mv v1-v4))
+                if self.level() == 0 && const_of(k).is_some() && std::env::var("NOVMULR").is_err() && self.rt < 4 {
+                    let so = strip_casts(other);
+                    if so.ty.size(&self.m) == 2 && so.ty.q & Q_VOLATILE != 0 {
+                        if let Some(m) = self.mem_operand(so).filter(|m| !matches!(m, Mem::Rv(_) | Mem::AtA | Mem::InA | Mem::InAx)) {
+                            let r = self.rt;
+                            self.use_reg(r);
+                            self.emit("MOVW", &format!("RW{}, {}", r, m.fmt()));
+                            self.ev(k);
+                            self.emit("MULUW", &format!("A, RW{}", r));
+                            return;
+                        }
+                    }
+                }
                 self.ev(k);
                 let so = if strip_casts(other).ty.size(&self.m) == 2 { strip_casts(other) } else { other };
                 let rv = match self.mem_operand(strip_casts(other)) {
@@ -16881,7 +16896,11 @@ impl<'a> Gen<'a> {
                         self.emit(&format!("{}L", ins), &format!("A, #{}", sym));
                         return;
                     }
-                    if let Some(m) = self.mem_operand(b) {
+                    // (a long re-typed by a conversion on the right too, as
+                    // written: the left first (NOLCASTB; gold probe vu8 a1,
+                    // a2, a4, a5))
+                    let sbm = if std::env::var("NOLCASTB").is_err() { let sb = strip_casts(b); if sb.ty.size(&self.m) == 4 && sb.ty.is_integer() && b.ty.is_integer() { self.mem_operand(sb) } else { None } } else { None };
+                    if let Some(m) = self.mem_operand(b).or(sbm) {
                         self.ev(a);
                         self.emit(&format!("{}L", ins), &format!("A, {}", m.fmt()));
                         return;
@@ -21848,6 +21867,89 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             }
                             self.label(&lend);
                             return;
+                        }
+                    }
+                }
+                // (-O 0, a byte or word member through a pointer in the frame
+                // set from a volatile read: the value first, the pointer
+                // after (NOVOLVF; gold probe vs t1-t3, t5; not t4, nothing
+                // volatile))
+                if self.level() == 0 && op.is_none() && !want && (sz <= 2 || sz == 4 && !l.ty.is_float() && std::env::var("NOVOLVFL").is_err()) && std::env::var("NOVOLVF").is_err() {
+                    {
+                        if let Some((pb, d)) = ptr_disp(l).filter(|(pb, _)| pb.ty.is_ptr()) {
+                            let off = &0usize;
+                            let pbs = strip_casts(pb);
+                            let pm = if matches!(pbs.kind, ExprKind::Var(_)) && !pb.ty.is_far_ptr(&self.m) { self.mem_operand(pbs).filter(|m| matches!(m, Mem::Frame(_))) } else { None };
+                            let mut vol = false;
+                            let mut bad = false;
+                            crate::ast::walk_expr(r, &mut |y| {
+                                vol |= y.ty.q & Q_VOLATILE != 0 && matches!(y.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_));
+                                bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..) | ExprKind::Comma(..)) || y.ty.is_float();
+                            });
+                            let disp = *off as i32 + d;
+                            // (a long at no displacement too (NOVOLVFL; ext can.c CAN_0_IRQ))
+                            if let (Some(pm), true, false, true) = (pm, vol, bad, (disp != 0 || sz == 4) && l.ty.q & Q_VOLATILE == 0 && !l.ty.is_struct()) {
+                                // (the volatile read leading an operation chain:
+                                // it alone first, the pointer, then the rest
+                                // (NOVOLVFL1; gold probe vo2 o1, o3-o6; not
+                                // o2, a conversion of the same size over it))
+                                if std::env::var("NOVOLVFL1").is_err() {
+                                    fn lead<'e>(e: &'e Expr, m: &crate::ast::Model, top: bool) -> Option<&'e Expr> {
+                                        match &e.kind {
+                                            ExprKind::Cast(x, _) if top && x.ty.is_integer() && e.ty.is_integer() && x.ty.size(m) > e.ty.size(m) => lead(x, m, false),
+                                            ExprKind::Bin(BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub | BinOp::Shr | BinOp::Shl, a, b) if const_of(b).is_some() && e.ty.is_integer() => {
+                                                match &a.kind {
+                                                    ExprKind::Var(_) | ExprKind::Member(_, _, _, None) if a.ty.q & Q_VOLATILE != 0 && a.ty.is_integer() && a.ty.size(m) == e.ty.size(m) => Some(&**a),
+                                                    _ => lead(a, m, false),
+                                                }
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    if let Some(lf) = lead(r, &self.m, true) {
+                                        let lfk = crate::opt::sx(lf);
+                                        let n_snap = self.out.len();
+                                        self.ev(lf);
+                                        let rr = self.rt;
+                                        self.use_reg(rr);
+                                        self.emit("MOVW", &format!("RW{}, {}", rr, pm.fmt()));
+                                        let mut r2 = r.clone();
+                                        let at = crate::opt::atemp(&lf.ty);
+                                        let mut done1 = false;
+                                        crate::opt::walk_mut(&mut r2, &mut |y| { if !done1 && crate::opt::sx(y) == lfk { done1 = true; let ln = y.line; *y = at.clone(); y.line = ln; return true; } false });
+                                        let sv = self.rt;
+                                        self.rt = rr + 1;
+                                        let n_rest = self.out.len();
+                                        self.ev(&r2);
+                                        self.rt = sv;
+                                        // (the rest must take A as it is: its first
+                                        // instruction no load into A, else (an
+                                        // operation made from its right) as before)
+                                        // (a word or byte load into A followed by an
+                                        // operation of AH with AL keeps the value: allowed)
+                                        let ins: Vec<(String, String)> = self.out[n_rest..].iter().filter_map(|x| if let Line::Ins(o, a) = x { Some((o.clone(), a.clone())) } else { None }).take(2).collect();
+                                        let reload = match ins.first() {
+                                            Some((o, a)) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVB" | "MOVEA" | "POPW") && (a == "A" || a.starts_with("A,")) => {
+                                                !(matches!(o.as_str(), "MOV" | "MOVW" | "MOVN") && matches!(ins.get(1), Some((o2, a2)) if a2 == "A" && matches!(o2.as_str(), "ANDW" | "ORW" | "XORW" | "ADDW" | "SUBW" | "MULUW" | "AND" | "OR" | "XOR" | "ADD" | "SUB" | "MULU")))
+                                            }
+                                            _ => false,
+                                        };
+                                        // (nor the value in A read as a memory operand)
+                                        let reload = reload || self.out[n_rest..].iter().any(|x| matches!(x, Line::Ins(_, a) if a == "A, A"));
+                                        if !reload {
+                                            self.store_mem(&Mem::Reg(rr as u8, disp), &l.ty);
+                                            return;
+                                        }
+                                        self.out.truncate(n_snap);
+                                    }
+                                }
+                                self.ev(r);
+                                let rr = self.rt;
+                                self.use_reg(rr);
+                                self.emit("MOVW", &format!("RW{}, {}", rr, pm.fmt()));
+                                self.store_mem(&Mem::Reg(rr as u8, disp), &l.ty);
+                                return;
+                            }
                         }
                     }
                 }
