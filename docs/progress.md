@@ -63,7 +63,7 @@ README). It is compiled only, never run, and none of it is included here.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 23/171 | 670/846 (79%) |
+| `-O 0` | 25/171 | 715/846 (85%) |
 | `-O 1` | 20/171 | 371/780 (48%) |
 | `-O 3` | 23/171 | 337/780 (43%) |
 | `-O 4` | 21/170 | 322/764 (42%) |

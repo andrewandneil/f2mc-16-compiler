@@ -14790,6 +14790,38 @@ impl<'a> Gen<'a> {
 
     fn binop_rest(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
         let sz = ty.size(&self.m);
+        // (two subscripts' sum, the column's index a volatile read: the
+        // index read first into a register (a plain one straight in), then
+        // the row, kept in the next, then the column scaled from the first
+        // (NOVOLCOL; ext can.c, gold probe t4/ix3))
+        if op == BinOp::Add && sz == 2 && matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Mul, ..)) && self.rt < 4 && std::env::var("NOVOLCOL").is_err() {
+            if let ExprKind::Bin(BinOp::Mul, m1, m2) = &strip_casts(b).kind {
+                let (x, k) = if const_of(m2).is_some() { (m1, m2) } else { (m2, m1) };
+                let mut vol = false;
+                crate::ast::walk_expr(x, &mut |y| vol |= y.ty.q & Q_VOLATILE != 0 && matches!(y.kind, ExprKind::Var(_) | ExprKind::Deref(_) | ExprKind::Member(..)));
+                if let Some(kc) = const_of(k).filter(|_| vol && !has_call(x) && !has_call(a) && !calls_helper(x) && strip_casts(x).ty.size(&self.m) == 2) {
+                    let r0 = self.rt;
+                    self.use_reg(r0);
+                    match self.mem_operand(strip_casts(x)).filter(|m| !matches!(m, Mem::Rv(_))) {
+                        Some(m) => self.emit("MOVW", &format!("RW{}, {}", r0, m.fmt())),
+                        None => {
+                            self.ev(x);
+                            self.emit("MOVW", &format!("RW{}, A", r0));
+                        }
+                    }
+                    self.bump(1);
+                    self.ev(a);
+                    let r1 = self.rt;
+                    self.use_reg(r1);
+                    self.emit("MOVW", &format!("RW{}, A", r1));
+                    self.unbump(1);
+                    self.load_const(kc, 2, false);
+                    self.emit("MULUW", &format!("A, RW{}", r0));
+                    self.emit("ADDW", &format!("A, RW{}", r1));
+                    return;
+                }
+            }
+        }
         // (-O 0, p->m[x]: p first, in RW0; x computed with p's members read
         // through RW0, then p->m added from there; a plain word x read in
         // memory: p->m, then x added (NOPIXFIRST; ext fifo.c, gold probe
@@ -15309,10 +15341,33 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 if let Some(c) = const_of(k) {
+                    // (a word times 256: as << 8, SWAP (NOMUL256; gold probe
+                    // mulk m8))
+                    if c == 256 && sz == 2 && std::env::var("NOMUL256").is_err() {
+                        let k8 = Expr { kind: ExprKind::Const(8), ty: Ty::int(), line: a.line };
+                        let sh = Expr { kind: ExprKind::Bin(BinOp::Shl, Box::new(other.clone()), Box::new(k8)), ty: ty.clone(), line: a.line };
+                        self.ev(&sh);
+                        return;
+                    }
                     if c > 0 && (c & (c - 1)) == 0 && c <= 1 << 15 {
                         self.ev(other);
                         let n = c.trailing_zeros();
                         self.shift_n("LSLW", n);
+                        return;
+                    }
+                }
+                // (a byte times a constant beyond a byte: the byte first, the
+                // constant in a register (NOMULKR; ext can.c, gold probe
+                // mulk m1/m7/m8/m12))
+                if let Some(c) = const_of(k) {
+                    let s = strip_casts(other);
+                    if (c as u16) > 255 && s.ty.size(&self.m) == 1 && self.is_simple(other) && !matches!(self.mem_operand(s), Some(Mem::Rv(_))) && self.rt < 4 && std::env::var("NOMULKR").is_err() {
+                        self.ev(other);
+                        // (optimized, a function calling nothing: RW4)
+                        let r = if self.level() >= 1 && self.fn_leaf && self.rt == 0 && self.reg_vars.is_empty() { 4 } else { self.rt };
+                        self.use_reg(r);
+                        self.emit("MOVW", &format!("RW{}, #{}", r, c as u16));
+                        self.emit("MULUW", &format!("A, RW{}", r));
                         return;
                     }
                 }
@@ -17872,6 +17927,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn assign0(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        if let (Some(o), false) = (op, want) {
+            if self.vol_ix_rmw(l, o, r) {
+                return;
+            }
+        }
         // (far data, optimized: `*d++ = *s...`, d a far pointer in the
         // frame: the value first, kept in RW4, then d read into RL3, the
         // store, d stepped in memory (NOFPRHS1; gold probe farrmwo1 p5, p6,
@@ -25501,11 +25561,119 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         true
     }
 
+    /// A volatile element of a global array at a computed index, changed
+    /// by a statement (++, --, op= with a constant or a word in memory):
+    /// read into a register, the address made again, changed, stored.
+    /// -O 1 and up, and a plain element at -O 0: the offset in RW0, the
+    /// value through @RW0+sym into RW1, MOVEA RW0, @RW0+sym; a member at
+    /// -O 0: the symbol in RW0, the offset in RW1, the value into RW4 (a
+    /// byte off the start read after the address is made again)
+    /// (NOVOLIXRMW; ext can.c, gold probe t4/vinc, every level).
+    fn vol_ix_rmw(&mut self, l: &Expr, op: BinOp, r: &Expr) -> bool {
+        if std::env::var("NOVOLIXRMW").is_ok() || self.m.far_data || self.f16 || self.rt != 0 || l.ty.q & Q_VOLATILE == 0 || !l.ty.is_integer() {
+            return false;
+        }
+        let sz = l.ty.size(&self.m);
+        if !(sz == 1 || sz == 2) || matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) || !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::And | BinOp::Xor) {
+            return false;
+        }
+        let k = const_of(r);
+        let rs = strip_casts(r);
+        let rm = if k.is_none() && rs.ty.size(&self.m) == 2 && rs.ty.is_integer() { self.mem_operand(rs).filter(|m| !matches!(m, Mem::Rv(_))) } else { None };
+        if k.is_none() && rm.is_none() {
+            return false;
+        }
+        let Some((s, o, d)) = self.sym_offset(l) else { return false };
+        if has_call(o) || calls_helper(o) || needs_r0(o) {
+            return false;
+        }
+        let member = matches!(l.kind, ExprKind::Member(..));
+        let ins = format!("{}W", match op { BinOp::Add => "ADD", BinOp::Sub => "SUB", BinOp::Or => "OR", BinOp::And => "AND", _ => "XOR" });
+        let step = |g: &mut Self| match k {
+            Some(k) if (0..=15).contains(&k) => {
+                g.emit("MOVN", &format!("A, #{}", k));
+                g.emit(&ins, "A");
+            }
+            Some(k) => g.emit(&ins, &format!("A, #{}", k as u16)),
+            None => g.emit(&ins, &format!("A, {}", rm.as_ref().unwrap().fmt())),
+        };
+        let w = if sz == 2 { "MOVW" } else { "MOV" };
+        self.use_reg(0);
+        self.use_reg(1);
+        // (optimized, the index a plain value, unscaled: the address made
+        // twice, the value in RW0, the address in RW1 (gold vinc v6))
+        if self.level() >= 1 && !member && d == 0 && !matches!(strip_casts(o).kind, ExprKind::Bin(..)) {
+            self.ev(o);
+            self.emit("ADDW", &format!("A, #{}", s));
+            self.emit(w, "A, @A");
+            self.emit("MOVW", "RW0, A");
+            self.ev(o);
+            self.emit("ADDW", &format!("A, #{}", s));
+            self.emit("MOVW", "RW1, A");
+            self.emit("MOVW", "A, RW0");
+            step(self);
+            self.emit(w, "@RW1, A");
+            return true;
+        }
+        if self.level() >= 1 || !member {
+            self.ev(o);
+            if d != 0 {
+                if (0..=15).contains(&d) {
+                    self.emit("MOVN", &format!("A, #{}", d));
+                    self.emit("ADDW", "A");
+                } else {
+                    self.emit("ADDW", &format!("A, #{}", d));
+                }
+            }
+            self.emit("MOVW", "RW0, A");
+            self.emit(w, &format!("A, @RW0+{}", s));
+            self.emit("MOVW", "RW1, A");
+            self.emit("MOVEA", &format!("RW0, @RW0+{}", s));
+            self.emit("MOVW", "A, RW1");
+            step(self);
+            self.emit(w, "@RW0, A");
+            return true;
+        }
+        self.emit("MOVW", &format!("RW0, #{}", s));
+        self.bump(2);
+        self.ev(o);
+        self.unbump(2);
+        self.emit("MOVW", "RW1, A");
+        self.emit("MOVW", "A, RW0");
+        self.emit("ADDW", "A, RW1");
+        if d == 0 {
+            self.emit(w, "A, @A");
+            self.emit("MOVW", "RW4, A");
+        } else {
+            self.emit("MOVW", "RW4, A");
+            if sz == 2 {
+                self.emit("MOVW", &format!("RW4, @RW4+{}", d));
+            }
+        }
+        self.emit("MOVW", "A, RW0");
+        self.emit("ADDW", "A, RW1");
+        self.emit("MOVW", "RW0, A");
+        if sz == 1 && d != 0 {
+            self.emit("MOV", &format!("A, @RW4+{}", d));
+        } else {
+            self.emit("MOVW", "A, RW4");
+        }
+        step(self);
+        self.emit(w, &if d == 0 { "@RW0, A".to_string() } else { format!("@RW0+{}, A", d) });
+        true
+    }
+
     fn incdec_stmt(&mut self, inc: bool, x: &Expr) {
         if x.ty.is_float() {
             let one = Expr { kind: ExprKind::FConst(1.0), ty: x.ty.unqual(), line: x.line };
             self.assign(Some(if inc { BinOp::Add } else { BinOp::Sub }), x, &one, false);
             return;
+        }
+        {
+            let one = Expr { kind: ExprKind::Const(1), ty: Ty::base(Base::Int), line: x.line };
+            if self.vol_ix_rmw(x, if inc { BinOp::Add } else { BinOp::Sub }, &one) {
+                return;
+            }
         }
         if let ExprKind::Member(_, _, _, Some(_)) = &x.kind {
             if x.ty.size(&self.m) == 4 {

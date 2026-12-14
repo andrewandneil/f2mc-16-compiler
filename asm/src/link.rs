@@ -279,6 +279,7 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
     // only symbols a field needs must be defined: FLNK907S says nothing
     // about a declared symbol that no field uses
     let mut undefined: Vec<String> = Vec::new();
+    let mut unres: Vec<(usize, u32, String)> = Vec::new();
 
     // relocate: data records get their addresses, fixes are applied
     let mut records: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -302,11 +303,15 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
                     let mut names = Vec::new();
                     ext_names(&f.e, &mut names);
                     for n in names {
-                        if !globals.contains_key(&n) && !undefined.contains(&n) {
+                        // (one line a reference, as FLNK907S: in object
+                        // order, then line order (probe unres))
+                        if !globals.contains_key(&n) {
+                            unres.push((m, f.line, format!("*** {}({}) E4305L: Unresolved external symbol ({n})", o.source, f.line)));
                             // (FLNK907S: E4305L, with the file and line of the first
                             // reference (rt probes: "drv.asm(136) E4305L"))
-                            errors.push(format!("*** {}({}) E4305L: Unresolved external symbol ({n})", o.source, f.line));
-                            undefined.push(n);
+                            if !undefined.contains(&n) {
+                                undefined.push(n);
+                            }
                         }
                     }
                     continue;
@@ -378,6 +383,8 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
             }
         }
     }
+    unres.sort_by_key(|x| (x.0, x.1));
+    errors.extend(unres.into_iter().map(|x| x.2));
 
     let mut abs = Abs { records, ..Default::default() };
     let mut placed: Vec<&Combined> = comb.iter().collect();
