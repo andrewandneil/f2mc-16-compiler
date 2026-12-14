@@ -15664,7 +15664,26 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                     // (the row set from its first use, itself at an offset:
                     // the others relative to it (NOCSBOFF0; probe ip if_))
-                    let off0 = if std::env::var("NOCSBOFF0").is_ok() { 0 } else { key3_off(&x).map_or(0, |z| z.1) };
+                    let mut off0 = if std::env::var("NOCSBOFF0").is_ok() { 0 } else { key3_off(&x).map_or(0, |z| z.1) };
+                    // (a plain use too: the row set from it, the first use's
+                    // constant in the displacement (NOCSBPLAIN0; probe wc))
+                    let mut x = x;
+                    if off0 != 0 && std::env::var("NOCSBPLAIN0").is_err() {
+                        let mut plain: Option<Expr> = None;
+                        let mut look = |e: &Expr| crate::ast::walk_expr(e, &mut |y| if plain.is_none() && key3_off(y) == Some((k, 0)) { plain = Some(y.clone()); });
+                        for b in a..=last {
+                            if let Some(e) = sx_ref(&v[b]) { look(e); }
+                        }
+                        if ext {
+                            each_expr(&v[j], &mut |e| look(e));
+                        }
+                        if let Some(p) = plain {
+                            let line = x.line;
+                            x = p;
+                            x.line = line;
+                            off0 = 0;
+                        }
+                    }
                     for b in a..=last {
                         if let Some(e) = sx_mut(&mut v[b]) {
                             walk_mut(e, &mut |y| {
@@ -15862,7 +15881,9 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                     if let ExprKind::Assign(_, l, r) = &y.kind {
                                         if let ExprKind::Deref(q) = &strip_casts(l).kind {
                                             if let ExprKind::Bin(BinOp::Add, qa, qb) = &strip_casts(q).kind {
-                                                let isv = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(w) if vkey(w) == tk && strip_casts(x).line as u32 == p.1);
+                                                let isv0 = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(w) if vkey(w) == tk && strip_casts(x).line as u32 == p.1);
+                                                // (or it plus a constant (NOCSBPLAIN0))
+                                                let isv = |x: &Expr| isv0(x) || std::env::var("NOCSBPLAIN0").is_err() && matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::Add, l, r) if isv0(l) && const_val(r).is_some());
                                                 let iss = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Addr(_));
                                                 if (isv(qa) && iss(qb) || isv(qb) && iss(qa)) && mentions_any(r, tk, p.1) { n += 1; }
                                             }

@@ -3459,6 +3459,7 @@ impl<'a> Gen<'a> {
         if std::env::var("DBGLOCS").is_ok() { eprintln!("LOCS {:?} FT {:?}", locs.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>(), self.frame_tmps.iter().map(|l| l.borrow().name.to_string()).collect::<Vec<_>>()); }
         // a ?: value is kept in a word temporary ahead of the locals
         CONDEFF_LINES.with(|m| m.borrow_mut().clear());
+        CONDLA.with(|m| m.borrow_mut().clear());
         CONDEFF_TOP.with(|c| c.set(true));
         let temps = cond_temps(&f.body);
         let marks = CT_MARKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -12218,6 +12219,32 @@ impl<'a> Gen<'a> {
                 let _ = s;
             }
             ExprKind::Bin(op, a, b) => self.binop(*op, a, b, &e.ty, e),
+            ExprKind::Cond(c, a, b) if CONDLA.with(|m| m.borrow().contains(&(e as *const Expr))) => {
+                // (optimized, a long: each arm's value left in A (NOCONDLA;
+                // probe wc))
+                let skip1 = self.tskip1();
+                if skip1 {
+                    self.label_n += 1;
+                }
+                let lelse = self.new_label();
+                let lend = self.new_label();
+                if !skip1 {
+                    self.label_n += 1;
+                }
+                let arm_line = if std::env::var("NOARML2").is_err() { self.arm_line() } else { None };
+                self.cond(c, false, &lelse);
+                if let Some(n) = arm_line {
+                    self.line(n);
+                }
+                self.ev(a);
+                self.br("BRA", &lend);
+                self.label(&lelse);
+                if let Some(n) = arm_line {
+                    self.line(n);
+                }
+                self.ev(b);
+                self.label(&lend);
+            }
             ExprKind::Cond(..) => {
                 let t = self.cond_to_temp(e);
                 self.load_mem(&t, &e.ty);
@@ -12246,6 +12273,9 @@ impl<'a> Gen<'a> {
 
     /// Evaluates c ? a : b into a frame temporary.
     fn cond_to_temp(&mut self, e: &Expr) -> Mem {
+        if CONDLA.with(|m| m.borrow().contains(&(e as *const Expr))) {
+            eprintln!("INTERNAL: CONDLA temp desync at line {}", e.line);
+        }
         let f = self.f.as_mut().unwrap();
         // in reverse order, like the locals
         let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
@@ -13110,6 +13140,14 @@ impl<'a> Gen<'a> {
                                             self.emit("MOVW", &format!("A, #{}", sym));
                                             self.emit("ADDW", &format!("A, VW{}", t));
                                             return Mem::AtA;
+                                        }
+                                        // (a long element: its address by MOVEA,
+                                        // the constant in the symbol (NOCSBMVL; probe wc))
+                                        if e.ty.size(&self.m) == 4 && self.level() >= 1 && std::env::var("NOCSBMVL").is_err() {
+                                            let tr = self.rt;
+                                            self.use_reg(tr);
+                                            self.emit("MOVEA", &format!("RW{}, @VW{}+{}+{}", tr, t, sym, total));
+                                            return Mem::Reg(tr as u8, 0);
                                         }
                                     }
                                 }
@@ -22057,6 +22095,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
         }
         if let ExprKind::Cond(..) = &strip_casts(r).kind {
+            // (a long one made in A (NOCONDLA))
+            if CONDLA.with(|m| m.borrow().contains(&(strip_casts(r) as *const Expr))) {
+                self.ev(strip_casts(r));
+                return;
+            }
             let t = self.cond_to_temp(strip_casts(r));
             self.load_mem(&t, to);
             return;
@@ -25380,6 +25423,14 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             // (far data: a long index)
             spill.push((cond_in(r) as *const Expr, if m.far_data && std::env::var("NOFARSPIX").is_err() { 4 } else { 2 }));
         }
+        // (optimized, a long ?: stored through an address: each arm's
+        // value left in A, no temporary (NOCONDLA; probe wc))
+        ExprKind::Assign(None, l, r) if !m.far_data && std::env::var("NOCONDLA").is_err() && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1
+            && !matches!(strip_casts(l).kind, ExprKind::Var(_))
+            && matches!(&strip_casts(r).kind, ExprKind::Cond(..) if strip_casts(r).ty.size(&m) == 4 && !strip_casts(r).ty.is_float() && r.ty.size(&m) == 4 && !r.ty.is_float()) => {
+            skip.push(strip_casts(r) as *const Expr);
+            CONDLA.with(|c| c.borrow_mut().insert(strip_casts(r) as *const Expr));
+        }
         ExprKind::Assign(Some(_), l, r) if cond_spill_compound(l, r) => {
             // the old value, then the address
             spill.push((strip_casts(r) as *const Expr, l.ty.size(&m).max(2)));
@@ -27048,6 +27099,8 @@ fn copy_temp_count(body: &Stmt, m: &Model) -> (usize, usize) {
 thread_local! {
     /// (CONDEFF: the lines of ?: whose value is not used)
     static CONDEFF_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// long ?: values made in A, no temporary (NOCONDLA)
+    static CONDLA: std::cell::RefCell<std::collections::HashSet<*const Expr>> = Default::default();
     /// (cond_temps called for a whole body)
     static CONDEFF_TOP: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
