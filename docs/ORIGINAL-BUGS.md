@@ -65,6 +65,15 @@ probes, or the library's emulator runs.
   code). Gold only shows `&p[0]`, with p a parameter; the rule covers any near
   pointer cast to `unsigned char` and then widened to a long.
 
+### 8. `++bf` / `--bf` on a bit field gives the unmasked value (every level)
+- **Wrong:** the value of a prefix step on a bit field is the old field
+  plus or minus one, before it is masked to the field's width. For example,
+  with `struct { unsigned char ni : 7; } d;` holding 127, `g = ++d.ni;`
+  stores 0 in the field but 128 in `g`.
+- **Right:** the value should be the field's new value: 0.
+- **Ours:** matched (rule NOBFPREVAL turns it off: the field is read back).
+  Gold probe o0x/p2 bf (b5) at all six levels.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

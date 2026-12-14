@@ -1658,6 +1658,18 @@ impl<'a> Parser<'a> {
                                 return self.mk(ExprKind::Bin(Add, q.clone(), Box::new(sum)), pty, line);
                             }
                         }
+                        // (near pointer variable + e) + i -> p + (e + i): the
+                        // offsets summed in order, the pointer added last
+                        // (NOPNROWSUM; ext PakUart, gold probe pa q1/q2/q7)
+                        if let ExprKind::Bin(Add, q, e1) = &p.kind {
+                            let pv = matches!(&q.kind, ExprKind::Var(_)) && q.ty.is_ptr() && !q.ty.is_far_ptr(&self.o.model);
+                            if pv && const_of_expr(e1).is_none() && !e1.ty.is_ptr() && pty.pointee().map_or(false, |t| t.is_scalar()) && std::env::var_os("NOPNROWSUM").is_none() {
+                                let mut ity = i.ty.clone();
+                                ity.q |= Q_ROWSUM;
+                                let sum = self.mk(ExprKind::Bin(Add, e1.clone(), Box::new(i)), ity, line);
+                                return self.mk(ExprKind::Bin(Add, q.clone(), Box::new(sum)), pty, line);
+                            }
+                        }
                         // (far pointer variable + e) + i -> p + (i + e): the
                         // column first, the pointer added last (NOPROWSUM)
                         if let ExprKind::Bin(Add, q, e1) = &p.kind {
