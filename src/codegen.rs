@@ -18985,6 +18985,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     return;
                 }
             }
+            if let Some(o @ (BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::And | BinOp::Xor)) = op {
+                if want && self.far_bf_value(l, o, r, false, true) {
+                    return;
+                }
+            }
             self.store_bitfield(l, op, r);
             if want {
                 // the value stored: the right side cut to the field's width
@@ -22494,6 +22499,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn store_bitfield_in(&mut self, l: &Expr, op: Option<BinOp>, r: &Expr) {
+        if self.far_bf_update(l, op, r) {
+            return;
+        }
         let used1 = self.f.as_ref().map_or(false, |f| f.used[1]);
         self.field_store = true;
         let at = self.out.len();
@@ -24725,6 +24733,206 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         true
     }
 
+    /// Far data: a bit field put in place by a shift through R0, its unit
+    /// reached through a far pointer held in memory, set or changed
+    /// (op=, ++/--): the pointer in RL0 for the store; the unit read and
+    /// cleared into RW5 (-O 4, -K: through its own copy in RL2); the field
+    /// read through RL0 (-O 0) or a copy in RL3; changed, put in place,
+    /// merged and stored (was: the pointer in RL2 against the shift's R0, an
+    /// internal error, or at -O 0 the other bits over RL0's RW0: wrong code;
+    /// NOFARBFU; an/bfincvalp, gold bfg).
+    /// A far-data bit field reached through a far pointer held in memory
+    /// (a global or a frame slot): the pointer's place and type, the
+    /// field's displacement from it, its unit bytes, bit, width and whether
+    /// putting it in place needs a shift through R0.
+    fn far_bf_shape(&mut self, l: &Expr) -> Option<(Mem, Ty, i32, u32, u32, u32, bool)> {
+        if !self.m.far_data || self.f16 || self.rt != 0 || l.ty.q & Q_VOLATILE != 0 {
+            return None;
+        }
+        let ExprKind::Member(b, _, off, Some((bo, w))) = &l.kind else { return None };
+        let (bo, w) = (*bo, *w);
+        let unit = l.ty.size(&self.m).max(1);
+        let (boff, ubytes, bit) = if (unit == 2 || unit == 4) && bo / 8 == (bo + w - 1) / 8 { (bo / 8, 1, bo % 8) } else { (0, unit, bo) };
+        if ubytes > 2 {
+            return None;
+        }
+        let rs = 16i32 - w as i32 - bit as i32;
+        let needs_r0 = bit != 0 && (16 - w > 3 || rs != 8 && rs > 3);
+        if self.mem_operand(b).is_some() {
+            return None;
+        }
+        let (pb, d) = ptr_disp(b)?;
+        if !pb.ty.is_far_ptr(&self.m) {
+            return None;
+        }
+        let pm = self.mem_operand(pb).filter(|m| matches!(m, Mem::Sym(..) | Mem::Frame(_)))?;
+        let dt = d + (*off + boff) as i32;
+        if !(-128..=127).contains(&dt) {
+            return None;
+        }
+        Some((pm, pb.ty.clone(), dt, ubytes, bit, w, needs_r0))
+    }
+
+    fn far_bf_update(&mut self, l: &Expr, op: Option<BinOp>, r: &Expr) -> bool {
+        if std::env::var("NOFARBFU").is_ok() {
+            return false;
+        }
+        let Some((pm, pbty, dt, ubytes, bit, w, needs_r0)) = self.far_bf_shape(l) else { return false };
+        // (no shift through R0: op= only, the other bits in RW4 (gold c15);
+        // a constant set: the unit's own path, AND/OR in place (corpus))
+        if op.is_none() && const_of(r).is_some() || !needs_r0 && op.is_none() || !matches!(op, None | Some(BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::And | BinOp::Xor)) || has_call(r) || !self.is_simple(strip_casts(r)) {
+            return false;
+        }
+        let signed = l.ty.is_signed();
+        let lvl = self.level();
+        let copy2 = lvl >= 4 || crate::opt::KSIZE_ON.with(|c| c.get());
+        self.load_mem(&pm, &pbty);
+        self.use_reg(0);
+        self.use_reg(1);
+        self.emit("MOVL", "RL0, A");
+        let mut f = Field { mem: Mem::RegL(0, dt), bytes: ubytes, bo: bit, w, signed };
+        if copy2 {
+            self.load_mem(&pm, &pbty);
+            self.use_reg(4);
+            self.use_reg(5);
+            self.emit("MOVL", "RL2, A");
+            f.mem = Mem::RegL(2, dt);
+        }
+        self.load_unit(&f);
+        let bits = ubytes * 8;
+        let mask: i64 = ((1i64 << w) - 1) << bit;
+        let inv: i64 = !mask & ((1i64 << bits) - 1);
+        if ubytes == 1 {
+            self.emit("AND", &format!("A, #{}", inv as u8));
+        } else {
+            self.emit("ANDW", &format!("A, #{}", inv as u16 as i16));
+        }
+        let ru = if needs_r0 { 5 } else { 4 };
+        self.use_reg(ru);
+        self.emit("MOVW", &format!("RW{}, A", ru));
+        let rt0 = self.rt;
+        self.rt = 6;
+        let tm = self.taken_mask;
+        self.taken_mask |= 0x23;
+        match op {
+            None => {
+                let saved = self.narrow_loads;
+                self.narrow_loads = l.ty.size(&self.m) == 1;
+                self.ev_narrow(r, &l.ty);
+                self.narrow_loads = saved;
+            }
+            Some(o) => {
+                f.mem = if lvl >= 1 {
+                    self.load_mem(&pm, &pbty);
+                    self.use_reg(6);
+                    self.use_reg(7);
+                    self.emit("MOVL", "RL3, A");
+                    Mem::RegL(3, dt)
+                } else {
+                    Mem::RegL(0, dt)
+                };
+                self.field_value(&f, l);
+                match const_of(r) {
+                    Some(k) if (0..=15).contains(&k) => self.emit("MOVN", &format!("A, #{}", k)),
+                    _ => self.ev(r),
+                }
+                self.emit(bf_opw(o), "A");
+            }
+        }
+        self.taken_mask = tm;
+        self.rt = rt0;
+        f.mem = Mem::RegL(0, dt);
+        self.field_insert(&f, op.is_none() && is_ubyte_load(strip_casts(r)));
+        self.emit("ORW", &format!("A, RW{}", ru));
+        self.store_mem(&f.mem, &Ty::base(if ubytes == 1 { Base::UChar } else { Base::UInt }));
+        true
+    }
+
+
+    /// The value of a far bit field's ++/--/op= (see far_bf_update): the
+    /// field read (and, for ++x / op=, changed) into a register; the unit's
+    /// other bits into a second; the field put in place, merged and stored;
+    /// the kept value returned (op=: cut to the field's width). Pointer
+    /// copies as gold: -O 0 or a frame pointer only RL0; -O 1/3 the field
+    /// read through a copy in RL2; -O 4/-K the field read through RL0, then
+    /// copies for the store (RL3 when R0 shifts, else RL2) and the unit
+    /// (was: the old value in RW0 over the pointer's RL0: wrong code;
+    /// NOFARBFV; an/bfincval c10/c11, gold an/bfg2).
+    fn far_bf_value(&mut self, l: &Expr, o: BinOp, r: &Expr, post: bool, cut: bool) -> bool {
+        if std::env::var("NOFARBFV").is_ok() || has_call(r) || !self.is_simple(strip_casts(r)) {
+            return false;
+        }
+        let Some((pm, pbty, dt, ubytes, bit, w, needs_r0)) = self.far_bf_shape(l) else { return false };
+        let signed = l.ty.is_signed();
+        let lvl = self.level();
+        let late = lvl >= 4 || crate::opt::KSIZE_ON.with(|c| c.get());
+        let glob = matches!(pm, Mem::Sym(..));
+        let (rv, ru) = if late && glob { (0, 1) } else if needs_r0 { (5, 7) } else { (4, 5) };
+        let ptr = |g: &mut Self, k: u8| {
+            g.load_mem(&pm, &pbty);
+            g.use_reg(2 * k as usize);
+            g.use_reg(2 * k as usize + 1);
+            g.emit("MOVL", &format!("RL{}, A", k));
+        };
+        ptr(self, 0);
+        let mut f = Field { mem: Mem::RegL(0, dt), bytes: ubytes, bo: bit, w, signed };
+        if glob && !late && lvl >= 1 {
+            ptr(self, 2);
+            f.mem = Mem::RegL(2, dt);
+        }
+        let step = |g: &mut Self| {
+            let rt0 = g.rt;
+            g.rt = 6;
+            let tm = g.taken_mask;
+            g.taken_mask |= 0x23;
+            match const_of(r) {
+                Some(k) if (0..=15).contains(&k) => g.emit("MOVN", &format!("A, #{}", k)),
+                _ => g.ev(r),
+            }
+            g.emit(bf_opw(o), "A");
+            g.taken_mask = tm;
+            g.rt = rt0;
+        };
+        self.field_value(&f, l);
+        if !post {
+            step(self);
+        }
+        self.use_reg(rv);
+        self.emit("MOVW", &format!("RW{}, A", rv));
+        let (st, un) = if late && glob {
+            let (s, u) = if needs_r0 { (3, 2) } else { (2, 3) };
+            ptr(self, s);
+            ptr(self, u);
+            (Mem::RegL(s, dt), Mem::RegL(u, dt))
+        } else {
+            (Mem::RegL(0, dt), Mem::RegL(0, dt))
+        };
+        f.mem = un;
+        self.load_unit(&f);
+        let mask: i64 = ((1i64 << w) - 1) << bit;
+        let inv: i64 = !mask & ((1i64 << (ubytes * 8)) - 1);
+        if ubytes == 1 {
+            self.emit("AND", &format!("A, #{}", inv as u8));
+        } else {
+            self.emit("ANDW", &format!("A, #{}", inv as u16 as i16));
+        }
+        self.use_reg(ru);
+        self.emit("MOVW", &format!("RW{}, A", ru));
+        self.emit("MOVW", &format!("A, RW{}", rv));
+        if post {
+            step(self);
+        }
+        f.mem = st;
+        self.field_insert(&f, false);
+        self.emit("ORW", &format!("A, RW{}", ru));
+        self.store_mem(&f.mem, &Ty::base(if ubytes == 1 { Base::UChar } else { Base::UInt }));
+        self.emit("MOVW", &format!("A, RW{}", rv));
+        if cut {
+            self.and_const((1i64 << w) - 1, 2);
+        }
+        true
+    }
+
     fn incdec_stmt(&mut self, inc: bool, x: &Expr) {
         if x.ty.is_float() {
             let one = Expr { kind: ExprKind::FConst(1.0), ty: x.ty.unqual(), line: x.line };
@@ -24740,6 +24948,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.store_bitfield(x, Some(if inc { BinOp::Add } else { BinOp::Sub }), &one);
                     return;
                 }
+            }
+            let one = Expr { kind: ExprKind::Const(1), ty: Ty::base(Base::Int), line: x.line };
+            if self.far_bf_update(x, Some(if inc { BinOp::Add } else { BinOp::Sub }), &one) {
+                return;
             }
             if self.bf_step_ptr(inc, self.incdec_prefix, x, false) {
                 return;
@@ -25018,6 +25230,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.out.truncate(n0);
             if f.bytes == 4 {
                 self.emit("???", "long bit field ++/-- value");
+                return;
+            }
+            let one = Expr { kind: ExprKind::Const(1), ty: Ty::base(Base::Int), line: x.line };
+            let cut = pre && std::env::var("NOBFPREVAL").is_ok();
+            if self.far_bf_value(x, if inc { BinOp::Add } else { BinOp::Sub }, &one, !pre, cut) {
                 return;
             }
             if self.bf_step_ptr(inc, pre, x, true) {
@@ -29497,5 +29714,16 @@ fn stmt_has_jump(s: &Stmt, bad: &mut bool) {
         }
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => stmt_has_jump(b, bad),
         _ => {}
+    }
+}
+
+/// The word operation of a bit field's op= (A with the value below it).
+fn bf_opw(o: BinOp) -> &'static str {
+    match o {
+        BinOp::Add => "ADDW",
+        BinOp::Sub => "SUBW",
+        BinOp::Or => "ORW",
+        BinOp::And => "ANDW",
+        _ => "XORW",
     }
 }
