@@ -2662,7 +2662,15 @@ fn kswap(e: &Expr) -> Option<Expr> {
         Ge => Le,
         _ => return None,
     };
+    if let (Add | Mul, ExprKind::FConst(v)) = (op, &a.kind) {
+        crate::freassoc::note_swap(e.line, v.to_bits(), *op);
+    }
     Some(Expr { kind: ExprKind::Bin(op2, b.clone(), a.clone()), ty: e.ty.clone(), line: e.line })
+}
+
+/// A float constant on the left of `+` or `*` moved to the right (as kswap).
+pub(crate) fn kswap_pub(e: &Expr) -> Option<Expr> {
+    kswap(e)
 }
 
 pub(crate) fn fold_float(e: &Expr) -> Option<Expr> {

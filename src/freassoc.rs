@@ -83,6 +83,54 @@ fn last(op: BinOp, acc: Expr, h: &Expr, top: &Expr) -> Expr {
     }
 }
 
+fn kval(e: &Expr) -> Option<f64> {
+    match peel_any(e).kind {
+        ExprKind::FConst(v) => Some(v),
+        ExprKind::Const(i) => Some(i as f64),
+        _ => None,
+    }
+}
+
+fn peel_any(mut e: &Expr) -> &Expr {
+    while let ExprKind::Cast(x, _) = &e.kind {
+        e = x;
+    }
+    e
+}
+
+/// Two constants the reordering made the operands of one operation:
+/// folded, as the original folds them (`((x * 3.0) * y) * 5.0` is
+/// `(x * 15.0) * y`; NOFRFOLD; probe l38 c4, c5, l37 u1, u3, u6).
+fn fold(e: &mut Expr) {
+    if let ExprKind::Bin(op, a, b) = &mut e.kind {
+        fold(a);
+        fold(b);
+        if let (Some(x), Some(y)) = (kval(a), kval(b)) {
+            let single = e.ty.size(&crate::ast::Model::default()) == 4;
+            let v = match op {
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                BinOp::Add => x + y,
+                _ => x - y,
+            };
+            let v = if single {
+                let (x, y) = (x as f32, y as f32);
+                (match op {
+                    BinOp::Mul => x * y,
+                    BinOp::Div => x / y,
+                    BinOp::Add => x + y,
+                    _ => x - y,
+                }) as f64
+            } else {
+                v
+            };
+            if v.is_finite() {
+                e.kind = ExprKind::FConst(v);
+            }
+        }
+    }
+}
+
 fn konst(e: &Expr) -> bool {
     let mut x = e;
     while let ExprKind::Cast(y, _) = &x.kind {
@@ -243,7 +291,17 @@ fn walk(e: &mut Expr, in_chain: bool) {
         let mut bad = false;
         crate::ast::walk_expr(e, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0);
         if !bad {
-            if let Some(n) = reorder(e) {
+            let mut src = e.clone();
+            if std::env::var("NOFRUNSWAP").is_err() {
+                let f = matches!(&peel(&src).kind, ExprKind::Bin(op, ..) if fam(*op) == Some(true));
+                let top = src.clone();
+                unswap(&mut src, f, &top);
+            }
+            if let Some(mut n) = reorder(&src) {
+                if std::env::var("NOFRFOLD").is_err() {
+                    fold(&mut n);
+                }
+                reswap(&mut n);
                 *e = n;
             }
         }
@@ -275,6 +333,47 @@ fn walk(e: &mut Expr, in_chain: bool) {
             args.iter_mut().for_each(|a| walk(a, false));
         }
         _ => {}
+    }
+}
+
+thread_local! {
+    /// The constants folding moved from the left of `+` or `*` to the
+    /// right: (line, bits, op). The original reorders chains in source
+    /// order (probe l39 d1-d4).
+    static SWAPS: std::cell::RefCell<Vec<(u32, u64, BinOp)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn note_swap(line: u32, bits: u64, op: BinOp) {
+    SWAPS.with(|s| s.borrow_mut().push((line, bits, op)));
+}
+
+/// The chain at e with its constants back where the source had them.
+fn unswap(e: &mut Expr, f: bool, top: &Expr) {
+    if link(e, f, top).is_none() {
+        return;
+    }
+    let line = e.line;
+    let e = if let ExprKind::Cast(..) = e.kind { return } else { e };
+    if let ExprKind::Bin(op, a, b) = &mut e.kind {
+        unswap(a, f, top);
+        unswap(b, f, top);
+        if let (ExprKind::FConst(v), false) = (&peel(b).kind, konst(a)) {
+            let k = (line, v.to_bits(), *op);
+            if SWAPS.with(|s| s.borrow().contains(&k)) {
+                std::mem::swap(a, b);
+            }
+        }
+    }
+}
+
+/// Constants moved right again, as folding leaves them for the code.
+fn reswap(e: &mut Expr) {
+    if let ExprKind::Bin(_, a, b) = &mut e.kind {
+        reswap(a);
+        reswap(b);
+    }
+    if let Some(n) = crate::codegen::kswap_pub(e) {
+        *e = n;
     }
 }
 

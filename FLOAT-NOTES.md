@@ -240,9 +240,16 @@ w, z, y with their composed signs; `x op ((y op z) op w)` takes x, then
 z, y, w. Probes l35_*, l36_* (all match at -O 4 apart from depth 3,
 k5). Switch: NOFREASSOC.
 
-Not done: the original folds a chain's constants together after
-reordering, e.g. `98.0 * ((b * x0) * (62.0f * ps->d))` multiplies by 6076.0
-once (probe l37_fold u1, u3, u6). This changes results.
+The original reorders in source order: a constant our folding moved to
+the right of `+` or `*` (kswap) is put back before reordering (each move
+is recorded; NOFRUNSWAP), then moved right again. Two constants the
+reordering puts side by side are folded: `((x * 3.0) * y) * 5.0` is
+`(x * 15.0) * y`, `(3.0 / x) * 5.0` is `15.0 / x`, but `(x * 3.0) * 5.0` stays
+`(x * 5.0) * 3.0` (NOFRFOLD; probes l38, l39).
+
+Not done: reordering through a compound assignment (`gs.d /= C / T` is
+`gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
+three deep (probe l37_fold u1, u3, u6, u9, l38 c9). These change results.
 
 ### Negated left operands (fuzz seeds 623, 659: internal errors)
 
@@ -263,6 +270,13 @@ MOVSI, which counts in RW0, so the left value is held in RW1, the same
 rule as for a struct copy (NOSNAPCOPY). At -O 0 the copy's address goes
 in RW0 all the same; optimized, it goes in RW4, with RW0 saved around the
 copy (NOCPORW4). Before, this was an internal error. Probe l31_xcmp.
+
+### A converted float on the left, a pointer read on the right (fuzz seed 773)
+
+`(float)gi - (*pf - x1)`: the left is converted first and kept in RL0,
+and the pointer goes to RW7. Only RW7 is then taken, so the right
+operand's sign flip still uses RL2 (NOFPTR7T). Before, this was an
+internal error at every level. Probe l40_cvl.
 
 ### Far data: a float operation's bank at the statement's start
 
@@ -504,8 +518,10 @@ compiler against the original, both linked with lib905m.lib):
 - -K SPEED, seeds 506-524 and 640-669: 27 of 33 the same.
 - -K SIZE, seeds 670-699: 27 of 30 the same.
 Before this round, seeds 623, 659 and 697 stopped our compiler with an
-internal error; all three now compile. The other differences are being
-reduced.
+internal error; all three now compile.
+After the chain rules, fresh seeds: -O 4 700-729: 26 of 29 the same (725:
+the original fails); -K SPEED 730-759: 27 of 29 (737: the original
+fails); -K SIZE 760-789: 26 of 30 (773 was an internal error, now fixed).
 
 ## -O 1 rules found by fuzzing (fpfuzz seeds 169-322, O0 seed 92)
 
