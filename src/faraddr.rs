@@ -466,6 +466,22 @@ impl<'a> Gen<'a> {
             self.ev(b);
             return true;
         }
+        // (a constant on the left: the right made first, the constant
+        // loaded after it (NOFARFKL; gold probe s11_mcall g1))
+        if fconst_val(a).is_some() && std::env::var("NOFARFKL").is_err() {
+            let rt = self.rt;
+            self.rt = 4;
+            self.ev(b);
+            if neg_b {
+                self.float_negate();
+            }
+            self.rt = rt;
+            self.use_reg(4);
+            self.use_reg(5);
+            self.emit("MOVL", "RL2, A");
+            self.ev(a);
+            return true;
+        }
         // (RL0 taken: RL3 (gold probe s06_floc f5))
         let rt = self.rt;
         if rt != 0 && (rt > 4 || self.taken_mask & 0xc0 != 0) {

@@ -1851,7 +1851,17 @@ impl<'a> Gen<'a> {
             // named variable at once (NOFARDOP; gold probe l05_ctx c3-c6))
             _ if self.fard_store(l) => {
                 let pre = self.far_dst_index(l).or_else(|| self.far_dst_ptr(l, r));
+                // (RL0 holding the index or pointer: the value's registers
+                // past it (NOFARPRERT; was a held argument put in RL0 over
+                // the pointer: wrong code, gold probe s11_mcall g1 -model
+                // LARGE))
+                let (rt, tm) = (self.rt, self.taken_mask);
+                if pre.is_some() && std::env::var("NOFARPRERT").is_err() {
+                    self.rt = self.rt.max(2);
+                    self.taken_mask |= 0x03;
+                }
                 self.d_push(r);
+                (self.rt, self.taken_mask) = (rt, tm);
                 self.far_store_top(l, pre);
             }
             _ => {
@@ -2123,6 +2133,11 @@ impl<'a> Gen<'a> {
                 } else if self.rt >= 8 && rt0 == 0 && std::env::var("NORW0AGAIN").is_err() {
                     // (nothing below: RW0 again (gold probe s13_dargs))
                     self.rt = 0;
+                } else if self.rt >= 8 && rt0 == 2 && fard() && std::env::var("NOFARPRERT").is_err() {
+                    // (far data, RL0 holding a store's pointer, RL3 this
+                    // argument: RW4 next (gold probe s11_mcall g1 -model
+                    // LARGE))
+                    self.rt = 4;
                 } else if self.rt >= 8 && rt0 == 1 && std::env::var("NORW0AGAIN").is_err() {
                     // (RW0 holding the pointer: RW1 next (gold probe
                     // s11_mcall g1 at -O 1))

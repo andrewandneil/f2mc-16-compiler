@@ -183,7 +183,24 @@ NOFARLCOMP, NOFARLVAR, NOFARLCAST, NOFARBLKCALL, NOFARCONDO1 (-O 1: a ?:'s
 double arm popped straight into the ?:'s temporary, no slot: o12_cframe),
 NOFARPIXC (`pf[k] = f(...)`, a long or float: pointer in RL0, scaled
 index in RL3, call, value in RL2, the sum into RW0 and ADB: s09_pcall
-g6), NOFARLCALL, NOLONGHERE, NOVIAPTRBIT, NORLMEMF, NOREGOPSINK.
+g6), NOFARLCALL, NOLONGHERE, NOVIAPTRBIT, NORLMEMF, NOREGOPSINK, NOFARPRERT, NOFARFKL.
+
+### Known remaining differences (not yet matched)
+
+- Single precision `x op= y` with x an array element (`gf[3] += 2.5f *
+  (k ? (float)gi : *pf)`, also under -K FCONST from `2.5 * ...`): the
+  original first copies x's old value into a frame temporary, then makes
+  y; the old value's slot is above the ?:'s at -O 0 and below it at -O 1.
+  A plain variable (`x += ...`) is read in place. (d18_order h1, h2, h4,
+  d17_seed4 h2, s08_mixed g8 under KFCONST.)
+- -O 1: a float ?:'s value stored to its temporary before `MOVL RL2, A`,
+  not after (`x += (k ? a : b)`).
+- Far data: the bank for `q[i]` set before the index where A is free (the
+  original's order) is done only beside a call; elsewhere the index is
+  kept in RL0 over the bank load (correct, a different order).
+- `pl[k] = ql[k] + fl(k)`: internal error (see above).
+- A LARGE runtime fuzz needs a startup that copies INIT_prog through
+  DTRANS; ours copies the medium model's sections only.
 
 ## Runtime helpers
 
@@ -526,7 +543,13 @@ Found in this branch's own float code and fixed (no switch kept where
 the old form was simply wrong): a far float operand's bank set between
 its read and `MOVL RL2, A` (l13_fbin; NOFARFORD, NORL2SINK); a helper's
 result in A replaced by a bank load before `MOVL RL2, A` (o26_s203 r1;
-NOCALLKEEP); `ps->f op= y` with a helper in y (s10_pinrd; NOFARFOP).
+NOCALLKEEP); `ps->f op= y` with a helper in y (s10_pinrd; NOFARFOP);
+`ps->d = f0(b, b, ...)`, a double stored through a far pointer from a
+call with a held argument: the held argument put in RL0 over the
+pointer kept there, so the copy went through the float's bits as an
+address (s11_mcall g1 -model LARGE; NOFARPRERT: the value's registers
+start past RL0, the held argument in RL3, then RW4; a float constant on
+the left of a helper loaded after the right side, not held (NOFARFKL)).
 
 - A block copy whose count register RW0 holds a parameter, first thing in
   the function at -O 1 (`gs.t = gt; gl = k;`, o41_r0cp): master counts
