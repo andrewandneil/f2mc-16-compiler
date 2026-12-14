@@ -37,6 +37,11 @@ pub enum Space {
 }
 
 thread_local! { static PTR0Z: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
+// The `long >> 16` under a word assignment's cast: its high word stored as
+// it is (elsewhere widened, as gold: ZEXTW (NOHI16Z; gold probe sw2)).
+thread_local! { static HI16ST: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
+// Where the last high word's ZEXTW ended (a widening right after: none more).
+thread_local! { static HI16AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
 thread_local! { static NO_IXMEMB: std::cell::Cell<bool> = std::cell::Cell::new(false); }
 
 /// A memory operand reachable by one instruction.
@@ -1126,6 +1131,9 @@ impl<'a> Gen<'a> {
         if std::env::var("TRAP0").map_or(false, |t| t == op) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
         // (a byte's plain load extends it already: no ZEXT after (NOAXZB))
         if op == "ZEXT" && std::env::var("NOAXZB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOV" && a.starts_with("A, ") && !a[3..].starts_with('#') && !a[3..].starts_with('R') && !a[3..].starts_with('V')) {
+            return;
+        }
+        if op == "ZEXTW" && HI16AT.with(|c| c.get() == self.out.len()) && matches!(self.out.last(), Some(Line::Ins(o, _)) if o == "ZEXTW") {
             return;
         }
         if op == "ZEXT" && matches!(self.out.last(), Some(Line::Ins(o, _)) if o == "ZEXT") && std::env::var("NOZZEXT").is_err() {
@@ -14513,9 +14521,14 @@ impl<'a> Gen<'a> {
         if ts == 2 && fs == 4 {
             if let ExprKind::Bin(BinOp::Shr, a, b) = &x.kind {
                 if const_of(b) == Some(16) {
-                    // the high word
+                    // the high word, widened as a long's >> 16, but where a
+                    // word assignment stores it (NOHI16Z; gold probe sw2)
                     self.ev(a);
                     self.emit0("SWAPW");
+                    if !HI16ST.with(|c| std::ptr::eq(c.get(), x as &Expr)) && std::env::var("NOHI16Z").is_err() {
+                        self.emit0("ZEXTW");
+                        HI16AT.with(|c| c.set(self.out.len()));
+                    }
                     return;
                 }
             }
@@ -17651,7 +17664,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
         // (a constant stored to a far pointer: zero-extended (NOPTR0Z))
         let pz = PTR0Z.with(|c| c.replace(if op.is_none() && self.level() >= 1 && l.ty.is_ptr() && l.ty.size(&self.m) == 4 && std::env::var("NOPTR0Z").is_err() { strip_casts(r) as *const Expr } else { std::ptr::null() }));
+        let hi = {
+            let mut x = r;
+            while let ExprKind::Cast(y, _) = &x.kind {
+                if x.ty.size(&self.m) != 2 {
+                    break;
+                }
+                x = y;
+            }
+            if op.is_none() && l.ty.size(&self.m) == 2 && !std::ptr::eq(x, r) { x as *const Expr } else { std::ptr::null() }
+        };
+        let hs = HI16ST.with(|c| c.replace(hi));
         self.assign0(op, l, r, want);
+        HI16ST.with(|c| c.set(hs));
         PTR0Z.with(|c| c.set(pz));
     }
 
