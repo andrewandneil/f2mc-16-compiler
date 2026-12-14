@@ -33,10 +33,9 @@ KIND = {'N': '__near', 'F': '__far'}
 # sources compiled with other options, to avoid compiler faults
 # (asm/LIB-NOTES.md, "Compiler issues found")
 OPTIONS = {}
-# far data only (compact, large), for when -O asks for more than the
-# far-data default of -O 0: fcc907 miscompiles these at -O 1 and above
-# there (LIB-NOTES.md, compiler issues)
-FAR_OPTIONS = {m: ['-O', '0'] for m in ('_fsetup', '_heap', '_strinit', 'fflush', 'fgetc', 'fseek')}
+# far data only (compact, large): fcc907 miscompiles _heap.c's member
+# copies at -O 1 and above (LIB-NOTES.md, compiler issues)
+FAR_OPTIONS = {'_heap': ['-O', '0']}
 
 
 def run(cmd, cwd=None, verbose=False):
@@ -144,9 +143,7 @@ def main():
         sys.exit('mklib.py: model small, medium, compact or large')
     near_code, far_data = MODELS[model]
     if copts is None:
-        # far data: -O 0 until fcc907's far-data optimiser bugs are fixed
-        # (LIB-NOTES.md, compiler issues: wrong code at -O 1 and above)
-        copts = ['-O', '0'] if far_data else ['-O', '4', '-K', 'SIZE']
+        copts = ['-O', '4', '-K', 'SIZE']
     m = model[0]
     sfx = '' if m == 'm' else '_' + m
     obj = os.path.join(out, 'obj' + sfx)

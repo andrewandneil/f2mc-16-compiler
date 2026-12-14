@@ -356,27 +356,29 @@ at `-O 0`, `-O 1` and `-O 4` in both models:
     m)`. `_heap.h` still uses `#ifdef _FARDATA` rather than `sizeof`.
   - Returning a local struct (`div`, `ldiv`) now copies from the stack
     bank (`USB`).
-- **Still open:**
+- **Fixed on master by 5187785 (2026-12-14):**
   - Wrong code, `-O 1` and above: a store of a pointer (or long) member
-    through a pointer held in a register takes its bank and offset
-    from the wrong registers. `p->b = get(512)` with `p` a register
-    local in RL0 stores through `ADB:@RW4+2`, RW4 being the call's own
-    result, with the bank from RW6, never set
-    (`far-member-call-store.c`); after an `if` that stores through `f`,
-    `f->cptr = f->bptr` stores through RW6:RW4 as well
+    through a pointer held in a register took its bank and offset from
+    the wrong registers. `p->b = get(512)` with `p` in RL0 stored
+    through `ADB:@RW4+2`, RW4 being the call's own result, with the
+    bank from RW6, never set (`far-member-call-store.c`); after an `if`
+    that stores through `f`, `f->cptr = f->bptr` did the same
     (`far-member-copy-after-if.c`). Building the library at `-O 4`
-    shows it, or bugs like it, in `_strinit` (stdin, stdout and
-    stderr got no buffer), `_fsetup`, `fgetc` (`stream->cptr =
-    stream->bptr` with the bank from the stream's offset), `fflush`,
-    `fseek` and `_heap`, found by building each module in turn at `-O
-    4` with the rest at `-O 0` (the st2, st3, sc1 and heap probes).
-  - Wrong code, `-O 0`, new in 4c845f8: `h[i] = get("m", "w")`, `h` an
-    array of pointers: the call is made first and its result held in
-    RL2 while the element's address is computed, and `MOV R0, #2 /
-    LSLL A, R0` scales the index: R0 is RW4's low byte, so the pointer
-    stored is corrupted (`far-call-index-store.c`). The st3 probe's
-    loop opening files until `fopen` fails never stopped, with either
-    library; the probe now stores the result through a local.
+    showed it in `_strinit` (stdin, stdout and stderr got no buffer),
+    `_fsetup`, `fgetc`, `fflush`, `fseek` and `_heap`, found by building
+    each module alone at `-O 4` with the rest at `-O 0` (the st2, st3,
+    sc1 and heap probes).
+  - Wrong code, `-O 0` (new in 4c845f8): `h[i] = get("m", "w")` held
+    the call's result in RL2 while `MOV R0, #2 / LSLL A, R0` scaled the
+    index, and R0 is RW4's low byte (`far-call-index-store.c`; the st3
+    probe's loop opening files until `fopen` fails never stopped).
+- **Still open:**
+  - Wrong code, `-O 1` and above, after 5187785: a pointer member copied
+    to another (`nb->next = p->next`, `prevp->next = p->next` in
+    `_halloc`). With `nb` in RL2 the value loaded into RL3 is dropped
+    and `nb` itself is stored (`far-member-copy-rl3.c`). The
+    heap1, heap2, heap3 and heap6 probes fail with `_heap` at `-O 1` or
+    `-O 4`, and pass with `_heap` alone at `-O 0`.
   - Crash, `-O 1` and above (`-O 0` is fixed): `f - tp->p` (the
     difference of struct pointers, the second a member read through a
     pointer in a global) stops fcc907 with "MOVW RW4, A overwrites a
@@ -385,10 +387,9 @@ at `-O 0`, `-O 1` and `-O 4` in both models:
   - The large model, `-O 0`: a branch out of range (E4541A) in the
     qs1 probe (`large-bra-range/`).
 
-So `mklib.py` still builds the compact and large libraries at `-O 0`
-(`-O` on its command line overrides; `FAR_OPTIONS` then keeps
-`_fsetup`, `_heap`, `_strinit`, `fflush`, `fgetc` and `fseek` at `-O
-0`, which is enough for every probe).
+Since 5187785 `mklib.py` builds every model, compact and large
+included, at `-O 4 -K SIZE`; with far data `FAR_OPTIONS` keeps `_heap`
+alone at `-O 0` (above).
 
 Neither compiler predefines a macro for the memory model (FCC907S was
 probed with 18 likely names; only `__CPU_MB90F549G__` is defined, by
@@ -405,7 +406,7 @@ which `mklib.py` passes.
 | In the small model `setjmp` keeps no PCB (offset 14 is unused) and `longjmp` returns with `RET` | std; emu (sj1 in the small model) |
 | Softune's small library places its code in `CODE`, not `LIBCODE` | probe (FLNK907S map) |
 | Every probe gives the same result in the small model as in the medium model (71 programs: the ones that match Softune in medium match in small, the known deviations stay the same), except ex1_23 and ex1_24, which match only in the small model because what Softune's overflowing `atexit` table overwrites differs | emu (all probes, both models) |
-| Compact (near code, far data) and large (far code, far data): `mklib.py -m compact` / `-m large` build `lib905c.lib`/`lib905l.lib`, their `if` libraries and `start907c.obj`/`start907l.obj`. The assembler sources are marked for far data too (`;@nd-begin`…`;@nd-end` near data only, `;@fd` far data only); rtl907's near `memcpy`/`memset`/`memcmp` are left out and the C versions used. `-D _FARDATA` tells the C sources (neither compiler names the model). Built at `-O 0` for now (compiler issues) | — |
+| Compact (near code, far data) and large (far code, far data): `mklib.py -m compact` / `-m large` build `lib905c.lib`/`lib905l.lib`, their `if` libraries and `start907c.obj`/`start907l.obj`. The assembler sources are marked for far data too (`;@nd-begin`…`;@nd-end` near data only, `;@fd` far data only); rtl907's near `memcpy`/`memset`/`memcmp` are left out and the C versions used. `-D _FARDATA` tells the C sources (neither compiler names the model). Built at `-O 4 -K SIZE`, as medium and small, except `_heap` at `-O 0` (compiler issues) | — |
 | Far data: each module's variables are in `DATA_<mod>`/`INIT_<mod>` with values in `DCONST_<mod>`, constants in `CONST_<mod>`, listed in the DCLEAR and DTRANS tables the start file walks; in compact the library's code is in `CODE`, in large in `CODE_<mod>` | probe (FCC907S -S, both models) |
 | `setjmp` with far data takes a far `jmp_buf` (the same layout), reached through RL2 | std; emu (sj1 in compact and large) |
 | `%p` with far data prints the far pointer, 8 digits (`0x00000408`), as `%lp` does | emu (pf1, compact) |

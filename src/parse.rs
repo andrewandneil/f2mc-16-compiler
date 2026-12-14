@@ -2189,6 +2189,23 @@ impl<'a> Parser<'a> {
                 }
                 if let ExprKind::Member(b, _, off, None) = &e.kind {
                     if *off > 0 && !(self.o.o0_memarr && gsym_member(&e) && !el.is_scalar()) {
+                        // (-O 0, s.a.m with s a local or parameter struct:
+                        // the offsets of the whole chain from s (NONESTMB;
+                        // ext sdo.c sdo.body.data[i - 1])
+                        if self.o.o0_memarr && matches!(b.kind, ExprKind::Member(_, _, _, None)) && std::env::var_os("NONESTMB").is_none() {
+                            let mut x: &Expr = b;
+                            let mut total = *off;
+                            while let ExprKind::Member(bb, _, o2, None) = &x.kind {
+                                total += *o2;
+                                x = bb;
+                            }
+                            if matches!(&x.kind, ExprKind::Var(v) if !v.borrow().global) {
+                                let mut base = self.mk(ExprKind::Addr(Box::new(x.clone())), ty.clone(), line);
+                                base.ty = ty.clone();
+                                let c = self.mk(ExprKind::Const(total as i64), Ty::int(), line);
+                                return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
+                            }
+                        }
                         // &s.m == (char *)&s + off, the offset kept as a displacement
                         let mut base = match &b.kind {
                             ExprKind::Deref(p) => (**p).clone(),
