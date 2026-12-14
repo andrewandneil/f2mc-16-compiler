@@ -1505,8 +1505,15 @@ impl<'a> Parser<'a> {
             } else {
                 a.ty.clone()
             };
+            // (-O 0, far data: an int 0 arm of a pointer ?: widened as
+            // unsigned (NOCNULLZ; gold probe farform2 f5))
+            let znull = |p: &Self, x: &Expr| p.o.o0_null && p.o.model.far_data && ty.is_ptr() && x.ty.is_integer() && matches!(x.kind, ExprKind::Const(0)) && std::env::var("NOCNULLZ").is_err();
+            let zb = znull(self, &b);
             let a = if ty.is_arith() { self.convert(a, &ty) } else { a };
-            let b = if ty.is_arith() || ty.is_ptr() { self.convert(b, &ty) } else { b };
+            let b = if zb {
+                let k = self.mk(ExprKind::Const(0), Ty::base(Base::UInt), line);
+                self.mk(ExprKind::Cast(Box::new(k), true), ty.clone(), line)
+            } else if ty.is_arith() || ty.is_ptr() { self.convert(b, &ty) } else { b };
             // (a constant condition choosing between constants: the chosen
             // one (NOCONDFOLD; rtl far-cond-add-crash))
             if let (ExprKind::Const(k), ExprKind::Const(_), ExprKind::Const(_), true) = (&c.kind, &a.kind, &b.kind, std::env::var("NOCONDFOLD").is_err()) {
