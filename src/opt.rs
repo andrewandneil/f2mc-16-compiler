@@ -8683,6 +8683,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let nlx = |v: &VarRef, o: &VarRef| nlv(v) && (leafnl || across_call.contains(&vkey(v)) && w.get(&vkey(v)).copied().unwrap_or(0) + csbx(v) + 1 >= w.get(&vkey(o)).copied().unwrap_or(0));
         if psl(a.1) && nlx(b.1, a.1) { return std::cmp::Ordering::Greater; }
         if psl(b.1) && nlx(a.1, b.1) { return std::cmp::Ordering::Less; }
+        // (a near pointer parameter's register copy after a named word
+        // local, neither live across a call (NOPPLAST; gold probes pv p3,
+        // p6, po q1-q6; not mod lcd_put_err, both across calls; nor
+        // rds_start, a byte local; nor with loops, ext util.c CRC at -O 3))
+        let ppl = |v: &VarRef| std::env::var("NOPPLAST").is_err() && !fl.nodes.iter().any(|n| n.depth >= 1) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && v.borrow().ty.is_ptr() && v.borrow().ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v));
+        let nlw = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v)) };
+        if ppl(a.1) && nlw(b.1) { return std::cmp::Ordering::Greater; }
+        if ppl(b.1) && nlw(a.1) { return std::cmp::Ordering::Less; }
         if brf(a.1) && nlv(b.1) && !brf(b.1) { return std::cmp::Ordering::Less; }
         if brf(b.1) && nlv(a.1) && !brf(a.1) { return std::cmp::Ordering::Greater; }
         // (a parameter stand-in switched on, across calls: before a kept

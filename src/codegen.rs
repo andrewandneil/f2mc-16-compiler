@@ -19558,6 +19558,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     }
                 }
             }
+            // (a word read through a kept pointer: straight into the
+            // register (NOVPRV; gold probe pv p1-p3, ff f4))
+            if let Some(Mem::Rv(n)) = self.mem_operand(l) {
+                if std::env::var("NOVPRV").is_err() && self.level() >= 1 && l.ty.size(&self.m) == 2 && r.ty.size(&self.m) == 2 && r.ty.q & Q_VOLATILE == 0 && !r.ty.is_float() && !matches!(r.kind, ExprKind::Var(_)) {
+                    // (through a cast of the same size (NOVPRVC; gold probe po q5))
+                    let r = if std::env::var("NOVPRVC").is_err() && strip_casts(r).ty.size(&self.m) == 2 && strip_casts(r).ty.is_integer() { strip_casts(r) } else { r };
+                    if let Some(Mem::Vp(b, d)) = self.mem_operand(r) {
+                        self.use_reg(n as usize);
+                        self.emit("MOVW", &format!("VW{}, {}", n, Mem::Vp(b, d).fmt()));
+                        return;
+                    }
+                }
+            }
             // optimized: a global pointer's value kept
             if let (Some(Mem::Rv(n)), ExprKind::Var(g)) = (self.mem_operand(l), &r.kind) {
                 if g.borrow().ty.is_ptr() && l.ty.size(&self.m) == 2 {
