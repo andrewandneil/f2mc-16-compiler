@@ -15512,6 +15512,23 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                 }
                             });
                             n += h as u32;
+                            // (a store at `sym + it` (@RWn+sym) of a value read
+                            // through it too: the store's address made after the
+                            // value, so the value's read is not its last
+                            // (NOCSBSTLAST; wrong code otherwise))
+                            if std::env::var("NOCSBSTLAST").is_err() {
+                                crate::ast::walk_expr(e, &mut |y| {
+                                    if let ExprKind::Assign(_, l, r) = &y.kind {
+                                        if let ExprKind::Deref(q) = &strip_casts(l).kind {
+                                            if let ExprKind::Bin(BinOp::Add, qa, qb) = &strip_casts(q).kind {
+                                                let isv = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(w) if vkey(w) == tk && strip_casts(x).line as u32 == p.1);
+                                                let iss = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Addr(_));
+                                                if (isv(qa) && iss(qb) || isv(qb) && iss(qa)) && mentions_any(r, tk, p.1) { n += 1; }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         };
                         for b in a..=last {
                             if let Some(e) = sx_ref(&v[b]) { cnt(e); }
