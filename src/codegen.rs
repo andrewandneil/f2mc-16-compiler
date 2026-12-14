@@ -11527,9 +11527,24 @@ impl<'a> Gen<'a> {
             });
             g
         };
-        if word(self, b) && self.is_simple(a) && self.mem_operand(b).is_none() && ptr_disp(b).is_some() && !via_gptr {
+        // (a word cast to a word: as it is, its address in a register
+        // (NOCMPWCAST; ext PakUart, gold probe t3/cmpd c9))
+        let bw = {
+            let mut y = b;
+            while let ExprKind::Cast(z, _) = &y.kind {
+                if y.ty.size(&self.m) != 2 || z.ty.size(&self.m) != 2 || !z.ty.is_integer() || std::env::var("NOCMPWCAST").is_ok() {
+                    break;
+                }
+                y = z;
+            }
+            if self.mem_operand(y).is_none() && ptr_disp(y).is_some() { y } else { b }
+        };
+        // (a constant on the left: the other side read first (NOCMPKPTR;
+        // gold probe t3/cmpd c2-c9 -O 1, cmpk))
+        let ka = const_of(strip_casts(a)).is_some() && std::env::var("NOCMPKPTR").is_err();
+        if word(self, bw) && self.is_simple(a) && !ka && self.mem_operand(bw).is_none() && ptr_disp(bw).is_some() && !via_gptr {
             // the other operand's address in a register first
-            if let Some(m) = self.reg_address(b) {
+            if let Some(m) = self.reg_address(bw) {
                 self.ev(a);
                 self.emit("CMPW", &format!("A, {}", m.fmt()));
                 self.br(branch_op(op, uns), target);
@@ -11589,6 +11604,9 @@ impl<'a> Gen<'a> {
                 self.br(branch_op(op, uns), target);
                 return;
             }
+            // (its address left in A: read through it first (was compared
+            // with the address: wrong code; gold probe t3/cmpk k2-k5))
+            self.read_mem(&m, &b.ty);
             self.ev(a);
             self.emit("CMPW", "A");
             self.br(branch_op(swap(op), uns), target);
@@ -16497,9 +16515,10 @@ impl<'a> Gen<'a> {
                 }
                 // (a word re-typed only in its sign on the right: its
                 // memory the operand (NOSIGNOPND; ext dynamicmem sbrk, gold
-                // probe sb1 s1))
+                // probe sb1 s1); a constant on the left too (NOKSIGNOPND;
+                // ext PakUart, gold probe ksub))
                 if let ExprKind::Cast(x, _) = &b.kind {
-                    if b.ty.size(&self.m) == 2 && x.ty.size(&self.m) == 2 && !x.ty.is_float() && !b.ty.is_float() && !x.ty.is_ptr() && !b.ty.is_ptr() && !matches!(x.kind, ExprKind::Member(_, _, _, Some(_))) && self.mem_operand(a).is_some() && std::env::var("NOSIGNOPND").is_err() {
+                    if b.ty.size(&self.m) == 2 && x.ty.size(&self.m) == 2 && !x.ty.is_float() && !b.ty.is_float() && !x.ty.is_ptr() && !b.ty.is_ptr() && !matches!(x.kind, ExprKind::Member(_, _, _, Some(_))) && (self.mem_operand(a).is_some() || const_of(a).is_some() && std::env::var("NOKSIGNOPND").is_err()) && std::env::var("NOSIGNOPND").is_err() {
                         if let Some(m) = self.mem_operand(x) {
                             self.ev(a);
                             self.emit(&format!("{}W", ins), &format!("A, {}", m.fmt()));
@@ -16522,6 +16541,40 @@ impl<'a> Gen<'a> {
                                     self.ev(b);
                                     self.emit("ADDW", &format!("A, {}", m.fmt()));
                                     return;
+                                }
+                            }
+                        }
+                    }
+                }
+                // (a byte plus another byte of the same pointer shifted up by
+                // 8: the pointer in a register, the shifted one first (SWAP),
+                // then the other, both through it (NOSHL8PAIR; ext PakUart,
+                // gold probe pa a1/a5/a6, every level))
+                if matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor) && sz == 2 && std::env::var("NOSHL8PAIR").is_err() {
+                    let sa = strip_casts(a);
+                    let mut sb = b;
+                    while let ExprKind::Cast(x, _) = &sb.kind {
+                        if sb.ty.size(&self.m) != 2 || x.ty.size(&self.m) < 2 {
+                            break;
+                        }
+                        sb = x;
+                    }
+                    if let ExprKind::Bin(BinOp::Shl, y, k) = &sb.kind {
+                        let sy = strip_casts(y);
+                        let byte = |g: &mut Self, x: &Expr| x.ty.size(&g.m) == 1 && x.ty.q & Q_VOLATILE == 0 && !matches!(x.kind, ExprKind::Member(_, _, _, Some(_))) && g.mem_operand(x).is_none();
+                        if const_of(k) == Some(8) && byte(self, sa) && byte(self, sy) && !sa.ty.is_signed() && !sy.ty.is_signed() {
+                            if let (Some((pa, da)), Some((py, dy))) = (ptr_disp(sa), ptr_disp(sy)) {
+                                if same_address(pa, py) && da != 0 && dy != 0 && !pa.ty.is_far_ptr(&self.m) && (-128..=127).contains(&da) && (-128..=127).contains(&dy) {
+                                    if let Some(mp) = self.mem_operand(pa).filter(|m| !matches!(m, Mem::Rv(_))) {
+                                        let r = self.rt;
+                                        self.use_reg(r);
+                                        self.emit("MOVW", &format!("RW{}, {}", r, mp.fmt()));
+                                        self.load_mem(&Mem::Reg(r as u8, dy), &sy.ty);
+                                        self.emit0("SWAP");
+                                        self.load_mem(&Mem::Reg(r as u8, da), &sa.ty);
+                                        self.emit(&format!("{}W", ins), "A");
+                                        return;
+                                    }
                                 }
                             }
                         }
