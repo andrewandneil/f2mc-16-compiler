@@ -11281,6 +11281,17 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 }
             }
         }
+        // (a leaf function's only local in RW4, not busy: its one
+        // temporary, a saved register, moved to a free RW5 instead
+        // (NOLEAFT5; gold probes vm v4, v7 u2-u6))
+        if !busy && !indexes && v == 4 && !hi && std::env::var("NOLEAFT5").is_err() && vars.len() == 1 && keep4.is_none() && !temp_words.contains(&5) && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+            let others: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_))).collect();
+            if std::env::var("DBGCSB").is_ok() { eprintln!("leaft5 others={:?}", others); }
+            if others.len() == 1 && matches!(others[0], Reg::W(t) if t < 4) {
+                keep4 = Some((others, 5));
+                continue;
+            }
+        }
         // (RW4's local short, the code's RW4 set afresh about it: the local
         // kept, the code's settings moved instead)
         if std::env::var("DBGCSB").is_ok() && v == 4 { eprintln!("t4pre vars={:?} tw={:?} k4={}", vars, temp_words, keep4.is_some()); }
@@ -11309,7 +11320,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // displacement (af_list_clear))
             let sh = !body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && a == "A, VW4"));
             let plain = |t: u8| body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.split(&format!("@RW{}", t)).skip(1).any(|r| !r.starts_with('+'))));
-            if others.len() == 1 && matches!(others[0], Reg::W(t) if t != 4 && t != 5 && !(sh && plain(t))) {
+            // (by a shift: not with a parameter read from the frame
+            // (NOLEAF1VPAR; gold probe l7 d1, d2, ext Timer.c del_timer))
+            let par = sh && std::env::var("NOLEAF1VPAR").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains("@RW3+")));
+            if others.len() == 1 && !par && matches!(others[0], Reg::W(t) if t != 4 && t != 5 && !(sh && plain(t))) {
                 keep4 = Some((others, 5));
                 continue;
             }
@@ -20926,6 +20940,18 @@ fn else_sink(mut body: Vec<Line>) -> Vec<Line> {
         let Some(c0) = (b1 + 1..body.len()).find(|&k| !matches!(body[k], Line::Dbg(_))) else { break };
         // (not a switch's case reached from its dispatch)
         let sw = body.iter().any(|l| matches!(l, Line::Br(o, _, t) if *t == lb && (o.starts_with("CB") || o.starts_with("CW"))) || matches!(l, Line::Ins(o, a) if o == ".DATA.H" && *a == lb));
+        // (nor one reached from a compare-and-branch dispatch: the jump
+        // right after a conditional branch, the else's label a conditional
+        // branch's of the same run (NOSWDEFSINK; gold probe sm b1, b4, b6,
+        // ext font.c font_getChar))
+        let sw = sw || std::env::var("NOSWDEFSINK").is_err() && {
+            let prev = (0..i).rev().find(|&k| !matches!(body[k], Line::Dbg(_)));
+            let cond = |l: &Line| matches!(l, Line::Br(o, _, _) if o != "BRA" && o != "BRA16");
+            prev.map_or(false, |p| cond(&body[p])) && {
+                let start = (0..i).rev().find(|&k| matches!(body[k], Line::Label(_)) || is_jump(&body[k])).map_or(0, |k| k + 1);
+                body[start..i].iter().any(|l| matches!(l, Line::Br(o, _, t) if o != "BRA" && o != "BRA16" && *t == lb))
+            }
+        };
         if sw || !matches!(&body[c0], Line::Label(n) if *n == lj) || refs(&body, &lj) != 1 || refs(&body, &lb) == 0 {
             i += 1;
             continue;
