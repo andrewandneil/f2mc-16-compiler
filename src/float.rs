@@ -1686,6 +1686,12 @@ impl<'a> Gen<'a> {
         if HELD4.with(|h| h.get()) {
             return false;
         }
+        // (nor with RW0 holding a store's address, the pointer loaded
+        // first: pushed again (NOSNAPRW0; probe l74g2 g1 at -O 1 and -O 3,
+        // fuzz seed 1152 f4, which we refused with an internal error))
+        if (self.rt > 0 || self.taken_mask & 1 != 0) && !self.rw0_skip && std::env::var("NOSNAPRW0").is_err() {
+            return false;
+        }
         let Some(i) = self.just_popped(m) else { return false };
         let tail: Vec<Line> = self.out.split_off(i).into_iter().filter(|x| matches!(x, Line::Dbg(_))).collect();
         let (addr, bank) = match m {
@@ -3725,7 +3731,24 @@ pub(super) fn subst_read(x: &mut Expr, k: VK, src: &Expr) -> bool {
     false
 }
 
+thread_local! {
+    static CALL_ONLY: RefCell<Vec<VK>> = const { RefCell::new(vec![]) };
+}
+
+/// A local whose store of a call's own value (not converted, no
+/// arithmetic) was made the call alone (fprop's NOFDSECALL): named in
+/// `-g` as in RW0 still, as a float local kept (gold probe l71v v4, v6,
+/// l70z z4); with a conversion or arithmetic it is `A, 0` (l74z2).
+pub(crate) fn note_call_only(k: VK) {
+    CALL_ONLY.with(|c| c.borrow_mut().push(k));
+}
+
+pub(crate) fn call_only_local(k: VK) -> bool {
+    CALL_ONLY.with(|c| c.borrow().contains(&k))
+}
+
 pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
+    CALL_ONLY.with(|c| c.borrow_mut().clear());
     let mut gone = vec![];
     if std::env::var("NODCOPY").is_ok() {
         return gone;
@@ -3798,6 +3821,9 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
         collect_top(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, _) = &x.kind { if is_var(l, k) { stores += 1; } }));
         let decl_init = l.borrow().init.is_some() as usize;
         if fail || defs == 0 || covered != total || stores + decl_init != defs {
+            if std::env::var("NOPARTCOPY").is_err() {
+                partial_copies(body, k);
+            }
             continue;
         }
         visit_lists_mut(body, &mut |v| {
@@ -3831,6 +3857,95 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
         gone.push(k);
     }
     gone
+}
+
+/// Whether `e` changes `k` in any way.
+fn writes_k(e: &Expr, k: VK) -> bool {
+    let mut w = false;
+    crate::ast::walk_expr(e, &mut |x| match &x.kind {
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) if is_var(l, k) => w = true,
+        _ => {}
+    });
+    w
+}
+
+/// A local's copies carried where its other stores keep it (-O 1 and
+/// up): each copy's reads up to the next change of it or of its source
+/// read from the source; the copy's store dropped when the statement that
+/// ends its reach stores the local again without reading it, or a return
+/// ends it, kept otherwise (`float x0 = a; gf = x0; x0 = ff();` stores
+/// `a` to gf directly, `x0 = ff()` stays; a store in an `if` after keeps
+/// the copy's store too) (NOPARTCOPY; probe l74p p1-p5; fuzz seed 1101 f2).
+fn partial_copies(body: &mut Stmt, k: VK) {
+    visit_lists_mut(body, &mut |v| {
+        let mut i = 0;
+        while i < v.len() {
+            let src = match copy_def(&v[i], k) {
+                Some(Some(src)) => src,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let mut j = i + 1;
+            let mut drop = false;
+            while j < v.len() {
+                match &v[j] {
+                    Stmt::Expr(e) if !writes_k(e, k) && !kills(e, &src) => j += 1,
+                    Stmt::Expr(e) => {
+                        // (stored again, not read by the store: the copy dead)
+                        if let ExprKind::Assign(None, l, r) = &e.kind {
+                            drop = matches!(&l.kind, ExprKind::Var(w) if std::rc::Rc::as_ptr(w) == k) && reads_of(r, k) == Some(0) && !kills(r, &src) && !writes_k(r, k);
+                        }
+                        break;
+                    }
+                    Stmt::Empty(_) => j += 1,
+                    Stmt::Decl(w, _) if std::rc::Rc::as_ptr(w) != k && match &w.borrow().init {
+                        None => true,
+                        Some(crate::ast::Init::Expr(e)) => reads_of(e, k) == Some(0) && !kills(e, &src),
+                        _ => false,
+                    } => j += 1,
+                    Stmt::Return(Some(e), _) if !kills(e, &src) && !writes_k(e, k) => {
+                        j += 1;
+                        drop = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            // (the statement that stores k again does not read it: left be)
+            let end = if drop && matches!(v.get(j - 1), Some(Stmt::Return(..))) { j } else { j.min(v.len()) };
+            let mut any = false;
+            for s in &mut v[i + 1..end] {
+                crate::opt::stmt_exprs_mut(s, &mut |e| {
+                    let mut hit = false;
+                    crate::opt::walk_mut(e, &mut |x| {
+                        let r = subst_read(x, k, &src);
+                        hit |= r;
+                        r
+                    });
+                    if hit {
+                        super::fprop::refold(e);
+                    }
+                    any |= hit;
+                });
+            }
+            if drop && any {
+                let mark: u32 = 0x4000_0000;
+                if let Stmt::Decl(var, line) = &v[i] {
+                    let line = *line;
+                    var.borrow_mut().init = None;
+                    v.insert(i + 1, Stmt::Empty(line | mark));
+                    i += 1;
+                    j += 1;
+                } else {
+                    let line = match &v[i] { Stmt::Expr(e) => e.line, _ => 0 };
+                    v[i] = Stmt::Empty(line | mark);
+                }
+            }
+            i = j.max(i + 1);
+        }
+    });
 }
 
 fn visit_lists(s: &Stmt, f: &mut dyn FnMut(&[Stmt])) {
@@ -4685,6 +4800,23 @@ pub(crate) fn fold_round_trips(body: &mut Stmt) {
         return;
     }
     fn fold(e: &mut Expr) {
+        // (a negated x * 0.0, x read for nothing: +0.0, before the product
+        // itself is folded (NOZMULNG; probe l74m n4))
+        // (negated again: left whole, the zero negated at run time, -0.0
+        // (probe l74m n6))
+        if let ExprKind::Un(crate::ast::UnOp::Neg, y) = &e.kind {
+            if matches!(y.kind, ExprKind::Un(crate::ast::UnOp::Neg, _)) && zmul(y).is_some() && std::env::var("NOZMULNG").is_err() {
+                return;
+            }
+        }
+        if matches!(e.kind, ExprKind::Un(crate::ast::UnOp::Neg, _)) {
+            if let Some(x) = zmul(e) {
+                if !zmul_mem(x) && !zcomp(x) && znest(e).is_none() {
+                    *e = zero_of(e);
+                    return;
+                }
+            }
+        }
         match &mut e.kind {
             ExprKind::Bin(op, a, b) if e.ty.is_float() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && std::env::var("NOXMXFOLD").is_err() => {
                 let k0 = (dconst_value(a).is_some(), dconst_value(b).is_some());
@@ -4870,6 +5002,11 @@ pub(super) fn zmul(e: &Expr) -> Option<&Expr> {
                 _ => None,
             };
         }
+        // (negated: +0.0 all the same, `-((double)k * 0.0)` is k worked
+        // out and +0.0, though k may be negative; not a negation of that
+        // (NOZMULNG; probe l74m n2, n4, n6; fuzz seed 1153 f4 at -O 1,
+        // whose run printed -0.0 against the original's +0.0))
+        ExprKind::Un(crate::ast::UnOp::Neg, y) if matches!(strip_dcasts(y).kind, ExprKind::Bin(BinOp::Mul, ..)) && y.ty.is_float() && std::env::var("NOZMULNG").is_err() => return zmul(y),
         ExprKind::Bin(BinOp::Mul, a, b) if zero(b) => &**a,
         ExprKind::Bin(BinOp::Mul, a, b) if zero(a) => &**b,
         ExprKind::Assign(Some(BinOp::Mul), l, b) if zero(b) => &**l,

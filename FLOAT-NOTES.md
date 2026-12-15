@@ -765,6 +765,36 @@ a reduced probe (named):
   neither reads it nor changes its source, and into a `return`, for
   doubles too (NOCOPYDR; l74x x1-x5). Still different: a copy read by
   another local's declaration (`float z = y;`, x6).
+- -O 1 and up: a float local never read as written, stored a value made
+  by one call (converted, or with pure arithmetic round it): the call
+  alone, as a statement, the conversion and arithmetic and the store gone
+  (`x0 = fl();` into a float is `CALLP _fl`, no LTOF) (NOFDSECALL; probe
+  l74z2 z1, z2, z5, z7, z8; fuzz seed 1101 f2). In `-g` such a local is
+  named `R, "RW0"` when the value was the call's own, unconverted (gold
+  probe l71v v4, v6, l70z z4), `A, 0` otherwise. A local that vanishes
+  (see vanishing) may have such a store outside an `if`'s arm: it is kept
+  as its call (NOFVANCALL; l74z2 z6).
+- -O 1 and up: copies are carried partially: a local stored a copy and
+  stored again otherwise has the copy's reads up to its next change (or
+  its source's) read from the source; the copy's store is dropped when
+  that change is a plain store not reading the local, or a return ends
+  the reach, and kept otherwise (a store in an `if` after it) (NOPARTCOPY;
+  probe l74p p1-p5, l74z2 z4).
+- Wrong code fixed (found by run-time fuzz, seed 1153 at -O 1, there
+  since the first zero-product rule): a negated zero product,
+  `-((double)k * (b - b))` or `-(a * 0.0f)`, is +0.0 in the original, its
+  operand worked out as for x * 0.0 (the same code as without the minus);
+  we negated the zero and stored -0.0. Negated twice, `-(-(b * 0.0))`, the
+  original negates at run time (the sign byte flipped in a frame copy),
+  -0.0; we now give -0.0 too, by another sequence (NOZMULNG; probe l74m;
+  nn6 still differs in form).
+- -O 1 to 3: a double just popped and pushed again is not copied back
+  with MOVSI (the d_keep snapshot) while RW0 holds a store's address: we
+  refused `*pd = f0(-129.052f, a, (int)(b - a));` with an internal error
+  (`MOVW RW0, #8 overwrites a held register`; pre-existing; fuzz seed 1152
+  f4). Now pushed again (NOSNAPRW0; probe l74g2 g1). g1 still differs in
+  form: we copy `(double)a` to a second temporary for `b - a`, the
+  original reads its one temporary for both.
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).

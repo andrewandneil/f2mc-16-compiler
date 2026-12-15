@@ -366,8 +366,32 @@ struct D<'a> {
     cands: &'a [VK],
     keep_k: bool,
     changed: bool,
+    /// the locals never read as written
+    early: bool,
     /// live sets a break or a continue jumps with
     jumps: Vec<HashSet<VK>>,
+}
+
+/// The one call a value is made from, the rest pure (conversions,
+/// arithmetic with pure operands).
+fn call_only(e: &Expr) -> Option<&Expr> {
+    if e.ty.q & crate::ast::Q_VOLATILE != 0 {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::Call(_, args) if args.iter().all(pure) => Some(e),
+        ExprKind::Cast(x, _) | ExprKind::Un(_, x) => call_only(x),
+        ExprKind::Bin(op, a, b) if !matches!(op, BinOp::LAnd | BinOp::LOr | BinOp::Div | BinOp::Mod) || e.ty.is_float() && matches!(op, BinOp::Div) => {
+            if pure(a) {
+                call_only(b)
+            } else if pure(b) {
+                call_only(a)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 impl D<'_> {
@@ -413,6 +437,25 @@ impl D<'_> {
                             *s = Stmt::Empty(line | 0x4000_0000);
                             self.changed = true;
                             return;
+                        }
+                        // (a local never read as written, stored a value
+                        // made by one call: the call alone, its value's
+                        // conversion and arithmetic dropped (NOFDSECALL;
+                        // probe l74z2 z1, z2, z5, z6, z8; fuzz seed 1101 f2))
+                        if self.early && self.cands.contains(&k) && !live.contains(&k) && std::env::var("NOFDSECALL").is_err() {
+                            if let Some(c) = call_only(r) {
+                                // (named as in RW0 only when the value was
+                                // the call's own, unconverted)
+                                if std::ptr::eq(c, &**r) {
+                                    float::note_call_only(k);
+                                }
+                                let mut c = c.clone();
+                                c.line = e.line;
+                                *e = c;
+                                self.changed = true;
+                                self.add_reads(e, live);
+                                return;
+                            }
                         }
                     }
                 }
@@ -564,7 +607,7 @@ pub(super) fn dse(body: &mut Stmt, locals: &[VarRef], early: bool) {
         self_fed(body, &cands);
     }
     for _ in 0..8 {
-        let mut d = D { cands: &cands, keep_k, changed: false, jumps: vec![] };
+        let mut d = D { cands: &cands, keep_k, changed: false, early, jumps: vec![] };
         let mut live = HashSet::new();
         d.stmt(body, &mut live);
         if !d.changed {
@@ -655,8 +698,29 @@ fn store_of(e: &Expr, k: VK) -> bool {
 
 /// Whether s's statements, as far as k goes, allow k to vanish: its
 /// uses all pure stores; in_if: within an `if`; out: one such seen.
+/// A store to k, outside an `if`'s arm, of a value made by one call and
+/// converted or computed on: the call, to be kept alone when k vanishes
+/// (NOFVANCALL; probe l74z2 z6).
+fn conv_call_store(e: &Expr, k: VK) -> Option<Expr> {
+    if std::env::var("NOFVANCALL").is_ok() {
+        return None;
+    }
+    let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+    if key(l) != Some(k) || reads(r, k) {
+        return None;
+    }
+    let c = call_only(r)?;
+    if std::ptr::eq(c, &**r) {
+        return None;
+    }
+    let mut c = c.clone();
+    c.line = e.line;
+    Some(c)
+}
+
 fn vanish_ok(s: &Stmt, k: VK, in_if: bool, seen: &mut bool) -> bool {
     match s {
+        Stmt::Expr(e) if !in_if && conv_call_store(e, k).is_some() => true,
         Stmt::Expr(e) => {
             if store_of(e, k) {
                 if let ExprKind::Assign(_, _, r) = &e.kind {
@@ -720,6 +784,9 @@ fn no_code(s: &Stmt) -> bool {
 fn vanish_in(s: &mut Stmt, k: VK, arm: bool) {
     match s {
         Stmt::Decl(d, _) if std::rc::Rc::as_ptr(d) == k => d.borrow_mut().init = None,
+        Stmt::Expr(e) if !arm && conv_call_store(e, k).is_some() => {
+            *e = conv_call_store(e, k).unwrap();
+        }
         Stmt::Expr(e) if store_of(e, k) => {
             let line = e.line;
             *s = if arm { Stmt::Empty(u32::MAX) } else { Stmt::Empty(line | 0x4000_0000) };

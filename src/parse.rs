@@ -1451,7 +1451,12 @@ impl<'a> Parser<'a> {
             // (a written empty statement: flagged, its line kept in a block)
             return Stmt::Empty(line | crate::ast::EMPTY_STMT);
         }
-        let e = self.expr();
+        let mut e = self.expr();
+        // (an assignment over several lines: the statement's first line
+        // (NOSTLINE; ext sdo.c proceedSDO, gold probe ml))
+        if matches!(e.kind, ExprKind::Assign(..)) && e.line > line && line != 0 && std::env::var_os("NOSTLINE").is_none() {
+            e.line = line;
+        }
         self.expect(";");
         let rd = self.line();
         for v in std::mem::take(&mut self.pending_impl) {
@@ -1853,6 +1858,15 @@ impl<'a> Parser<'a> {
                 }
                 // k + x: made as x + k (NOKADD)
                 let (l, r) = if matches!(op, Add | And | Or | Xor) && const_of_expr(&l).is_some() && const_of_expr(&r).is_none() && ct.is_integer() && std::env::var_os("NOKADD").is_none() { (r, l) } else { (l, r) };
+                // (an unsigned byte & 0xff: the byte (NOUBFF; ext sdo.c
+                // proceedSDO, gold probe af m1-m4))
+                if op == And && ct.is_integer() && ct.size(&self.o.model) == 2 && const_of_expr(&r) == Some(0xff) && std::env::var_os("NOUBFF").is_none() {
+                    if let ExprKind::Cast(x, _) = &l.kind {
+                        if x.ty.is_integer() && !x.ty.is_signed() && x.ty.size(&self.o.model) == 1 {
+                            return l;
+                        }
+                    }
+                }
                 // (x + k1) + k2: x + (k1 + k2), so for | & ^ (NOKREASSOC; ext
                 // tcp.c `blen + MIN_TCP_HLEN + 1`)
                 if let (ExprKind::Bin(op2, x, k1), Some(k2)) = (&l.kind, const_of_expr(&r)) {
