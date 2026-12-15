@@ -89,14 +89,16 @@ identical, out of 196 (98 files in each of the two far-data models):
 
 | Options | Files identical |
 |---|---|
-| `-O 0` | 186/196 |
+| `-O 0` | 194/196 |
 | `-O 1` | 136/196 |
 | `-O 4` | 110/196 |
 | `-K SIZE` | 130/196 |
 
-At `-O 0`, `_doscan` differs, and four more files (`_doprnt`, `_strto`,
-`fflush` and `rand`) have differed since recent register-allocation changes.
-Their code is correct, but registers and order differ from the original's.
+At `-O 0`, only `_doscan` differs, in both models. Its code is correct, but
+registers and order differ from the original's. Four other files (`_doprnt`,
+`_strto`, `fflush` and `rand`) differed for a while after two new matching
+rules fired outside the shapes their probes covered. Those rules are now
+limited to their own shapes, and the library match is part of the gate.
 At the optimised levels, the largest remaining class is which far-pointer
 locals are kept in registers.
 
