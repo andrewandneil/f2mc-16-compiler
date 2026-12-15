@@ -22097,6 +22097,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return;
             }
         }
+        if let (Some(bop @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)), true, true) = (op, l.ty.is_float(), l.ty.size(&self.m) == 4) {
+            if self.f_ix_compound(bop, l, r, want) {
+                return;
+            }
+        }
         if let (Some(bop @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)), true, false, true) =
             (op, l.ty.is_float(), want, l.ty.size(&self.m) == 4)
         {

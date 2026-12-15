@@ -889,6 +889,31 @@ a reduced probe (named):
   now do we, in both sign flips (d_spill, d_snap); at -O 0 the pin's
   word reloads RW0, so RW0 is used there as before. Checked at run time
   at -O 0, -O 1 and -O 4.
+- `a[i] op= r` on an element of a float array named by a symbol, the
+  index worked out: the same at every level (seen from the original's
+  output, probes l76y, l76z): the scaled index into RW0, `MOVEA RW1,
+  @RW0+_a` for the read (before a plain right; after a right calling a
+  helper, which waits in RL2 across it: `MOVL RL2, A; MOVEA ...; MOVL A,
+  RL2`), the right into RL2 (negated there for `-=`, then FADD), `MOVL
+  A, @RW1`, the helper, then `MOVL RL2, A; MOVEA RW0, @RW0+_a; MOVL A,
+  RL2; MOVL @RW0, A` (and `MOVL A, RL2` for its value). Now the same
+  (NOFIXPIN; float.rs f_ix_compound). Checked at run time at -O 0, -O 1,
+  -O 4 and -K SPEED. Not done: a member of a row (z6).
+- With register variables, neither held index (double or float) is
+  used: the index's register is renamed past RW3 there, where the
+  original makes the address through A (`MOVW A, #_gdd; ADDW A, RW7`;
+  probe l77b). Before this check, `ix_pin` gave `MOVEA RW7, @RW7+_gdd`,
+  an instruction that does not exist (@RWn+disp16 is RW0-RW3 only), in
+  the snapshot pushed as 189b4b4: the pass that makes such an address
+  through A did not count `POPW A; POPW AH` as setting A. It does now
+  (NOHIPOP), and the held index is off with register variables.
+- Wrong code (invalid instruction) in the existing compiler, master too:
+  a float stored to a member of a row of an array of structures in a
+  loop, the row kept over a helper's call (`gs[i].b = 2.5f + i;`, probe
+  l77a m1, -O 1 and up): `MOVL @RW7+_gs+4, A`, rejected by the linker
+  (E4329L, the symbol past an 8-bit displacement). The pass making
+  `@RWn+sym` (n >= 4) through A took MOV and MOVW stores only; MOVL now
+  too (NOHIMOVL). Checked at run time at -O 1, -O 4 and -K SPEED.
 - `a[i] op= r` on an element of a double array named by a symbol, the
   index worked out (`gdd[k & 3] *= b`): at every level the original makes
   the scaled index once, into RW0 (RW1 when the right is copied first by

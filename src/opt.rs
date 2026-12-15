@@ -12628,6 +12628,9 @@ pub fn high_index(body: Vec<Line>, used: &mut Vec<u8>, vars: &std::collections::
                 Line::Dbg(_) => continue,
                 l @ Line::Ins(o, a) => {
                     if a_set(Some(l)) { return true; }
+                    // (a double popped into A: POPW A, POPW AH (NOHIPOP;
+                    // invalid MOVEA RW7, @RW7+_gdd before: probe l76x w))
+                    if o == "POPW" && a == "A" && std::env::var("NOHIPOP").is_err() && matches!(v.get(k + 1), Some(Line::Ins(o2, a2)) if o2 == "POPW" && a2 == "AH") { return true; }
                     if std::env::var("NOHIDEAD").is_ok() || !matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX") || reads_a(a) { return false; }
                 }
                 _ => return false,
@@ -12668,8 +12671,12 @@ pub fn high_index(body: Vec<Line>, used: &mut Vec<u8>, vars: &std::collections::
                         !out[st..].iter().any(|l| ment(5, l)) && !v[j..].iter().any(|l| ment(5, l)) && !v[j..].iter().any(|l| matches!(l, Line::Br(_, _, t) if labels.contains(&t)))
                     } { Some(5) } else { None }
                 } else if n != '4' { Some(4) } else { None };
-                if let (true, Some(tr)) = (std::env::var("NOHISTORE").is_err() && matches!(o.as_str(), "MOV" | "MOVW") && i == 0 && &a[end..] == ", A", t4) {
-                    let prev_ok = matches!(out.last(), Some(Line::Ins(po, pa)) if matches!(po.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX") && pa.starts_with("A, ") && !pa.contains(&format!("RW{}", tr)) && !pa[3..].starts_with('A') && !pa.contains("@A"));
+                // (a long or float store too (NOHIMOVL; invalid MOVL
+                // @RW7+_gs, A before: a float member of a row kept over a
+                // helper's call, probe l76y m1))
+                let movl = o == "MOVL" && std::env::var("NOHIMOVL").is_err();
+                if let (true, Some(tr)) = (std::env::var("NOHISTORE").is_err() && (matches!(o.as_str(), "MOV" | "MOVW") || movl) && i == 0 && &a[end..] == ", A", t4) {
+                    let prev_ok = matches!(out.last(), Some(Line::Ins(po, pa)) if (matches!(po.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX") || movl && po == "MOVL") && pa.starts_with("A, ") && !pa.contains(&format!("RW{}", tr)) && !reg_tokens(pa).iter().any(|t| words(t.2).contains(&tr)) && !pa[3..].starts_with('A') && !pa.contains("@A"));
                     if prev_ok {
                         let pl = out.pop().unwrap();
                         let off = sym.contains('+');
@@ -12692,7 +12699,7 @@ pub fn high_index(body: Vec<Line>, used: &mut Vec<u8>, vars: &std::collections::
                 // (a store of a value made by the statement: the address
                 // into a free high register at the statement's start
                 // (HISTMP))
-                if std::env::var("NOHISTMP").is_err() && matches!(o.as_str(), "MOV" | "MOVW") && i == 0 && &a[end..] == ", A" {
+                if std::env::var("NOHISTMP").is_err() && (matches!(o.as_str(), "MOV" | "MOVW") || movl) && i == 0 && &a[end..] == ", A" {
                     let st = out.iter().rposition(|x| matches!(x, Line::Dbg(d) if d.contains("._LINE")) || matches!(x, Line::Label(_) | Line::Br(..)));
                     let ment = |w: u8, l: &Line| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| words(t.2).contains(&w)));
                     let nx = (j + 1..v.len()).find(|&q| matches!(&v[q], Line::Dbg(d) if d.contains("._LINE")) || matches!(&v[q], Line::Label(_) | Line::Br(..))).unwrap_or(v.len());

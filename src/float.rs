@@ -5928,7 +5928,9 @@ impl<'a> Gen<'a> {
     /// the read and again, into RW0, for the store, as the original does
     /// at every level (NODIXPIN; probe l76x x1-x4, x6; fuzz seed 1237 f1).
     fn ix_pin(&mut self, l: &Expr, r: &Expr) -> bool {
-        if std::env::var("NODIXPIN").is_ok() || fard() || !dbl(&l.ty) || PIN.with(|p| p.borrow().is_some()) || IXPIN.with(|p| p.borrow().is_some()) {
+        // (not with register variables: the index's register renamed past
+        // RW3, where the original makes the address through A)
+        if std::env::var("NODIXPIN").is_ok() || fard() || !dbl(&l.ty) || !self.reg_vars.is_empty() || PIN.with(|p| p.borrow().is_some()) || IXPIN.with(|p| p.borrow().is_some()) {
             return false;
         }
         let sl = strip_casts(l);
@@ -5984,4 +5986,73 @@ impl<'a> Gen<'a> {
 pub(super) fn ix_held(e: &Expr) -> Option<(u8, String)> {
     let (pe, x, sym) = IXPIN.with(|p| p.borrow().clone())?;
     crate::codegen::same_lvalue(strip_dcasts(e), &pe).then_some((x, sym))
+}
+
+impl<'a> Gen<'a> {
+    /// `a[i] op= r` on an element of a float array named by a symbol, the
+    /// index worked out: as the original at every level, the scaled index
+    /// made first into RW0, the element's address formed from it into RW1
+    /// for the read (before a plain right, after one calling a helper,
+    /// which is held in RL2 across it) and into RW0 again for the store
+    /// (NOFIXPIN; probe l76y).
+    pub(super) fn f_ix_compound(&mut self, bop: BinOp, l: &Expr, r: &Expr, want: bool) -> bool {
+        if std::env::var("NOFIXPIN").is_ok() || fard() || self.rt != 0 || !self.reg_vars.is_empty() || PIN.with(|p| p.borrow().is_some()) || IXPIN.with(|p| p.borrow().is_some()) {
+            return false;
+        }
+        let sl = strip_casts(l);
+        let ExprKind::Deref(p) = &sl.kind else { return false };
+        let ExprKind::Bin(BinOp::Add, base, m) = &p.kind else { return false };
+        let ExprKind::Bin(BinOp::Mul, i, k) = &m.kind else { return false };
+        if const_of(i).is_some() || const_of(k) != Some(4) || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 || l.ty.q & Q_VOLATILE != 0 {
+            return false;
+        }
+        let Some(sym) = self.sym_address(base) else { return false };
+        let heavy = calls_helper(r);
+        self.ev(m);
+        self.use_reg(0);
+        self.emit("MOVW", "RW0, A");
+        let movea = |g: &mut Self| {
+            g.use_reg(1);
+            g.emit("MOVEA", &format!("RW1, @RW0+{}", sym));
+        };
+        if heavy {
+            self.rt = 1;
+            self.ev(r);
+            self.use_reg(4);
+            self.use_reg(5);
+            self.emit("MOVL", "RL2, A");
+            movea(self);
+            self.emit("MOVL", "A, RL2");
+        } else {
+            movea(self);
+            self.rt = 4;
+            self.ev(r);
+        }
+        self.rt = 4;
+        if bop == BinOp::Sub {
+            self.float_negate();
+        }
+        self.use_reg(4);
+        self.use_reg(5);
+        self.emit("MOVL", "RL2, A");
+        self.emit("MOVL", "A, @RW1");
+        let h = match bop {
+            BinOp::Add => "FADD",
+            BinOp::Sub => "FSUB",
+            BinOp::Mul => "FMUL",
+            _ => "FDIV",
+        };
+        self.helper(h);
+        let c = self.call_op();
+        self.emit(c, if h == "FSUB" { "FADD" } else { h });
+        self.emit("MOVL", "RL2, A");
+        self.emit("MOVEA", &format!("RW0, @RW0+{}", sym));
+        self.emit("MOVL", "A, RL2");
+        self.emit("MOVL", "@RW0, A");
+        if want {
+            self.emit("MOVL", "A, RL2");
+        }
+        self.rt = 0;
+        true
+    }
 }
