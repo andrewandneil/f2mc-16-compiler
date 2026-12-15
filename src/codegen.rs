@@ -31672,6 +31672,9 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
                 spill.push((strip_casts(&args[ci]) as *const Expr, args[i].ty.size(&m).max(2)));
             }
         }
+        ExprKind::Assign(None, l, r) if float::dcond_pin_case(l, r) => {
+            skip.push(strip_casts(r) as *const Expr);
+        }
         ExprKind::Assign(None, l, r) if cond_distributes(l, r) => {
             if let ExprKind::Cond(..) = &strip_casts(r).kind {
                 skip.push(strip_casts(r) as *const Expr);
@@ -31705,7 +31708,7 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
         // value left in A, no temporary (NOCONDLA; probe wc))
         ExprKind::Assign(None, l, r) if !m.far_data && std::env::var("NOCONDLA").is_err() && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1
             && !matches!(strip_casts(l).kind, ExprKind::Var(_))
-            && matches!(&strip_casts(r).kind, ExprKind::Cond(..) if strip_casts(r).ty.size(&m) == 4 && !strip_casts(r).ty.is_float() && r.ty.size(&m) == 4 && !r.ty.is_float()) => {
+            && matches!(&strip_casts(r).kind, ExprKind::Cond(..) if strip_casts(r).ty.size(&m) == 4 && !strip_casts(r).ty.is_float() && r.ty.size(&m) == 4 && !r.ty.is_float() || float::condla_float(l, r)) => {
             skip.push(strip_casts(r) as *const Expr);
             CONDLA.with(|c| c.borrow_mut().insert(strip_casts(r) as *const Expr));
         }

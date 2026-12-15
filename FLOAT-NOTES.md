@@ -632,6 +632,15 @@ All learnt by running the original on the probes named.
   and LITDEADF fix the plain cases, but which labels come ahead of the
   live arm depends on its shape (an else holding an if: 1 ahead with the
   dead arm first, 3 with it last).
+- A ?: stored through a pointer variable, `ps->x = gi ? a : b` (probes
+  l74g, l74h): the original reads the pointer once, before the test. For
+  a long or float (h1, h2): -O 0 keeps it in a word at -2 (`LINK #2`) and
+  in each arm loads RW0 from it and stores; -O 1 loads RW4 first and
+  stores once at the join (ours the same); -O 4 loads RW4 in each arm. An
+  int (h3), -O 1: `MOVW RW0, _ps` first, the store `MOVW @RW0, A` at the
+  join, and an arm whose value is the test's `gi` takes it from A; ours
+  goes through RW4 and `MOVW @AL, AH`. A double: see the float rules above. With -g, -O 1 (h1,
+  h2): the join's `._LINE` before the store; ours after.
 - With -g, an `if` under a test known false: one `._LINE` more than the
   original after the else arm (probe l74o o1-o5, ints alone too), and an
   int local read only in the dead arm keeps its symbol (l74n n8).
@@ -694,6 +703,23 @@ a reduced probe (named):
   (NOZCOMPQ; fuzz seed 440, where ours gave -0.0).
 - At -O 1, a ?:'s value reaching `MOVL RL0, A` at a join is stored there
   too (NOLCSEJOIN0).
+- Optimized, a float ?: of floats stored through an address goes as a
+  long one does (master's NOCONDLA): each arm's value left in A, no frame
+  temporary (NOCONDLAF; probe l74h h1 at -O 1). At -O 0 and -O 4 the
+  original differs from ours for both, see the master differences.
+- A double ?: stored through a plain near pointer variable (`ps->d = gi ?
+  b : gd[1]`) has no ?: temporary at -O 1 and up. At -O 1 to -O 3 (not
+  the -K levels) the pointer goes to RW0 before the test, each arm storing
+  through it (`MOVW A, RW0; MOVN A, #6; ADDW A` for a copy's address, RW0
+  saved about its MOVSI); a read of the same lvalue in an arm loads the
+  pointer afresh into RW1. At -O 4 and the -K levels it is read in each
+  arm (NODCONDPIN, NODCPINX; probes l74g g1-g6, g8, l74h h4, h5; fuzz seed
+  1028 f4). Not matched: an indexed target, `gd[gi] = ...` (g7, h6: the
+  index scaled into RW0 first, then `MOVEA A, @RW0+_gd`). At -O 0 the
+  pointer is kept in a word at -2 (`LINK #2`, `MOVW A, _ps; MOVW
+  @RW3+-2, A` before the test), each arm addressing through it (`MOVW A,
+  @RW3+-2; MOVN A, #6; ADDW A`) with no RW0 save (NODCONDPIN0; the
+  same probes).
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).

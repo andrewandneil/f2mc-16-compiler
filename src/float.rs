@@ -1060,6 +1060,12 @@ impl Planner {
     }
 
     fn effect(&mut self, e: &Expr) {
+        // (-O 0, a double ?: stored through a pointer: its word (NODCONDPIN))
+        if let ExprKind::Assign(None, l, r) = &e.kind {
+            if crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && dcond_pin_case(l, r) {
+                PLAN_PINW.with(|c| c.set(true));
+            }
+        }
         if let ExprKind::Assign(Some(op), l, r) = &e.kind {
             if pinw_case(l, r) {
                 PLAN_PINW.with(|c| c.set(true));
@@ -1773,6 +1779,12 @@ impl<'a> Gen<'a> {
 
     /// The value of the double expression `e` pushed on the stack.
     pub(super) fn d_push(&mut self, e: &Expr) {
+        if PIN_EXACT.with(|c| c.get()) == 1 {
+            PIN_EXACT.with(|c| c.set(2));
+            self.d_push(e);
+            PIN_EXACT.with(|c| c.set(1));
+            return;
+        }
         self.d_push_n(e, false)
     }
 
@@ -2233,7 +2245,20 @@ impl<'a> Gen<'a> {
     /// `l = r` (or `l op= r`) on doubles.
     pub(super) fn d_assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
         let was = SNAPOK.with(|c| c.replace(true));
+        let pin = op.is_none() && self.pin_dcond(l, r);
+        // (each arm's copy saving the pinned RW0 about its MOVSI)
+        let (sk0, q0) = (self.rw0_skip, DCQSAVE.with(|c| c.get()));
+        let pin_rw0 = pin && self.level() >= 1;
+        if pin_rw0 {
+            self.rw0_skip = true;
+            DCQSAVE.with(|c| c.set(true));
+        }
         self.d_assign0(op, l, r, want);
+        if pin_rw0 {
+            self.rw0_skip = sk0;
+            DCQSAVE.with(|c| c.set(q0));
+        }
+        self.unpin_rt(pin);
         SNAPOK.with(|c| c.set(was));
     }
 
@@ -4323,6 +4348,12 @@ pub(super) fn pinwf_planned() -> bool {
 
 /// The register-held address of `e`, when it is the pinned lvalue.
 pub(super) fn pinned(e: &Expr) -> Option<Mem> {
+    // (a ?:'s store pin: for the store only, not a read of the same
+    // lvalue in an arm's value (NODCPINX; probe l74g g3: `MOVW RW1, _ps`
+    // for it))
+    if PIN_EXACT.with(|c| c.get()) == 2 {
+        return None;
+    }
     PIN.with(|p| match &*p.borrow() {
         Some((l, m)) if same_lvalue(l, strip_casts(e)) => Some(m.clone()),
         _ => None,
@@ -4331,6 +4362,7 @@ pub(super) fn pinned(e: &Expr) -> Option<Mem> {
 
 pub(super) fn unpin(pin: bool) {
     if pin {
+        PIN_EXACT.with(|c| c.set(0));
         PIN.with(|p| *p.borrow_mut() = None);
         PINW.with(|c| c.set(None));
     }
@@ -4341,6 +4373,9 @@ thread_local! {
     static PIN_RT: std::cell::Cell<usize> = std::cell::Cell::new(0);
     static PIN_SKIP: std::cell::Cell<bool> = std::cell::Cell::new(false);
     static PIN_AT: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    /// A store-only pin: 1 in force, 2 suspended while a value is pushed
+    /// (NODCPINX).
+    static PIN_EXACT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<'a> Gen<'a> {
@@ -5090,4 +5125,89 @@ fn has_labels_any(s: &Stmt) -> bool {
 /// does, at every level; probe l74b b2; fuzz seed 1028 f2; NOFIDCAST).
 pub(crate) fn id_cast(ty: &crate::ast::Ty, e: &Expr, m: &crate::ast::Model) -> bool {
     std::env::var("NOFIDCAST").is_err() && ty.is_float() && e.ty.is_float() && ty.size(m) == e.ty.size(m)
+}
+
+/// Optimized: a float ?: of floats stored through an address, as a long
+/// one: each arm's value left in A, no temporary (NOCONDLAF; probe l74h
+/// h1 at -O 1: `ps->f = gi ? b : gf[1]`; fuzz seed 1028 f4).
+pub(super) fn condla_float(l: &Expr, r: &Expr) -> bool {
+    std::env::var("NOCONDLAF").is_err() && !dbl(&l.ty) && l.ty.is_float() && !dbl(&r.ty) && r.ty.is_float()
+        && matches!(&strip_casts(r).kind, ExprKind::Cond(_, a, b) if strip_casts(r).ty.is_float() && !dbl(&strip_casts(r).ty) && !dbl(&a.ty) && !dbl(&b.ty))
+}
+
+/// Optimized: a double ?: stored through a plain near pointer variable:
+/// the pointer read into RW0 once, before the test, each arm storing
+/// through it (NODCONDPIN; probe l74g g1-g8, l74h h4, h5 at -O 1: `MOVW
+/// RW0, _ps` first, no ?: temporary).
+pub(super) fn dcond_pin_case(l: &Expr, r: &Expr) -> bool {
+    if fard() || std::env::var("NODCONDPIN").is_ok() || crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && std::env::var("NODCONDPIN0").is_ok() {
+        return false;
+    }
+    if !dbl(&l.ty) || !l.ty.is_float() || !matches!(strip_dcasts(r).kind, ExprKind::Cond(..)) {
+        return false;
+    }
+    let sl = strip_casts(l);
+    if !matches!(sl.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) {
+        return false;
+    }
+    let Some((pb, _)) = ptr_disp(sl) else { return false };
+    matches!(&strip_casts(pb).kind, ExprKind::Var(v) if v.borrow().ty.is_ptr() && !v.borrow().ty.is_array()) && !pb.ty.is_far_ptr(&crate::ast::Model::default())
+}
+
+impl<'a> Gen<'a> {
+    /// The pin of dcond_pin_case: RW0 loaded, kept from other uses.
+    pub(super) fn pin_dcond(&mut self, l: &Expr, r: &Expr) -> bool {
+        // (-O 1 to -O 3; at -O 4 and the -K levels the pointer is read in
+        // each arm (probe l74g g1))
+        let lv = self.level();
+        if !(0..=3).contains(&lv) || crate::opt::KSIZE_ON.with(|k| k.get()) || self.cfg.kopts.iter().any(|k| k == "SPEED") {
+            return false;
+        }
+        // (-O 0: the pointer kept in its word at the frame's top, RW0
+        // loaded from it for each store (probe l74g g1 at -O 0: `LINK #2`))
+        if lv == 0 {
+            if !dcond_pin_case(l, r) || PIN.with(|p| p.borrow().is_some()) || !pinw_planned() {
+                return false;
+            }
+            let sl = strip_casts(l);
+            let Some((pb, d)) = ptr_disp(sl) else { return false };
+            if pb.ty.size(&self.m) != 2 {
+                return false;
+            }
+            let Some(pm) = self.mem_operand(strip_casts(pb)) else { return false };
+            let w = Mem::Frame(-2);
+            self.emit("MOVW", &format!("A, {}", pm.fmt()));
+            self.emit("MOVW", &format!("{}, A", w.fmt()));
+            self.use_reg(0);
+            PIN.with(|p| *p.borrow_mut() = Some((sl.clone(), Mem::Reg(0, d))));
+            PINW.with(|c| c.set(Some((-2, usize::MAX))));
+            if std::env::var("NODCPINX").is_err() {
+                PIN_EXACT.with(|c| c.set(1));
+            }
+            PIN_RT.with(|c| c.set(self.rt));
+            PIN_SKIP.with(|c| c.set(RW1_KEPT.with(|k| k.get())));
+            PIN_AT.with(|c| c.set(self.out.len()));
+            return true;
+        }
+        if !dcond_pin_case(l, r) || PIN.with(|p| p.borrow().is_some()) {
+            return false;
+        }
+        let sl = strip_casts(l);
+        let Some((pb, d)) = ptr_disp(sl) else { return false };
+        let Some(pm) = self.mem_operand(strip_casts(pb)) else { return false };
+        if matches!(pm, Mem::Reg(..)) {
+            return false;
+        }
+        self.use_reg(0);
+        self.emit("MOVW", &format!("RW0, {}", pm.fmt()));
+        PIN.with(|p| *p.borrow_mut() = Some((sl.clone(), Mem::Reg(0, d))));
+        if std::env::var("NODCPINX").is_err() {
+            PIN_EXACT.with(|c| c.set(1));
+        }
+        PIN_RT.with(|c| c.set(self.rt));
+        PIN_SKIP.with(|c| c.set(RW1_KEPT.with(|k| k.get())));
+        PIN_AT.with(|c| c.set(self.out.len()));
+        self.rt = self.rt.max(1);
+        true
+    }
 }
