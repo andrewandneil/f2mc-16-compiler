@@ -1805,7 +1805,8 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     let mut x: &Stmt = b;
                     while let Stmt::Block(v, ..) = x { let w: Vec<&Stmt> = v.iter().filter(|y| !matches!(y, Stmt::Empty(_))).collect(); if w.len() == 1 { x = w[0]; } else { break; } }
                     match x {
-                        Stmt::If(_, a, None, _) => { let mut y: &Stmt = a; while let Stmt::Block(v, ..) = y { if v.len() == 1 { y = &v[0]; } else { break; } } matches!(y, Stmt::Break(_)) }
+                        // (or by a return (NOLHRET1; gold probe hn h1, h5, h6))
+                        Stmt::If(_, a, None, _) => { let mut y: &Stmt = a; while let Stmt::Block(v, ..) = y { if v.len() == 1 { y = &v[0]; } else { break; } } matches!(y, Stmt::Break(_)) || matches!(y, Stmt::Return(..)) && std::env::var("NOLHRET1").is_err() }
                         _ => false,
                     }
                 } {

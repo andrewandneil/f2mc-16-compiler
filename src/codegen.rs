@@ -296,6 +296,7 @@ pub struct Gen<'a> {
     pinc_defer: bool,
     loop_do: Vec<bool>,
     ta_last: Vec<Option<*const Stmt>>,
+    ta_first: std::collections::HashSet<*const Stmt>,
     far_member_small: bool,
     /// (a long member stored with a call on the right)
     fm_call: bool,
@@ -806,6 +807,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pinc_defer: false,
             loop_do: vec![],
             ta_last: vec![],
+            ta_first: Default::default(),
             far_member_small: false,
             fm_call: false,
             pdiff_div: false,
@@ -5266,6 +5268,26 @@ impl<'a> Gen<'a> {
         }
         if std::env::var("DBGPH").map_or(false, |g| *f.var.borrow().name == *g) { for l in &body { eprintln!("PH {:?}", l); } }
         let mut body = if self.level() >= 1 { crate::opt::peephole(body) } else { body };
+        // (a do's closing line again: kept before a label a jump reaches,
+        // once the jumps are final (mod iic))
+        while let Some(i) = body.iter().position(|l| matches!(l, Line::Dbg(d) if d.starts_with("\u{0}dowl"))) {
+            let used = |n: &String, out: &[Line]| out.iter().any(|l| matches!(l, Line::Br(_, _, t) if t == n));
+            let mut keep = false;
+            for l in &body[i + 1..] {
+                match l {
+                    Line::Dbg(_) => {}
+                    Line::Label(n) if used(n, &body) => { keep = true; break; }
+                    Line::Label(_) => {}
+                    _ => break,
+                }
+            }
+            if keep {
+                let Line::Dbg(d) = &body[i] else { unreachable!() };
+                body[i] = Line::Dbg(d["\u{0}dowl".len()..].to_string());
+            } else {
+                body.remove(i);
+            }
+        }
         if self.level() == 0 && std::env::var("NOTOREGRB").is_err() {
             o0_copyback(&mut body);
         }
@@ -6892,7 +6914,10 @@ impl<'a> Gen<'a> {
                 // not in braces)
                 let then_aft = !keepj && b.is_none() && self.level() >= 1 && !self.in_late && std::env::var("NOLTHENAFT").is_err()
                     && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && self.loop_do.last() == Some(&false)
-                    && self.ta_last.last().is_some_and(|t| *t == Some(s as *const Stmt) || *t == Some(std::ptr::null()))
+                    && (self.ta_last.last().is_some_and(|t| *t == Some(s as *const Stmt) || *t == Some(std::ptr::null()))
+                        // (or anywhere in a stepped loop's body (NOTHENAFTF;
+                        // gold probe sl s1; ext strlen))
+                        || std::env::var("NOTHENAFTF").is_err() && self.ta_last.last().is_some_and(|t| t.is_some()) && self.ta_first.contains(&(s as *const Stmt)))
                     && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))
                     && matches!(&**a, Stmt::Return(..) | Stmt::Break(_));
                 let lthen = if keepj || then_aft { "L_99999".to_string() } else { self.new_label() };
@@ -7587,6 +7612,13 @@ impl<'a> Gen<'a> {
                     self.line(*wline);
                 }
                 self.cond_with(c, true, &ltop, &lend);
+                // (the do's closing line again, when a label some jump
+                // reaches comes next: settled at the function's end
+                // (NODOWL; gold probe dw2 e4, e5))
+                if self.level() >= 1 && std::env::var("NODOWL").is_err() {
+                    let mark = if self.dbg_on { "" } else { "\u{0}" };
+                    self.out.push(Line::Dbg(format!("\u{0}dowl{}._LINE\t0, {}", mark, wline)));
+                }
                 self.label(&lend);
                 if let Some(l) = lbrk {
                     self.label(&l);
@@ -8891,6 +8923,14 @@ impl<'a> Gen<'a> {
             Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(body as *const Stmt, |x| x as *const Stmt),
             _ => body as *const Stmt,
         } });
+        // (and a stepped loop's first statement (NOTHENAFTF))
+        if step.is_some() {
+            if let Stmt::Block(v, ..) = body {
+                if let Some(x) = v.iter().find(|x| !matches!(x, Stmt::Empty(_))) {
+                    self.ta_first.insert(x as *const Stmt);
+                }
+            }
+        }
         }
         // (-O 3, numbered again late: a loop without a test whose body never
         // falls through: no labels of its own after the body; its end the
@@ -8961,6 +9001,18 @@ impl<'a> Gen<'a> {
         } else {
             None
         };
+        // (a while loop's last statement an if whose block arm leaves, no
+        // else: its end label kept apart from the loop's test, the closing
+        // line between (NOKEEPWH; gold probe kp k1, k2, k4, k6; ext add_timer))
+        if std::env::var("NOKEEPWH").is_err() && step.is_none() && self.level() >= 1 {
+            if let Stmt::Block(v, ..) = body {
+                if let Some(x @ Stmt::If(_, a, None, _)) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) {
+                    if matches!(&**a, Stmt::Block(..)) && !stmt_falls(a) {
+                        KEEPNF_AT.with(|k| k.borrow_mut().insert(x as *const Stmt as usize));
+                    }
+                }
+            }
+        }
         let saved_ct = std::mem::replace(&mut self.cont_tail, ct);
         let saved_pre = std::mem::replace(&mut self.pre_at, lazy_at);
         let saved_first = self.loop_first;
@@ -33830,7 +33882,9 @@ fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
                 "DECW" => ("DWBNZ", "MOVW"),
                 _ => continue,
             };
-            let rwn = std::env::var("NODBNZRW").is_err() && bop == "DWBNZ" && x.len() == 3 && x.starts_with("RW");
+            // (a saved register's only, RW0..RW3: never a scratch one
+            // (NODBNZLO; gold probe at4 c2))
+            let rwn = std::env::var("NODBNZRW").is_err() && bop == "DWBNZ" && x.len() == 3 && x.starts_with("RW") && (std::env::var("NODBNZLO").is_ok() || x.as_bytes()[2] < b'4');
             if !(x.starts_with('_') || x.starts_with("@RW") && !x.contains('+') || rwn) || x.starts_with("S:") {
                 continue;
             }
