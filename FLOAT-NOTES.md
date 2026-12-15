@@ -593,6 +593,42 @@ at every level.
   numbers them as a partly unrolled loop's (NOFULLUNRLBL). Not float:
   `if (ga[1]) h++; if (ga[1]) g++;` in the copies is one test in ours
   (jump threading, master too), two in the original's (u31 w3).
+- Loop line markers with the header over several lines (gold u32 n-s,
+  learnt from the original's output; probe l78r). Not float; the suite's
+  loops all had their header on one line, where these lines are the same:
+  - the step's line is the closing parenthesis's, not the step's own
+    (NOFORCPLINE): `i++` on line 8 and `)` on 9 give 9 before the test;
+  - at -O 3 the line at a rotated loop's top, past its guard, is the
+    for's own line, not the step's (NOROTFORLN);
+  - a loop whose body is a loop with no braces gets the same as one whose
+    braced body ends in a loop: no step lines after its jump back and the
+    inner loop's end label its step's (NOOSBARE);
+  - a while unrolled whole: the while's line after the setting, the step
+    statement's line after each copy, and only the body's last line once
+    for each time round (NOFULLUNRWHL);
+  - the counter's final value, when read later, is set straight after the
+    last copy's line, with no line of its own, before the step lines
+    (NOFULLUNRFIN); line markers no longer stop constant propagation
+    (NOPROPMARK), so a `return i` after it still folds to the constant.
+  Open: -O 1 `for (..) while (..)` (the step lines kept); a loop around one
+  unrolled whole (its own labels and step lines); copies with an `if` in
+  them (the step lines spread over the copies' blocks); the original
+  unrolls `while (i < g) i++;` and an inner `for (j = 0; j < g; j++)` by 8
+  at -O 3 and -O 4, which we don't (also with a global bound or counter
+  and the accumulator split eight ways, gold u32 w.c a, e; ext
+  ip_checksum_buf and nine more at -O 3).
+- -O 3 `i = 0; for (; i < g; i++)`: guarded as `0 < g`, the statement
+  before taken as the setting, as a while's (NOFORPREV; gold u32 t.c b,
+  c). Only a constant setting of a variable the test reads: not mod
+  tuner_ast_add_pi's `levels[i] = lvl;`, nor a parameter's copy (ext
+  opentcp wait). A counter that is a global kept through its address
+  (`*.g`) is guarded too (NOGUGPTR; u32 u.c). Open: the original's
+  numbers for such a loop whose body reads the counter are one higher
+  after it (u32 v.c a-c), likely a weighed and refused unroll.
+- -O 4 `*p = k ? ga : gb;` with p a parameter: the original leaves p in
+  its frame slot and stores with `MOVW A, p; MOVW @AL, AH` after the
+  join, as it does `if (k) *p = ga; else *p = gb;` (which matches); at
+  -O 3 it puts p in RW0 first (u33 a.c a1, a2, a5, a7; open).
 - Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
   in an `if`'s else arm whose condition reads x1, a float local copy of a
   kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the

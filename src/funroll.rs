@@ -23,6 +23,11 @@ pub const UNR_LATE1: u32 = u32::MAX - 146;
 pub const UNR_LATE2: u32 = u32::MAX - 147;
 pub const UNR_LATE_END: u32 = u32::MAX - 148;
 
+thread_local! {
+    /// The for loops made from whiles: their (while, step, last) lines.
+    static WHILE_FORS: std::cell::RefCell<Vec<(u32, u32, u32)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 fn konst(e: &Expr) -> Option<i64> {
     let mut e = e;
     while let ExprKind::Cast(x, _) = &e.kind {
@@ -253,6 +258,7 @@ fn while_as_for(init: &Stmt, w: &Stmt) -> Option<Stmt> {
     let var = the_var(x)?;
     step_of(st, var)?;
     let b = Stmt::Block(rest.to_vec(), *l1, *l2);
+    WHILE_FORS.with(|w| w.borrow_mut().push((*lw, st.line, *llast)));
     Some(Stmt::For(Some(i.clone()), Some(c.clone()), Some(st.clone()), Box::new(b), *lw, st.line, *llast))
 }
 
@@ -301,6 +307,7 @@ pub fn full_unroll(body: &mut Stmt) {
     if std::env::var("NOFULLUNR").is_ok() {
         return;
     }
+    WHILE_FORS.with(|w| w.borrow_mut().clear());
     whiles(body);
     let whole = body.clone();
     go(body, &whole, false);
@@ -403,9 +410,16 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     // but not at -O 4 (probe l78b v03); its marks are the same at both,
     // so at -O 3 only the -g lines differ: open)
     let ln = std::env::var("NOFULLUNRLN").is_err() && (!inl || crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4);
+    // (made from a while: its own line, then each copy's step line, and
+    // the body's last once for each time round (NOFULLUNRWHL; gold u32
+    // n.c b))
+    let wh = std::env::var("NOFULLUNRWHL").is_err() && WHILE_FORS.with(|w| w.borrow().contains(&(line, lstep, llast)));
     let mut out = vec![];
     if ln {
         out.push(mark(linit));
+        if wh {
+            out.push(mark(line));
+        }
     }
     let lbl = std::env::var("NOFULLUNRLBL").is_err();
     for (i, k) in t.iter().enumerate() {
@@ -427,7 +441,7 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
             b => out.push(b),
         }
         if ln {
-            out.push(mark(llast));
+            out.push(mark(if wh { lstep } else { llast }));
         }
         if lbl {
             out.push(Stmt::Empty(if i == 0 { UNR_SKIP3 } else { UNR_LATE_END }));
@@ -440,17 +454,29 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
         out.push(Stmt::Empty(UNR_LATE1));
         out.push(Stmt::Empty(UNR_LATE_END));
     }
+    // (the counter's final value: set before the lines, with no line of
+    // its own (NOFULLUNRFIN; gold u32 p.c a: `MOVN A, #3; MOVW RW4, A`
+    // between the last copy's line and the step lines))
+    let fin_first = std::env::var("NOFULLUNRFIN").is_err();
+    let fin_st = |l: u32| {
+        let vt = v.borrow().ty.clone();
+        let lv = Expr { kind: ExprKind::Var(v.clone()), ty: vt.clone(), line: l };
+        let kv = Expr { kind: ExprKind::Const(fin), ty: vt.clone(), line: l };
+        Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(lv), Box::new(kv)), ty: ity.clone(), line: l })
+    };
+    if after && fin_first {
+        out.push(fin_st(0));
+    }
     if ln {
         for _ in &t {
             out.push(mark(llast));
-            out.push(mark(lstep));
+            if !wh {
+                out.push(mark(lstep));
+            }
         }
     }
-    if after {
-        let vt = v.borrow().ty.clone();
-        let lv = Expr { kind: ExprKind::Var(v.clone()), ty: vt.clone(), line };
-        let kv = Expr { kind: ExprKind::Const(fin), ty: vt.clone(), line };
-        out.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(lv), Box::new(kv)), ty: ity, line }));
+    if after && !fin_first {
+        out.push(fin_st(line));
     }
     *s = Stmt::Block(out, line, line);
 }

@@ -1376,8 +1376,12 @@ impl<'a> Parser<'a> {
                     self.expect(";");
                     let b = if self.is(";") { None } else { let c = self.expr(); Some(self.to_cond(c)) };
                     self.expect(";");
-                    let cl = self.line();
+                    let cl0 = self.line();
                     let c = if self.is(")") { None } else { Some(self.expr()) };
+                    // (the step's line: the closing parenthesis's, as the
+                    // original marks it (NOFORCPLINE; gold u32 r.c a, the
+                    // step and `)` on lines of their own))
+                    let cl = if std::env::var("NOFORCPLINE").is_err() { self.line() } else { cl0 };
                     self.expect(")");
                     let s = self.stmt();
                     let bend = self.prev_line();
