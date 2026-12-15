@@ -9742,6 +9742,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         } { &[5, 4, 2, 1, 0, 6, 7] } else { regs };
         // (a leaf function's logical value, the function with a loop: kept
         // low)
+        // (a leaf's named local read in a loop beside a kept scaled index
+        // live with it: low registers, RW1 first (NOCSBLOOPR; gold probe cl,
+        // cs2, kp k7))
+        let regs: &[u8] = if std::env::var("NOCSBLOOPR").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.call)
+            && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
+            && live.iter().any(|x| &*x.borrow().name == ".csb" && CSB_IFT.with(|m| m.borrow().contains(&vkey(x))) && inter.contains(&(k, vkey(x))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(x)))) { &[1, 0, 2, 6, 7] } else { regs };
         let regs: &[u8] = if regs == &[4, 5, 2, 1, 0, 6, 7] && &*v.borrow().name == ".lv" && std::env::var("NOLVLOOP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1) { &[0, 1, 2, 6, 7] } else { regs };
         // (not a named local held to a branch's target (NOBRHI))
         // (in a leaf function with one kept global address, read fewer than
@@ -14238,6 +14244,8 @@ thread_local! {
     pub static CSEB_USES: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = Default::default();
     /// a row kept from an if's test for its then arm: the row's index
     pub static CSB_IDX: std::cell::RefCell<std::collections::HashMap<VKey, VKey>> = Default::default();
+    /// (kept rows made from an if's test for its arm: if_row's)
+    pub static CSB_IFT: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a row kept from an if's test for its else arm
     pub static CSB_ELSE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a conditional's word temporary for a bit field
@@ -16487,6 +16495,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     CSEB_USES.with(|m| m.borrow_mut().clear());
     CSB_ELSE.with(|m| m.borrow_mut().clear());
     CSB_IDX.with(|m| m.borrow_mut().clear());
+    CSB_IFT.with(|m| m.borrow_mut().clear());
     CSEB_LAST.with(|m| m.borrow_mut().clear());
     CSB_DERIV.with(|m| m.borrow_mut().clear());
     CSB_ORD.with(|m| m.borrow_mut().clear());
@@ -17074,6 +17083,8 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     // (a row read in an if's test and again by the else arm's first
     // statement: kept from the test)
     fn if_row(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>, multi: bool) -> bool {
+        // (an arm not left by a jump)
+        let jump_free = { let mut j = false; fn has_j(s: &Stmt, j: &mut bool) { match s { Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) => *j = true, Stmt::Block(v, ..) => v.iter().for_each(|x| has_j(x, j)), Stmt::If(_, a, b, _) => { has_j(a, j); if let Some(b) = b { has_j(b, j); } } _ => {} } } has_j(b, &mut j); !j };
         let mut keys: Vec<((VKey, i64), Expr)> = vec![];
         crate::ast::walk_expr(c, &mut |x| {
             if let Some(k) = key_of(x) {
@@ -17105,7 +17116,11 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                 }
             }
         }
-        if arms.is_empty() || multi && arms.len() < 2 && std::env::var("NOCSBIFT1").is_err() {
+        // (one in a loop is enough (NOCSBIFT1L; gold probe cs2 f2, f5))
+        let in_loop = std::env::var("NOCSBIFT1L").is_err() && CSB_LOOPS.with(|l| !l.borrow().is_empty()) && jump_free;
+        // (and the arm storing to the row, not reading it (mod tmo_add))
+        let in_loop = in_loop && arms.len() == 1 && matches!(&arms[0].kind, ExprKind::Assign(_, l, _) if { let mut n = 0; crate::ast::walk_expr(l, &mut |y| n += (key_of(y) == Some(k)) as usize); n > 0 });
+        if arms.is_empty() || multi && arms.len() < 2 && !in_loop && std::env::var("NOCSBIFT1").is_err() {
             return false;
         }
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var {
@@ -17217,6 +17232,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         } else {
             CSB_ELSE.with(|m| m.borrow_mut().insert(vkey(&tv)));
         }
+        CSB_IFT.with(|m| m.borrow_mut().insert(std::rc::Rc::as_ptr(&tv)));
         out.push(tv);
         true
     }
