@@ -919,12 +919,23 @@ a reduced probe (named):
   -K SPEED (the old build's result differs). NOCSEORDI (insert_first's
   setting kept after a common value's it reads) is there for the same
   shape but changes nothing seen.
+- Ints, -O 1 and up: `tq[n].st++` with the row's byte offset a kept
+  common value is stepped in place, `INCW @RW1+LI_1`, as the original
+  does, not copied to RW4 and done through A (NOCSEINC; probe l77h k1,
+  k2). Still different: with no call between, the original keeps the
+  value the test read (`MOVW RW1, A` after `MOVW A, DTB:@RW2+_gq`) and
+  stores `RW1 - 1` for the `--` (l77h m1-m3, k3).
 - Invalid instructions in the existing compiler, master too, found by
   scanning the ext outputs (the original never makes them):
   `MOV A, @RW4+128` (a member at 128 or more, `gm.dt[box].b[i]`, ext
   canOpenDriver.c; RW4-RW7 take a byte's displacement): the displacement
   added before the register's setting from A (NODISP8; opt.rs
-  disp8_legal; probe l77f); `MOVW A, @RW4+LI_2` (a static array's local
+  disp8_legal; probe l77f; past a loop's label too, when no path reads
+  the register before it is set again (NODISP8F; probe l77j, own code in
+  the shape of ext canOpenDriver.c's receive loop; the original assembler,
+  run on a test of our own, rejects `MOV A, @RW5+128` with E4541A "Value
+  out of range", and takes `@RW1+128`; our assembler clone takes both,
+  so the run-time check cannot see it); `MOVW A, @RW4+LI_2` (a static array's local
   label, ext can.c): high_index now takes LI_ labels too (NOHILI), and a
   store with no register to be had goes `MOVW A, #sym; ADDW A, RWn;
   MOVW @AL, AH` (NOHIALAH; probe l77g). Checked at run time at -O 0,

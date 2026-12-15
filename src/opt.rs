@@ -25087,6 +25087,35 @@ pub fn disp8_legal(mut body: Vec<Line>) -> Vec<Line> {
                 Line::Label(_) => Some(!body[k + 1..].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if ment(n, a)))),
                 _ => None,
             }).unwrap_or(true);
+            // (or, past a label, no path on which it is read before set
+            // again (NODISP8F; ext canOpenDriver, a loop's body))
+            let later_ok = later_ok || std::env::var("NODISP8F").is_err() && {
+                let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(k, l)| match l { Line::Label(x) => Some((x.as_str(), k)), _ => None }).collect();
+                let mut seen = vec![false; body.len() + 1];
+                let mut work = vec![j + 1];
+                let mut ok = true;
+                'w: while let Some(mut k) = work.pop() {
+                    while k < body.len() {
+                        if seen[k] { continue 'w; }
+                        seen[k] = true;
+                        match &body[k] {
+                            Line::Ins(o, a) if o == "MOVW" && *a == rw => continue 'w,
+                            Line::Ins(o, _) if matches!(o.as_str(), "RETP" | "RET" | "RETI") => continue 'w,
+                            Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("JMP") => { ok = false; break 'w; }
+                            Line::Ins(_, a) if ment(n, a) => { ok = false; break 'w; }
+                            Line::Raw(_) => { ok = false; break 'w; }
+                            Line::Br(o, a, l) => {
+                                if ment(n, a) { ok = false; break 'w; }
+                                match labels.get(l.as_str()) { Some(&t) => work.push(t), None => { ok = false; break 'w; } }
+                                if o == "BRA" { continue 'w; }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                }
+                ok
+            };
             if let (Some(p), true, true) = (p, a_ok, later_ok) {
                 if let Line::Ins(_, a) = &mut body[j] {
                     *a = format!("{}@RW{}{}", &a[..i], n, &a[end..]);

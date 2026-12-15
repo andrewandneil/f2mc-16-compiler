@@ -30480,7 +30480,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return;
             }
         }
-        if step == 1 && (sz <= 2 || sz == 4 && !x.ty.is_ptr()) && self.rt == 0 && x.ty.q & Q_VOLATILE == 0 {
+        // (optimized: an element whose byte offset is a kept common value:
+        // stepped in place, `INCW @RWn+sym` (NOCSEINC; probe l77h k2))
+        let cse_ix = self.level() >= 1 && sz == 2 && std::env::var("NOCSEINC").is_err() && self.sym_offset(x).map_or(false, |(_, o, _)| matches!(&strip_casts(o).kind, ExprKind::Var(v) if v.borrow().name.starts_with(".cse")));
+        if step == 1 && (sz <= 2 || sz == 4 && !x.ty.is_ptr()) && self.rt == 0 && x.ty.q & Q_VOLATILE == 0 && !cse_ix {
             let bop = if inc { BinOp::Add } else { BinOp::Sub };
             if sz == 2 {
                 let one = Expr { kind: ExprKind::Const(1), ty: Ty::base(Base::Int), line: x.line };
