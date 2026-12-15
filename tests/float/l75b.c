@@ -1,0 +1,22 @@
+double gd2, gx, gy, gdd[4];
+void b1(double a, double b) { gd2 *= (b / gx) * (a / 3.0); }
+void b2(double a, double b) { gd2 *= (b / gx) * a; }
+void b3(double a, double b) { gd2 *= b * (a / 3.0); }
+void b4(double a, double b) { gd2 *= (b / gx) * (a / gy); }
+void b5(double a, double b) { gd2 *= (b * gx) * (a / 3.0); }
+void b6(double a, double b) { gd2 *= (b / gx); }
+void b7(double a, double b) { gd2 += (b / gx) * (a / 3.0); }
+void b8(double a, double b) { gd2 = gd2 * ((b / gx) * (a / 3.0)); }
+void b9(float a, double b) { gd2 *= (b / gx) * (a / 3.0); }
+void b10(double a, double b, int k) { gdd[k & 3] *= (b / gx) * (a / 3.0); }
+void b11(float a, double b, int k) { gdd[k & 3] *= (b / gx) * (a / 3.0); }
+void b12(float a, double b, int k) { gdd[k & 3] = (b / gx) * (a / 3.0); }
+void b13(double a, double b) { gd2 *= (b / gx) * (a * gy); }
+void b14(double a, double b) { gd2 /= (b / gx) * (a / 3.0); }
+void b15(double a, double b) { gd2 *= (b - gx) * (a / 3.0); }
+void b16(double a, double b) { gd2 *= (3.0 / gx) * (a / b); }
+void b17(double a, double b) { gd2 *= (gx / 3.0) * (a / b); }
+void b18(double a, double b) { gd2 = gy * ((b / gx) * (a / 3.0)); }
+void b19(double a, double b) { gd2 = ((b / gx) * (a / 3.0)) * gd2; }
+void b20(double a, double b) { gd2 *= (b * gx) * (a * gy); }
+void b21(double a, double b) { gd2 *= (b / gx) / (a / 3.0); }

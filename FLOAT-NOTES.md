@@ -836,6 +836,36 @@ a reduced probe (named):
   v7). Checked at run time that FTOL, FTOI and FMUL leave RW0 alone (our
   earlier form gave the same results), so that one was a difference in
   form, not wrong code.
+- A test of a byte made from a float: the helper, ZEXT, then NEGW A
+  before the branch, at every level (NOFBYTET; probe l74m2 n1-n4, n8,
+  m1-m4; fuzz seed 1202 f3). ZEXT sets Z by itself (F2MC-16LX
+  programming manual, ZEXT: "N R, Z *"), so the earlier form was right,
+  only different.
+- -O 1 and up: a float or double global set to a constant, then read in
+  the same block, is read as the constant, as an integer one is (master's
+  gconst_prop takes no floats) (NOFGCP; l74m2 c1-c13; seed 1129 f0).
+  Past an if with no call, no store through a pointer and no label, the
+  constant is still known; its test reads it too. A conversion of it, or
+  arithmetic on constants only, is folded (`(int)gdd` is `MOVN A, #2`,
+  `gdd * 2.0` is 5.0), but a comparison is not (`gdd > 1.0` still calls
+  FCMPL). c12 (`gff = 2.5f; if (k) gff = 1.0f; gf = gff;` at -O 4) was
+  different before and still is.
+- -O 4 and the -K levels: the right side of `x *= L * R` on a double
+  (or `x = x * P`, `x = P * x` written out) is ordered otherwise than a
+  plain store's (NOFRCMPD, NOFRCMPDX; probe l75b; fuzz seed 1237 f1,
+  where the order changed the last bit of a result). R a pair of plain
+  leaves: R first, then L's second term with its op, then `*` L's first
+  (`x *= (b / gx) * (a / 3.0)` is `((a / 3.0) / gx) * b`); `L / (r1 /
+  r2)`: as `L * (r2 / r1)`; R a single leaf, L a pair: as written. Not
+  done: `/=` (b14: the original makes it `x *= 1/P`, inverting each
+  term), a worked-out L (b15: x itself joins the chain).
+  Converted leaves (a conversion, a call, an element; probe l75h h1-h10,
+  l75b b9): taken out and applied last, L's before R's, each with its
+  sign, and made first into slots in source order; R's numerator taken
+  out, its divisor waits: the next term divides by it (`l2 / r2`) or, a
+  quotient, joins it (`l1 / (r2 * l2)`): `x *= (b / gx) * ((double)a /
+  3.0)` is `(b / (gx * 3.0)) * (double)a`. (Probes l74b and l74h were
+  overwritten by these by mistake in ba798be and are restored.)
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).

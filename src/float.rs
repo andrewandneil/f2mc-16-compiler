@@ -424,11 +424,26 @@ fn dcse_items(s: &Stmt) -> Vec<Expr> {
         ExprKind::Assign(Some(_), l, r2) => {
             let mut n = vec![];
             crate::ast::walk_expr(l, &mut |y| if dbl(&y.ty) && matches!(y.kind, ExprKind::Member(..) | ExprKind::Deref(_)) { n.push(y.clone()) });
-            return dcse_pick(n.into_iter().chain({
+            let mut items = dcse_pick(n.into_iter().chain({
                 let mut m = vec![];
                 crate::ast::walk_expr(r2, &mut |y| if dbl(&y.ty) && matches!(y.kind, ExprKind::Member(..) | ExprKind::Deref(_)) && y.ty.q & crate::ast::Q_VOLATILE == 0 { m.push(y.clone()) });
                 m
             }).collect());
+            // (a compound's reordered right side: its worked-out leaves too
+            // (freassoc cmpd_mul; probe l75h))
+            if std::env::var("NOFRCMPDH").is_err() {
+                for g in crate::freassoc::hgroups(e.line).into_iter().chain(crate::freassoc::hgroups(r2.line)) {
+                    let found = |x: &Expr| { let mut f = false; crate::ast::walk_expr(r2, &mut |y| f |= dsame(x, y)); f };
+                    if g.iter().all(|x| found(x)) {
+                        for x in g {
+                            if !items.iter().any(|y| dsame(&x, y)) {
+                                items.push(x);
+                            }
+                        }
+                    }
+                }
+            }
+            return items;
         }
         _ => r,
     };
@@ -5635,4 +5650,208 @@ pub(crate) fn garr_elem(x: &Expr) -> bool {
 pub(crate) fn reload_for_fconv(rest: &[Line]) -> bool {
     std::env::var("NORLFCONV").is_err()
         && matches!(rest.iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "CALLP" && matches!(a.as_str(), "FTOI" | "FTOUI" | "FTOL" | "FTOUL" | "FTOD"))
+}
+
+/// -O 1 and up: a float or double global set to a constant, read later in
+/// the same block: read as the constant, as an integer one is (the
+/// integer pass, gconst_prop, takes no floats) (NOFGCP; probe l74m c1-c6;
+/// fuzz seed 1129 f0: `gdd = 2.49; ... gd[0] * gdd` pushes the
+/// constant's words). Learnt from the original's output on these probes.
+pub(crate) fn gconst_float(s: &mut Stmt) {
+    if std::env::var("NOFGCP").is_ok() || crate::opt::OPT_LEVEL.with(|l| l.get()) < 1 {
+        return;
+    }
+    gcf(s);
+}
+
+fn gcf(s: &mut Stmt) {
+    fn is_fg(v: &VarRef) -> bool {
+        let b = v.borrow();
+        b.ty.is_float() && (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO) == 0
+    }
+    fn kval(e: &Expr) -> Option<f64> {
+        match &e.kind {
+            ExprKind::FConst(v) => Some(*v),
+            ExprKind::Const(k) => Some(*k as f64),
+            ExprKind::Un(UnOp::Neg, a) if e.ty.is_float() => kval(a).map(|v| -v),
+            ExprKind::Cast(x, _) if e.ty.is_float() => {
+                let v = if x.ty.is_float() { kval(x)? } else if let ExprKind::Const(k) = x.kind { if x.ty.is_signed() { k as f64 } else { return None } } else { return None };
+                Some(if e.ty.size(&Model::default()) == 4 { v as f32 as f64 } else { v })
+            }
+            _ => None,
+        }
+    }
+    fn root(e: &Expr) -> Option<&VarRef> {
+        match &strip_casts(e).kind {
+            ExprKind::Var(v) => Some(v),
+            ExprKind::Member(x, ..) => root(x),
+            _ => None,
+        }
+    }
+    fn replace(e: &mut Expr, known: &[(VarRef, f64)]) {
+        crate::opt::walk_mut(e, &mut |x| match &mut x.kind {
+            ExprKind::Assign(_, l, r) => {
+                if !matches!(strip_casts(l).kind, ExprKind::Var(_)) {
+                    replace(l, known);
+                }
+                replace(r, known);
+                true
+            }
+            ExprKind::IncDec(..) | ExprKind::Addr(_) => true,
+            ExprKind::Var(v) => {
+                if let Some((_, k)) = known.iter().find(|(g, _)| Rc::ptr_eq(g, v)) {
+                    let k = if x.ty.size(&Model::default()) == 4 { *k as f32 as f64 } else { *k };
+                    x.kind = ExprKind::FConst(k);
+                }
+                true
+            }
+            _ => false,
+        });
+    }
+    // (a conversion of the constant put in: folded (probe l74m c9:
+    // `(int)gdd` is `MOVN A, #2`))
+    // (and arithmetic on it: `gdd * 2.0` is 5.0 (l74m c10))
+    fn refold(e: &mut Expr) {
+        fn k(x: &Expr) -> bool {
+            matches!(x.kind, ExprKind::FConst(_) | ExprKind::Const(_))
+        }
+        match &mut e.kind {
+            ExprKind::Cast(y, _) | ExprKind::Un(_, y) => refold(y),
+            ExprKind::Bin(_, a, b) => {
+                refold(a);
+                refold(b);
+            }
+            ExprKind::Assign(_, l, r) => {
+                refold(l);
+                refold(r);
+            }
+            ExprKind::Call(f, args) => {
+                refold(f);
+                args.iter_mut().for_each(refold);
+            }
+            ExprKind::Cond(c, a, b) => {
+                refold(c);
+                refold(a);
+                refold(b);
+            }
+            ExprKind::Deref(y) | ExprKind::Member(y, ..) => refold(y),
+            _ => {}
+        }
+        let all_k = match &e.kind {
+            ExprKind::Cast(y, _) => matches!(y.kind, ExprKind::FConst(_)),
+            ExprKind::Un(UnOp::Neg, y) => matches!(y.kind, ExprKind::FConst(_)),
+            // (not a comparison: `gdd > 1.0` still FCMPL (l74m c11))
+            ExprKind::Bin(op, a, b) => !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne | BinOp::LAnd | BinOp::LOr) && k(a) && k(b) && (a.ty.is_float() || b.ty.is_float()),
+            _ => false,
+        };
+        if all_k {
+            if let Some(n) = fold_float(e) {
+                *e = n;
+            }
+        }
+    }
+    let has_call = |e: &Expr| {
+        let mut c = false;
+        crate::ast::walk_expr(e, &mut |y| c |= matches!(y.kind, ExprKind::Call(..)) || matches!(&y.kind, ExprKind::Builtin(n, _) if n.contains("asm")));
+        c
+    };
+    match s {
+        Stmt::Block(v, ..) => {
+            let mut known: Vec<(VarRef, f64)> = vec![];
+            for x in v.iter_mut() {
+                match x {
+                    Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
+                        let call = has_call(e);
+                        if !known.is_empty() && !call {
+                            replace(e, &known);
+                            refold(e);
+                        }
+                        if call {
+                            known.clear();
+                        }
+                        let mut all = false;
+                        let mut gone: Vec<VarRef> = vec![];
+                        crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => match root(l) {
+                                Some(r) => gone.push(r.clone()),
+                                None => all = true,
+                            },
+                            _ => {}
+                        });
+                        if all {
+                            known.clear();
+                        }
+                        known.retain(|(g, _)| !gone.iter().any(|x| Rc::ptr_eq(x, g)));
+                        if let ExprKind::Assign(None, l, r) = &e.kind {
+                            if let (ExprKind::Var(g), Some(k)) = (&l.kind, kval(r)) {
+                                if is_fg(g) {
+                                    known.push((g.clone(), k));
+                                }
+                            }
+                        }
+                    }
+                    Stmt::Empty(_) => {}
+                    Stmt::Decl(..) => {
+                        let mut call = false;
+                        crate::opt::each_expr(x, &mut |e| call |= has_call(e));
+                        if call {
+                            known.clear();
+                        }
+                    }
+                    other => {
+                        // (an if with no call, no store through a pointer
+                        // and no label: its test read as the constant, and
+                        // what it leaves unwritten still known after it
+                        // (probe l74m c8))
+                        let mut keep: Option<Vec<VarRef>> = None;
+                        if let Stmt::If(c, ..) = other {
+                            let mut bad = has_call(c);
+                            let mut gone: Vec<VarRef> = vec![];
+                            crate::opt::each_expr(other, &mut |e| {
+                                bad |= has_call(e);
+                                crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                                    ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => match root(l) {
+                                        Some(r) => gone.push(r.clone()),
+                                        None => bad = true,
+                                    },
+                                    _ => {}
+                                });
+                            });
+                            fn labels(s: &Stmt) -> bool {
+                                match s {
+                                    Stmt::Label(..) | Stmt::Goto(..) | Stmt::Case(..) | Stmt::Default(..) => true,
+                                    Stmt::Block(v, ..) => v.iter().any(labels),
+                                    Stmt::If(_, a, b, _) => labels(a) || b.as_deref().map_or(false, labels),
+                                    Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => true,
+                                    _ => false,
+                                }
+                            }
+                            if !bad && !labels(other) {
+                                if let Stmt::If(c, ..) = other {
+                                    if !known.is_empty() {
+                                        replace(c, &known);
+                                        refold(c);
+                                    }
+                                }
+                                keep = Some(gone);
+                            }
+                        }
+                        match keep {
+                            Some(gone) => known.retain(|(g, _)| !gone.iter().any(|x| Rc::ptr_eq(x, g))),
+                            None => known.clear(),
+                        }
+                        gcf(other);
+                    }
+                }
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            gcf(a);
+            if let Some(b) = b {
+                gcf(b);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => gcf(b),
+        _ => {}
+    }
 }

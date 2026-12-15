@@ -510,6 +510,8 @@ thread_local! {
 thread_local! {
     /// Walking the right of a compound assignment.
     static CMPD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The compound's op, while its right side is reordered.
+    static CMPD_OP: std::cell::Cell<Option<BinOp>> = const { std::cell::Cell::new(None) };
     /// Reordered float chains' worked-out leaves, by line.
     static FLEAVES: std::cell::RefCell<Vec<(u32, Expr)>> = const { std::cell::RefCell::new(vec![]) };
 }
@@ -547,6 +549,115 @@ fn opleaf(e: &Expr, f: bool, top: &Expr) -> bool {
     }
 }
 
+/// The right side of a compound `x *= L * R` on a double, R a quotient of
+/// two plain leaves, L a plain leaf or a product or quotient of two: R
+/// first, then L's second term with its op, then `*` L's first (`x *=
+/// (b / gx) * (a / 3.0)` is `((a / 3.0) / gx) * b`; `x *= b * (a / 3.0)`
+/// is `(a / 3.0) * b`), where a plain store gives `((b / gx) * a) / 3.0`
+/// (NOFRCMPD; probe l75b b1, b3-b5, b10; fuzz seed 1237 f1, where the
+/// order changed the last bit of a result). Learnt from the original's
+/// output on these probes.
+fn cmpd_mul(e: &Expr) -> Option<Expr> {
+    if CMPD_OP.with(|c| c.get()) != Some(BinOp::Mul) || std::env::var("NOFRCMPD").is_ok() || e.ty.size(&crate::ast::Model::default()) != 8 {
+        return None;
+    }
+    let ExprKind::Bin(top @ (BinOp::Mul | BinOp::Div), l, r) = &peel(e).kind else { return None };
+    let leaf = |x: &Expr| link(x, true, e).is_none() && !heavy(x) && plain(peel(x));
+    // (`L / (r1 / r2)`: `L * (r2 / r1)` (b21))
+    if *top == BinOp::Div {
+        let (BinOp::Div, r1, r2) = link(r, true, e)? else { return None };
+        if !leaf(r1) || !leaf(r2) {
+            return None;
+        }
+        let rr = bin(BinOp::Div, r2.clone(), r1.clone(), e);
+        return match link(l, true, e) {
+            Some((opl, l1, l2)) if leaf(l1) && leaf(l2) => Some(bin(BinOp::Mul, bin(opl, rr, l2.clone(), e), l1.clone(), e)),
+            _ => None,
+        };
+    }
+    // (worked-out leaves (a conversion, a call, an element): taken out
+    // and applied last, L's before R's, each with its sign; R's numerator
+    // taken out, its divisor waits: `l2 / r2` by a product, `l1 / (r2 *
+    // l2)` by a quotient (probe l75h h1-h10; fuzz seed 1237 f1))
+    let leafish = |x: &Expr| link(x, true, e).is_none() && (heavy(x) || plain(peel(x)));
+    let hv = |x: &Expr| heavy(x) && std::env::var("NOFRCMPDH").is_err();
+    // (R a single leaf, L a pair: as written (l75b b2, l75h h8))
+    if link(r, true, e).is_none() {
+        return match link(l, true, e) {
+            Some((_, l1, l2)) if leafish(r) && !heavy(r) && !konst(r) && leafish(l1) && leafish(l2) => Some(e.clone()),
+            _ => None,
+        };
+    }
+    let (opr, r1, r2) = link(r, true, e)?;
+    let (l1, lp) = match link(l, true, e) {
+        None => (&**l, None),
+        Some((o, a, b)) => (a, Some((o, b))),
+    };
+    if !leafish(r1) || !leafish(r2) || !leafish(l1) || lp.map_or(false, |(_, b)| !leafish(b)) || std::env::var("NOFRCMPDH").is_ok() && [r1, r2, l1].iter().any(|x| heavy(x)) {
+        return None;
+    }
+    let mut start: Option<Expr> = None;
+    let mut pend: Option<Expr> = None;
+    let mut tail_l: Vec<(BinOp, Expr)> = vec![];
+    let mut tail_r: Vec<(BinOp, Expr)> = vec![];
+    fn apply(start: &mut Option<Expr>, pend: &mut Option<Expr>, op: BinOp, x: &Expr, e: &Expr) -> Option<()> {
+        match (start.take(), pend.take()) {
+            (Some(s), None) => *start = Some(bin(op, s, x.clone(), e)),
+            (None, Some(d)) => {
+                if op == BinOp::Mul {
+                    *start = Some(bin(BinOp::Div, x.clone(), d, e));
+                } else {
+                    *pend = Some(bin(BinOp::Mul, d, x.clone(), e));
+                }
+            }
+            (None, None) if op == BinOp::Mul => *start = Some(x.clone()),
+            (None, None) => *pend = Some(x.clone()),
+            (Some(_), Some(_)) => return None,
+        }
+        Some(())
+    }
+    if hv(r1) {
+        tail_r.push((BinOp::Mul, r1.clone()));
+    } else {
+        apply(&mut start, &mut pend, BinOp::Mul, r1, e)?;
+    }
+    if hv(r2) {
+        tail_r.push((opr, r2.clone()));
+    } else {
+        apply(&mut start, &mut pend, opr, r2, e)?;
+    }
+    if let Some((opl, l2)) = lp {
+        if hv(l2) {
+            tail_l.push((opl, l2.clone()));
+        } else {
+            apply(&mut start, &mut pend, opl, l2, e)?;
+        }
+    }
+    if hv(l1) {
+        tail_l.push((BinOp::Mul, l1.clone()));
+    } else {
+        apply(&mut start, &mut pend, BinOp::Mul, l1, e)?;
+    }
+    if pend.is_some() {
+        return None;
+    }
+    let mut acc = start?;
+    // (the worked-out ones made first, in source order)
+    let mut src: Vec<Expr> = vec![];
+    for x in [Some(l1), lp.map(|p| p.1), Some(r1), Some(r2)].into_iter().flatten() {
+        if hv(x) {
+            src.push(x.clone());
+        }
+    }
+    if !src.is_empty() {
+        HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
+    }
+    for (op, x) in tail_l.into_iter().chain(tail_r) {
+        acc = bin(op, acc, x, e);
+    }
+    Some(acc)
+}
+
 /// The chain rooted at e, reordered (None: left alone).
 fn reorder(e: &Expr) -> Option<Expr> {
     let ExprKind::Bin(op2, l, r) = &peel(e).kind else { return None };
@@ -559,6 +670,9 @@ fn reorder(e: &Expr) -> Option<Expr> {
     crate::ast::walk_expr(e, &mut |y| z |= zero(y) && y.ty.is_float());
     if z {
         return None;
+    }
+    if let Some(x) = cmpd_mul(e) {
+        return Some(x);
     }
     if std::env::var("NOFRTREE").is_err() {
         if let Some(x) = tree(e, *op2, f) {
@@ -713,11 +827,35 @@ fn walk(e: &mut Expr, in_chain: bool) {
             walk(a, ia);
             walk(b, ib);
         }
-        ExprKind::Assign(Some(_), a, b) => {
+        ExprKind::Assign(Some(op), a, b) => {
             walk(a, false);
             let was = CMPD.with(|c| c.replace(true));
+            let wop = CMPD_OP.with(|c| c.replace(Some(*op)));
             walk(b, false);
             CMPD.with(|c| c.set(was));
+            CMPD_OP.with(|c| c.set(wop));
+        }
+        // (`x = x * P` or `x = P * x`, x plain: as `x *= P` when P is a
+        // product the compound rule takes (probe l75b b8, b19))
+        ExprKind::Assign(None, a, b) if std::env::var("NOFRCMPDX").is_err() && a.ty.is_float() && plain(peel(a)) && matches!(&b.kind, ExprKind::Bin(BinOp::Mul, x, y)
+            if (crate::codegen::same_lvalue(peel(x), peel(a)) && !crate::codegen::same_lvalue(peel(y), peel(a)) || crate::codegen::same_lvalue(peel(y), peel(a)) && !crate::codegen::same_lvalue(peel(x), peel(a)))) => {
+            let ExprKind::Bin(_, x, y) = &b.kind else { unreachable!() };
+            let p = if crate::codegen::same_lvalue(peel(x), peel(a)) { y } else { x };
+            let was = CMPD_OP.with(|c| c.replace(Some(BinOp::Mul)));
+            let np = cmpd_mul(p);
+            CMPD_OP.with(|c| c.set(was));
+            match np {
+                Some(np) => {
+                    let xv = (**a).clone();
+                    let ty = b.ty.clone();
+                    let line = b.line;
+                    **b = Expr { kind: ExprKind::Bin(BinOp::Mul, Box::new(np), Box::new(xv)), ty, line };
+                }
+                None => {
+                    walk(a, false);
+                    walk(b, false);
+                }
+            }
         }
         ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
             walk(a, false);
