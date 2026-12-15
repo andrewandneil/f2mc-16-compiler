@@ -413,6 +413,35 @@ at every level.
   are open: the original holds a shared float in RL0 (c3, c6, and the
   conversion `(float)-b` shared whole), our allocator has no float
   temporary yet.
+  The sharing is done before -O 4 reorders chains (fcse::early, run in
+  opt::optimize): `gd = b * b; return a / (b * b) / a;` is `(a / a) /
+  gd` (probe l78g ea). When the first statement stores the value whole
+  in a double variable (a global, or a local whose address is not
+  taken), the later ones read that variable, provided nothing between
+  could change it: no call, no store through a pointer (stores to other
+  named objects are fine) (NOFCVAR; l78g e1, e2, e4, e7, e8); an element
+  or a member gets a temporary (e5, e6), as does a call between (e3).
+  When the variable is stored again first (`gd = b * b; gd = gd + 1.0;`)
+  that first store is dropped and the reads up to there read the
+  temporary (NOFCDEAD; e9 runs the same, but our store of the temporary
+  keeps the value on the stack where the original pops and pushes it:
+  open). The key is fcse's own: opt::sx leaves out a float constant's
+  value (and keys a conversion by size only), so `b * 3.0` and `b * 5.0`
+  were one key, wrong code in the first version (l70z z6); probe r30
+  (values differing only in a constant) runs the same at every level,
+  on master too.
+- -O 4, a chain of `/` whose plain terms all divide, one worked-out term
+  the dividend, with constants among the divisors or worked-out divisors
+  too (NOFRDIVALL2; probe l78f, learnt from the original's output): all
+  the worked-out terms are made first into slots in source order; the
+  plain divisors' product (first pair latest declared first, a constant
+  moved right) times the worked-out divisors inside the right of a `/`;
+  the dividend divided by that; then divided by the worked-out divisors
+  on the chain's left spine: `(((double)fa / b) / b) / ((double)(fb * fc)
+  * 7.91)` is `fa' / (((b * b) * 7.91) * F)`, `(((double)fa / b) / c) /
+  gd[1]` is `(fa' / (c * b)) / gd[1]`. A float operation of plain
+  objects converted to double counts as a worked-out term (NOFRTREEHF).
+  Fuzz seed 1582 f4 (a different last bit) now runs the same.
 - Loops unrolled whole (src/funroll.rs, NOFULLUNR; learnt from the
   original's output, probes l78a, l78b, l78d): at -O 3 and up, not
   -K SIZE, a `for` whose counter is an int, unsigned or long local, set

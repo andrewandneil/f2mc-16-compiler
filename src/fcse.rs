@@ -14,6 +14,23 @@
 
 use crate::ast::*;
 
+/// The value's key: its operations, conversions (to what), variables (by
+/// identity) and constants (by value). (opt::sx leaves out a float
+/// constant's value: `b * 3.0` and `b * 5.0` were one key, wrong code.)
+fn fkey(e: &Expr) -> String {
+    let m = Model::default();
+    let t = |e: &Expr| format!("{}{}{}", if e.ty.is_float() { 'f' } else { 'i' }, e.ty.size(&m), if e.ty.is_signed() { 's' } else { 'u' });
+    match &e.kind {
+        ExprKind::Var(v) => format!("v{:p}{}", std::rc::Rc::as_ptr(v), t(e)),
+        ExprKind::FConst(x) => format!("k{:x}{}", x.to_bits(), t(e)),
+        ExprKind::Const(x) => format!("c{}{}", x, t(e)),
+        ExprKind::Cast(x, _) => format!("({}>{})", fkey(x), t(e)),
+        ExprKind::Un(UnOp::Neg, x) => format!("(-{}{})", fkey(x), t(e)),
+        ExprKind::Bin(o, a, b) => format!("({:?} {} {}{})", o, fkey(a), fkey(b), t(e)),
+        _ => format!("?{:p}", e as *const Expr),
+    }
+}
+
 /// A variable this may read: a local or parameter, not volatile, its
 /// address not taken.
 fn plain_var(v: &VarRef) -> bool {
@@ -63,7 +80,7 @@ fn cands(e: &Expr, out: &mut Vec<(String, usize)>) {
         if x.ty.is_float() && x.ty.size(&Model::default()) == 8 && worked(x) {
             let mut vs = vec![];
             if shape(x, &mut vs) && !vs.is_empty() {
-                out.push((crate::opt::sx(x), size(x)));
+                out.push((fkey(x), size(x)));
             }
         }
     });
@@ -104,7 +121,7 @@ fn writes_any(e: &Expr, vs: &[VarRef]) -> bool {
 
 /// Replaces each `key` in e by t; how many.
 fn replace(e: &mut Expr, key: &str, t: &Expr) -> usize {
-    if e.ty.is_float() && crate::opt::sx(e) == key {
+    if e.ty.is_float() && fkey(e) == key {
         let line = e.line;
         *e = t.clone();
         e.line = line;
@@ -141,11 +158,64 @@ fn replace(e: &mut Expr, key: &str, t: &Expr) -> usize {
 fn find<'e>(e: &'e Expr, key: &str) -> Option<&'e Expr> {
     let mut hit = None;
     walk_expr(e, &mut |x| {
-        if hit.is_none() && x.ty.is_float() && crate::opt::sx(x) == key {
+        if hit.is_none() && x.ty.is_float() && fkey(x) == key {
             hit = Some(x as *const Expr);
         }
     });
     hit.map(|p| unsafe { &*p })
+}
+
+/// `V = E`, E the value whole, V a double variable (a global, or a local
+/// whose address is not taken), not volatile.
+fn stored_in(s: &Stmt, key: &str) -> Option<VarRef> {
+    let Stmt::Expr(e) = s else { return None };
+    let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+    let ExprKind::Var(v) = &l.kind else { return None };
+    {
+        let b = v.borrow();
+        if b.addr_taken || b.ty.q & Q_VOLATILE != 0 || !b.ty.is_float() || b.ty.size(&Model::default()) != 8 {
+            return None;
+        }
+    }
+    (fkey(r) == key).then(|| v.clone())
+}
+
+/// Nothing in e that could change `var` before its value is read (in the
+/// last statement, only what comes before the read: taken as all of it).
+fn keeps(e: &Expr, var: &VarRef, _last: bool) -> bool {
+    let mut ok = true;
+    walk_expr(e, &mut |y| match &y.kind {
+        ExprKind::Call(..) => ok = false,
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+            if !named(l, var) {
+                ok = false;
+            }
+        }
+        _ => {}
+    });
+    ok
+}
+
+/// A store to a named object other than var (not through a pointer).
+fn named(l: &Expr, var: &VarRef) -> bool {
+    let mut l = l;
+    loop {
+        match &l.kind {
+            ExprKind::Var(v) => return !std::rc::Rc::ptr_eq(v, var),
+            ExprKind::Member(x, ..) | ExprKind::Cast(x, _) => l = x,
+            ExprKind::Deref(x) => match &x.kind {
+                ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) if a.ty.is_ptr() => match &a.kind {
+                    ExprKind::Addr(y) => l = y,
+                    ExprKind::Var(v) if v.borrow().ty.is_array() => return !std::rc::Rc::ptr_eq(v, var),
+                    ExprKind::Cast(y, _) if matches!(&y.kind, ExprKind::Var(v) if v.borrow().ty.is_array()) => l = y,
+                    _ => return false,
+                },
+                ExprKind::Addr(y) => l = y,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
 }
 
 /// One sharing made in the block, if one can be.
@@ -193,17 +263,77 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
             if uses < 2 {
                 continue;
             }
+            // (the first statement storing the value whole in a double
+            // variable, not read through a pointer, nothing between that
+            // could change it: the later ones read the variable (NOFCVAR;
+            // probe l78g e1, e2, e4, e7, e8; a call between, e3, or an
+            // element or member, e5, e6: a temporary))
+            if std::env::var("NOFCVAR").is_err() {
+                if let Some(var) = stored_in(&v[first], key) {
+                    if (first + 1..=last).all(|k| keeps(stmt_expr(&v[k]).unwrap(), &var, k == last)) {
+                        let mut t = Expr { kind: ExprKind::Var(var.clone()), ty: x.ty.clone(), line: x.line };
+                        t.ty.q &= !Q_VOLATILE;
+                        for k in first + 1..=last {
+                            replace(stmt_expr_mut(&mut v[k]).unwrap(), key, &t);
+                        }
+                        return true;
+                    }
+                }
+            }
             let mut t = crate::opt::atemp(&x.ty);
             if let ExprKind::Var(tv) = &t.kind {
                 tv.borrow_mut().name = ".fc".into();
                 out.push(tv.clone());
             }
             t.line = x.line;
+            // (the variable stored again before anything else could read it
+            // (no call, no store through a pointer): the first store dropped,
+            // the variable's reads up to there the temporary's (NOFCDEAD;
+            // probe l78g e9, `gd = b * b; gd = gd + 1.0;`))
+            let mut dead = None;
+            if std::env::var("NOFCDEAD").is_err() {
+                if let Some(var) = stored_in(&v[first], key) {
+                    let is_v = |l: &Expr| matches!(&l.kind, ExprKind::Var(w) if std::rc::Rc::ptr_eq(w, &var));
+                    if let Some(k0) = (first + 1..j).find(|&k| matches!(&stmt_expr(&v[k]).unwrap().kind, ExprKind::Assign(o, l, _) if is_v(l) && matches!(o, None | Some(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)))) {
+                        let ok = (first + 1..k0).all(|k| keeps(stmt_expr(&v[k]).unwrap(), &var, false)) && matches!(&stmt_expr(&v[k0]).unwrap().kind, ExprKind::Assign(_, _, r) if keeps(r, &var, false)) && matches!(v[k0], Stmt::Expr(_));
+                        if ok {
+                            dead = Some((var.clone(), k0));
+                        }
+                    }
+                }
+            }
             for k in first..=last {
                 replace(stmt_expr_mut(&mut v[k]).unwrap(), key, &t);
             }
+            if let Some((ref var, k0)) = dead {
+                let vk = Expr { kind: ExprKind::Var(var.clone()), ty: x.ty.clone(), line: x.line };
+                let vkey = fkey(&vk);
+                for k in first + 1..=k0 {
+                    let e = stmt_expr_mut(&mut v[k]).unwrap();
+                    if k == k0 {
+                        if let ExprKind::Assign(o, _, r) = &mut e.kind {
+                            replace(r, &vkey, &t);
+                            // (`V op= R`: `V = t op R`)
+                            if let Some(op) = o.take() {
+                                let rr = std::mem::replace(&mut **r, t.clone());
+                                **r = Expr { kind: ExprKind::Bin(op, Box::new(t.clone()), Box::new(rr)), ty: x.ty.clone(), line: x.line };
+                            }
+                        }
+                    } else {
+                        replace(e, &vkey, &t);
+                    }
+                }
+            }
             let line = stmt_expr(&v[first]).unwrap().line;
             let set = Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
+            if dead.is_some() {
+                if std::env::var("DBGFCSE").is_ok() {
+                    eprintln!("FCSE dead {} uses {} stmts {}..={}", key, uses, first, last);
+                }
+                // (the store gone: the statement is the temporary's)
+                v[first] = Stmt::Expr(set);
+                return true;
+            }
             v.insert(first, Stmt::Expr(set));
             if std::env::var("DBGFCSE").is_ok() {
                 eprintln!("FCSE made {} uses {} stmts {}..={}", key, uses, first, last);
@@ -237,15 +367,33 @@ fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
     }
 }
 
+thread_local! {
+    /// The temporaries made in the function being compiled.
+    static TEMPS: std::cell::RefCell<Vec<VarRef>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Run in optimize, before -O 4 reorders chains (the original shares the
+/// value first: probe l78g ea, `a / (b * b) / a` after `gd = b * b` is
+/// `(a / a) / gd`).
+pub fn early(body: &mut Stmt) {
+    let t = if crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 { cse_float(body) } else { vec![] };
+    TEMPS.with(|x| *x.borrow_mut() = t);
+}
+
+/// The temporaries early made, for the function's locals.
+pub fn temps() -> Vec<VarRef> {
+    TEMPS.with(|x| x.borrow().clone())
+}
+
 /// The temporaries made, for the function's locals.
-pub fn cse_float(body: &mut Stmt) -> Vec<VarRef> {
+fn cse_float(body: &mut Stmt) -> Vec<VarRef> {
     let mut out = vec![];
     if std::env::var("NOFCSE").is_ok() {
         return out;
     }
     if std::env::var("DBGFCSE").is_ok() {
         eprintln!("FCSE in");
-        crate::ast::walk_stmt(body, &mut |e| if e.ty.is_float() { let mut vs = vec![]; eprintln!("FCSE e {} worked={} shape={}", crate::opt::sx(e), worked(e), shape(e, &mut vs)); });
+        crate::ast::walk_stmt(body, &mut |e| if e.ty.is_float() { let mut vs = vec![]; eprintln!("FCSE e {} worked={} shape={}", fkey(e), worked(e), shape(e, &mut vs)); });
     }
     go(body, &mut out);
     out

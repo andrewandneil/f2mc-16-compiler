@@ -3959,7 +3959,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
                     tmps.extend(crate::opt::cse_bnot(&mut b2));
                     // (float values shared over statements (fcse))
-                    tmps.extend(crate::fcse::cse_float(&mut b2));
+                    tmps.extend(crate::fcse::temps());
                     for k in crate::opt::CN_GONE.with(|m| m.borrow().clone()) {
                         self.dead_locals.insert(k);
                     }
@@ -6531,7 +6531,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 // (an address put aside: the statement it was taken for on the same line)
-                if matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".pa")) {
+                if matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if matches!(&*v.borrow().name, ".pa" | ".fc"))) {
                     PA_LINE.with(|p| p.set(Some(e.line)));
                 }
                 // -INF: a function declared implicitly here: the line read

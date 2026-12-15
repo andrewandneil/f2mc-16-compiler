@@ -636,7 +636,7 @@ fn dsame(x: &Expr, e: &Expr) -> bool {
         return true;
     }
     match (&x.kind, &e.kind) {
-        (ExprKind::Cast(a, _), ExprKind::Cast(b, _)) => dbl(&x.ty) && dbl(&e.ty) && !dbl(&a.ty) && a.ty.size(&Model::default()) == b.ty.size(&Model::default()) && a.ty.is_float() == b.ty.is_float() && a.ty.is_signed() == b.ty.is_signed() && crate::codegen::same_lvalue(a, b),
+        (ExprKind::Cast(a, _), ExprKind::Cast(b, _)) => dbl(&x.ty) && dbl(&e.ty) && !dbl(&a.ty) && a.ty.size(&Model::default()) == b.ty.size(&Model::default()) && a.ty.is_float() == b.ty.is_float() && a.ty.is_signed() == b.ty.is_signed() && (crate::codegen::same_lvalue(a, b) || std::env::var("NOFRTREEHF").is_err() && matches!(a.kind, ExprKind::Bin(..)) && eq_expr(a, b)),
         (ExprKind::Bin(..), ExprKind::Bin(..)) => dbl(&x.ty) && dbl(&e.ty) && eq_expr(x, e),
         _ => false,
     }

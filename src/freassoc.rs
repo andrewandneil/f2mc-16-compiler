@@ -311,7 +311,10 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             _ => std::env::var("NOFRTREEHC").is_err() && matches!(&e.kind, ExprKind::Cast(x, _) if !(x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 8) && matches!(x.kind, ExprKind::Deref(..) | ExprKind::Member(..) | ExprKind::Var(..)))
                 // (an operation of the other family, double, of plain
                 // objects (NOFRTREEHB; probe l60 a2, fuzz seed 958))
-                || std::env::var("NOFRTREEHB").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if arith(x) && arith(y)),
+                || std::env::var("NOFRTREEHB").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if arith(x) && arith(y))
+                // (a float operation of plain objects converted to double
+                // (NOFRTREEHF; probe l78f w1-w3, fuzz seed 1582 f4))
+                || std::env::var("NOFRTREEHF").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&e.kind, ExprKind::Cast(x, _) if x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 4 && matches!(&x.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, p, q) if arith(p) && arith(q))),
         }
     }
     fn simple(e: &Expr) -> bool {
@@ -429,6 +432,55 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             kswap_pairs(&mut y);
             HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![y])));
             return Some(bin(neg, hv[0].0.clone(), den, e));
+        }
+        // (the same with constants among the divisors and worked-out
+        // divisors too: all the worked-out leaves made first into slots in
+        // source order; the plain divisors' product (a constant moved
+        // right later) times those inside the right of a `/`, the
+        // dividend divided by it, then divided by those that divide on
+        // the chain's left spine (NOFRDIVALL2; probe l78f w1-wc, fuzz seed
+        // 1582 f4 at -O 4))
+        if std::env::var("NOFRDIVALL2").is_err() && f && n >= 2 && hv.len() >= 2 - usize::from(v.iter().any(k)) && hv.iter().filter(|x| x.1).count() == 1 && e.ty.size(&crate::ast::Model::default()) == 8 && !CMPD.with(|c| c.get()) {
+            let mut spine = vec![];
+            let mut cur = e;
+            while let Some((_, a, b)) = link(cur, f, e) {
+                if link(b, f, e).is_none() {
+                    spine.push(b as *const Expr);
+                }
+                cur = a;
+            }
+            let mut d: Vec<(&Expr, bool)> = v.iter().map(|x| (x.0, true)).collect();
+            if !k(&d[0]) && !k(&d[1]) && key(d[1].0) > key(d[0].0) {
+                d.swap(0, 1);
+            }
+            let mut den = apply(d[0].0.clone(), &d[1]);
+            for y in &d[2..] {
+                den = apply(den, y);
+            }
+            let direct = |y: &(&Expr, bool)| spine.iter().any(|p| std::ptr::eq(*p, y.0));
+            for y in hv.iter().rev().filter(|y| !y.1 && !direct(y)) {
+                den = apply(den, &(y.0, true));
+            }
+            let num = hv.iter().find(|y| y.1).unwrap();
+            let mut x = bin(neg, num.0.clone(), den, e);
+            for y in hv.iter().rev().filter(|y| !y.1 && direct(y)) {
+                x = apply(x, y);
+            }
+            fn src<'a>(x: &'a Expr, f: bool, top: &Expr, out: &mut Vec<&'a Expr>) {
+                match link(x, f, top) {
+                    Some((_, a, b)) => {
+                        src(a, f, top, out);
+                        src(b, f, top, out);
+                    }
+                    None => out.push(x),
+                }
+            }
+            let mut all = vec![];
+            src(e, f, e, &mut all);
+            let mut items: Vec<Expr> = all.iter().filter(|y| hv.iter().any(|h| std::ptr::eq(h.0, **y))).map(|y| (*y).clone()).collect();
+            items.iter_mut().for_each(kswap_pairs);
+            HGROUPS.with(|g| g.borrow_mut().push((e.line, items)));
+            return Some(x);
         }
         return None;
     }

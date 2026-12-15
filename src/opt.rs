@@ -87,6 +87,8 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     // the operand next to it: `a - b op k` as `(a op k) - b`, `a + b op k`
     // as `(b op k) + a`, `k + a op b` as `(k op b) + a` (NOSUBK; gold probe
     // subk; lcd_draw_level))
+    // (float values shared over statements, before chains are reordered)
+    crate::fcse::early(&mut body);
     if OPT_LEVEL.with(|l| l.get()) >= 4 {
         crate::freassoc::run(&mut body);
     }
