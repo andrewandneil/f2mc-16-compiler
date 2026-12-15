@@ -11182,6 +11182,24 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         }
         temps.retain(|r| !halves.iter().any(|(w, _)| w == r));
     }
+    // (a pair set afresh in several places, each setting moved on its own:
+    // its halves read in a setting's extent moved with that setting
+    // (NOLSEGHALF; wrong code before: mrc-rtl far-cond-store-rl3, strtod's
+    // *endptr = s at -O 1, the pair in RL3 but its bank and offset read
+    // from RW1 and RW0))
+    let seg_halves = |posmap: &mut std::collections::HashMap<usize, Vec<(Reg, Reg)>>, l: Reg, m: u8, sp: (usize, usize)| {
+        if std::env::var("NOLSEGHALF").is_ok() {
+            return;
+        }
+        for (w, pl) in &halves {
+            let (Reg::W(k), true) = (*w, *pl == l) else { continue };
+            for i in sp.0..=sp.1 {
+                if !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *w)) {
+                    posmap.entry(i).or_default().push((*w, Reg::W(2 * m + (k & 1))));
+                }
+            }
+        }
+    };
     // (word, extent) held
     let mut held: Vec<(u8, (usize, usize))> = vec![];
     // (a float negated in RL2, its lines kept: RW4 and RW5 held there, no
@@ -11756,6 +11774,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                 for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
                                     posmap.entry(i).or_default().push((*r, t));
                                 }
+                                if let Reg::L(m) = t { seg_halves(&mut posmap, *r, m, sp); }
                             }
                             continue;
                         }
@@ -11843,6 +11862,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                     for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
                                         posmap.entry(i).or_default().push((*r, Reg::L(l)));
                                     }
+                                    seg_halves(&mut posmap, *r, l, sp);
                                     if sv {
                                         lspill.push((vec![sp], l));
                                     }
@@ -11948,6 +11968,85 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     if std::env::var("NOTCLASH").is_err() && PRIXK_FAIL.with(|c| c.get().is_none()) && temps.contains(&Reg::W(1)) && !map.contains_key(&Reg::W(1)) && vars.contains(&1) {
         TEMP_CLASH.with(|c| c.set(true));
         if std::env::var("DBGTCLASH").is_ok() { eprintln!("TCLASH {:?} vars={:?} map={:?}", temps.iter().filter(|r| !matches!(r, Reg::V(_)) && !map.contains_key(r)).collect::<Vec<_>>(), vars, map); }
+    }
+    // (a word read whose value the pair set just before, in straight
+    // code, nothing writing the word between: the pair's half, moved with
+    // the pair where the word is a temporary of its own elsewhere
+    // (NOHALFREACH; wrong code before: mrc-rtl far-cond-store-rl3,
+    // _hrelease's b->next = .. at -O 1, the store through RW5, the word
+    // temporary's register, not through the pair's RW6))
+    if std::env::var("NOHALFREACH").is_err() {
+        let tables = body.iter().any(|l| matches!(l, Line::Raw(_)) || matches!(l, Line::Ins(o, _) if o.starts_with("JMP")));
+        let mut brs: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+        for (j, l) in body.iter().enumerate() {
+            if let Line::Br(_, _, t) = l { brs.entry(t.as_str()).or_default().push(j); }
+        }
+        let mut add: Vec<(usize, Reg, Reg)> = vec![];
+        for i in 0..body.len() {
+            if fixed[i] { continue; }
+            let (Line::Ins(o, a) | Line::Br(o, a, _)) = &body[i] else { continue };
+            for k in 0u8..4 {
+                let w = Reg::W(k);
+                let l = Reg::L(k / 2);
+                if halves.iter().any(|(h, _)| *h == w) || !temps.contains(&l) && !split.contains(&l) { continue; }
+                let toks = reg_tokens(a);
+                // (read only: not set, nor stepped)
+                if !toks.iter().any(|t| t.2 == w) || toks.iter().any(|t| t.2 == w && (t.0 == 0 || a[t.1..].starts_with("+,") || a[t.1..] == *"+")) || o.starts_with("XCH") || o.starts_with("POP") { continue; }
+                // (every way back to it, through branches too, reaching
+                // the pair's setting first: nothing jumping by a table)
+                let mut defs: Vec<usize> = vec![];
+                let mut fail = tables;
+                let mut seen = vec![false; body.len()];
+                let mut work: Vec<(usize, bool)> = vec![(i, false)];
+                while let Some((st, from_br)) = work.pop() {
+                    if fail { break; }
+                    let mut j = st;
+                    let mut first = from_br;
+                    loop {
+                        if !first {
+                            if j == 0 { fail = true; break; }
+                            j -= 1;
+                        }
+                        first = false;
+                        if seen[j] { break; }
+                        seen[j] = true;
+                        match &body[j] {
+                            Line::Label(n) => {
+                                for &b in brs.get(n.as_str()).map(|v| v.as_slice()).unwrap_or(&[]) {
+                                    work.push((b, true));
+                                }
+                            }
+                            Line::Br(o2, a2, _) => {
+                                if j != st && (o2 == "BRA" || o2 == "BRA16") && a2.is_empty() { break; }
+                                if o2.contains("NZ") && reg_tokens(a2).iter().any(|t| words(t.2).contains(&k) || words(t.2).contains(&(k ^ 1))) { fail = true; break; }
+                            }
+                            Line::Ins(o2, a2) => {
+                                if j != st && (o2.starts_with("RET") || o2.starts_with("JMP")) { break; }
+                                if fixed[j] { fail = true; break; }
+                                if o2 == "MOVL" && *a2 == format!("{}, A", reg_name(l)) { defs.push(j); break; }
+                                let t2 = reg_tokens(a2);
+                                if o2.starts_with("CALL") || t2.iter().any(|t| (t.2 == w || t.2 == l || t.2 == Reg::W(k ^ 1)) && (t.0 == 0 || a2[t.1..].starts_with("+,") || a2[t.1..] == *"+")) || (o2.starts_with("XCH") || o2.starts_with("POP")) && t2.iter().any(|t| words(t.2).contains(&k)) { fail = true; break; }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if fail || defs.is_empty() { continue; }
+                let tg = |j: usize| posmap.get(&j).and_then(|v| v.iter().find(|x| x.0 == l).map(|x| x.1)).or_else(|| map.get(&l).copied());
+                if defs.iter().any(|&d| tg(d) != tg(defs[0])) { continue; }
+                let def = Some(defs[0]);
+                let Some(j) = def else { continue };
+                let to = posmap.get(&j).and_then(|v| v.iter().find(|x| x.0 == l).map(|x| x.1)).or_else(|| map.get(&l).copied());
+                if let Some(Reg::L(m)) = to {
+                    add.push((i, w, Reg::W(2 * m + (k & 1))));
+                }
+            }
+        }
+        for (i, w, nw) in add {
+            let e = posmap.entry(i).or_default();
+            e.retain(|x| x.0 != w);
+            e.push((w, nw));
+        }
     }
     // (a pair's halves: where the pair went)
     for (w, l) in &halves {
