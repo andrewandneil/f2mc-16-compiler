@@ -1035,6 +1035,11 @@ fn if_to_value(s: &mut Stmt) {
 /// a global) or a store to x ends where the value holds; one reaching back
 /// to the loop's test: none.
 thread_local! {
+    /// the line markers made for empty statements
+    pub static EMPTY_LINES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+}
+
+thread_local! {
     /// named locals held to a branch's farther target (BRLIVE)
     pub static BRL: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// kept globals' addresses given up for want of a register (counted
@@ -3479,7 +3484,11 @@ fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
                 }
                 if hit {
                     // (its line marker, after another with no code between: gone too)
-                    if std::env::var("NOJNLINE").is_err() && out.len() >= 2 && is_line(&out[out.len() - 1]) && is_line(&out[out.len() - 2]) {
+                    // (not after an empty statement's, its line the one
+                    // before's again (NOJNLREP; ext global.c Indicate, gold
+                    // probe lb3 s1))
+                    let rep = std::env::var("NOJNLREP").is_err() && out.len() >= 3 && is_line(&out[out.len() - 2]) && matches!(&out[out.len() - 2], Line::Dbg(d) if EMPTY_LINES.with(|s| s.borrow().contains(d)));
+                    if std::env::var("NOJNLINE").is_err() && out.len() >= 2 && is_line(&out[out.len() - 1]) && is_line(&out[out.len() - 2]) && !rep {
                         out.pop();
                     }
                     continue;
@@ -24221,7 +24230,9 @@ fn a_dead_past<'a>(it: &mut impl Iterator<Item = &'a Line>) -> bool {
                 // (a load into A pushes the old A to AH: dead only if what
                 // follows does not read both)
                 let load = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A');
-                return load && !matches!(it.find(|y| !matches!(y, Line::Dbg(_))), Some(Line::Ins(_, b)) if b == "A")
+                // (PUSHW A and the like read A alone (NOPDPUSHA; ext
+                // ethernet.c NE2000Init, gold probe ne))
+                return load && !matches!(it.find(|y| !matches!(y, Line::Dbg(_))), Some(Line::Ins(o2, b)) if b == "A" && (std::env::var("NOPDPUSHA").is_ok() || !matches!(o2.as_str(), "PUSHW" | "PUSH")))
                     || matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('A') && !a.contains(", A");
             }
             Line::Br(o, p, _) => return o == "BRA" && p.is_empty(),
