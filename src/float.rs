@@ -4949,7 +4949,12 @@ pub(crate) fn fold_round_trips(body: &mut Stmt) {
                 // (NOFRTRIPN; probe l74r r1, r2, r5, r6; fuzz seed 1056 f2:
                 // `gc = (float)k`))
                 let narrow = e.ty.size(&m) == 1 && i.ty.size(&m) == 2 && std::env::var("NOFRTRIPN").is_err();
-                if e.ty.is_integer() && x.ty.is_float() && i.ty.is_integer() && (e.ty.size(&m) <= 2 || wide) && i.ty.size(&m) <= 2 && (narrow || i.ty.size(&m) < e.ty.size(&m) || i.ty.size(&m) == e.ty.size(&m) && i.ty.is_signed() == e.ty.is_signed()) {
+                // (and whatever the signedness: `(unsigned)(float)gi` is
+                // gi, `(unsigned long)(float)gi` gi extended with its sign
+                // (NOFRTRIPS; probe l74t t1-t4, t6, t8; fuzz seed 1177 f4))
+                let anysign = std::env::var("NOFRTRIPS").is_err() && i.ty.size(&m) <= 2 && (e.ty.size(&m) <= 2 || e.ty.size(&m) == 4);
+                let wide = wide || anysign && e.ty.size(&m) == 4;
+                if e.ty.is_integer() && x.ty.is_float() && i.ty.is_integer() && (e.ty.size(&m) <= 2 || wide) && i.ty.size(&m) <= 2 && (narrow || anysign || i.ty.size(&m) < e.ty.size(&m) || i.ty.size(&m) == e.ty.size(&m) && i.ty.is_signed() == e.ty.is_signed()) {
                     let i = (**i).clone();
                     let ty = e.ty.clone();
                     *e = if i.ty.size(&m) == ty.size(&m) && i.ty.is_signed() == ty.is_signed() {
@@ -5620,4 +5625,14 @@ pub(crate) fn garr_elem(x: &Expr) -> bool {
         }
     }
     base(x)
+}
+
+/// -O 1 and up: a float just stored (to a frame slot or a symbol), then
+/// converted by a helper (FTOI, FTOUI, FTOL, FTOUL, FTOD): read again
+/// first, as for a word (NORLFCONV; probe l74r2 q1-q4, q7; fuzz seed 1107
+/// f0: `float x0 = 1.0f + gi; gi = (int)x0;` is `MOVL @RW3+-4, A; MOVL A,
+/// @RW3+-4; CALLP FTOI`).
+pub(crate) fn reload_for_fconv(rest: &[Line]) -> bool {
+    std::env::var("NORLFCONV").is_err()
+        && matches!(rest.iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "CALLP" && matches!(a.as_str(), "FTOI" | "FTOUI" | "FTOL" | "FTOUL" | "FTOD"))
 }

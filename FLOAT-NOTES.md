@@ -818,6 +818,24 @@ a reduced probe (named):
   0, `@RW3+0`, over the saved frame link. The planner now plans the live
   arm only (NODTLIT; l74q w2). A temporary with no place is now refused
   as an internal error, never emitted (NODSLOT0).
+- -O 1 and up: a float stored then converted by a helper (FTOI, FTOUI,
+  FTOL, FTOUL, FTOD) is read again first, frame slot or symbol
+  (NORLFCONV; probe l74r2 q1-q4, q7; fuzz seed 1107 f0). Learnt from the
+  original's output on these probes.
+- A conversion round trip through float from an int of any signedness
+  is dropped: `(unsigned)(float)gi` is `MOVW A, _gi`, `(unsigned
+  long)(float)gi` that and EXTW (NOFRTRIPS; l74r2 t1-t8; seed 1177 f4).
+- A never-read float local stored from a call, read before: a converted
+  value keeps only the call too (the call's own value is still stored)
+  (NOFDSECALLR; l74r2 r1-r4; seed 1193 f1).
+- A float stored through a pointer whose value reads through the same
+  pointer, made with no float helper (a copy, a negation): the pointer
+  loaded once and shared, at every level (NOFLVSH; l74r2 v1, v2, v4;
+  seed 1158 f3). A value made by a float helper: the pointer read again
+  after it, also for an integer store (`ps->l = (long)ps->f;` at -O 0,
+  v7). Checked at run time that FTOL, FTOI and FMUL leave RW0 alone (our
+  earlier form gave the same results), so that one was a difference in
+  form, not wrong code.
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).

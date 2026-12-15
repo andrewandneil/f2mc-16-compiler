@@ -442,8 +442,12 @@ impl D<'_> {
                         // made by one call: the call alone, its value's
                         // conversion and arithmetic dropped (NOFDSECALL;
                         // probe l74z2 z1, z2, z5, z6, z8; fuzz seed 1101 f2))
-                        if self.early && self.cands.contains(&k) && !live.contains(&k) && std::env::var("NOFDSECALL").is_err() {
-                            if let Some(c) = call_only(r) {
+                        // (a local read before too: only a converted or
+                        // worked-on value, the call's own stored still
+                        // (NOFDSECALLR; fuzz seed 1193 f1; l74z2 z4))
+                        let late_ok = |c: &Expr| self.early || !std::ptr::eq(c, &**r) && std::env::var("NOFDSECALLR").is_err();
+                        if self.cands.contains(&k) && !live.contains(&k) && std::env::var("NOFDSECALL").is_err() {
+                            if let Some(c) = call_only(r).filter(|c| late_ok(c)) {
                                 // (named as in RW0 only when the value was
                                 // the call's own, unconverted)
                                 if std::ptr::eq(c, &**r) {
