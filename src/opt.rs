@@ -10655,7 +10655,17 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             && first.iter().all(|r| matches!(r, Reg::L(0) | Reg::L(2) | Reg::W(4) | Reg::W(5)))
             && first.iter().position(|r| *r == Reg::L(2)) < first.iter().position(|r| matches!(r, Reg::W(4) | Reg::W(5)))
             .or(Some(usize::MAX));
-        if ok {
+        // (not with RL2 set for a helper that reads it unnamed, DIVL and the
+        // like (NOFARUPHLP; wrong code before: mrc-rtl divl-divisor-rl3,
+        // the divisor moved to RL3))
+        let hlp = std::env::var("NOFARUPHLP").is_err() && (0..body.len()).any(|i| !fixed[i] && matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL2, "))
+            && body[i + 1..].iter().find_map(|l| match l {
+                Line::Label(_) | Line::Br(..) => Some(false),
+                Line::Ins(o, a) if o.starts_with("CALL") => Some(!a.starts_with('_')),
+                Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(2) | Reg::W(4) | Reg::W(5))) => Some(false),
+                _ => None,
+            }) == Some(true));
+        if ok && !hlp {
             for (i, l) in body.iter_mut().enumerate() {
                 if fixed[i] { continue; }
                 if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
@@ -11250,6 +11260,20 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     if std::env::var("NOLDEFER").is_err() && !vars.contains(&6) && !vars.contains(&7) {
         for (k, r) in temps.iter().enumerate() {
             if matches!(r, Reg::L(_)) && words(*r).iter().all(|w| !vars.contains(w)) {
+                // (not RL2 set for a helper that reads it unnamed, DIVL and
+                // the like: it stays (NORL2DEFER; wrong code before: mrc-rtl
+                // divl-divisor-rl3, the divisor moved to RL3))
+                if *r == Reg::L(2) && std::env::var("NORL2DEFER").is_err() && std::env::var("NORL2CALL").is_err() && segments(r).unwrap_or(vec![span[r]]).iter().any(|s| {
+                    matches!(&body[s.0], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL2, "))
+                        && body[s.0 + 1..].iter().find_map(|l| match l {
+                            Line::Label(_) | Line::Br(..) => Some(false),
+                            Line::Ins(o, a) if o.starts_with("CALL") => Some(!a.starts_with('_')),
+                            Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(2) | Reg::W(4) | Reg::W(5))) => Some(false),
+                            _ => None,
+                        }) == Some(true)
+                }) {
+                    continue;
+                }
                 let sp = span[r];
                 let starts: Vec<usize> = if std::env::var("NOLDEFSEG").is_err() { segments(r).unwrap_or(vec![sp]).iter().map(|x| x.0).collect() } else { vec![sp.0] };
                 // (only the last setting's)
