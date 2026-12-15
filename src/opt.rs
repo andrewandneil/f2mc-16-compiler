@@ -10585,6 +10585,22 @@ fn prixk_sites(body: &[Line]) -> Vec<usize> {
         && matches!(&body[i - 2], Line::Ins(o, a) if o == "MOVW" && a.starts_with("A, VW"))).collect()
 }
 
+/// In a block copy's span (k the save of RW0, e its restore): a line that
+/// reads RW0 for the value it held before (the copy's address), not RW0's
+/// save, count or restore: renamed with that value, not kept (NOMOVSFIXR;
+/// wrong code before: fuzz seed 1920 f4 at -O 1 and -O 3, `*pd = k ? x0 :
+/// b * b`, pd's address loaded into RW0 before the test, k given RW0 and
+/// the address RW1, the copy's `MOVW A, RW0` kept and copying to k).
+fn scratch_rw0(body: &[Line], j: usize, k: usize, e: usize) -> bool {
+    if std::env::var("NOMOVSFIXR").is_ok() || j == k || j == e {
+        return false;
+    }
+    match &body[j] {
+        Line::Ins(o, a) => o == "MOVW" && a == "A, RW0" && !matches!(body.get(j + 1), Some(Line::Ins(p, q)) if p == "PUSHW" && q == "A"),
+        _ => false,
+    }
+}
+
 pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
     // (the swap-loop rule's frame-held words: made first (NOSWSP))
     let vars_sw: std::collections::HashSet<u8> = vars.iter().copied().filter(|r| *r < 8).collect();
@@ -10688,9 +10704,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     j += 1;
                 }
                 if done && hops == 1 && span.iter().any(|&i| matches!(&body[i], Line::Ins(o, _) if o.starts_with("MOVS"))) {
+                    let e = *span.last().unwrap();
                     for &i in &span {
                         let other = matches!(&body[i], Line::Ins(o, a) if !o.starts_with("MOVS") && reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != Reg::W(0) && t.2 != Reg::W(3) && !words(t.2).contains(&0)));
-                        if !other {
+                        if !other && !scratch_rw0(&body, i, k, e) {
                             fixed[i] = true;
                         }
                     }
@@ -10707,7 +10724,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     let all = std::env::var("NOMOVSFIXW").is_ok();
                     for j in k..=e {
                         let other = matches!(&body[j], Line::Ins(o, a) if !o.starts_with("MOVS") && reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != Reg::W(0) && t.2 != Reg::W(3) && !words(t.2).contains(&0)));
-                        if all || !other {
+                        if all || !other && !scratch_rw0(&body, j, k, e) {
                             fixed[j] = true;
                         }
                     }

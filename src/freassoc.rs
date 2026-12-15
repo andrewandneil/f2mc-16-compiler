@@ -324,6 +324,15 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         let x = peel(e);
         matches!(x.kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_) | ExprKind::Member(..) | ExprKind::Deref(..))
             || matches!(&x.kind, ExprKind::Cast(y, _) if matches!(peel(y).kind, ExprKind::Var(..) | ExprKind::Member(..) | ExprKind::Deref(..)))
+            // (converted twice: `(double)(float)gul` (NOFRSIMPLE2; fuzz seed
+            // 1847 f2 at -O 4, a different last bit))
+            || std::env::var("NOFRSIMPLE2").is_err() && matches!(&x.kind, ExprKind::Cast(..)) && {
+                let mut y = x;
+                while let ExprKind::Cast(z, _) = &y.kind {
+                    y = peel(z);
+                }
+                matches!(y.kind, ExprKind::Var(..) | ExprKind::Member(..) | ExprKind::Deref(..))
+            }
     }
     // (plain objects, or operations of them at any depth (probe t8);
     // NOFROPDEEP: one level)
@@ -587,6 +596,20 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
                 x = apply(x, &hv[i]);
             }
             HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
+            return Some(x);
+        }
+        // (operations with conversions or copies: the others first, made
+        // and applied, then the operations, each in their own order
+        // (NOFROPLAST2; gold u23 t1, t3, u24 v1-v8; fuzz seed 1847 f2 at
+        // -O 4, a different last bit))
+        let opl = |y: &Expr| matches!(peel(y).kind, ExprKind::Bin(..));
+        if std::env::var("NOFROPLAST2").is_err() && hv.iter().any(|y| opl(y.0)) && hv.iter().any(|y| !opl(y.0)) {
+            let (a, b): (Vec<Expr>, Vec<Expr>) = src.into_iter().partition(|y| !opl(y));
+            src = a.into_iter().chain(b).collect();
+            HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
+            for y in hv.iter().rev().filter(|y| !opl(y.0)).chain(hv.iter().rev().filter(|y| opl(y.0))) {
+                x = apply(x, y);
+            }
             return Some(x);
         }
         HGROUPS.with(|g| g.borrow_mut().push((e.line, src)));
@@ -927,6 +950,11 @@ fn firstkey(e: &mut Expr) {
 
 fn walk(e: &mut Expr, in_chain: bool) {
     let root = !in_chain && matches!(&peel(e).kind, ExprKind::Bin(op, ..) if fam(*op).is_some()) && e.ty.is_float();
+    // (a root left as written, one operand negated: the other a chain of
+    // its own (NOFRNEGSPLIT; gold u21 s1, s8, u22 d1, d8; fuzz seed 1907
+    // f4 at -K SIZE, a different last bit): `((a * b) * 11.2) * (-a)` is
+    // `((11.2 * a) * b) * (-a)`)
+    let mut kept = false;
     if root {
         let mut bad = false;
         crate::ast::walk_expr(e, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0);
@@ -941,7 +969,9 @@ fn walk(e: &mut Expr, in_chain: bool) {
                 let top = src.clone();
                 unswap(&mut src, f, &top);
             }
-            if let Some(mut n) = reorder(&src) {
+            let ro = reorder(&src);
+            kept = ro.is_none();
+            if let Some(mut n) = ro {
                 if std::env::var("NOFRKEY").is_err() {
                     firstkey(&mut n);
                 }
@@ -965,6 +995,10 @@ fn walk(e: &mut Expr, in_chain: bool) {
         ExprKind::Bin(_, a, b) => {
             let ia = f.map_or(false, |f| link(a, f, &ty).is_some());
             let ib = f.map_or(false, |f| link(b, f, &ty).is_some());
+            let neg = |x: &Expr| matches!(&peel(x).kind, ExprKind::Un(crate::ast::UnOp::Neg, _));
+            let split = kept && std::env::var("NOFRNEGSPLIT").is_err();
+            let ia = ia && !(split && neg(b));
+            let ib = ib && !(split && neg(a));
             walk(a, ia);
             walk(b, ib);
         }

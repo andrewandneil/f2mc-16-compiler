@@ -506,6 +506,68 @@ at every level.
   copy of b went through RW1 and RW4 and lost it, the store going to
   another element. With the index held the original copies through RW4
   and RW5 (-O 0: RW0 and RW4) (NODNEGIX1; probe l78j j5).
+- Wrong code fixed (fuzz seed 1851 f4 at -O 4, from the in-place set
+  above): `float x2 = (k ? b : a);` read `(double)a` first in the `?:`'s
+  second arm, so the shared value was set there only and the later reads
+  read it unset when k was not 0. The original converts a in the arm by
+  itself and shares from the first statement that always reads it
+  (NOFCFIRSTA; probe l78k k7); the set is made in place only when that
+  read is not in a `?:` arm or the right of `&&`, `||` (NOFCINCOND).
+- Wrong code fixed (fuzz seed 1920 f4 at -O 1, -O 3; master runs it
+  right): `*pd = (k ? x0 : (b * b))` with k a register variable. pd's
+  address was loaded into RW0 before the test (pin_dcond), k was given
+  RW0 and the address RW1 by the finalisation, but the first arm's copy,
+  kept whole as a block copy that saves RW0 (opt.rs), still read the
+  destination as `MOVW A, RW0` and copied to address k. Within a copy's
+  span only RW0's save, count and restore now keep RW0; a read of the
+  address follows its rename (NOMOVSFIXR; probe l78k k8). The original
+  gives k RW1 when RW0 holds the address (k8: still differs, open).
+- Wrong value fixed (fuzz seed 1932 f4 at -O 3, master too): `for (j = 0;
+  j < 3; j++) { ps->d = (-b) * ((a / a) + (-b)); } gs.d = f2(...);
+  return -b;`. The original makes -b once and returns it from its slot;
+  we returned it by the direct form (sign byte, then a 7-byte MOVSI from
+  b), whose copy runs over its own source (the 1579 hazard). The unrolled
+  loop is a block of its own: fcse now takes a block of expressions alone
+  as part of the list around it, sharing into and across it, and puts it
+  back after (NOFCSPLICE; probe l78k k9). Two temporaries: the latest
+  made first, nearest the frame link (NOFCTREV, 1932); k9 has the
+  opposite order in the original (open).
+- -O 4 chains (learnt from the original's output, probes u21-u24, l78k
+  k1-k6; fuzz seeds 1907 f4 at -K SIZE and 1847 f2 at -O 4, a different
+  last bit, master too):
+  - a root left as written because one operand is negated: the other
+    operand is a chain of its own: `((a * b) * 11.2) * (-a)` is
+    `((11.2 * a) * b) * (-a)` (NOFRNEGSPLIT);
+  - `(double)(float)gul`, converted twice, is a plain object's conversion
+    for a worked-out term (NOFRSIMPLE2);
+  - a sum of conversions and operations (no `-`): the conversions made
+    into their slots first, then the operations, each in source order;
+    applied in the same split, conversions first (NOFROPLAST2; u24 v1-v8
+    but v7, where a plain term is subtracted and the original applies the
+    added conversions in the order made: open).
+- Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
+  in an `if`'s else arm whose condition reads x1, a float local copy of a
+  kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the
+  original as `-(x1 * ((-536.109f / 881.523f) * a))`, the constants
+  folded; every simpler shape tried (u25 w1-w8, z1-z5) is made as
+  written, as we do.
+- Seed 1872 (fuzz, -O 1; master too): `x1 += -(k ? gs.d : (double)gu);`
+  refused as `double temporary not planned`: the negated right operand
+  was spilled whole, a slot the planner did not have. The original makes
+  the ?: in its own temporary, pushes a, then the temporary with its sign
+  flipped (`SWAPW`, `XORW A, #32768`), at -O 0 and -O 1 (r46 m6 g, i, j;
+  NODNEGCQ; probe l78l n5-n7). The original fails on `x - (-(?:))`
+  itself (create_rn_inf, as `gd[k & 3] -= -b`).
+- Wrong code fixed (seed 1872 f5 at -O 0, newly reached once the file
+  compiled; float only, master is right): `ps->d = c ? (-a) : -232.175;`
+  with the pointer kept in its word at the frame's top stored the
+  constant arm through RW0, loaded only in the first arm. RW0 is loaded
+  from the word again after any label since its load (NOPINWLBL); the
+  original loads it at the start of each arm (r46 n2; probe l78l n2).
+- -O 0, a double ?: stored through the pointer word, an arm a double ?:
+  itself: the inner ?: made in the ?:'s temporary (the frame's top,
+  `LINK #10` with the word), then copied through the word by the block
+  copy, as a variable arm is (NODARMQ; r46 n1, n3, n4; probe l78l n1-n4).
 - The original fails on `gd[k & 3] -= -b;` (k an int parameter, every level):
   `Internal Error at BE4@r_table.c@create_rn_inf()@443 /*The type is not
   exist process.*/` (a probe line, dropped from l78j).

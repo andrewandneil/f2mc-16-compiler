@@ -155,6 +155,23 @@ fn replace(e: &mut Expr, key: &str, t: &Expr) -> usize {
     n
 }
 
+/// `key` read where e is always worked out whole (not in a `?:`'s arm or
+/// the right of `&&` or `||`).
+fn always(e: &Expr, key: &str) -> bool {
+    if e.ty.is_float() && fkey(e) == key {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::Cond(c, ..) => always(c, key),
+        ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) => always(a, key),
+        _ => {
+            let mut hit = false;
+            walk_children(e, &mut |x| hit |= always(x, key));
+            hit
+        }
+    }
+}
+
 fn find<'e>(e: &'e Expr, key: &str) -> Option<&'e Expr> {
     let mut hit = None;
     walk_expr(e, &mut |x| {
@@ -279,7 +296,13 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
         for (key, _) in &cs {
             // (the first statement holding it, then those after while
             // none writes its variables)
-            let Some(first) = (i..j).find(|&k| stmt_expr(&v[k]).map_or(false, |e| find(e, key).is_some())) else { continue };
+            // (from the first statement that always reads it: one read only
+            // in a `?:`'s arm or the right of `&&`, `||` is left as it is
+            // (NOFCFIRSTA; probe l78k k7, learnt from the original's
+            // output: `x2 = k ? b : a;` converts a in its arm, the later
+            // statements share theirs))
+            let fa = std::env::var("NOFCFIRSTA").is_err();
+            let Some(first) = (i..j).find(|&k| stmt_expr(&v[k]).map_or(false, |e| if fa { always(e, key) } else { find(e, key).is_some() })) else { continue };
             let x = find(stmt_expr(&v[first]).unwrap(), key).unwrap().clone();
             let mut vs = vec![];
             shape(&x, &mut vs);
@@ -392,7 +415,12 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
             // back (NOFCINPLACE; gold probe l78j j3, j4: `t = E` before the
             // statement kept E on the stack, the original stores it in
             // place); before the statement when read twice there)
-            if n_first == 1 && std::env::var("NOFCINPLACE").is_err() {
+            // (not when that read may not be made: in a `?:`'s arm or the
+            // right of `&&` or `||` (NOFCINCOND; wrong code before: fuzz
+            // seed 1851 f4 at -O 4, `float x2 = k ? b : a;` set the
+            // temporary in its second arm only, the later reads of
+            // `(double)a` reading it unset))
+            if n_first == 1 && std::env::var("NOFCINPLACE").is_err() && (std::env::var("NOFCINCOND").is_ok() || always(stmt_expr(&v[first]).unwrap(), &fkey(&t))) {
                 let tk = fkey(&t);
                 replace(stmt_expr_mut(&mut v[first]).unwrap(), &tk, &set);
             } else {
@@ -408,6 +436,9 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
     false
 }
 
+const MARK_B: u32 = u32::MAX - 0x46;
+const MARK_E: u32 = u32::MAX - 0x45;
+
 fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
     if std::env::var("DBGFCSE").is_ok() {
         if let Stmt::Block(v, ..) = s {
@@ -416,8 +447,49 @@ fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
     }
     match s {
         Stmt::Block(v, ..) => {
+            // (a block of expressions alone, an unrolled loop's: shared
+            // into and across, as one list, the block put back after
+            // (NOFCSPLICE; fuzz seed 1932 f4 at -O 3: `-b` read in the
+            // unrolled loop and returned after a call; the original makes
+            // it once, our direct `return -b` copied over its own source))
+            let sp = std::env::var("NOFCSPLICE").is_err();
+            let mut lines = vec![];
+            if sp {
+                let mut w = Vec::with_capacity(v.len());
+                for x in std::mem::take(v) {
+                    match x {
+                        Stmt::Block(b, l1, l2) if !b.is_empty() && b.iter().all(|y| matches!(y, Stmt::Expr(_) | Stmt::Empty(_))) => {
+                            lines.push((l1, l2));
+                            w.push(Stmt::Empty(MARK_B));
+                            w.extend(b);
+                            w.push(Stmt::Empty(MARK_E));
+                        }
+                        x => w.push(x),
+                    }
+                }
+                *v = w;
+            }
             v.iter_mut().for_each(|x| go(x, out));
             while once(v, out) {}
+            if sp && !lines.is_empty() {
+                let mut w = Vec::with_capacity(v.len());
+                let mut cur: Option<Vec<Stmt>> = None;
+                let mut li = lines.into_iter();
+                for x in std::mem::take(v) {
+                    match x {
+                        Stmt::Empty(MARK_B) => cur = Some(vec![]),
+                        Stmt::Empty(MARK_E) => {
+                            let (l1, l2) = li.next().unwrap();
+                            w.push(Stmt::Block(cur.take().unwrap(), l1, l2));
+                        }
+                        x => match &mut cur {
+                            Some(c) => c.push(x),
+                            None => w.push(x),
+                        },
+                    }
+                }
+                *v = w;
+            }
         }
         Stmt::If(_, a, b, _) => {
             go(a, out);
@@ -502,8 +574,15 @@ fn assigned_in(body: &Stmt) -> std::collections::HashSet<*const std::cell::RefCe
 }
 
 /// The temporaries early made, for the function's locals.
+/// (the latest made first, nearest the frame link: two shared values
+/// `-b` and a product of it, `-b` at @RW3-16 (NOFCTREV; fuzz seed 1932
+/// f4 at -O 3))
 pub fn temps() -> Vec<VarRef> {
-    TEMPS.with(|x| x.borrow().clone())
+    let mut v = TEMPS.with(|x| x.borrow().clone());
+    if std::env::var("NOFCTREV").is_err() {
+        v.reverse();
+    }
+    v
 }
 
 /// The temporaries made, for the function's locals.

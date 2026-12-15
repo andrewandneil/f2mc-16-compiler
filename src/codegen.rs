@@ -15182,6 +15182,16 @@ impl<'a> Gen<'a> {
                                         r = 4;
                                     }
                                 }
+                                // (never RL1, RW2:RW3 over the frame
+                                // pointer: a long held in RL0 (far data's
+                                // pointer for the store) puts it in RL2
+                                // (wrong code before: the frame pointer
+                                // overwritten; NONEGRL1; gold probe rq,
+                                // mrc-rtl member-cond-shift-crash COMPACT
+                                // and LARGE))
+                                if (2..4).contains(&r) && std::env::var("NONEGRL1").is_err() {
+                                    r = 4;
+                                }
                                 self.use_reg(r);
                                 self.use_reg(r + 1);
                                 self.emit("MOVL", &format!("RL{}, A", r / 2));
@@ -24631,7 +24641,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     let sp = self.spill_slot_n(1);
                     self.ev(&q);
                     self.store_mem(&sp, &q.ty);
-                    let c = strip_casts(r);
+                    let c = far_cst_val(r);
                     let t = self.cond_to_temp(c);
                     self.f.as_mut().unwrap().temp_next += 1;
                     self.use_reg(0);
@@ -32995,6 +33005,20 @@ fn cond_spill_compound(l: &Expr, r: &Expr) -> bool {
             || cond_spill_member(l).is_some())
 }
 
+/// far_cst's ?: : through a conversion of a long ?: to a word too
+/// (NOFARCSTLW).
+fn far_cst_val(r: &Expr) -> &Expr {
+    let sr = strip_casts(r);
+    if let ExprKind::Cast(x, false) = &sr.kind {
+        let x = strip_casts(x);
+        let m = Model { far_data: true, ..Model::default() };
+        if matches!(x.kind, ExprKind::Cond(..)) && x.ty.is_integer() && x.ty.size(&m) == 4 && sr.ty.is_integer() && sr.ty.size(&m) == 2 && std::env::var("NOFARCSTLW").is_err() {
+            return x;
+        }
+    }
+    sr
+}
+
 /// (-O 0, far data: `p->m = c ? x : y` through a far pointer variable:
 /// Some(true): the pointer kept in the ?:'s temporary (4 bytes), each arm
 /// stored through it; Some(false) (the ?: converted to a byte): the
@@ -33010,7 +33034,7 @@ fn far_cst(l: &Expr, r: &Expr) -> Option<bool> {
     if !matches!(q.kind, ExprKind::Var(_)) || !q.ty.is_far_ptr(&m) || l.ty.is_float() || l.ty.is_struct() {
         return None;
     }
-    let sr = strip_casts(r);
+    let sr = far_cst_val(r);
     let ExprKind::Cond(_, a, b) = &sr.kind else { return None };
     if has_call(sr) || calls_helper(sr) || inner_temps(sr) != 0 {
         return None;
@@ -33020,6 +33044,11 @@ fn far_cst(l: &Expr, r: &Expr) -> Option<bool> {
         return Some(true);
     }
     if lz == 1 && sr.ty.size(&m) == 2 && sr.ty.is_integer() {
+        return Some(false);
+    }
+    // (a word member from a long ?: made a word: the same (NOFARCSTLW;
+    // gold probe rq g1, g3, g5, mrc-rtl member-cond-shift-crash))
+    if lz == 2 && sr.ty.size(&m) == 4 && sr.ty.is_integer() && l.ty.is_integer() && !std::ptr::eq(sr, strip_casts(r)) {
         return Some(false);
     }
     None
@@ -33248,7 +33277,7 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             skip.push(strip_casts(r) as *const Expr);
         }
         ExprKind::Assign(None, l, r) if far_cst(l, r) == Some(false) => {
-            spill.push((strip_casts(r) as *const Expr, 4));
+            spill.push((far_cst_val(r) as *const Expr, 4));
         }
         ExprKind::Assign(None, l, r) if bf_and_spill(l, r) => {
             spill.push((strip_casts(r) as *const Expr, 2));

@@ -2085,10 +2085,21 @@ impl<'a> Gen<'a> {
         // (a negated computed right operand: into its temporary first,
         // then the operands in order (gold probe d16_neg f2))
         if let ExprKind::Un(UnOp::Neg, x) = &strip_dcasts(b).kind {
+            // (`-(?:)`: the ?: into its temporary first, then a, then the
+            // temporary with its sign flipped (NODNEGCQ; gold r45 m6 g, i, j
+            // at -O 0 and -O 1; we refused it before, `double temporary
+            // not planned`, fuzz seed 1872 at -O 1; the original fails on
+            // `x - (-(?:))` itself: create_rn_inf)
+            let cq = dcondop(x) && std::env::var("NODNEGCQ").is_err();
             if !is_lvalue(strip_dcasts(x)) && dconst_bits(x).is_none() && !heavy(a) && std::env::var("NODNEGPRE").is_err() {
-                let t = self.d_spill(x);
+                let t = if cq { None } else { Some(self.d_spill(x)) };
+                let mq = cq.then(|| self.d_cond_temp(strip_dcasts(x)));
                 self.d_push(a);
-                self.d_push_temp(t, !neg);
+                match (t, mq) {
+                    (Some(t), _) => self.d_push_temp(t, !neg),
+                    (None, Some(m)) => self.d_push_mem(&m, !neg),
+                    _ => unreachable!(),
+                }
                 let h = match op {
                     BinOp::Add => "FADDL",
                     BinOp::Sub => "FSUBL",
@@ -2382,6 +2393,22 @@ impl<'a> Gen<'a> {
         SNAPOK.with(|c| c.set(was));
     }
 
+    /// One arm of `l = c ? a : b`. -O 0, through the pointer word: an arm
+    /// that is a double ?: itself made in a temporary, then copied to l
+    /// (NODARMQ; gold r46 n1, n3, n4 at -O 0; fuzz seed 1872 f5).
+    fn d_arm(&mut self, l: &Expr, a: &Expr) {
+        if self.level() == 0 && pinw_word().is_some() && dcondop(a) && dbl(&strip_dcasts(a).ty) && std::env::var("NODARMQ").is_err() {
+            // (the ?:'s own temporary: the frame's, as d_cond_temp)
+            let v = new_dtemp(0, 9999);
+            v.borrow_mut().offset = self.cond_temp_off();
+            let tv = Expr { kind: ExprKind::Var(v), ty: l.ty.unqual(), line: l.line };
+            self.d_assign(None, &tv, strip_dcasts(a), false);
+            self.d_copy(l, &tv);
+            return;
+        }
+        self.d_assign(None, l, a, false);
+    }
+
     fn d_assign0(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
         if want {
             self.emit("???", "double assignment's value");
@@ -2546,13 +2573,13 @@ impl<'a> Gen<'a> {
                 if let Some(n) = arm_line {
                     self.line(n);
                 }
-                self.d_assign(None, l, a, false);
+                self.d_arm(l, a);
                 self.br("BRA", &end);
                 self.label(&else_l);
                 if let Some(n) = arm_line {
                     self.line(n);
                 }
-                self.d_assign(None, l, b, false);
+                self.d_arm(l, b);
                 self.label(&end);
             }
             ExprKind::Assign(None, l2, r2) => {
@@ -4648,7 +4675,13 @@ impl<'a> Gen<'a> {
     pub(super) fn pinw_reload(&mut self) {
         let Some((off, at)) = PINW.with(|c| c.get()) else { return };
         let w = Mem::Frame(off);
-        let clob = at == usize::MAX || self.out[at.min(self.out.len())..].iter().any(|l| matches!(l, Line::Ins(o, a) if a.starts_with("RW0,") || a.starts_with("RL0,") || o.starts_with("MOVS") || o.starts_with("CALL")));
+        // (a label since: reached by a path the load is not on, as the
+        // second arm of a ?: (NOPINWLBL; fuzz seed 1872 f5 at -O 0, wrong
+        // code: `ps->d = c ? (-a) : -232.175;` stored the constant
+        // through an RW0 loaded only in the first arm; the original loads
+        // it in each arm, r46 n2))
+        let lbl = std::env::var("NOPINWLBL").is_err();
+        let clob = at == usize::MAX || self.out[at.min(self.out.len())..].iter().any(|l| matches!(l, Line::Ins(o, a) if a.starts_with("RW0,") || a.starts_with("RL0,") || o.starts_with("MOVS") || o.starts_with("CALL")) || lbl && matches!(l, Line::Label(..)));
         if clob {
             self.emit("MOVW", &format!("RW0, {}", w.fmt()));
             PINW.with(|c| c.set(Some((off, self.out.len()))));
