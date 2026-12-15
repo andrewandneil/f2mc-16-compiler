@@ -49,6 +49,9 @@ thread_local! { static HI16ST: std::cell::Cell<*const Expr> = const { std::cell:
 // (-O 0: a long's mask made an int by an explicit cast, itself narrowed to a
 // byte: the long masked whole (NOLANDWB))
 thread_local! { static LANDWB: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
+// (the value a plain assignment narrows: NOLANDW applies only to it, not to
+// a return, an argument or an operand (NOLANDWST; gold probe lw; rtl rand))
+thread_local! { static LANDWST: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
 thread_local! { static RETBX: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
 // Where the last high word's ZEXTW ended (a widening right after: none more).
 thread_local! { static HI16AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
@@ -17000,7 +17003,7 @@ impl<'a> Gen<'a> {
         // (-O 0: a long masked by a low-word constant, made a word: the low
         // word masked only, the high not cleared (NOLANDW; gold probe lz
         // z1-z4; ext lifegrd.c heartbeatMGR))
-        if ts == 2 && fs == 4 && self.level() == 0 && std::env::var("NOLANDW").is_err() && !LANDWB.with(|c| std::ptr::eq(c.get(), x)) {
+        if ts == 2 && fs == 4 && self.level() == 0 && std::env::var("NOLANDW").is_err() && !LANDWB.with(|c| std::ptr::eq(c.get(), x)) && (LANDWST.with(|c| std::ptr::eq(c.get(), x)) || std::env::var("NOLANDWST").is_ok()) {
             if let ExprKind::Bin(BinOp::And, y, k) = &x.kind {
                 if let Some(k) = const_of(k).map(|k| k as u32).filter(|k| k >> 16 == 0 && y.ty.size(&self.m) == 4 && y.ty.is_integer() && x.ty.is_integer()) {
                     self.ev(y);
@@ -21086,6 +21089,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (the value a plain assignment narrows: NOLANDW's case)
+        LANDWST.with(|c| c.set(match (&op, &r.kind) { (None, ExprKind::Cast(x, _)) => &**x as *const Expr, _ => std::ptr::null() }));
         // (-O 0: x op= a value that calls: x read first and kept in a
         // register, the value made, then OPW A, RWn and the store; not a
         // word variable (NOOPCALLRW; gold probe oc; ext NDD21.c Test1_DIN0))
@@ -24807,6 +24812,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         && !has_call(sr) && (!float::is_lvalue(sr) || sr.ty.size(&self.m) != 4)
                         && !matches!(sr.kind, ExprKind::Const(_) | ExprKind::FConst(_))
                         && const_of(sr).is_none() && !sr.ty.is_struct()
+                        // (not a frame variable or member alone, nor a value read
+                        // through a pointer: as before, the address kept in
+                        // RL2 or ADB set first (NOFARLCOMPF; gold probe fs
+                        // s2-s4, s18; rtl _strto, _doprnt, fflush))
+                        && (std::env::var("NOFARLCOMPF").is_ok() || !(self.in_frame({ let mut y = sr; while let ExprKind::Cast(z, _) = &y.kind { y = z; } y }) || reads_ptr(sr)))
                     {
                         if calls_helper(sr) {
                             self.out.truncate(n_addr);
@@ -33133,6 +33143,17 @@ fn byte_step(e: &Expr) -> Option<(BinOp, &Expr, i64)> {
         }
     }
     None
+}
+
+/// A value that reads through a pointer (`*p`, `p->m`, `p[i]`).
+fn reads_ptr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Deref(_) => true,
+        ExprKind::Member(b, ..) => reads_ptr(b),
+        ExprKind::Cast(x, _) | ExprKind::Un(_, x) => reads_ptr(x),
+        ExprKind::Bin(_, a, b) => reads_ptr(a) || reads_ptr(b),
+        _ => false,
+    }
 }
 
 /// An expression computed in A alone (no register needed).
