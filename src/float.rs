@@ -3250,6 +3250,57 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
     }
     used[0] = false;
     used[4] = true;
+    // (its scratch RW1 as well in RW5, by the same tests (NOLEAFR5; gold
+    // probe cm m1, m6, m9))
+    if std::env::var("NOLEAFR5").is_ok() || !used[1] {
+        return;
+    }
+    let mut any1 = false;
+    for l in body.iter() {
+        if matches!(l, Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW1\"")) {
+            return;
+        }
+        let Some(a) = args(l) else { continue };
+        let toks: Vec<&str> = a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+        if toks.iter().any(|t| matches!(*t, "RW5" | "R2" | "R3" | "VW1")) {
+            return;
+        }
+        if toks.contains(&"RW1") {
+            any1 = true;
+            let mut s = a.as_str();
+            while let Some(i) = s.find("@RW1") {
+                let rest = &s[i + 4..];
+                let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+                if !ok {
+                    return;
+                }
+                s = rest;
+            }
+        }
+    }
+    if !any1 {
+        return;
+    }
+    for l in body.iter_mut() {
+        if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+            let mut out = String::new();
+            let mut cur = String::new();
+            for c in a.chars().chain(std::iter::once('\0')) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    cur.push(c);
+                } else {
+                    out.push_str(if cur == "RW1" { "RW5" } else { &cur });
+                    cur.clear();
+                    if c != '\0' {
+                        out.push(c);
+                    }
+                }
+            }
+            *a = out;
+        }
+    }
+    used[1] = false;
+    used[5] = true;
 }
 
 /// Optimized: a double computed and stored to an object at a fixed

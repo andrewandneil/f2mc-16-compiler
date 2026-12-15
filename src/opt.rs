@@ -6,6 +6,7 @@ use crate::codegen::Line;
 
 /// Statement-level rewrites of a function's body.
 pub fn optimize(mut body: Stmt) -> Stmt {
+    CTW.with(|m| m.borrow_mut().clear());
     KC_FOLDED.with(|m| m.borrow_mut().clear());
     KC_DEADCASE.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
@@ -155,6 +156,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     }
     if std::env::var("NOCONDT").is_err() {
         LVB.with(|m| m.borrow_mut().clear());
+        LQ_BF.with(|m| m.borrow_mut().clear());
         stmts(&mut body, &mut cond_temp);
     }
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOCONDARM").is_err() {
@@ -969,7 +971,7 @@ pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     each_expr(body, &mut |e| {
         crate::ast::walk_expr(e, &mut |x| {
             if let ExprKind::Var(v) = &x.kind {
-                if matches!(&*v.borrow().name, ".lv" | ".cxl" | ".pa" | ".ct" | ".lh" | ".lw" | ".fd" | ".sk" | ".ul" | ".df") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
+                if matches!(&*v.borrow().name, ".lv" | ".lq" | ".cxl" | ".pa" | ".ct" | ".lh" | ".lw" | ".fd" | ".sk" | ".ul" | ".df") && !out.iter().any(|o| Rc::ptr_eq(o, v)) {
                     out.push(v.clone());
                 }
             }
@@ -2457,6 +2459,63 @@ fn cond_temp(s: &mut Stmt) {
             }
         }
     }
+    // (-O 1 up, a logical value stored: through a register temporary set
+    // to 0, then to 1 by an if on it, no line of its own (NOLOGTMP; gold
+    // probes cq d1-e3, ext appLED))
+    if let ExprKind::Assign(None, l, r) = &e.kind {
+        let lv = strip_casts(r);
+        if OPT_LEVEL.with(|o| o.get()) >= 1 && std::env::var("NOLOGTMP").is_err() && matches!(lv.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))
+            && l.ty.is_integer() && l.ty.size(&Default::default()) <= 2 && l.ty.q & Q_VOLATILE == 0
+        {
+            let mut t = atemp(&lv.ty);
+            if let ExprKind::Var(x) = &t.kind {
+                x.borrow_mut().name = ".lv".into();
+            }
+            t.line = line;
+            let mut pre = vec![];
+            let mut late = vec![];
+            let mut l2 = (**l).clone();
+            // (the store's pointer first, in a register of its own (NOLOGTMPP);
+            // -K SIZE, a member's: last, just before the store (NOLOGTMPK))
+            let ks = KSIZE_ON.with(|c| c.get());
+            if std::env::var("NOLOGTMPP").is_err() && (!ks || std::env::var("NOLOGTMPK").is_err() && matches!(l2.kind, ExprKind::Member(..))) {
+                fn base(x: &mut Expr) -> Option<&mut Expr> {
+                    match &mut x.kind {
+                        ExprKind::Member(y, ..) if matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..)) => base(y),
+                        ExprKind::Deref(p) => Some(p),
+                        _ => None,
+                    }
+                }
+                let l2_bf = l2.clone();
+        if let Some(p) = base(&mut l2) {
+                    let pv = strip_casts(p);
+                    if matches!(&pv.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.name.starts_with('.') && b.ty.is_ptr() && b.ty.q & Q_VOLATILE == 0 }) {
+                        let mut tp = atemp(&p.ty);
+                        if let ExprKind::Var(x) = &tp.kind {
+                            x.borrow_mut().name = ".lq".into();
+                            if is_bitfield(&l2_bf) && !ks { LQ_BF.with(|m| m.borrow_mut().insert(vkey(x))); }
+                        }
+                        tp.line = line;
+                        let st = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(tp.clone()), Box::new(p.clone())), ty: p.ty.clone(), line });
+                        if ks { late.push(st); } else { pre.push(st); }
+                        *p = tp;
+                    }
+                }
+            }
+            let z = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(Expr { kind: ExprKind::Const(0), ty: lv.ty.clone(), line })), ty: lv.ty.clone(), line });
+            let one = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(Expr { kind: ExprKind::Const(1), ty: lv.ty.clone(), line })), ty: lv.ty.clone(), line });
+            let rv = if r.ty.size(&Default::default()) == lv.ty.size(&Default::default()) && r.ty.is_signed() == lv.ty.is_signed() { t.clone() } else { Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: r.ty.clone(), line } };
+            let store = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(l2), Box::new(rv)), ty: e.ty.clone(), line });
+            let z = if pre.is_empty() { z } else { let Stmt::Expr(mut x) = z else { unreachable!() }; x.line = 0; Stmt::Expr(x) };
+            pre.push(z);
+            pre.push(Stmt::If(lv.clone(), Box::new(one), None, NOLINE));
+            let store = if late.is_empty() { store } else { let Stmt::Expr(mut x) = store else { unreachable!() }; x.line = 0; Stmt::Expr(x) };
+            pre.extend(late);
+            pre.push(store);
+            *s = Stmt::Block(pre, line, 0);
+            return;
+        }
+    }
     let ExprKind::Assign(None, l, r) = &e.kind else { return };
     let ExprKind::Cond(..) = &strip_casts(r).kind else { return };
     let cv = strip_casts(r);
@@ -2518,6 +2577,38 @@ fn cond_temp(s: &mut Stmt) {
                         pre.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(ti.clone()), Box::new((**o).clone())), ty: o.ty.clone(), line }));
                         **o = ti;
                     }
+                }
+            }
+        }
+    }
+    // (the store's pointer first, in a register of its own (NOCONDTMPP;
+    // gold probe cq c1-c9))
+    if pre.is_empty() && std::env::var("NOCONDTMPP").is_err() && OPT_LEVEL.with(|o| o.get()) >= 1 && !KSIZE_ON.with(|c| c.get()) {
+        fn base(x: &mut Expr) -> Option<&mut Expr> {
+            match &mut x.kind {
+                ExprKind::Member(y, ..) if matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..)) => base(y),
+                ExprKind::Deref(p) => Some(p),
+                _ => None,
+            }
+        }
+        let l2_bf = l2.clone();
+        if let Some(p) = base(&mut l2) {
+            let pv = strip_casts(p);
+            if matches!(&pv.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.name.starts_with('.') && b.ty.is_ptr() && b.ty.q & Q_VOLATILE == 0 }) {
+                let mut tp = atemp(&p.ty);
+                if let ExprKind::Var(x) = &tp.kind {
+                    x.borrow_mut().name = ".lq".into();
+                    if is_bitfield(&l2_bf) { LQ_BF.with(|m| m.borrow_mut().insert(vkey(x))); }
+                }
+                tp.line = line;
+                pre.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(tp.clone()), Box::new(p.clone())), ty: p.ty.clone(), line }));
+                *p = tp;
+                // (a word stored: the value straight from A, no temporary
+                // (gold probe cq c2, c4))
+                if l2.ty.size(&Default::default()) == 2 && cv.ty.size(&Default::default()) == 2 && !is_bitfield(&l2) && !reuse && std::env::var("NOCONDTMPPW").is_err() {
+                    pre.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(l2), r.clone()), ty: e.ty.clone(), line: 0 }));
+                    *s = Stmt::Block(pre, line, 0);
+                    return;
                 }
             }
         }
@@ -3956,7 +4047,8 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         let _ = it.next();
                         matches!(it.next(), Some(Line::Ins(o, _)) if o == "ADDSP") || matches!(out.iter().rev().filter(|x| !matches!(x, Line::Dbg(_))).nth(1), Some(Line::Label(_)))
                     };
-                    let reads_ah = reads_ah || !was_load && after_addsp && std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && (n.starts_with('_') || std::env::var("NOKEEPRLGP").is_err() && a.starts_with("A, VW") && (n.starts_with("@VW") || n.starts_with("@RW")) && !n.contains('+') || std::env::var("NOKEEPRLGF").is_err() && a.starts_with("A, VW") && n.starts_with("@RW3+")) && n.ends_with(", A"));
+                    let lqrl = out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}lqrl"));
+                    let reads_ah = reads_ah || !lqrl && !was_load && after_addsp && std::env::var("NOKEEPRLG").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && (n.starts_with('_') || std::env::var("NOKEEPRLGP").is_err() && a.starts_with("A, VW") && (n.starts_with("@VW") || n.starts_with("@RW")) && !n.contains('+') || std::env::var("NOKEEPRLGF").is_err() && a.starts_with("A, VW") && n.starts_with("@RW3+")) && n.ends_with(", A"));
                     if !reads_ah {
                         continue;
                     }
@@ -8540,9 +8632,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     if std::env::var("NODEREF012").is_err() {
         each_expr(body, &mut |e| {
             let mut lhs: std::collections::HashSet<*const Expr> = Default::default();
+            let mut dlhs: std::collections::HashSet<*const Expr> = Default::default();
             crate::ast::walk_expr(e, &mut |x| {
                 if let ExprKind::Assign(None, l, _) = &x.kind {
                     lhs.insert(&**l as *const Expr);
+                    dlhs.insert(&**l as *const Expr);
                 }
                 // (a member at a displacement: @RWn+d serves; one stored at
                 // none needs @RW0..@RW2 all the same (NODEREFST; gold probe
@@ -8553,7 +8647,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     }
                 }
                 if let ExprKind::Deref(p) = &x.kind {
-                    if !lhs.contains(&(x as *const Expr)) {
+                    // (a logical value's store's pointer: stored through at
+                    // none as well (gold probe cq c4, d4))
+                    let lq = std::env::var("NOLOGTMPP0").is_err() && dlhs.contains(&(x as *const Expr)) && matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".lq");
+                    if !lhs.contains(&(x as *const Expr)) || lq {
                         if let ExprKind::Var(v) = &strip_casts(p).kind {
                             if v.borrow().ty.is_ptr() {
                                 deref0.insert(vkey(v));
@@ -8914,7 +9011,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let lvbo = |v: &VarRef, o: &VarRef| lvb(v) && !lvb(o) && !anyg && w.get(&vkey(o)).copied().unwrap_or(0) < 2 * w.get(&vkey(v)).copied().unwrap_or(0);
     // (a negated conditional's test value: first (NOCTNFIRST; tuner_fm_select))
     let ctf = |v: &VarRef| std::env::var("NOCTNFIRST").is_err() && CTN.with(|m| m.borrow().contains(&vkey(v)));
+    // (a bit-field store's pointer put aside: before the logical value
+    // (NOLOGTMPP0; gold probe cq c3, d3, ext appLED))
+    let lqb = |v: &VarRef| std::env::var("NOLOGTMPP0").is_err() && LQ_BF.with(|m| m.borrow().contains(&vkey(v)));
+    let ctw = |v: &VarRef| std::env::var("NOCTWLOW").is_err() && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)));
     order.sort_by(|a, b| {
+        if ctw(a.1) && !ctw(b.1) { return std::cmp::Ordering::Less; }
+        if ctw(b.1) && !ctw(a.1) { return std::cmp::Ordering::Greater; }
+        if lqb(a.1) && &*b.1.borrow().name == ".lv" { return std::cmp::Ordering::Less; }
+        if lqb(b.1) && &*a.1.borrow().name == ".lv" { return std::cmp::Ordering::Greater; }
         if ctf(a.1) && !ctf(b.1) { return std::cmp::Ordering::Less; }
         if ctf(b.1) && !ctf(a.1) { return std::cmp::Ordering::Greater; }
         if lvbo(a.1, b.1) { return std::cmp::Ordering::Less; }
@@ -9808,6 +9913,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // kept global's address: kept low)
         let regs: &[u8] = if std::env::var("NOLEAFG").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && (v.borrow().name.starts_with(".cse") || &*v.borrow().name == ".lv") && live.iter().any(|x| &*x.borrow().name == ".g" && out.contains_key(&vkey(x))) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if solo { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        // (a logical value stored through a pointer held low: low as well
+        // (NOLOGTMPP0; gold probe cq d4, d5))
+        // (a member's kept test value, a pointer kept low too: low, first
+        // (NOCTWLOW; gold probe rx y2-y4))
+        let ctwl = std::env::var("NOCTWLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)));
+        let regs: &[u8] = if ctwl { &[0, 1, 2, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOLOGTMPP0").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && &*v.borrow().name == ".lv" && live.iter().any(|x| &*x.borrow().name == ".lq" && deref0.contains(&vkey(x))) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if lhhi && regs == &[4, 5, 2, 1, 0, 6, 7] && !v.borrow().name.starts_with('.') && {
             let sp = |k: VKey| (fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)), fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)));
             live.iter().any(|x| &*x.borrow().name == ".lh" && (inter.contains(&(k, vkey(x))) || inter.contains(&(vkey(x), k))) && matches!((sp(k), sp(vkey(x))), ((Some(a), Some(b)), (Some(c), Some(d))) if a <= c && b > d))
@@ -14329,6 +14441,9 @@ thread_local! {
     pub static CSB_ELSE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a conditional's word temporary for a bit field
     pub static LVB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// Logical values' pointers put aside for a bit-field's store.
+    pub static LQ_BF: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    pub static CTW: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a negated conditional's test value
     pub static CTN: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a nested loop's copy of a hoisted value: (copy, source)
@@ -21384,16 +21499,16 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     bf_elseif(c, b, out);
                 }
                 if let Some(b) = b {
-                    try_else_step(c, b, out);
+                    try_else_step(c, b, out, false);
                 } else if std::env::var("NOCSEIFT").is_err() {
                     // (the then arm: x = x + k, no else)
                     let first = match &**a {
                         Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
                         s => Some(s),
                     };
-                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..)) || std::env::var("NOCSEIFTINC").is_err() && matches!(&e.kind, ExprKind::IncDec(..))) {
+                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..)) || std::env::var("NOCSEIFWC").is_err() && matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..)) || std::env::var("NOCSEIFTINC").is_err() && matches!(&e.kind, ExprKind::IncDec(..)) && !(std::env::var("NOCSEIFTBF").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && { let mut b = false; crate::ast::walk_expr(e, &mut |x| b |= matches!(x.kind, ExprKind::Member(_, _, _, Some(_)))); b })) {
                         let n = out.len();
-                        try_else_step(c, a, out);
+                        try_else_step(c, a, out, true);
                         if out.len() > n {
                             go(a, out);
                             return;
@@ -21975,21 +22090,40 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
     }
     // (a global's field compared with a constant, the else arm stepping it
     // first: its value kept from the test)
-    fn try_else_step(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>) {
+    fn try_else_step(c: &mut Expr, b: &mut Stmt, out: &mut Vec<VarRef>, then: bool) {
         if std::env::var("NOCSEIFF").is_ok() {
             return;
         }
-        let ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r) = &strip_casts(c).kind else { return };
-        if const_val(strip_casts(r)).is_none() {
-            return;
-        }
-        let f = strip_casts(l).clone();
-        if !is_bitfield(&f) || f.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+        // (the then arm stepping a word reached through a member or a
+        // pointer, not a variable, that the test read: its value kept the
+        // same way, the test anything plain (NOCSEIFW; gold probes rv, rw;
+        // ext Timer.c ReloadTimer0))
+        let wm = |f: &Expr| then && std::env::var("NOCSEIFW").is_err() && !is_bitfield(f) && matches!(f.kind, ExprKind::Member(..) | ExprKind::Deref(_))
+            && f.ty.is_integer() && matches!(f.ty.size(&Model::default()), 2 | 4) && (f.ty.size(&Model::default()) == 2 || std::env::var("NOCSEIFWL").is_err()) && f.ty.q & (Q_VOLATILE | Q_IO) == 0;
+        let f = match &strip_casts(c).kind {
+            ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r) => {
+                let f = strip_casts(l).clone();
+                if const_val(strip_casts(r)).is_none() {
+                    let mut bad = false;
+                    crate::ast::walk_expr(r, &mut |x| bad |= matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || x.ty.q & (Q_VOLATILE | Q_IO) != 0);
+                    if bad || !wm(&f) {
+                        return;
+                    }
+                }
+                f
+            }
+            _ if wm(strip_casts(c)) => strip_casts(c).clone(),
+            _ => return,
+        };
+        let wmf = wm(&f);
+        if !is_bitfield(&f) && !wmf || f.ty.q & (Q_VOLATILE | Q_IO) != 0 {
             return;
         }
         let mut gl = false;
         crate::ast::walk_expr(&f, &mut |x| gl |= matches!(&x.kind, ExprKind::Var(v) if { let vb = v.borrow(); (vb.global || matches!(vb.storage, Storage::Extern | Storage::Static)) && vb.ty.q & (Q_VOLATILE | Q_IO) == 0 }));
-        if !gl {
+        // (any word member: a local's or through a parameter too
+        // (NOCSEIFWG; gold probe rx))
+        if !gl && !(wmf && std::env::var("NOCSEIFWG").is_err()) {
             return;
         }
         let key = sx(&f);
@@ -21999,6 +22133,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         };
         // (an else-if testing it again: that test reads the value kept)
         let rel = matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) | ExprKind::Assign(..));
+        if wmf && matches!(first, Some(Stmt::If(..))) {
+            return;
+        }
         if let (Some(Stmt::If(c2, ..)), true) = (&first, std::env::var("NOCSEIFF2").is_err()) {
             // (an == chain on the field: not)
             // (after ==: only an ordering of the field next)
@@ -22097,6 +22234,11 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         let Some(Stmt::Expr(e1)) = first else { return };
         let step: i64 = match &e1.kind {
             ExprKind::IncDec(inc, _, x) if sx(strip_casts(x)) == key => if *inc { 1 } else { -1 },
+            // (x += k, x -= k: the same (NOCSEIFWC; gold probe rv v6, v8))
+            ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub)), x, k) if wmf && std::env::var("NOCSEIFWC").is_err() && sx(strip_casts(x)) == key => match const_val(strip_casts(k)) {
+                Some(k) => if *op == BinOp::Add { k } else { -k },
+                None => return,
+            },
             ExprKind::Assign(None, x, r) if sx(strip_casts(x)) == key => match &strip_casts(r).kind {
                 ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub), y, k) if sx(strip_casts(y)) == key => match const_val(strip_casts(k)) {
                     Some(k) => if *op == BinOp::Add { k } else { -k },
@@ -22144,12 +22286,16 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             return;
         }
         let line = e1.line;
-        let it = Ty::int();
-        let tv_int = Expr { kind: ExprKind::Cast(Box::new(Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line }), true), ty: it.clone(), line };
+        let long = f.ty.size(&Model::default()) == 4;
+        let it = if long { ty.clone() } else { Ty::int() };
+        let tv_int = if long { Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line } } else { Expr { kind: ExprKind::Cast(Box::new(Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line }), true), ty: it.clone(), line } };
         let k = Expr { kind: ExprKind::Const(step.abs()), ty: it.clone(), line };
         let sum = Expr { kind: ExprKind::Bin(if step > 0 { BinOp::Add } else { BinOp::Sub }, Box::new(tv_int), Box::new(k)), ty: it.clone(), line };
         let rhs = Expr { kind: ExprKind::Cast(Box::new(sum), true), ty: f.ty.clone(), line };
         *e1 = Expr { kind: ExprKind::Assign(None, Box::new(f.clone()), Box::new(rhs)), ty: f.ty.clone(), line };
+        if wmf {
+            CTW.with(|m| m.borrow_mut().insert(vkey(&tv)));
+        }
         out.push(tv);
     }
     fn try_if(c: &mut Expr, a: &mut Stmt, out: &mut Vec<VarRef>) {
