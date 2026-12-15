@@ -15,6 +15,10 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if OPT_LEVEL.with(|l| l.get()) >= 4 {
         crate::kmerge::merge_steps(&mut body);
     }
+    // (-O 4: a conditional stored through a local's pointer made an if (condsplit))
+    if OPT_LEVEL.with(|l| l.get()) >= 4 {
+        crate::condsplit::run(&mut body);
+    }
     KC_FOLDED.with(|m| m.borrow_mut().clear());
     KC_DEADCASE.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
@@ -2553,7 +2557,8 @@ fn cond_temp(s: &mut Stmt) {
     }
     // (an element at a constant address: stored in each arm (NOCONDFIX;
     // gold probe f04_condst b1))
-    if matches!(r.kind, ExprKind::Cond(..)) && matches!(l.kind, ExprKind::Deref(_)) && std::env::var("NOCONDFIX").is_err() && crate::codegen::fixed_lvalue(l) {
+    // (a member at a fixed address too (NOCONDFIXM; f04_condst b3, `gt.m`))
+    if matches!(r.kind, ExprKind::Cond(..)) && (matches!(l.kind, ExprKind::Deref(_)) || std::env::var("NOCONDFIXM").is_err() && matches!(l.kind, ExprKind::Member(..))) && std::env::var("NOCONDFIX").is_err() && crate::codegen::fixed_lvalue(l) {
         return;
     }
     let reuse = std::env::var("NOCONDRE").is_err()

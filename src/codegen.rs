@@ -6841,6 +6841,9 @@ impl<'a> Gen<'a> {
             Stmt::Empty(l) if float::if_gone_labels(*l) > 0 => {
                 self.label_n += float::if_gone_labels(*l);
             }
+            // (an if made from a stored conditional: one label fewer (condsplit))
+            Stmt::Empty(l) if *l == crate::condsplit::SPLIT_MARK => self.label_n = self.label_n.saturating_sub(1),
+            Stmt::Empty(l) if *l == crate::condsplit::SPLIT_END => self.label_n += 1,
             // (a loop unrolled whole: its labels (funroll))
             Stmt::Empty(l) if (crate::funroll::UNR_LATE_END..=crate::funroll::UNR_SKIP2).contains(l) => self.unr_whole_mark(*l),
             Stmt::Empty(l) if *l == crate::opt::CONDARM_GONE => {
@@ -23229,10 +23232,46 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // the pointer spilled, the ?: into its temporary, then the store
             let (pb, d) = ptr_disp(l).unwrap();
             let pbs = strip_casts(pb);
-            let sp = self.spill_slot();
+            let csw = sz == 2 && std::env::var("NOCSPTRW").is_err();
+            let sp = if csw { self.spill_slot_n(0) } else { self.spill_slot() };
             self.ev(pbs);
             self.store_mem(&sp, &pbs.ty);
             let c = strip_casts(r);
+            // (a word: stored in each arm through the spilled pointer, no
+            // temporary (NOCSPTRW; gold probe l78s s1-s6 at -O 0))
+            if csw {
+                self.f.as_mut().unwrap().temp_next += 1;
+                let ExprKind::Cond(cc, a, b) = &c.kind else { unreachable!() };
+                let skip1 = self.tskip1();
+                if skip1 {
+                    self.label_n += 1;
+                }
+                let lelse = self.new_label();
+                let lend = self.new_label();
+                if !skip1 {
+                    self.label_n += 1;
+                }
+                self.cond(cc, false, &lelse);
+                for (k, x) in [a, b].into_iter().enumerate() {
+                    let x = if x.ty.size(&self.m) == sz { (**x).clone() } else { Expr { kind: ExprKind::Cast(x.clone(), true), ty: ty.clone(), line: x.line } };
+                    if d == 0 {
+                        self.ev(&x);
+                        self.emit("MOVW", &format!("A, {}", sp.fmt()));
+                        self.emit("MOVW", "@AL, AH");
+                    } else {
+                        self.use_reg(0);
+                        self.emit("MOVW", &format!("RW0, {}", sp.fmt()));
+                        self.ev(&x);
+                        self.store_mem(&Mem::Reg(0, d), &ty);
+                    }
+                    if k == 0 {
+                        self.br("BRA", &lend);
+                        self.label(&lelse);
+                    }
+                }
+                self.label(&lend);
+                return;
+            }
             let t = self.cond_to_temp(c);
             self.f.as_mut().unwrap().temp_next += 1;
             if d == 0 {
@@ -33810,7 +33849,14 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             spill.push((strip_casts(r) as *const Expr, 2));
         }
         ExprKind::Assign(None, l, r) if cond_spill_ptr(l, r) => {
-            spill.push((strip_casts(r) as *const Expr, 2));
+            // (a word: stored in each arm, no temporary, the pointer's
+            // slot alone (NOCSPTRW))
+            if l.ty.size(&m) == 2 && std::env::var("NOCSPTRW").is_err() {
+                v.push(2);
+                skip.push(strip_casts(r) as *const Expr);
+            } else {
+                spill.push((strip_casts(r) as *const Expr, 2));
+            }
         }
         ExprKind::Assign(None, l, r) if cond_spill_index(l, r).is_some() => {
             // (far data: a long index)

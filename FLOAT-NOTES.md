@@ -625,10 +625,24 @@ at every level.
   (`*.g`) is guarded too (NOGUGPTR; u32 u.c). Open: the original's
   numbers for such a loop whose body reads the counter are one higher
   after it (u32 v.c a-c), likely a weighed and refused unroll.
-- -O 4 `*p = k ? ga : gb;` with p a parameter: the original leaves p in
-  its frame slot and stores with `MOVW A, p; MOVW @AL, AH` after the
-  join, as it does `if (k) *p = ga; else *p = gb;` (which matches); at
-  -O 3 it puts p in RW0 first (u33 a.c a1, a2, a5, a7; open).
+- -O 4 and -K `*p = k ? ga : gb;` with p a local's or parameter's
+  pointer: the original compiles it as `if (k) *p = ga; else *p = gb;`,
+  p left in its frame slot, the store after the join (`MOVW A, p; MOVW
+  @AL, AH`; `p[1]`: RW4 loaded in each arm), the test and arms with the
+  statement's line, the store with the next; its labels numbered as the
+  conditional's, the spare last (condsplit.rs, NOCONDSPLIT; gold u33,
+  probe l78s). A byte keeps the conditional (its value in RW4 first:
+  l78s s7, open); `*p += k ? ga : gb` is not split (u33 a9, open).
+- -O 0, the same word store through a pointer variable: the pointer
+  spilled, then in each arm the value and the store through the slot,
+  no ?: temporary (`MOVW A, ga; MOVW A, @RW3-2; MOVW @AL, AH`; `p[1]`:
+  RW0 from the slot in each arm); the frame holds the pointer's slot
+  alone. A byte keeps the temporary (NOCSPTRW; gold probe l78s s1-s7).
+- `gt.m = k ? ga : gb;` (a member at a fixed address) is stored in each
+  arm from -O 1, as `ga2[3] = ...` already was, not through a register
+  temporary (NOCONDFIXM; gold probe f04_condst b3). `ga2[k] = ...`
+  (b6, the index first into RW0, then `MOVW @RW0+_ga2, A` after the
+  join) is open.
 - Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
   in an `if`'s else arm whose condition reads x1, a float local copy of a
   kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the

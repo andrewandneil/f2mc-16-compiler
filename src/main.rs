@@ -9,6 +9,7 @@ mod freassoc;
 mod fcse;
 mod ffactor;
 mod funroll;
+mod condsplit;
 mod kmerge;
 mod lex;
 mod opt;
