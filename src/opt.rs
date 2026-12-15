@@ -25,6 +25,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
             KC_ADDR.with(|c| c.set(false));
         }
     }
+    if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOCOPYPARAM").is_err() {
+        copy_param(&mut body);
+    }
     if OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOSWCONST").is_err() {
         stmts(&mut body, &mut switch_default_only);
     }
@@ -2781,6 +2784,117 @@ pub fn atemp(ty: &Ty) -> Expr {
 }
 
 /// Each statement, depth first.
+/// A local set once, from a parameter never written, then read only in
+/// the statements straight after: the parameter read there instead, the
+/// local optimised away, its setting's line kept (NOCOPYPARAM; gold probe
+/// it4 m1-m4; ext timers.c init_timer).
+fn copy_param(body: &mut Stmt) {
+    let mut taken: std::collections::HashSet<VKey> = Default::default();
+    let mut writes: std::collections::HashMap<VKey, usize> = Default::default();
+    let mut reads: std::collections::HashMap<VKey, usize> = Default::default();
+    fn scan(e: &Expr, taken: &mut std::collections::HashSet<VKey>, writes: &mut std::collections::HashMap<VKey, usize>, reads: &mut std::collections::HashMap<VKey, usize>, lhs: bool) {
+        match &e.kind {
+            ExprKind::Var(v) => {
+                if lhs { *writes.entry(vkey(v)).or_default() += 1; } else { *reads.entry(vkey(v)).or_default() += 1; }
+            }
+            ExprKind::Addr(x) => {
+                let mut y = &**x;
+                loop {
+                    match &y.kind {
+                        ExprKind::Member(z, ..) | ExprKind::Cast(z, _) => y = z,
+                        _ => break,
+                    }
+                }
+                if let ExprKind::Var(v) = &y.kind { taken.insert(vkey(v)); }
+                scan(x, taken, writes, reads, false);
+            }
+            ExprKind::Assign(op, l, r) => {
+                scan(l, taken, writes, reads, true);
+                if op.is_some() { scan(l, taken, writes, reads, false); }
+                scan(r, taken, writes, reads, false);
+            }
+            ExprKind::IncDec(_, _, x) => {
+                scan(x, taken, writes, reads, true);
+                scan(x, taken, writes, reads, false);
+            }
+            ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => { scan(a, taken, writes, reads, false); scan(b, taken, writes, reads, false); }
+            ExprKind::Cond(a, b, c) => { scan(a, taken, writes, reads, false); scan(b, taken, writes, reads, false); scan(c, taken, writes, reads, false); }
+            ExprKind::Un(_, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) => scan(x, taken, writes, reads, false),
+            ExprKind::Member(x, ..) => scan(x, taken, writes, reads, lhs && !x.ty.is_ptr()),
+            ExprKind::Call(g, args) => { scan(g, taken, writes, reads, false); args.iter().for_each(|a| scan(a, taken, writes, reads, false)); }
+            ExprKind::Builtin(_, args) => args.iter().for_each(|a| scan(a, taken, writes, reads, false)),
+            _ => {}
+        }
+    }
+    each_expr(body, &mut |e| scan(e, &mut taken, &mut writes, &mut reads, false));
+    fn subst(e: &mut Expr, from: VKey, to: &VarRef) -> usize {
+        if let ExprKind::Var(v) = &e.kind {
+            if vkey(v) == from {
+                e.kind = ExprKind::Var(to.clone());
+                return 1;
+            }
+            return 0;
+        }
+        match &mut e.kind {
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => subst(a, from, to) + subst(b, from, to),
+            ExprKind::Cond(a, b, c) => subst(a, from, to) + subst(b, from, to) + subst(c, from, to),
+            ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => subst(x, from, to),
+            ExprKind::Call(g, args) => subst(g, from, to) + args.iter_mut().map(|a| subst(a, from, to)).sum::<usize>(),
+            ExprKind::Builtin(_, args) => args.iter_mut().map(|a| subst(a, from, to)).sum(),
+            _ => 0,
+        }
+    }
+    stmts(body, &mut |s| {
+        let Stmt::Block(v, ..) = s else { return };
+        for k in 0..v.len() {
+            let Stmt::Expr(e) = &v[k] else { continue };
+            let ExprKind::Assign(None, l, r) = &e.kind else { continue };
+            let (ExprKind::Var(lv), ExprKind::Var(pv)) = (&l.kind, &r.kind) else { continue };
+            let (lb, pb) = (lv.borrow(), pv.borrow());
+            let ok = !lb.param && !lb.global && matches!(lb.storage, Storage::Auto | Storage::None | Storage::Register) && !lb.has_init
+                && pb.param && !pb.global
+                && lb.ty.q & (Q_VOLATILE | crate::ast::Q_IO) == 0 && pb.ty.q & (Q_VOLATILE | crate::ast::Q_IO) == 0
+                && (lb.ty.is_integer() || lb.ty.is_ptr()) && lb.ty.size(&Default::default()) == pb.ty.size(&Default::default()) && lb.ty.is_signed() == pb.ty.is_signed() && lb.ty.is_ptr() == pb.ty.is_ptr() && (lb.ty.size(&Default::default()) <= 2 || lb.ty.size(&Default::default()) == 4 && lb.ty.is_integer() && std::env::var("NOCOPYPL").is_err());
+            let (lk, pk) = (vkey(lv), vkey(pv));
+            drop(lb);
+            drop(pb);
+            if !ok || taken.contains(&lk) || taken.contains(&pk) || writes.get(&lk).copied() != Some(1) || writes.get(&pk).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let total = reads.get(&lk).copied().unwrap_or(0);
+            if total == 0 {
+                continue;
+            }
+            // (the reads all in the plain statements straight after)
+            let mut end = k + 1;
+            while end < v.len() && matches!(v[end], Stmt::Expr(_) | Stmt::Empty(_)) {
+                end += 1;
+            }
+            let mut seen = 0;
+            for x in &v[k + 1..end] {
+                if let Stmt::Expr(e2) = x {
+                    let mut tk = Default::default();
+                    let mut wr = Default::default();
+                    let mut rd: std::collections::HashMap<VKey, usize> = Default::default();
+                    scan(e2, &mut tk, &mut wr, &mut rd, false);
+                    seen += rd.get(&lk).copied().unwrap_or(0);
+                }
+            }
+            if seen != total {
+                continue;
+            }
+            let pv = pv.clone();
+            let line = e.line;
+            for x in v[k + 1..end].iter_mut() {
+                if let Stmt::Expr(e2) = x {
+                    subst(e2, lk, &pv);
+                }
+            }
+            v[k] = Stmt::Empty(line | 0x4000_0000);
+        }
+    });
+}
+
 fn stmts(s: &mut Stmt, f: &mut dyn FnMut(&mut Stmt)) {
     match s {
         Stmt::Block(v, ..) => {
@@ -3113,7 +3227,10 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         // (a compare-branch over a jump with two lines or
                         // more between, a case's emptied statements: left
                         // as it is)
-                        if std::env::var("NOINVCKEEP").is_err() && op.starts_with('C') && body[i + 1..k].iter().filter(|l| is_line(l)).count() >= 2 {
+                        // (but not when all the lines but the jump's own are empty
+                        // statements' (NOINVCEMPTY; ext dns_init, gold probe er))
+                        let empties = std::env::var("NOINVCEMPTY").is_err() && { let ls: Vec<&Line> = body[i + 1..k].iter().filter(|l| is_line(l)).collect(); ls.len() >= 2 && ls[..ls.len() - 1].iter().all(|l| matches!(l, Line::Dbg(d) if EMPTY_LINES.with(|s| s.borrow().contains(d)))) };
+                        if std::env::var("NOINVCKEEP").is_err() && op.starts_with('C') && body[i + 1..k].iter().filter(|l| is_line(l)).count() >= 2 && !empties {
                             out.push(body[i].clone());
                             i += 1;
                             continue;
@@ -3151,16 +3268,23 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         // (the skipped label followed by another's: an
                         // enclosing if's end; its lines dropped; NOINVLAB)
                         let lab_next = std::env::var("NOINVLAB").is_err() && matches!(body[j + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_)));
+                        // (a return's jump out of a loop, on the if's own line:
+                        // that line kept (NOINVRETK; gold probe at3,
+                        // at4; ext add_timer))
+                        let retk = std::env::var("NOINVRETK").is_err() && std::env::var("NOINVLOOP").is_err()
+                            && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q))
+                            && at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_) | Line::Ins(..))));
                         for l in &body[i + 1..k] {
                             // (not a return's jump out within a loop's body (NOINVLABL))
                             let to_exit = at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_) | Line::Ins(..))));
-                            if lab_next && !(inloop && to_exit && next != Some(l) && std::env::var("NOINVLABL").is_err()) {
+                            if lab_next && !(inloop && to_exit && next != Some(l) && std::env::var("NOINVLABL").is_err()) && !(retk && cur.as_ref() == Some(l)) {
                                 break;
                             }
-                            if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) {
+                            if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) || retk && cur.as_ref() == Some(l) {
                                 // (kept only for the target's repeat: gone if
                                 // the branch turns out far)
-                                if std::env::var("NOFARLINE").is_err() && next == Some(l) && !(back && cur.as_ref() != Some(l)) && !(std::env::var("NOFLINLOOP").is_err() && inloop && cur.as_ref() != Some(l)) {
+                                let rk = retk && cur.as_ref() == Some(l) && !(next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l));
+                                if std::env::var("NOFARLINE").is_err() && (next == Some(l) || rk) && !(back && cur.as_ref() != Some(l)) && !(std::env::var("NOFLINLOOP").is_err() && inloop && cur.as_ref() != Some(l)) {
                                     out.push(Line::Dbg("\u{0}fline".into()));
                                 }
                                 out.push(l.clone());
