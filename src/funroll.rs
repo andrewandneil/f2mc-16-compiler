@@ -1,0 +1,363 @@
+//! -O 3 and up (not -K SIZE): a counted `for` loop run a constant 1 to 5
+//! times is unrolled whole, the counter put in each copy as a constant,
+//! its final value set after (NOFULLUNR).  Learnt from the original's
+//! output (FLOAT-NOTES.md, "Loops unrolled whole"; probes l78a, l78b):
+//! `for (i = 0; i < 3; i++) g += i;` is `INCW _g; MOVN A, #2; ADDW _g, A`
+//! at -O 3; a counter int, unsigned or long, counting up or down by any
+//! constant step, `<`, `<=`, `>` or `>=`; calls, ifs and locals in the
+//! body.  Not unrolled: a char counter, a body with a break, or one with
+//! a loop inside it (the inner loop is unrolled).
+
+use crate::ast::*;
+use std::rc::Rc;
+
+fn konst(e: &Expr) -> Option<i64> {
+    let mut e = e;
+    while let ExprKind::Cast(x, _) = &e.kind {
+        e = x;
+    }
+    match e.kind {
+        ExprKind::Const(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn the_var(e: &Expr) -> Option<&VarRef> {
+    let mut e = e;
+    while let ExprKind::Cast(x, _) = &e.kind {
+        e = x;
+    }
+    match &e.kind {
+        ExprKind::Var(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn is_v(e: &Expr, v: &VarRef) -> bool {
+    the_var(e).map_or(false, |w| Rc::ptr_eq(w, v))
+}
+
+/// The counter's step: +k or -k.
+fn step_of(e: &Expr, v: &VarRef) -> Option<i64> {
+    match &e.kind {
+        ExprKind::IncDec(inc, _, x) if is_v(x, v) => Some(if *inc { 1 } else { -1 }),
+        ExprKind::Assign(Some(BinOp::Add), x, k) if is_v(x, v) => konst(k),
+        ExprKind::Assign(Some(BinOp::Sub), x, k) if is_v(x, v) => konst(k).map(|k| -k),
+        ExprKind::Cast(x, _) => step_of(x, v),
+        _ => None,
+    }
+}
+
+/// The values the counter takes, if the loop runs 1 to 5 times.
+fn trips(a: i64, op: BinOp, k: i64, s: i64) -> Option<Vec<i64>> {
+    if s == 0 {
+        return None;
+    }
+    let test = |x: i64| match op {
+        BinOp::Lt => x < k,
+        BinOp::Le => x <= k,
+        BinOp::Gt => x > k,
+        BinOp::Ge => x >= k,
+        _ => false,
+    };
+    let mut out = vec![];
+    let mut x = a;
+    while test(x) {
+        out.push(x);
+        if out.len() > 5 {
+            return None;
+        }
+        x += s;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Something in the body the copies cannot hold: a break or continue of
+/// this loop, a loop, a goto or label, a case, the counter written or its
+/// address taken.
+fn blocked(s: &Stmt, v: &VarRef) -> bool {
+    let mut bad = false;
+    fn go(s: &Stmt, v: &VarRef, bad: &mut bool) {
+        match s {
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) | Stmt::Label(..) | Stmt::Case(..) | Stmt::Default(_) | Stmt::Asm(..) => *bad = true,
+            Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => *bad = true,
+            Stmt::Block(b, ..) => b.iter().for_each(|x| go(x, v, bad)),
+            Stmt::If(_, a, b, _) => {
+                go(a, v, bad);
+                if let Some(b) = b {
+                    go(b, v, bad);
+                }
+            }
+            Stmt::Decl(d, _) if Rc::ptr_eq(d, v) => *bad = true,
+            _ => {}
+        }
+    }
+    go(s, v, &mut bad);
+    walk_stmt(s, &mut |e| match &e.kind {
+        ExprKind::Assign(_, x, _) | ExprKind::IncDec(_, _, x) if is_v(x, v) => bad = true,
+        ExprKind::Addr(x) if is_v(x, v) => bad = true,
+        _ => {}
+    });
+    bad
+}
+
+fn subst_e(e: &mut Expr, v: &VarRef, k: i64) {
+    if let ExprKind::Var(w) = &e.kind {
+        if Rc::ptr_eq(w, v) {
+            e.kind = ExprKind::Const(k);
+        }
+        return;
+    }
+    match &mut e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            subst_e(a, v, k);
+            subst_e(b, v, k);
+        }
+        ExprKind::Cond(a, b, c) => {
+            subst_e(a, v, k);
+            subst_e(b, v, k);
+            subst_e(c, v, k);
+        }
+        ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => subst_e(x, v, k),
+        ExprKind::Call(g, args) => {
+            subst_e(g, v, k);
+            args.iter_mut().for_each(|a| subst_e(a, v, k));
+        }
+        ExprKind::Builtin(_, args) => args.iter_mut().for_each(|a| subst_e(a, v, k)),
+        _ => {}
+    }
+    // (the constant folded in)
+    if matches!(e.kind, ExprKind::Bin(..) | ExprKind::Un(..) | ExprKind::Cast(..)) {
+        let x = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: e.ty.clone(), line: e.line });
+        *e = crate::parse::fold_expr(x);
+    }
+}
+
+fn subst_s(s: &mut Stmt, v: &VarRef, k: i64) {
+    match s {
+        Stmt::Expr(e) => subst_e(e, v, k),
+        Stmt::Block(b, ..) => b.iter_mut().for_each(|x| subst_s(x, v, k)),
+        Stmt::If(c, a, b, _) => {
+            subst_e(c, v, k);
+            subst_s(a, v, k);
+            if let Some(b) = b {
+                subst_s(b, v, k);
+            }
+        }
+        Stmt::Return(Some(e), _) => subst_e(e, v, k),
+        Stmt::Decl(d, _) => {
+            let mut init = d.borrow_mut().init.take();
+            if let Some(Init::Expr(e)) = init.as_mut() {
+                subst_e(e, v, k);
+            }
+            d.borrow_mut().init = init;
+        }
+        _ => {}
+    }
+}
+
+/// The counter's reads outside the loop.
+fn reads_outside(whole: &Stmt, lp: *const Stmt, v: &VarRef) -> bool {
+    let mut n = 0;
+    fn go(s: &Stmt, lp: *const Stmt, v: &VarRef, n: &mut usize) {
+        if std::ptr::eq(s, lp) {
+            return;
+        }
+        let mut one = |e: &Expr| walk_expr(e, &mut |x| if is_v(x, v) { *n += 1 });
+        match s {
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) | Stmt::Switch(e, ..) => one(e),
+            _ => {}
+        }
+        match s {
+            Stmt::Block(b, ..) => b.iter().for_each(|x| go(x, lp, v, n)),
+            Stmt::If(c, a, b, _) => {
+                one(c);
+                go(a, lp, v, n);
+                if let Some(b) = b {
+                    go(b, lp, v, n);
+                }
+            }
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => {
+                one(c);
+                go(b, lp, v, n);
+            }
+            Stmt::For(i, c, st, b, ..) => {
+                for e in [i, c, st].into_iter().flatten() {
+                    one(e);
+                }
+                go(b, lp, v, n);
+            }
+            Stmt::Switch(_, b, _) => go(b, lp, v, n),
+            Stmt::Decl(d, _) => {
+                if let Some(Init::Expr(e)) = &d.borrow().init {
+                    one(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    go(whole, lp, v, &mut n);
+    n > 0
+}
+
+fn plan(s: &Stmt) -> Option<(VarRef, Vec<i64>, i64)> {
+    let Stmt::For(Some(init), Some(c), Some(st), body, ..) = s else { return None };
+    let ExprKind::Assign(None, x, a) = &init.kind else { return None };
+    let v = the_var(x)?.clone();
+    {
+        let b = v.borrow();
+        if b.global || b.addr_taken || !matches!(b.storage, Storage::Auto | Storage::Register) || !b.ty.is_integer() || b.ty.q & Q_VOLATILE != 0 {
+            return None;
+        }
+        let sz = b.ty.size(&Model::default());
+        if sz != 2 && sz != 4 {
+            return None;
+        }
+    }
+    let a = konst(a)?;
+    let mut c = c;
+    while let ExprKind::Cast(y, _) = &c.kind {
+        c = y;
+    }
+    let ExprKind::Bin(op, l, r) = &c.kind else { return None };
+    if !is_v(l, &v) {
+        return None;
+    }
+    let k = konst(r)?;
+    let s = step_of(st, &v)?;
+    let t = trips(a, *op, k, s)?;
+    if blocked(body, &v) {
+        return None;
+    }
+    let fin = t.last().unwrap() + s;
+    Some((v, t, fin))
+}
+
+/// Unrolls the loops it can in `body`, the whole function's.
+pub fn full_unroll(body: &mut Stmt) {
+    if std::env::var("NOFULLUNR").is_ok() {
+        return;
+    }
+    let whole = body.clone();
+    go(body, &whole);
+}
+
+fn go(s: &mut Stmt, whole: &Stmt) {
+    // (inner loops first: one holding a loop is not unrolled, but its
+    // inner loop is; judged before the inner one is unrolled)
+    let outer = plan(s).is_some();
+    match s {
+        Stmt::Block(b, ..) => b.iter_mut().for_each(|x| go(x, whole)),
+        Stmt::If(_, a, b, _) => {
+            go(a, whole);
+            if let Some(b) = b {
+                go(b, whole);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, whole),
+        Stmt::For(.., b, _, _, _) => go(b, whole),
+        _ => {}
+    }
+    if !outer {
+        return;
+    }
+    let Some((v, t, fin)) = plan(s) else { return };
+    let Stmt::For(Some(init), _, _, body, lfor, lstep, llast) = &*s else { return };
+    let line = *lfor;
+    let (lstep, llast, linit) = (*lstep, *llast, init.line);
+    // (a line marker alone)
+    let mark = |l: u32| Stmt::Empty(l | 0x4000_0000);
+    let ity = init.ty.clone();
+    // (the loop's place in the whole function, found by its for line and
+    // the counter)
+    let mut lp: *const Stmt = std::ptr::null();
+    fn find(x: &Stmt, line: u32, v: &VarRef, out: &mut *const Stmt) {
+        match x {
+            Stmt::For(Some(i), .., b, l, _, _) => {
+                if *l == line && matches!(&i.kind, ExprKind::Assign(None, y, _) if is_v(y, v)) {
+                    *out = x as *const Stmt;
+                }
+                find(b, line, v, out);
+            }
+            Stmt::Block(b, ..) => b.iter().for_each(|y| find(y, line, v, out)),
+            Stmt::If(_, a, b, _) => {
+                find(a, line, v, out);
+                if let Some(b) = b {
+                    find(b, line, v, out);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => find(b, line, v, out),
+            _ => {}
+        }
+    }
+    find(whole, line, &v, &mut lp);
+    if lp.is_null() {
+        return;
+    }
+    let after = reads_outside(whole, lp, &v);
+    // (the lines, as the original marks them: the init's; each copy's
+    // own, then the body's last; then the body's last and the step's
+    // once for each time round (probe l78d m1, m2 with -g))
+    let ln = std::env::var("NOFULLUNRLN").is_err();
+    let mut out = vec![];
+    if ln {
+        out.push(mark(linit));
+    }
+    for k in &t {
+        let mut b = (**body).clone();
+        subst_s(&mut b, &v, *k);
+        drop_nops(&mut b);
+        out.push(b);
+        if ln {
+            out.push(mark(llast));
+        }
+    }
+    if ln {
+        for _ in &t {
+            out.push(mark(llast));
+            out.push(mark(lstep));
+        }
+    }
+    if after {
+        let vt = v.borrow().ty.clone();
+        let lv = Expr { kind: ExprKind::Var(v.clone()), ty: vt.clone(), line };
+        let kv = Expr { kind: ExprKind::Const(fin), ty: vt.clone(), line };
+        out.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(lv), Box::new(kv)), ty: ity, line }));
+    }
+    *s = Stmt::Block(out, line, line);
+}
+
+/// `x += 0` and the like a copy is left with: gone (a plain variable,
+/// element or member, not volatile; probes l78a a3, e3: `g += 0` is no
+/// code at -O 3).
+fn drop_nops(s: &mut Stmt) {
+    fn nop(e: &Expr) -> bool {
+        let ExprKind::Assign(Some(op), x, k) = &e.kind else { return false };
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr) || konst(k) != Some(0) {
+            return false;
+        }
+        let mut pure = x.ty.q & Q_VOLATILE == 0;
+        walk_expr(x, &mut |y| match &y.kind {
+            ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) => pure = false,
+            ExprKind::Var(v) if v.borrow().ty.q & Q_VOLATILE != 0 => pure = false,
+            ExprKind::Deref(p) if p.ty.pointee().map_or(true, |t| t.q & Q_VOLATILE != 0) => pure = false,
+            _ => {}
+        });
+        pure
+    }
+    match s {
+        Stmt::Block(b, ..) => b.iter_mut().for_each(drop_nops),
+        Stmt::If(_, a, b, _) => {
+            drop_nops(a);
+            if let Some(b) = b {
+                drop_nops(b);
+            }
+        }
+        // (its line kept)
+        Stmt::Expr(e) if nop(e) => *s = Stmt::Empty(e.line | 0x4000_0000),
+        _ => {}
+    }
+}

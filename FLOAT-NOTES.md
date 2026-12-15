@@ -395,6 +395,30 @@ at every level.
   `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
   `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
   DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
+- Loops unrolled whole (src/funroll.rs, NOFULLUNR; learnt from the
+  original's output, probes l78a, l78b, l78d): at -O 3 and up, not
+  -K SIZE, a `for` whose counter is an int, unsigned or long local, set
+  to a constant, tested against a constant with `<`, `<=`, `>` or `>=`
+  and stepped by a constant, running 1 to 5 times, is made one copy of
+  the body per time round, the counter a constant in each (`g += 0` no
+  code, `g += 1` INCW), its final value set after only if read later.
+  Calls, ifs and locals in the body are fine. Not unrolled: a char
+  counter, a body with a break, a body holding a loop (the inner loop
+  is unrolled; the outer one judged before). Its line marks: the init's
+  line, then each copy's lines and the body's last line, then the body's
+  last line and the step's line once per time round; a copy left empty
+  keeps its line. Run time SAME at -O 3, -O 4, -K SPEED and -K SIZE.
+  Still open: a body with a continue (v12) and the while form (v18),
+  which the original unrolls too; label numbers in the copies (it skips
+  some, v02); the invariant parts of the body worked out once at -O 3
+  (v05, l53 h10); a count above 5 (a6: partial, with the sums split over
+  registers).
+- Constant steps merged (src/kmerge.rs, NOKMERGE; probe l78c): at -O 4
+  and -K SIZE, adjacent `g += k1; g += k2` (or -=, or `|=` twice) on the
+  same plain variable, word or long, are one: `g += 1; g -= 3;` is
+  `MOVN A, #2; SUBW _g, A`. Not an array element (w6), not with a
+  statement between (w2) or a variable operand (w7). Together with the
+  unrolling: `for (i = 0; i < 4; i++) g += i;` is `MOVN A, #6; ADDW _g, A`.
 - -O 4 (and -K SIZE, -K SPEED), a call's value stored through a pointer
   (gold probe c04_pcall, learnt from the original's output): `*pi = h(k)`
   with pi a variable is the value, then `MOVW A, _pi` and `MOVW @AL, AH`,

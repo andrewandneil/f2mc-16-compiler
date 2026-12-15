@@ -6,6 +6,14 @@ use crate::codegen::Line;
 
 /// Statement-level rewrites of a function's body.
 pub fn optimize(mut body: Stmt) -> Stmt {
+    // (-O 3 up, not -K SIZE: short counted loops unrolled whole (funroll))
+    if OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) {
+        crate::funroll::full_unroll(&mut body);
+    }
+    // (-O 4: adjacent constant steps of a variable made one (kmerge))
+    if OPT_LEVEL.with(|l| l.get()) >= 4 {
+        crate::kmerge::merge_steps(&mut body);
+    }
     KC_FOLDED.with(|m| m.borrow_mut().clear());
     KC_DEADCASE.with(|m| m.borrow_mut().clear());
     if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOIMPL").is_err() {
