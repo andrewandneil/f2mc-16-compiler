@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **15 December 2026**, at commit `f9f9c5f`.
+Snapshot taken on **15 December 2026**, at commit `8e6663b`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -64,10 +64,10 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 83/171 | 846/846 (100%) |
-| `-O 1` | 54/171 | 438/780 (56%) |
+| `-O 1` | 54/171 | 439/780 (56%) |
 | `-O 3` | 57/171 | 383/780 (49%) |
 | `-O 4` | 52/170 | 365/764 (48%) |
-| `-K SIZE` | 56/171 | 430/780 (55%) |
+| `-K SIZE` | 56/171 | 431/780 (55%) |
 | `-K SPEED` | 53/170 | 365/764 (48%) |
 
 Every file compiles at every level, so there are no compile failures. The
@@ -83,18 +83,24 @@ early in a file often shifts the label numbers of every later function in it.
 ## Runtime library (98 files, COMPACT and LARGE models)
 
 The C runtime library written for this project, compiled by both compilers.
-The counts are files identical, out of 196 (98 files in each of the two
-far-data models):
+The test set is a fixed copy of 98 of the library's source files, taken
+before the floating-point functions were written. The counts are files
+identical, out of 196 (98 files in each of the two far-data models):
 
 | Options | Files identical |
 |---|---|
 | `-O 0` | 194/196 |
-| `-O 1` | 118/196 |
-| `-O 4` | 102/196 |
-| `-K SIZE` | 116/196 |
+| `-O 1` | 136/196 |
+| `-O 4` | 110/196 |
+| `-K SIZE` | 130/196 |
 
-At `-O 0` only `_doscan` still differs. At the optimised levels, the largest
-remaining class is which far-pointer locals are kept in registers.
+At `-O 0`, only `_doscan` differs, in both models. Its code is correct, but
+registers and order differ from the original's. Four other files (`_doprnt`,
+`_strto`, `fflush` and `rand`) differed for a while after two new matching
+rules fired outside the shapes their probes covered. Those rules are now
+limited to their own shapes, and the library match is part of the gate.
+At the optimised levels, the largest remaining class is which far-pointer
+locals are kept in registers.
 
 ## Regression probes
 

@@ -435,7 +435,11 @@ Found while writing the floating-point functions (cases in the probes'
 - **Fixed on master by 63ebab7 (2026-12-14):**
   - `p->e = (int)(b >= 0 ? b >> 1 : -(b >> 1))` with a long `b` stopped
     fcc907 in the small and medium models ("MOVL RL0/RL3 overwrites a
-    held register"; `member-cond-shift-crash.c`).
+    held register"; `member-cond-shift-crash.c`). Its fix left compact
+    and large holding the negated long in RL1, over the frame pointer
+    RW3, at every level; fixed on master by 8807d9f (2026-12-15). No
+    library module was affected: compiled C in the library uses no RL1
+    in any model.
   - A file-scope initializer referring to itself made fcc907 panic
     (`filescope-neg-assign-panic.c`).
 - **Fixed on master by e2c8ca0 (2026-12-14):**
