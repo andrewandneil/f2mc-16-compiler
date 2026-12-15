@@ -426,7 +426,9 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     let wh = std::env::var("NOFULLUNRWHL").is_err() && WHILE_FORS.with(|w| w.borrow().contains(&(line, lstep, llast)));
     let mut out = vec![];
     if ln {
-        out.push(mark(linit));
+        if !crate::deadloop::after_dead(line, linit) {
+            out.push(mark(linit));
+        }
         if wh {
             out.push(mark(line));
         }

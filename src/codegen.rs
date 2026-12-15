@@ -5878,6 +5878,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        crate::deadloop::strip_dead_lines(&mut body);
         // (statements' pointers put in RW4 (marked t4m..t4n): kept there
         // when one statement so and nothing else in the function uses RW0,
         // RW4 or their parts; else RW0 (NOLEAFP4; gold probe lf h1-h10))
@@ -6847,6 +6848,8 @@ impl<'a> Gen<'a> {
             // (an if made from a stored conditional: one label fewer (condsplit))
             Stmt::Empty(l) if *l == crate::condsplit::SPLIT_MARK => self.label_n = self.label_n.saturating_sub(1),
             Stmt::Empty(l) if *l == crate::condsplit::SPLIT_END => self.label_n += 1,
+            // (a dropped loop's place (deadloop))
+            Stmt::Empty(l) if *l == crate::deadloop::DEAD_MARK => self.out.push(Line::Dbg("\u{0}dl".into())),
             // (a loop unrolled whole: its labels (funroll))
             Stmt::Empty(l) if (crate::funroll::UNR_LATE_END..=crate::funroll::UNR_SKIP2).contains(l) => self.unr_whole_mark(*l),
             Stmt::Empty(l) if *l == crate::opt::CONDARM_GONE => {

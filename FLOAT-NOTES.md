@@ -669,8 +669,16 @@ at every level.
   `._SYMBOL` for the counter: constant or parameter bounds, up or down,
   any step, byte, word or long (deadloop.rs, NODEADLOOP; ext Slugebn.c
   clok; gold u36 c.c, d.c; probe l78u). Only a loop known to end is
-  dropped. Open: the counter read after (d1: its final value kept, d11),
-  a global counter (d3: unrolled), the while form (d6), d10.
+  dropped. Also the while form `i = c; while (i < n) i++;` (NODEADWHL),
+  and a counter set again after the loop, in its block, before any read
+  (NODEADSET). With a loop dropped, no local declared in its block gets
+  a symbol, even one still used (NODEADSYMS; gold u36 j.c, k.c); the
+  line markers with no code just before the loop go (back to the
+  previous code), and a `for` right after it, unrolled whole, has no
+  line for its init (deadloop's DEAD_MARK and NEXT_FOR, NODEADLN,
+  NODEADNEXT; gold u36 m.c, n.c, j.c j2; probe l78v). Open: a global
+  counter (d3: unrolled, `gi = 5` kept); l78v j6 at -O 3 (the while
+  form, its loop kept: lines).
 - -O 3, a loop with an empty body unrolled whole: the init's line alone,
   no copies, no step lines; each copy's labels still taken, and the one
   more after the last too unless it runs once (NOFULLUNREMP,
