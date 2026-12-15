@@ -13010,6 +13010,120 @@ pub fn cse_addrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
     out
 }
 
+/// A static object's address (`&s`, the object not a global).
+fn static_addr(e: &Expr) -> Option<VKey> {
+    if let ExprKind::Addr(x) = &e.kind {
+        if let ExprKind::Var(v) = &x.kind {
+            let b = v.borrow();
+            // (not an array: its elements reached by index)
+            if b.storage == Storage::Static && !b.ty.is_func() && !b.ty.is_array() {
+                return Some(vkey(v));
+            }
+        }
+    }
+    None
+}
+
+/// The expressions of the statements outside every loop.
+fn stmt_exprs_noloop_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    match s {
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => f(e),
+        Stmt::Block(v, ..) => v.iter_mut().for_each(|x| stmt_exprs_noloop_mut(x, f)),
+        Stmt::If(c, a, b, _) => {
+            f(c);
+            stmt_exprs_noloop_mut(a, f);
+            if let Some(b) = b {
+                stmt_exprs_noloop_mut(b, f);
+            }
+        }
+        Stmt::Switch(e, b, _) => {
+            f(e);
+            stmt_exprs_noloop_mut(b, f);
+        }
+        Stmt::Decl(v, _) => {
+            if let Some(Init::Expr(e)) = &mut v.borrow_mut().init {
+                f(e);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Optimized: a static object's address used twice or more outside the
+/// loops: kept in a new local, set where the first use's statement
+/// begins; the uses in loops left as they are (NOCSESADDR; ext global.c
+/// msDelay, gold probes ad, ad2). Returns the new locals.
+pub fn cse_saddrs(body: &mut Stmt) -> Vec<VarRef> {
+    if std::env::var("NOCSESADDR").is_ok() {
+        return vec![];
+    }
+    let mut n: Vec<(VKey, usize, Expr)> = vec![];
+    stmt_exprs_noloop_mut(body, &mut |e| {
+        walk_mut(e, &mut |x| {
+            if let Some(k) = static_addr(x) {
+                match n.iter_mut().find(|y| y.0 == k) {
+                    Some(y) => y.1 += 1,
+                    None => n.push((k, 1, x.clone())),
+                }
+                return true;
+            }
+            false
+        })
+    });
+    let mut out = vec![];
+    for (k, c, a) in n {
+        if c < 2 {
+            continue;
+        }
+        let ExprKind::Addr(x) = &a.kind else { continue };
+        let ExprKind::Var(av) = &x.kind else { continue };
+        let b = av.borrow();
+        let t = Var {
+            name: ".cse".into(),
+            ty: a.ty.clone(),
+            storage: Storage::Auto,
+            global: false,
+            defined: true,
+            has_init: false,
+            offset: 0,
+            param: false,
+            id: b.id,
+            used: true,
+            label: None,
+            line: b.line,
+            file: b.file,
+            init: None,
+            addr_taken: false,
+            ord: b.ord,
+            referenced: true,
+            implicit: false,
+            implicit_read: 0,
+        };
+        drop(b);
+        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
+        let saved = body.clone();
+        stmt_exprs_noloop_mut(body, &mut |e| {
+            walk_mut(e, &mut |x| {
+                if static_addr(x) == Some(k) {
+                    let line = x.line;
+                    *x = tvar.clone();
+                    x.line = line;
+                    return true;
+                }
+                false
+            })
+        });
+        let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(a.clone())), ty: a.ty.clone(), line: a.line };
+        if label_after_first(body, vkey(&tv)) || !insert_first(body, &tv, &set) {
+            *body = saved;
+            continue;
+        }
+        out.push(tv);
+    }
+    out
+}
+
 /// The frame address `k` kept in each inner block using it twice or more.
 fn cse_addrs_nested(s: &mut Stmt, skip: &std::collections::HashSet<VKey>, k: VKey, out: &mut Vec<VarRef>) {
     let mut sub = |b: &mut Stmt, out: &mut Vec<VarRef>| {

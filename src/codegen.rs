@@ -523,6 +523,8 @@ pub struct Gen<'a> {
     end_brk: Option<(*const Stmt, String)>,
     /// loops whose first test is made (by their bodies)
     tail_loops: std::collections::HashSet<*const Stmt>,
+    /// a bit-field read for a test
+    bf_test: bool,
     /// the function's locals whose address is taken
     addr_locals: Vec<VarRef>,
     /// the function body's last statement (a loop there ends the function)
@@ -744,6 +746,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             n_emit: 0,
             end_brk: None,
             tail_loops: Default::default(),
+            bf_test: false,
             addr_locals: Vec::new(),
             fn_last: std::ptr::null(),
             ret_known: Default::default(),
@@ -3821,6 +3824,9 @@ impl<'a> Gen<'a> {
                 if self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE") { tmps.extend(crate::opt::union_scalar(&mut b2, &flocals)); }
                 tmps.extend(crate::opt::cse_lhprev(&mut b2));
                 tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
+                if self.level() >= 1 {
+                    tmps.extend(crate::opt::cse_saddrs(&mut b2));
+                }
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
@@ -10817,7 +10823,10 @@ impl<'a> Gen<'a> {
         }
         // multi-bit field: mask it in place
         if let ExprKind::Member(_, _, _, Some(_)) = &e.kind {
-            if let Some(f) = self.field_access(e) {
+            self.bf_test = true;
+            let fa = self.field_access(e);
+            self.bf_test = false;
+            if let Some(f) = fa {
                 self.load_unit(&f);
                 let mask = ((1i64 << f.w) - 1) << f.bo;
                 if mask <= 15 {
@@ -15093,7 +15102,10 @@ impl<'a> Gen<'a> {
             }
         }
         if let Some(Line::Ins(op, a)) = self.out.last_mut() {
-            if (op == "ADDW" || op == "ADDL") && a.starts_with("A, #_") && !a[4..].contains(['+', '-']) {
+            // (a static object's too (NOFOLDLI; ext can.c GetCountRX_MSG,
+            // gold probe ix))
+            let li = a.starts_with("A, #LI_") && std::env::var("NOFOLDLI").is_err();
+            if (op == "ADDW" || op == "ADDL") && (a.starts_with("A, #_") || li) && !a[4..].contains(['+', '-']) {
                 *a = format!("{}+{}", a, disp);
                 return 0;
             }
@@ -16084,6 +16096,26 @@ impl<'a> Gen<'a> {
                     let loaded = matches!(strip_casts(pb).kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None) | ExprKind::Call(..));
                     let k = *off as i32 + d;
                     let o0mb = self.level() == 0 && std::env::var("NOO0MEMBP").is_err() && matches!(strip_casts(pb).kind, ExprKind::Member(..)) && matches!(self.mem_operand(pb), Some(Mem::Sym(..)));
+                    // (optimized: a pointer that is a member reached through
+                    // a pointer: into the register that reached it
+                    // (NOO1PCHAIN; gold probe pm5))
+                    let chain = self.level() >= 1 && std::env::var("NOO1PCHAIN").is_err() && loaded && k != 0 && !pb.ty.is_far_ptr(&self.m) && self.mem_operand(pb).is_none()
+                        && matches!(&strip_casts(pb).kind, ExprKind::Member(_, _, _, None)) && ptr_disp(pb).map_or(false, |(qb, _)| !qb.ty.is_far_ptr(&self.m) && self.mem_operand(qb).is_some());
+                    if chain {
+                        let m = self.address_operand(pb);
+                        if let Mem::Reg(r, _) = m {
+                            self.emit("MOVW", &format!("RW{}, {}", r, m.fmt()));
+                            return Mem::Reg(r, k);
+                        }
+                        self.load_mem(&m, &pb.ty);
+                        if (0..=15).contains(&k) {
+                            self.emit("MOVN", &format!("A, #{}", k));
+                            self.emit("ADDW", "A");
+                        } else {
+                            self.emit("ADDW", &format!("A, #{}", k));
+                        }
+                        return Mem::AtA;
+                    }
                     if loaded && k != 0 && !pb.ty.is_far_ptr(&self.m) && (self.mem_operand(pb).is_none() || o0mb) {
                         self.ev(pb);
                         if (0..=15).contains(&k) {
@@ -21641,11 +21673,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         if op.is_none() && !want {
             // (a narrowed variable: only its low part read)
             if let (Some(Mem::Rv(n)), ExprKind::Cast(x, _)) = (self.mem_operand(l), &r.kind) {
-                if r.ty.size(&self.m) < x.ty.size(&self.m) && r.ty.size(&self.m) == 1 && matches!(x.kind, ExprKind::Var(_)) {
+                let volm = std::env::var("NOVOLNARRV").is_err() && matches!(x.kind, ExprKind::Member(_, _, _, None)) && x.ty.size(&self.m) == 2 && x.ty.is_integer() && x.ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) != 0 && matches!(self.mem_operand(x), Some(Mem::Sym(..)));
+                if r.ty.size(&self.m) < x.ty.size(&self.m) && r.ty.size(&self.m) == 1 && (matches!(x.kind, ExprKind::Var(_)) || volm) {
                     if let Some(m) = self.mem_operand(x).filter(|m| !matches!(m, Mem::Rv(_) | Mem::InA | Mem::InAx)) {
                         // (a long's: read whole and extended (NOLNARRV;
                         // gold probe nz1 f4))
-                        if x.ty.size(&self.m) == 4 && !x.ty.is_float() && std::env::var("NOLNARRV").is_err() {
+                        // (a volatile or I/O word's too (NOVOLNARRV; ext Main.c
+                        // get_resetsource, gold probe vn v1, v2, v5))
+                        let vol = x.ty.size(&self.m) == 2 && x.ty.is_integer() && x.ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) != 0 && std::env::var("NOVOLNARRV").is_err();
+                        if (x.ty.size(&self.m) == 4 || vol) && !x.ty.is_float() && std::env::var("NOLNARRV").is_err() {
                             self.load_mem(&m, &x.ty);
                             self.emit0(if r.ty.is_signed() { "EXT" } else { "ZEXT" });
                             self.use_reg(n as usize);
@@ -21668,6 +21704,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // optimized: a global's address kept
                 if let Some(Mem::Sym(sym, 0, Space::Near | Space::Dir)) = self.mem_operand(x) {
                     self.use_reg(n as usize);
+                    // (a static object's: through A (NOCSESADDR; gold probe ad2))
+                    if sym.starts_with("LI_") && std::env::var("NOCSESADDR").is_err() {
+                        self.emit("MOVW", &format!("A, #{}", sym));
+                        self.emit("MOVW", &format!("VW{}, A", n));
+                        return;
+                    }
                     self.emit("MOVW", &format!("VW{}, #{}", n, sym));
                     return;
                 }
@@ -27071,9 +27113,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // added in A, read through A or stored through a register
             // (NOO0BFADD; gold probes bfp, bfq q9; ext appLED.c resetLED))
             let o0bf = self.level() == 0 && !self.m.far_data && std::env::var("NOO0BFADD").is_err() && ptr_disp(b).map_or(false, |(pb, _)| !pb.ty.is_far_ptr(&self.m) && !pb.ty.is_array() && matches!(strip_casts(pb).kind, ExprKind::Var(_) | ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)));
+            // (optimized, a test: through a pointer read from memory too
+            // (NOO1BFADD; gold probe pm2; ext appLED.c resetLED))
+            let o0bf = o0bf || self.level() >= 1 && self.bf_test && std::env::var("NOO1BFADD").is_err() && !self.field_store && !self.m.far_data && ptr_disp(b).map_or(false, |(pb, _)| !pb.ty.is_far_ptr(&self.m) && !pb.ty.is_array() && matches!(strip_casts(pb).kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)));
             // a pointer in memory: into a register (to be written through)
             let preg = match ptr_disp(b) {
                 Some((pb, d)) if self.field_store && !pb.ty.is_far_ptr(&self.m) && self.mem_operand(b).is_none() && !(o0bf && !matches!(strip_casts(pb).kind, ExprKind::Var(_))) => {
+                    self.mem_operand(pb).map(|pm| (pm, d))
+                }
+                // (optimized, a read for its value: a pointer that is a
+                // static object's member straight into a register
+                // (NOO1BFPREG; gold probe pm2 p3))
+                Some((pb, d)) if self.level() >= 1 && !self.bf_test && std::env::var("NOO1BFPREG").is_err() && !pb.ty.is_far_ptr(&self.m) && self.mem_operand(b).is_none()
+                    && matches!(strip_casts(pb).kind, ExprKind::Member(..)) && matches!(self.mem_operand(pb), Some(Mem::Sym(..))) => {
                     self.mem_operand(pb).map(|pm| (pm, d))
                 }
                 // (-O 0: a read through a pointer variable too (NOO0BFADD;

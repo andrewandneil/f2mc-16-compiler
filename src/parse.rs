@@ -2155,6 +2155,28 @@ impl<'a> Parser<'a> {
                                 }
                             }
                         }
+                        // (a floating one too (NOFCONSTFOLD; ext appLED.c
+                        // getNoteFrequency, gold probe sc))
+                        if self.o.fold_const && !in_addr && std::env::var("NOFCONSTFOLD").is_err() && (v.borrow().global || v.borrow().storage == Storage::Static) && ty.is_float() && ty.q & crate::ast::Q_CONST != 0 && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                            let f = match &v.borrow().init {
+                                Some(Init::Expr(e)) => {
+                                    let mut x = e;
+                                    while let ExprKind::Cast(y, _) = &x.kind { x = y; }
+                                    match &x.kind {
+                                        ExprKind::FConst(f) => Some(*f),
+                                        ExprKind::Const(k) if !x.ty.is_float() => Some(*k as f64),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(f) = f {
+                                let f = if ty.size(&self.o.model) == 4 { f as f32 as f64 } else { f };
+                                let mut cty = ty.clone();
+                                cty.q &= !crate::ast::Q_CONST;
+                                return self.mk(ExprKind::FConst(f), cty, line);
+                            }
+                        }
                         return self.mk(ExprKind::Var(v), ty, line);
                     }
                     Some(Sym::EnumConst(val, ty)) => {
