@@ -991,6 +991,22 @@ impl Planner {
         match s {
             Stmt::Expr(e) => self.effect(e),
             Stmt::Block(v, ..) => v.iter().for_each(|x| self.stmt(x)),
+            // (a constant test, as the code generation has it (NOLITIF):
+            // the live arm only; the dead arm's temporaries planned before
+            // raised the slots the live code then chose, and one was given
+            // no place (NODTLIT; probe l74q w2; fuzz seed 1175 f4 at -O 4,
+            // which hung: wrong code))
+            Stmt::If(c, a, b, line) if std::env::var("NODTLIT").is_err() && std::env::var("NOLITIF").is_err() && std::env::var("LITDEADF").is_err()
+                && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && matches!(c.kind, ExprKind::Const(_)) && *line != crate::opt::NOLINE
+                && !crate::opt::KC_FOLDED.with(|m| m.borrow().contains(line)) =>
+            {
+                let ExprKind::Const(v) = c.kind else { unreachable!() };
+                if v != 0 {
+                    self.stmt(a);
+                } else if let Some(b) = b {
+                    self.stmt(b);
+                }
+            }
             Stmt::If(c, a, b, _) => {
                 self.scan(c);
                 self.stmt(a);
@@ -1619,6 +1635,10 @@ impl<'a> Gen<'a> {
         let i = alloc_slot();
         if DT.with(|d| i >= d.borrow().slots.len()) {
             self.emit("???", "double temporary not planned");
+        } else if self.d_slot_off(i) == 0 && std::env::var("NODSLOT0").is_err() {
+            // (a slot planned but given no place: it would be @RW3+0, the
+            // saved frame link (fuzz seed 1175))
+            self.emit("???", "double temporary given no frame place");
         }
         i
     }
@@ -2419,7 +2439,17 @@ impl<'a> Gen<'a> {
                 }
                 // (optimized: the statement's line at each arm (NODARML))
                 let arm_line = if std::env::var("NODARML").is_err() { self.arm_line() } else { None };
+                // (the test is no store to a double: an operand left of a
+                // worked-out right read in place, not copied first, as the
+                // planner has it (NOSNAPQT; probe l74q y1; fuzz seed 1175
+                // f4 at -O 4, which put the copy at @RW3+0, over the saved
+                // frame link: the program hung (wrong code); elsewhere we
+                // refused it as an unplanned temporary))
+                let was = SNAPOK.with(|k| std::env::var("NOSNAPQT").is_err() && k.replace(false));
                 self.cond(c, false, &else_l);
+                if was {
+                    SNAPOK.with(|k| k.set(true));
+                }
                 if let Some(n) = arm_line {
                     self.line(n);
                 }
@@ -5548,4 +5578,46 @@ impl<'a> Gen<'a> {
 pub(crate) fn reload_for_conv(rest: &[Line]) -> bool {
     std::env::var("NORLCONV").is_err()
         && matches!(rest.iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "CALLP" && matches!(a.as_str(), "ITOD" | "UITOD" | "ITOF" | "UITOF" | "LTOD" | "ULTOD" | "LTOF" | "ULTOF"))
+}
+
+/// A float or double global stored and overwritten before anything could
+/// read it: the first store gone, as an integer's (opt's global_dse)
+/// (NOGDSEFG; probe l74d d5).
+pub(crate) fn gdse_float(_t: &Ty) -> bool {
+    std::env::var("NOGDSEFG").is_err()
+}
+
+/// The own value of such a store: only conversions and loads, no float
+/// arithmetic (`d = (b * c) + (double)gi;` stored three times keeps every
+/// store, gold probe l26_slots p6, q1, t3).
+pub(crate) fn gdse_own_rhs(r: &Expr) -> bool {
+    let mut ar = false;
+    crate::ast::walk_expr(r, &mut |y| ar |= matches!(y.kind, ExprKind::Bin(..) | ExprKind::Un(..) | ExprKind::Cond(..) | ExprKind::Call(..)) && y.ty.is_float());
+    !ar
+}
+
+/// In global_dse, the store that writes the global again does not count
+/// as a read for its own float value (NOGDSEFOWN; probe l74d d2-d5).
+pub(crate) fn gdse_own() -> bool {
+    std::env::var("NOGDSEFOWN").is_err()
+}
+
+/// In global_dse, an element of a global array read at its symbol plus an
+/// index: it reads that array only, not every global as a read through a
+/// pointer does (NOGDSEARR; probe l74d d2-d4, l74e3 e1, e2: `gc = 5; gc =
+/// gia[3];` drops the first store in the original, `*pi` keeps it (e3)).
+pub(crate) fn garr_elem(x: &Expr) -> bool {
+    if std::env::var("NOGDSEARR").is_ok() {
+        return false;
+    }
+    fn base(x: &Expr) -> bool {
+        let x = crate::codegen::strip_casts(x);
+        match &x.kind {
+            ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) => base(a) || matches!(x.kind, ExprKind::Bin(BinOp::Add, ..)) && base(b) && !a.ty.is_ptr(),
+            ExprKind::Addr(v) => matches!(&v.kind, ExprKind::Var(g) if { let g = g.borrow(); g.ty.is_array() && (g.global || matches!(g.storage, crate::ast::Storage::Extern | crate::ast::Storage::Static)) }),
+            ExprKind::Var(g) => { let g = g.borrow(); g.ty.is_array() && (g.global || matches!(g.storage, crate::ast::Storage::Extern | crate::ast::Storage::Static)) }
+            _ => false,
+        }
+    }
+    base(x)
 }

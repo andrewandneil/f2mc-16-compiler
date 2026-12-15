@@ -795,6 +795,29 @@ a reduced probe (named):
   f4). Now pushed again (NOSNAPRW0; probe l74g2 g1). g1 still differs in
   form: we copy `(double)a` to a second temporary for `b - a`, the
   original reads its one temporary for both.
+- -O 1 and up: a global stored and stored again before anything could
+  read it loses its first store (opt's global_dse) in more cases: a float
+  or double global too (NOGDSEFG; probe l74d d5); the second store's own
+  value converted from a float no read of it (`gc = 5; gc = gf[3];`, its
+  FTOI no call), though float arithmetic there still is (`d = (b * c) +
+  (double)gi;` three times keeps every store, gold probe l26_slots)
+  (NOGDSEFOWN; l74d d2-d4; fuzz seed 1129 f1); and an element of a global
+  array read at its symbol plus an index reads that array only, not every
+  global (`gc = 5; gc = gia[3];` and `gia[gi]` drop the first store, `*pi`
+  keeps it) (NOGDSEARR; l74e3 e1-e3). The last is integer code too.
+- Wrong code fixed (found by run-time fuzz, seed 1175 at -O 4: the
+  program hung; there since 3adab9a): two ways the double temporary
+  planner and the code generation parted. (1) The test of a double ?:
+  made into its temporary was generated as a store to a double (SNAPOK),
+  so an element left of a converted right was copied first (MOVSI), which
+  the planner had not planned; the original reads it in place, so now do
+  we (NOSNAPQT; probe l74q y1, which we refused before as an unplanned
+  temporary). (2) The planner planned an `if` arm under a constant test,
+  which the code generation leaves out (NOLITIF); its slots raised the
+  ones later code chose, and one planned slot was given no place: offset
+  0, `@RW3+0`, over the saved frame link. The planner now plans the live
+  arm only (NODTLIT; l74q w2). A temporary with no place is now refused
+  as an internal error, never emitted (NODSLOT0).
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).
@@ -813,6 +836,12 @@ follow-up: an int call value stored through `ps->i` loads the pointer
 first into RW0 at -O 0 and -O 1 in the original (we store with
 `MOVW A, _ps; MOVW @AL, AH`); at -O 4 `*pi = g2(3)` and `st[gk].i =
 g2(3)` differ too.
+
+More master differences (int code, not wrong; probes l74d d1, d6, d7,
+l74e3 e1, wc22 k.c): `gc = gi;` (int into a char global) loads the int
+with MOVW in the original, MOV (a byte) in ours, in a small file at every
+level (narrow_loads?); `gc = k; gc = gi;` with k a parameter keeps the
+first store in the original at -O 4, ours drops it.
 
 Fuzz results with this round's compiler (runtime output compared, our
 compiler against the original, both linked with lib905m.lib):

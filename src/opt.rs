@@ -280,7 +280,7 @@ fn addr_temp(s: &mut Stmt) {
 fn global_dse(body: &mut Stmt) {
     fn is_g(v: &VarRef) -> bool {
         let b = v.borrow();
-        !b.ty.is_func() && !b.ty.is_array() && !b.ty.is_struct() && !b.ty.is_float()
+        !b.ty.is_func() && !b.ty.is_array() && !b.ty.is_struct() && (!b.ty.is_float() || crate::codegen::fgdse_float(&b.ty))
             && (b.global || matches!(b.storage, Storage::Extern | Storage::Static))
             && b.ty.q & (Q_VOLATILE | Q_IO) == 0
     }
@@ -296,7 +296,7 @@ fn global_dse(body: &mut Stmt) {
     fn mem_read(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Assign(_, l, r) => mem_read(r) || target(l) || matches!(e.kind, ExprKind::Assign(Some(_), ..)) && !matches!(strip_casts(l).kind, ExprKind::Var(_)),
-            ExprKind::Deref(x) => !matches!(strip_casts(x).kind, ExprKind::Addr(_)) || mem_read(x),
+            ExprKind::Deref(x) => !(matches!(strip_casts(x).kind, ExprKind::Addr(_)) || crate::codegen::fgarr_elem(x)) || mem_read(x),
             ExprKind::Builtin(..) => true,
             _ => {
                 let mut r = false;
@@ -404,6 +404,9 @@ fn global_dse(body: &mut Stmt) {
                 }
                 _ => false,
             });
+            // (not the store that writes it again: its own float value
+            // no read (NOGDSEFOWN; probe l74d d2-d5, fuzz seed 1129 f1))
+            let fl_asg = fl_asg && !(crate::codegen::fgdse_own() && nd.defs.contains(&gk) && !nd.uses.contains(&gk) && nd.expr.map_or(false, |x| matches!(&unsafe { &*x }.kind, ExprKind::Assign(None, l2, r2) if matches!(&strip_casts(l2).kind, ExprKind::Var(v) if vkey(v) == gk) && crate::codegen::fgdse_own_rhs(r2))));
             let reads = nd.uses.contains(&gk) || nd.call || fl_asg || nd.expr.map_or(false, |x| mem_read(unsafe { &*x }));
             if reads {
                 dead = false;
@@ -10195,7 +10198,10 @@ pub fn split_copy(body: &mut Vec<Line>) {
         let cand = match &body[i] {
             Line::Ins(o, a) if o == "MOVW" => {
                 let t = reg_tokens(a);
-                if t.len() == 2 && matches!(t[0].2, Reg::V(_)) && matches!(t[1].2, Reg::W(w) if w != 3) && a.starts_with("VW") { Some((t[0].2, t[1].2, a[t[0].0..t[0].1].to_string(), a[t[1].0..t[1].1].to_string())) } else { None }
+                // (a register's copy only: not a load through it, `VWn,
+                // @RWm+d` (wrong code before: the load dropped, the pointer
+                // compared; gold probe fw q3, q4))
+                if t.len() == 2 && matches!(t[0].2, Reg::V(_)) && matches!(t[1].2, Reg::W(w) if w != 3) && a.starts_with("VW") && t[1].0 == t[0].1 + 2 && t[1].1 == a.len() { Some((t[0].2, t[1].2, a[t[0].0..t[0].1].to_string(), a[t[1].0..t[1].1].to_string())) } else { None }
             }
             _ => None,
         };
@@ -19265,7 +19271,9 @@ pub fn untested_cases(body: &Stmt) -> std::collections::HashSet<*const Stmt> {
             .collect();
         let is_def = |r: &Vec<&Stmt>| r.iter().any(|y| matches!(y, Stmt::Default(_)));
         for (i, (r, b)) in runs.iter().enumerate() {
-            let with = r.len() > 1 && is_def(r);
+            // (only as the last run: elsewhere tested all the same
+            // (NOCASEDEFLAST; ext font.c font_getWidth, gold probe sw1))
+            let with = r.len() > 1 && is_def(r) && (i + 1 == runs.len() || std::env::var("NOCASEDEFLAST").is_ok());
             let to_end = *b && matches!(runs.get(i + 1), Some((n, true)) if is_def(n)) && std::env::var("NOCASEBRK").is_err();
             if with || to_end {
                 for y in r {
