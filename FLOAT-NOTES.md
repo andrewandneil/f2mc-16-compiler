@@ -664,6 +664,17 @@ at every level.
   never loaded. Cross-jumping now wraps the merged copy in a span marked
   as joining the ones it came from (`t4jN`), and the spans count as one:
   RW4 kept, as the original does (NOXJT4; gold u35 w.c w1, w2; l78t).
+- -O 4, not -K SIZE: a `for` with an empty body whose counter, a local,
+  is read nowhere else is dropped whole, with no line marker and no
+  `._SYMBOL` for the counter: constant or parameter bounds, up or down,
+  any step, byte, word or long (deadloop.rs, NODEADLOOP; ext Slugebn.c
+  clok; gold u36 c.c, d.c; probe l78u). Only a loop known to end is
+  dropped. Open: the counter read after (d1: its final value kept, d11),
+  a global counter (d3: unrolled), the while form (d6), d10.
+- -O 3, a loop with an empty body unrolled whole: the init's line alone,
+  no copies, no step lines; each copy's labels still taken, and the one
+  more after the last too unless it runs once (NOFULLUNREMP,
+  NOFULLUNREMPB, NOFULLUNREMPT; gold u36 c.c c3-c5, e1.c-e5.c).
 - Open (l78t t1, t2, t5, m5 at -O 1 and -O 3): a word ?: stored through
   a global pointer: the original reads the pointer into RW0 (RW4 with a
   displacement) before the test, the value left in A. Ours makes the

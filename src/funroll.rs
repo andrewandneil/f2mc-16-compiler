@@ -410,6 +410,16 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     // but not at -O 4 (probe l78b v03); its marks are the same at both,
     // so at -O 3 only the -g lines differ: open)
     let ln = std::env::var("NOFULLUNRLN").is_err() && (!inl || crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4);
+    // (an empty body: the init's line alone (NOFULLUNREMP; gold u36 c.c c3,
+    // c4 at -O 3))
+    fn bare(s: &Stmt) -> bool {
+        match s {
+            Stmt::Empty(_) => true,
+            Stmt::Block(v, ..) => v.iter().all(bare),
+            _ => false,
+        }
+    }
+    let emp = std::env::var("NOFULLUNREMP").is_err() && bare(body);
     // (made from a while: its own line, then each copy's step line, and
     // the body's last once for each time round (NOFULLUNRWHL; gold u32
     // n.c b))
@@ -430,6 +440,13 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
                 _ => UNR_LATE2,
             }));
         }
+        // (an empty body: no copies, their labels only (NOFULLUNREMPB))
+        if emp && std::env::var("NOFULLUNREMPB").is_err() {
+            if lbl {
+                out.push(Stmt::Empty(if i == 0 { UNR_SKIP3 } else { UNR_LATE_END }));
+            }
+            continue;
+        }
         let mut b = (**body).clone();
         subst_s(&mut b, &v, *k);
         drop_nops(&mut b);
@@ -440,7 +457,7 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
             Stmt::Block(v, ..) if !inl => out.extend(v),
             b => out.push(b),
         }
-        if ln {
+        if ln && !emp {
             out.push(mark(if wh { lstep } else { llast }));
         }
         if lbl {
@@ -450,7 +467,8 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     // (and one more after the last, at the function's end: seen in the
     // next function's late numbers, one more for each loop (gold u31 p1,
     // q2-q22))
-    if lbl {
+    // (an empty body run once: not (NOFULLUNREMPT; gold u36 e1.c-e5.c))
+    if lbl && !(emp && t.len() == 1 && std::env::var("NOFULLUNREMPT").is_err()) {
         out.push(Stmt::Empty(UNR_LATE1));
         out.push(Stmt::Empty(UNR_LATE_END));
     }
@@ -467,7 +485,7 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     if after && fin_first {
         out.push(fin_st(0));
     }
-    if ln {
+    if ln && !emp {
         for _ in &t {
             out.push(mark(llast));
             if !wh {

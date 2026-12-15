@@ -10,6 +10,7 @@ mod fcse;
 mod ffactor;
 mod funroll;
 mod condsplit;
+mod deadloop;
 mod kmerge;
 mod lex;
 mod opt;

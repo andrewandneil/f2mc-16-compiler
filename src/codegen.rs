@@ -6858,7 +6858,7 @@ impl<'a> Gen<'a> {
             Stmt::Empty(l) if *l & 0x4000_0000 != 0 && *l != u32::MAX => self.line(*l & !0x4000_0000),
             Stmt::Empty(_) => {}
             Stmt::Decl(v, line) => {
-                if float::vanished(v) {
+                if float::vanished(v) || crate::deadloop::gone(v) {
                     return;
                 }
                 self.local_symbol(v);

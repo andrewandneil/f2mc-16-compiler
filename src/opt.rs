@@ -7,6 +7,10 @@ use crate::codegen::Line;
 /// Statement-level rewrites of a function's body.
 pub fn optimize(mut body: Stmt) -> Stmt {
     CTW.with(|m| m.borrow_mut().clear());
+    // (-O 4, not -K SIZE: an empty loop with a dead counter dropped (deadloop))
+    if OPT_LEVEL.with(|l| l.get()) >= 4 && !KSIZE_ON.with(|c| c.get()) {
+        crate::deadloop::run(&mut body);
+    }
     // (-O 3 up, not -K SIZE: short counted loops unrolled whole (funroll))
     if OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) {
         crate::funroll::full_unroll(&mut body);
