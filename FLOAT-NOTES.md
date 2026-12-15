@@ -889,6 +889,30 @@ a reduced probe (named):
   now do we, in both sign flips (d_spill, d_snap); at -O 0 the pin's
   word reloads RW0, so RW0 is used there as before. Checked at run time
   at -O 0, -O 1 and -O 4.
+- `a[i] op= r` on an element of a double array named by a symbol, the
+  index worked out (`gdd[k & 3] *= b`): at every level the original makes
+  the scaled index once, into RW0 (RW1 when the right is copied first by
+  MOVSI, which takes RW0), and forms the element's address from it each
+  time it is needed: `MOVEA RWn, @RW0+_gdd` for the read (the next free
+  register), the MOVSI source (RW4 at -O 1 and up, RW0 at -O 0) and
+  `MOVEA RW0, @RWx+_gdd` again for the store. Seen from its output
+  (wc26 x.c); we did the whole index again for the store. Now the same
+  (NODIXPIN; float.rs ix_pin, ix_pinned, ix_held; hooks in d_mem,
+  reg_address, copy_o1 and struct_copy_in; probe l76x x1-x4, x6, also
+  l75b b10, b11, o02_mulz z1, z3, o09_s83f f3, o30_plan t3). Checked at
+  run time at -O 0, -O 1, -O 4 and -K SPEED. Not done: a float array
+  (x5).
+- Refusal fixed (fuzz seed 1321 f1, all levels, "MOVL RL2, A overwrites
+  a pending RW4/RW5"): a float negated while RL2 holds a pending operand
+  (`(float)gdd * ((-a) / (float)gd2)`). The original flips the sign in
+  RL3 then (RW7), and with RL2 pending reads it and puts it back
+  (`MOVL A, RL2; MOVL RL2, A`) before `MOVL A, RL3`; so do we (NOFNEGRL3;
+  probe l76v v3).
+- A negated float left worked out by a helper, the right too: the left
+  kept in RL0 as it is, and negated only when used, after the right is in
+  RL2 (same RL2 pair) (NOFNEGLATE; l76v v1, v2, v6). Checked at run time
+  at -O 0, -O 1 and -O 4. Not done: `(-a) / gff` inside another
+  operation (v4: the original makes -a first, in RL3).
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).

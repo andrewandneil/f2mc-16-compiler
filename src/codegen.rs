@@ -12056,6 +12056,27 @@ impl<'a> Gen<'a> {
         if self.fcvt_first(a, b, neg_b, commutes) || self.fhold_frame(a, b, neg_b) {
             return;
         }
+        // (a negated left worked out by a helper, the right too: the left
+        // kept in RL0 as it is, negated when it is used (NOFNEGLATE; probe
+        // l76v v1, v2, v4, v6))
+        if let ExprKind::Un(UnOp::Neg, x) = &strip_casts(a).kind {
+            if self.rt == 0 && calls_helper(x) && calls_helper(b) && !float::rw1_kept() && a.ty.size(&self.m) == 4 && std::env::var("NOFNEGLATE").is_err() {
+                self.ev(x);
+                self.use_reg(0);
+                self.use_reg(1);
+                self.emit("MOVL", "RL0, A");
+                self.rt = 4;
+                self.ev(b);
+                if neg_b {
+                    self.float_negate();
+                }
+                self.rt = 0;
+                self.emit("MOVL", "RL2, A");
+                self.emit("MOVL", "A, RL0");
+                self.float_negate();
+                return;
+            }
+        }
         if (calls_helper(a) || matches!(strip_casts(a).kind, ExprKind::Un(UnOp::Neg, _))) && self.rt == 0 {
             // a left operand that calls a helper (or is negated): first,
             // kept in RL0
@@ -12139,11 +12160,21 @@ impl<'a> Gen<'a> {
         // (RW0 or RW1 a variable's: RL2 (NOFNEGRL2; gold probe d04_expr))
         let held = std::env::var("NOFNEGRL2").is_err() && self.reg_vars.values().any(|r| *r <= 1) || float::rw1_kept();
         let r = if self.rt == 0 && !held { 0 } else { 4 };
+        // (RL2 holding a pending operand (a divisor made first): RL3, as
+        // the original does (NOFNEGRL3; probe l76v v1, v3, v4, v6; fuzz
+        // seed 1321 f1, refused before))
+        let r = if r == 4 && self.pend & 0x30 != 0 && std::env::var("NOFNEGRL3").is_err() { 6 } else { r };
         self.use_reg(r);
         self.use_reg(r + 1);
         self.emit("MOVL", &format!("RL{}, A", r / 2));
         self.emit("MOVW", "A, #32768");
         self.emit("XORW", &format!("RW{}, A", r + 1));
+        // (RL2 pending: read and put back first, as the original has it
+        // (l76v v2, v3))
+        if r != 4 && self.pend & 0x30 != 0 && std::env::var("NOFNEGRL3").is_err() {
+            self.emit("MOVL", "A, RL2");
+            self.emit("MOVL", "RL2, A");
+        }
         self.emit("MOVL", &format!("A, RL{}", r / 2));
     }
 
@@ -20738,6 +20769,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     /// computed into the next register.
     fn reg_address(&mut self, e: &Expr) -> Option<Mem> {
         if let Some(m) = self.shared_ptr(e) {
+            return Some(m);
+        }
+        if let Some(m) = self.ix_pinned(e) {
             return Some(m);
         }
         // (a local's product kept from an if's test (IFLPROD))
@@ -29767,7 +29801,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         // (a computed source address: kept in a register,
                         // after the destination's when that is computed too)
                         let ll = self.addr_lines(l);
-                        let rl = self.addr_lines(r);
+                        // (a compound's element whose index is held: its
+                        // address by MOVEA from the index register (float
+                        // ix_pin; probe l76x x2-x4 at -O 0))
+                        let rix = float::ix_held(r);
+                        let rl = match &rix {
+                            Some((x, sym)) => (vec![Line::Ins("MOVEA".into(), format!("A, @RW{}+{}", x, sym))], 2),
+                            None => self.addr_lines(r),
+                        };
                         if rl.1 > 1 && std::env::var("NOCPREG").is_err() {
                             if ll.1 > 1 {
                                 self.out.extend(ll.0);
@@ -29790,6 +29831,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 } else {
                                     self.to_reg()
                                 };
+                                // (the held element's MOVEA straight into
+                                // the register)
+                                if let Some((x, sym)) = &rix {
+                                    let n = self.out.len();
+                                    if n >= 2 && matches!(&self.out[n - 1], Line::Ins(o, a) if o == "MOVW" && *a == format!("RW{}, A", k)) {
+                                        self.out.truncate(n - 2);
+                                        self.emit("MOVEA", &format!("RW{}, @RW{}+{}", k, x, sym));
+                                    }
+                                }
                                 self.out.extend(ll.0);
                                 self.emit("MOVW", &format!("A, RW{}", k));
                             }

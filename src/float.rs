@@ -1805,6 +1805,9 @@ impl<'a> Gen<'a> {
         if let Some(m) = self.mem_operand(e) {
             return m;
         }
+        if let Some(m) = self.ix_pinned(e) {
+            return m;
+        }
         if let Some(m) = self.reg_address(e) {
             // (optimized: a member's displacement added to the symbol just
             // added (NODFOLD; gold probe d05_mem))
@@ -2359,7 +2362,8 @@ impl<'a> Gen<'a> {
             }
         }
         if let Some(op) = op {
-            let pin = self.pin_lvalue(l, r, false);
+            let ixp = self.ix_pin(l, r);
+            let pin = !ixp && self.pin_lvalue(l, r, false);
             let b = Expr { kind: ExprKind::Bin(op, Box::new(l.clone()), Box::new(r.clone())), ty: l.ty.unqual(), line: r.line };
             if self.fard_store(l) {
                 let pre = self.far_dst_index(l);
@@ -2367,7 +2371,14 @@ impl<'a> Gen<'a> {
                 self.far_store_top(l, pre);
             } else {
                 self.d_push(&b);
-                let m = self.d_mem(l);
+                let m = match self.ix_unpin() {
+                    Some((x, sym)) => {
+                        self.use_reg(0);
+                        self.emit("MOVEA", &format!("RW0, @RW{}+{}", x, sym));
+                        Mem::Reg(0, 0)
+                    }
+                    None => self.d_mem(l),
+                };
                 self.d_pop_mem(&m);
             }
             self.unpin_rt(pin);
@@ -3465,7 +3476,11 @@ impl<'a> Gen<'a> {
         let n = self.out.len();
         let rt0 = self.rt;
         let ll = self.addr_lines(l);
-        let rl = self.addr_lines(r);
+        // (a compound's element whose index is held (ix_pin): its address
+        // by MOVEA from the index register, into the next register (probe
+        // l76x x2-x4))
+        let rix = ix_held(r);
+        let rl = if rix.is_some() { (vec![], 2) } else { self.addr_lines(r) };
         if ll.1 <= 1 && rl.1 <= 1 {
             self.out.truncate(n);
             self.rt = rt0;
@@ -3482,7 +3497,12 @@ impl<'a> Gen<'a> {
             self.emit("MOVW", &format!("RW{}, A", k));
             kl = Some(k);
         }
-        if rl.1 > 1 {
+        if let Some((x, sym)) = &rix {
+            let k = regs.find(|k| *k != *x as usize).unwrap();
+            self.use_reg(k);
+            self.emit("MOVEA", &format!("RW{}, @RW{}+{}", k, x, sym));
+            kr = Some(k);
+        } else if rl.1 > 1 {
             self.out.extend(rl.0.clone());
             let k = regs.next().unwrap();
             self.use_reg(k);
@@ -5892,4 +5912,76 @@ fn gcf(s: &mut Stmt) {
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => gcf(b),
         _ => {}
     }
+}
+
+thread_local! {
+    /// A compound's double element whose scaled index is held: the
+    /// element, the index register and the array's symbol (NODIXPIN).
+    static IXPIN: RefCell<Option<(Expr, u8, String)>> = const { RefCell::new(None) };
+    static IXPIN_SAVE: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+impl<'a> Gen<'a> {
+    /// `a[i] op= r`, a a double array named by a symbol, i worked out: the
+    /// scaled index made once into RW0 (RW1 when r is copied first by
+    /// MOVSI, which takes RW0), the element's address formed from it for
+    /// the read and again, into RW0, for the store, as the original does
+    /// at every level (NODIXPIN; probe l76x x1-x4, x6; fuzz seed 1237 f1).
+    fn ix_pin(&mut self, l: &Expr, r: &Expr) -> bool {
+        if std::env::var("NODIXPIN").is_ok() || fard() || !dbl(&l.ty) || PIN.with(|p| p.borrow().is_some()) || IXPIN.with(|p| p.borrow().is_some()) {
+            return false;
+        }
+        let sl = strip_casts(l);
+        let ExprKind::Deref(p) = &sl.kind else { return false };
+        let ExprKind::Bin(BinOp::Add, base, m) = &p.kind else { return false };
+        let ExprKind::Bin(BinOp::Mul, i, k) = &m.kind else { return false };
+        if const_of(i).is_some() || const_of(k) != Some(8) || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 {
+            return false;
+        }
+        let Some(sym) = self.sym_address(base) else { return false };
+        let x: usize = if snap(sl) && heavy(r) { 1 } else { 0 };
+        self.ev(m);
+        self.use_reg(x);
+        self.emit("MOVW", &format!("RW{}, A", x));
+        IXPIN.with(|p| *p.borrow_mut() = Some((sl.clone(), x as u8, sym)));
+        IXPIN_SAVE.with(|c| c.set((self.rt, RW1_KEPT.with(|k| k.get()))));
+        if x == 0 {
+            self.rt = self.rt.max(1);
+        } else {
+            RW1_KEPT.with(|k| k.set(true));
+        }
+        true
+    }
+
+    /// The element of a compound whose index is held (ix_pin): its address
+    /// formed from the index register, into the next register (RW0 at -O 0
+    /// when RW1 holds the index).
+    pub(super) fn ix_pinned(&mut self, e: &Expr) -> Option<Mem> {
+        let (pe, x, sym) = IXPIN.with(|p| p.borrow().clone())?;
+        if !crate::codegen::same_lvalue(strip_dcasts(e), &pe) {
+            return None;
+        }
+        let x = x as usize;
+        let y = if self.level() == 0 && x != 0 && self.rt == 0 { 0 } else if self.rt <= x + 1 { next_reg(x) } else { self.rt };
+        self.use_reg(y);
+        self.emit("MOVEA", &format!("RW{}, @RW{}+{}", y, x, sym));
+        Some(Mem::Reg(y as u8, 0))
+    }
+
+    /// The held index given up: its register and the array's symbol.
+    /// (See also ix_held.)
+    fn ix_unpin(&mut self) -> Option<(u8, String)> {
+        let v = IXPIN.with(|p| p.borrow_mut().take())?;
+        let (rt, k) = IXPIN_SAVE.with(|c| c.get());
+        self.rt = rt;
+        RW1_KEPT.with(|c| c.set(k));
+        Some((v.1, v.2))
+    }
+}
+
+/// `e` the element whose index is held (ix_pin): the index register and
+/// the array's symbol.
+pub(super) fn ix_held(e: &Expr) -> Option<(u8, String)> {
+    let (pe, x, sym) = IXPIN.with(|p| p.borrow().clone())?;
+    crate::codegen::same_lvalue(strip_dcasts(e), &pe).then_some((x, sym))
 }
