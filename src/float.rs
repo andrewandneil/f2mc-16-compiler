@@ -732,7 +732,7 @@ fn alloc_slot() -> usize {
             d.busy.push(false);
         }
         if std::env::var("DBGSLOT").is_ok() {
-            eprintln!("alloc {} plan={} busy={:?}", i, d.plan, d.busy);
+            eprintln!("alloc {} plan={} busy={:?} hold={:?} top={} mine={}", i, d.plan, d.busy, d.hold, d.top, mine);
             if std::env::var("DBGSLOTBT").is_ok() {
                 eprintln!("{}", std::backtrace::Backtrace::force_capture());
             }
@@ -1048,6 +1048,13 @@ impl Planner {
                     self.scan(c);
                 }
                 self.stmt(b);
+                // (a loop the code unrolls: a second copy, whose slots are
+                // those every later copy takes (NOPUNR; gold probe l77d h1:
+                // the first copy's snapshot at -8, the others' at -16, the
+                // right operand's hidden slot of the first))
+                if std::env::var("NOPUNR").is_err() && crate::codegen::unr_of(i.as_ref()).map_or(false, |(_, p)| p.k as i64 + p.rem >= 2) {
+                    self.stmt(b);
+                }
                 if let Some(st) = st {
                     self.effect(st);
                 }
@@ -5999,24 +6006,64 @@ impl<'a> Gen<'a> {
         if std::env::var("NOFIXPIN").is_ok() || fard() || self.rt != 0 || !self.reg_vars.is_empty() || PIN.with(|p| p.borrow().is_some()) || IXPIN.with(|p| p.borrow().is_some()) {
             return false;
         }
-        let sl = strip_casts(l);
+        // (a member of a row too, at -O 1 and up: its offset added to the
+        // index (l76z z6))
+        let mut sl = strip_casts(l);
+        let mut off = 0i64;
+        while let ExprKind::Member(b, _, o, None) = &sl.kind {
+            off += *o as i64;
+            sl = b;
+        }
+        let mem = !std::ptr::eq(sl, strip_casts(l));
+        if mem && std::env::var("NOFIXMEM").is_ok() {
+            return false;
+        }
+        // (-O 0, a member: the array's address in RW0, the index in RW1,
+        // their sum made for each address, into RW7 for the read, RW0 for
+        // the store (l76z q1-q4))
+        let o0m = mem && self.level() == 0;
         let ExprKind::Deref(p) = &sl.kind else { return false };
         let ExprKind::Bin(BinOp::Add, base, m) = &p.kind else { return false };
         let ExprKind::Bin(BinOp::Mul, i, k) = &m.kind else { return false };
-        if const_of(i).is_some() || const_of(k) != Some(4) || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 || l.ty.q & Q_VOLATILE != 0 {
+        let want_k = if std::ptr::eq(sl, strip_casts(l)) { 4 } else { sl.ty.size(&self.m) as i64 };
+        if const_of(i).is_some() || const_of(k) != Some(want_k) || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 || l.ty.q & Q_VOLATILE != 0 {
             return false;
         }
         let Some(sym) = self.sym_address(base) else { return false };
         let heavy = calls_helper(r);
-        self.ev(m);
-        self.use_reg(0);
-        self.emit("MOVW", "RW0, A");
-        let movea = |g: &mut Self| {
-            g.use_reg(1);
-            g.emit("MOVEA", &format!("RW1, @RW0+{}", sym));
-        };
-        if heavy {
+        if o0m {
+            self.use_reg(0);
+            self.emit("MOVW", &format!("RW0, #{}", sym));
             self.rt = 1;
+            self.ev(m);
+            self.use_reg(1);
+            self.emit("MOVW", "RW1, A");
+        } else if off != 0 {
+            let line = m.line;
+            let ix = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), Box::new(Expr { kind: ExprKind::Const(off), ty: m.ty.clone(), line })), ty: m.ty.clone(), line };
+            self.ev(&ix);
+        } else {
+            self.ev(m);
+        }
+        if !o0m {
+            self.use_reg(0);
+            self.emit("MOVW", "RW0, A");
+        }
+        let movea = |g: &mut Self| {
+            if o0m {
+                g.use_reg(7);
+                g.emit("MOVW", "A, RW0");
+                g.emit("ADDW", "A, RW1");
+                g.emit("MOVW", "RW7, A");
+            } else {
+                g.use_reg(1);
+                g.emit("MOVEA", &format!("RW1, @RW0+{}", sym));
+            }
+        };
+        let rd = if o0m { Mem::Reg(7, off as i32) } else { Mem::Reg(1, 0) };
+        let st = if o0m { Mem::Reg(0, off as i32) } else { Mem::Reg(0, 0) };
+        if heavy {
+            self.rt = if o0m { 4 } else { 1 };
             self.ev(r);
             self.use_reg(4);
             self.use_reg(5);
@@ -6035,7 +6082,7 @@ impl<'a> Gen<'a> {
         self.use_reg(4);
         self.use_reg(5);
         self.emit("MOVL", "RL2, A");
-        self.emit("MOVL", "A, @RW1");
+        self.emit("MOVL", &format!("A, {}", rd.fmt()));
         let h = match bop {
             BinOp::Add => "FADD",
             BinOp::Sub => "FSUB",
@@ -6046,9 +6093,16 @@ impl<'a> Gen<'a> {
         let c = self.call_op();
         self.emit(c, if h == "FSUB" { "FADD" } else { h });
         self.emit("MOVL", "RL2, A");
-        self.emit("MOVEA", &format!("RW0, @RW0+{}", sym));
+        self.rt = 0;
+        if o0m {
+            self.emit("MOVW", "A, RW0");
+            self.emit("ADDW", "A, RW1");
+            self.emit("MOVW", "RW0, A");
+        } else {
+            self.emit("MOVEA", &format!("RW0, @RW0+{}", sym));
+        }
         self.emit("MOVL", "A, RL2");
-        self.emit("MOVL", "@RW0, A");
+        self.emit("MOVL", &format!("{}, A", st.fmt()));
         if want {
             self.emit("MOVL", "A, RL2");
         }

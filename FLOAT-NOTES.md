@@ -889,6 +889,64 @@ a reduced probe (named):
   now do we, in both sign flips (d_spill, d_snap); at -O 0 the pin's
   word reloads RW0, so RW0 is used there as before. Checked at run time
   at -O 0, -O 1 and -O 4.
+- Wrong code in the existing compiler, master too, ints, -O 1 and up
+  (found by running ext can.c's shape once it assembled):
+  `if (gq[n].count == 0) return; gq[n].st++; gq[n].count--;` on an
+  array of 6-byte structures read the row's scaled index before setting
+  it (`MOVW A, RW4; MOVN A, #4; ADDW A; MOVW RW0, A`, then `RW4 = n * 6`):
+  the scaled index's common temporary was set after the row member's
+  (`.cse = .cse + 4`) made from it, the rule placing a new common value's
+  setting after those already there passing one that reads it. It stops
+  there now (NOCSEORDR; probe l77h m1-m3). Exposed since master's
+  a67388e (a long's weight), which gave that temporary a register.
+  Checked at run time at -O 1 and -O 4.
+- Wrong code in the existing compiler, master too: the same row index
+  kept in RW4 over a call (`r = snd(31)`), which keeps neither RW4 nor
+  RW5. A value live through a call (live after it, not set by it) is
+  never given RW4/RW5 now (NOX45CALL; probe l77h k1, k2). Not one only
+  passed to it: the original keeps such an argument in RW4 (corpus
+  adc.c adc_dimmer `y`, kernel.c). Checked at run time at -O 1 and -O 4.
+- Wrong code in the existing compiler, master too, -O 1 and up (found
+  by scanning the ext outputs for RW4/RW5 set, a call, then read): in a
+  statement `.csb = pn * 14, *(&a + .csb).cob = *pw` the store's address
+  `&a + RW4` (high_index's HISTMP, an `@RW4+sym` store made legal through
+  RW7) was made at the statement's start, ahead of `.csb`'s setting,
+  so from the RW4 left over from before a call. Now made after the
+  index's last setting in the statement, when A is dead there, as the
+  original does (`MOVW RW4, A` ... `MOVW A, #_a; ADDW A, RW5; MOVW RW7,
+  A`), and not at all otherwise (NOHISTW; probe l77i, own code in the
+  shape of ext sync.c proceedSYNC). Checked at run time at -O 1, -O 4,
+  -K SPEED (the old build's result differs). NOCSEORDI (insert_first's
+  setting kept after a common value's it reads) is there for the same
+  shape but changes nothing seen.
+- Invalid instructions in the existing compiler, master too, found by
+  scanning the ext outputs (the original never makes them):
+  `MOV A, @RW4+128` (a member at 128 or more, `gm.dt[box].b[i]`, ext
+  canOpenDriver.c; RW4-RW7 take a byte's displacement): the displacement
+  added before the register's setting from A (NODISP8; opt.rs
+  disp8_legal; probe l77f); `MOVW A, @RW4+LI_2` (a static array's local
+  label, ext can.c): high_index now takes LI_ labels too (NOHILI), and a
+  store with no register to be had goes `MOVW A, #sym; ADDW A, RWn;
+  MOVW @AL, AH` (NOHIALAH; probe l77g). Checked at run time at -O 0,
+  -O 1, -O 4 and -K SPEED.
+- Refusal fixed (-O 3 and up): `gdd[i] *= b * gx` in a loop the
+  original unrolls ("double temporary not planned"). The copies' code
+  takes the first copy's snapshot slot, then for every later copy the
+  slot the first copy's right operand held hidden (the original: -8,
+  then -16, LINK #16); the slot planner walked the body once. It walks
+  an unrolled body twice now (NOPUNR; probe l77d h1). The function then
+  falls to the retry without unrolling (its temporaries find no
+  register, as before for others), so h1 is right but not the
+  original's; h2-h4 differ in the unrolled loop's own registers (the
+  array's address kept in RW1, a count in RW2), as int loops do on
+  master (l77e u1, u2). Checked at run time at -O 1, -O 4, -K SPEED.
+- Wrong code (invalid instruction) in the existing compiler, master too,
+  ints: `gl[i] += b` (long) in a loop of 8 at -O 3 and up gave `MOVEA
+  RW1, @RW4+_gl`: the pass making `@RWn+sym` (n >= 4) through A stopped
+  its look for A's next setting at the next MOVEA (`MOVEA RW4,
+  @RW4+_gl`, itself made through A). It passes a MOVEA into a word
+  register now (NOHIMOVEA; probe l77e u2). Checked at run time at -O 1,
+  -O 4 and -K SPEED.
 - `a[i] op= r` on an element of a float array named by a symbol, the
   index worked out: the same at every level (seen from the original's
   output, probes l76y, l76z): the scaled index into RW0, `MOVEA RW1,
@@ -898,7 +956,15 @@ a reduced probe (named):
   A, @RW1`, the helper, then `MOVL RL2, A; MOVEA RW0, @RW0+_a; MOVL A,
   RL2; MOVL @RW0, A` (and `MOVL A, RL2` for its value). Now the same
   (NOFIXPIN; float.rs f_ix_compound). Checked at run time at -O 0, -O 1,
-  -O 4 and -K SPEED. Not done: a member of a row (z6).
+  -O 4 and -K SPEED.
+- The same on a member of a row of an array of structures (`gs[k &
+  3].b *= b`): at -O 1 and up the member's offset added to the index
+  (`MOVN A, #4; ADDW A`) and the rest as above. At -O 0 (an offset of 0
+  too) the array's address in RW0 first (`MOVW RW0, #_gs`), the index in
+  RW1, and each address their sum: `MOVW A, RW0; ADDW A, RW1; MOVW RW7,
+  A` for the read (`@RW7+4`), into RW0 for the store (`@RW0+4`) (NOFIXMEM;
+  probes l76z z6, l77c q1-q4). Checked at run time at -O 0, -O 1, -O 4
+  and -K SPEED.
 - With register variables, neither held index (double or float) is
   used: the index's register is renamed past RW3 there, where the
   original makes the address through A (`MOVW A, #_gdd; ADDW A, RW7`;

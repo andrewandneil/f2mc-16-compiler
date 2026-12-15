@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **14 December 2026**, at commit `2fa15d0`.
+Snapshot taken on **15 December 2026**, at commit `dec97e4`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -20,12 +20,12 @@ every memory model:
 | Options | Files identical | Functions exact |
 |---|---|---|
 | default (`-O 0` equivalent), MEDIUM | 35/35 | 1659/1659 |
-| `-O 0` | 65/171 | 716/846 (85%) |
-| `-O 1` | 52/171 | 386/780 (49%) |
-| `-O 3` | 56/171 | 351/780 (45%) |
-| `-O 4` | 51/170 | 336/764 (44%) |
-| `-K SIZE` | 54/171 | 384/780 (49%) |
-| `-K SPEED` | 52/170 | 336/764 (44%) |
+| `-O 0` | 35/35 | 1659/1659 |
+| `-O 1` | 35/35 | 1659/1659 |
+| `-O 3` | 35/35 | 1659/1659 |
+| `-O 4` | 35/35 | 1659/1659 |
+| `-K SIZE` | 35/35 | 1659/1659 |
+| `-K SPEED` | 35/35 | 1659/1659 |
 | `-model SMALL` | 35/35 | 1659/1659 |
 | `-model COMPACT` | 35/35 | 1659/1659 |
 | `-model LARGE` | 35/35 | 1659/1659 |
@@ -45,12 +45,12 @@ no rule was added that loses anything in the main corpus.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 65/171 | 716/846 (85%) |
-| `-O 1` | 52/171 | 386/780 (49%) |
-| `-O 3` | 56/171 | 351/780 (45%) |
-| `-O 4` | 51/170 | 336/764 (44%) |
-| `-K SIZE` | 54/171 | 384/780 (49%) |
-| `-K SPEED` | 52/170 | 336/764 (44%) |
+| `-O 0` | 36/36 | 1632/1632 |
+| `-O 1` | 33/36 | 1627/1632 |
+| `-O 3` | 33/36 | 1627/1632 |
+| `-O 4` | 33/36 | 1627/1632 |
+| `-K SIZE` | 33/36 | 1627/1632 |
+| `-K SPEED` | 33/36 | 1627/1632 |
 
 The five functions still differing at `-O 1` and above come down to register
 and stack-frame choices under register pressure, and to common `long`
@@ -63,12 +63,12 @@ README). It is compiled only, never run, and none of it is included here.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 65/171 | 716/846 (85%) |
-| `-O 1` | 52/171 | 386/780 (49%) |
-| `-O 3` | 56/171 | 351/780 (45%) |
-| `-O 4` | 51/170 | 336/764 (44%) |
-| `-K SIZE` | 54/171 | 384/780 (49%) |
-| `-K SPEED` | 52/170 | 336/764 (44%) |
+| `-O 0` | 83/171 | 846/846 (100%) |
+| `-O 1` | 54/171 | 422/780 (54%) |
+| `-O 3` | 57/171 | 374/780 (48%) |
+| `-O 4` | 52/170 | 356/764 (47%) |
+| `-K SIZE` | 56/171 | 416/780 (53%) |
+| `-K SPEED` | 53/170 | 356/764 (47%) |
 
 Every file compiles at every level, so there are no compile failures. The
 function totals differ between levels because the optimiser inlines and
@@ -76,10 +76,9 @@ removes functions. At `-O 4` and `-K SPEED` the original rejects one file: it
 calls `strlen` with two arguments, which is an error once `strlen` becomes a
 built-in. That file is left out at those two levels.
 
-At `-O 0` the remaining differences are mostly addressing order and the
-treatment of `volatile` operands. At `-O 1` and above, they are mostly register
-choice and label numbering. A difference early in a file often shifts the
-label numbers of every later function in it.
+At `-O 0` every function is exact. At `-O 1` and above, the remaining
+differences are mostly register choice and label numbering. A difference
+early in a file often shifts the label numbers of every later function in it.
 
 ## Runtime library (98 files, COMPACT and LARGE models)
 
@@ -89,10 +88,10 @@ far-data models):
 
 | Options | Files identical |
 |---|---|
-| `-O 0` | 65/171 | 716/846 (85%) |
-| `-O 1` | 52/171 | 386/780 (49%) |
-| `-O 4` | 51/170 | 336/764 (44%) |
-| `-K SIZE` | 54/171 | 384/780 (49%) |
+| `-O 0` | 194/196 |
+| `-O 1` | 118/196 |
+| `-O 4` | 102/196 |
+| `-K SIZE` | 116/196 |
 
 At `-O 0` only `_doscan` still differs. At the optimised levels, the largest
 remaining class is which far-pointer locals are kept in registers.
