@@ -395,6 +395,14 @@ at every level.
   `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
   `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
   DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
+- Wrong code (our own, from NOFNEGRL3; fuzz seed 1482 f2 at -O 4, a loop
+  counter in RW0): `gu = (-(float)gc) * (float)gdd`, the float negated in
+  RL3 (`MOVL RL3, A; MOVW A, #32768; XORW RW7, A; ...; MOVL A, RL3`). The
+  finaliser took RW7's word for another value, found no pair for RL3,
+  and moved it to RL0 with RW0/RW1 saved about it, leaving the XORW on
+  RW7: the sign never flipped. Those lines are now kept as they are, as
+  RL2's were (NOFNEGFIX), and RW6/RW7 held to the read back (NOFNEGFIX3;
+  probe l77p).
 - Wrong result against the original (one bit of a double, fuzz seed 1467
   f5 at -O 4, older than these rules): `(32.67 / x0) * (((float)gs.i *
   (double)gl) * b)`. With a constant among the plain terms and all the

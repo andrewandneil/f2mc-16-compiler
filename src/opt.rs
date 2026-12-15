@@ -10657,6 +10657,16 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     fixed[i] = true;
                 }
             }
+            // (the same in RL3, RL2 set between, NOFNEGRL3: kept to its
+            // read back (NOFNEGFIX3; wrong code before: RL3 moved to RL0,
+            // the XORW left on RW7, fuzz seed 1482 f2 at -O 4))
+            if std::env::var("NOFNEGFIX3").is_err() && is(k, "XORW", "RW7, A") && is(k - 1, "MOVW", "A, #32768") && is(k - 2, "MOVL", "RL3, A") {
+                if let Some(e) = (k + 1..body.len()).take_while(|&i| !matches!(&body[i], Line::Label(_) | Line::Br(..)) && !matches!(&body[i], Line::Ins(o, _) if o.starts_with("CALL"))).find(|&i| is(i, "MOVL", "A, RL3")) {
+                    for i in k - 2..=e {
+                        fixed[i] = true;
+                    }
+                }
+            }
         }
     }
     // (-O 1, far data: the code's first long, RL0, taken by a long local, the
@@ -11240,6 +11250,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 let j = (0..k).rev().find(|&i| fixed[i] && matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL2, A")).unwrap_or(k);
                 held.push((4, (j, k + 1)));
                 held.push((5, (j, k + 1)));
+            }
+            // (RL3's: RW6 and RW7 held to its read back (NOFNEGFIX3))
+            if fixed[k] && k >= 2 && matches!(&body[k], Line::Ins(o, a) if o == "XORW" && a == "RW7, A") && matches!(&body[k - 2], Line::Ins(o, a) if o == "MOVL" && a == "RL3, A") {
+                let e = (k + 1..body.len()).find(|&i| fixed[i] && matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "A, RL3")).unwrap_or(k + 1);
+                held.push((6, (k - 2, e)));
+                held.push((7, (k - 2, e)));
             }
         }
     }
