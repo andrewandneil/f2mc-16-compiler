@@ -564,6 +564,24 @@ at every level.
     left chain is reordered).
   - open: w1, the shared value's slot taken again for a copy after its
     last read (-8 in the original; we take a new one).
+- -O 4 chains, two or more worked-out operations among the terms: applied
+  latest made first (they are made in source order), after the
+  conversions (NOFROPREV; gold u28 s1, s2, s8, s9, `((gd[1] * a) + a -
+  fa) - (a - (c * b))` adds c * b, then gd[1] * a; l65 q42, q58, where
+  `(c + b)` divides before `(c + d)` multiplies; probe l78n). The probes
+  behind "in the order made" (l60 a2, a6, l64 m60) each had one.
+- -O 4 and the -K levels, a common factor taken out (new file ffactor.rs,
+  before the chains are reordered): `x * y ± z * x` is `(y ± z) * x`
+  when both products are of two plain variables of the sum's type (double
+  or float, locals, parameters and globals alike) sharing exactly one; the
+  others in source order, the shared one last. Not with a constant
+  factor, a third factor or an object copied to a slot; -O 3 does not
+  (NOFFACTOR, NOFFACTOR4; gold u29 f1-f12, h1-h7; l65 q12; probe l78o).
+- -O 4, `*` and `/` chains: an operation term reading an object in
+  memory (`p[1] - c`, `gd[1] - c`, `*p - c`) is made into its slot before
+  the other operations, each group in the order it had; applied as
+  before (NOFRDIVMEM; gold u30 t1-t9, v1-v7; l65 q3; probe l78p). Open:
+  v7, `a / ((d - b) * b * (p[1] - c) * c)`, applies d - b first.
 - Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
   in an `if`'s else arm whose condition reads x1, a float local copy of a
   kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the

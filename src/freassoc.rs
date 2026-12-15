@@ -573,6 +573,25 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         order(e, f, e, &mut all);
         let idx: Vec<usize> = all.iter().filter_map(|y| hv.iter().position(|h| std::ptr::eq(h.0, *y))).collect();
         let mut src: Vec<Expr> = idx.iter().map(|&i| hv[i].0.clone()).collect();
+        // (`*`, `/`: an operation reading an object in memory made first,
+        // the rest after, each in that order (NOFRDIVMEM; gold u30 t6,
+        // v1-v6: `a / ((b * ((d - b) * (p[1] - c))) * c)` makes p[1] - c,
+        // then d - b; l65 q3))
+        if f && std::env::var("NOFRDIVMEM").is_err() {
+            let mem = |y: &Expr| matches!(peel(y).kind, ExprKind::Bin(..)) && {
+                let mut m = false;
+                crate::ast::walk_expr(y, &mut |z| m |= matches!(z.kind, ExprKind::Deref(..) | ExprKind::Member(..)));
+                m
+            };
+            // (among the operations only: a conversion keeps its place,
+            // l65 q53)
+            let opl = |y: &Expr| matches!(peel(y).kind, ExprKind::Bin(..));
+            let at: Vec<usize> = (0..src.len()).filter(|&i| opl(&src[i])).collect();
+            let (a, b): (Vec<Expr>, Vec<Expr>) = at.iter().map(|&i| src[i].clone()).partition(|y| mem(y));
+            for (k, y) in at.iter().zip(a.into_iter().chain(b)) {
+                src[*k] = y;
+            }
+        }
         // (in an operation copied, a commutative pair of plain variables
         // made latest-declared first (probe l64 m60, t4, t7, t8))
         fn kswap(y: &mut Expr) {
@@ -610,7 +629,16 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             // (operations after the others, in the order made (probe l60
             // a2, l64 m60, t8))
             if std::env::var("NOFROPLAST").is_err() {
-                it.extend(idx.iter().copied().filter(isop));
+                // (two or more operations, all added: the latest made first,
+                // as the plain terms (NOFROPREV; gold u28 s1, s2, s8, s9:
+                // `((gd[1] * a) + a - fa) + ((c * b) - a)` adds c * b
+                // before gd[1] * a; l65 q42))
+                let ops: Vec<usize> = idx.iter().copied().filter(isop).collect();
+                if std::env::var("NOFROPREV").is_err() && ops.len() >= 2 && (std::env::var("NOFROPREVF").is_err() || ops.iter().all(|i| hv[*i].1) && !f) {
+                    it.extend(ops.into_iter().rev());
+                } else {
+                    it.extend(ops);
+                }
                 it.extend(idx.iter().copied().filter(isvar));
             } else {
                 it = if f || hv.iter().any(|x| x.1) { idx.iter().rev().copied().collect() } else { idx.clone() };
@@ -1163,5 +1191,8 @@ pub fn run(body: &mut Stmt) {
         }));
         COMPUTED.with(|c| *c.borrow_mut() = set);
     }
-    crate::opt::stmt_exprs_mut(body, &mut |e| walk(e, false));
+    crate::opt::stmt_exprs_mut(body, &mut |e| {
+        crate::ffactor::factor(e);
+        walk(e, false)
+    });
 }
