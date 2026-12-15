@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **15 December 2026**, at commit `f9f9c5f`.
+Snapshot taken on **15 December 2026**, at commit `22671c1`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -83,18 +83,22 @@ early in a file often shifts the label numbers of every later function in it.
 ## Runtime library (98 files, COMPACT and LARGE models)
 
 The C runtime library written for this project, compiled by both compilers.
-The counts are files identical, out of 196 (98 files in each of the two
-far-data models):
+The test set is a fixed copy of 98 of the library's source files, taken
+before the floating-point functions were written. The counts are files
+identical, out of 196 (98 files in each of the two far-data models):
 
 | Options | Files identical |
 |---|---|
-| `-O 0` | 194/196 |
-| `-O 1` | 118/196 |
-| `-O 4` | 102/196 |
-| `-K SIZE` | 116/196 |
+| `-O 0` | 186/196 |
+| `-O 1` | 136/196 |
+| `-O 4` | 110/196 |
+| `-K SIZE` | 130/196 |
 
-At `-O 0` only `_doscan` still differs. At the optimised levels, the largest
-remaining class is which far-pointer locals are kept in registers.
+At `-O 0`, `_doscan` differs, and four more files (`_doprnt`, `_strto`,
+`fflush` and `rand`) have differed since recent register-allocation changes.
+Their code is correct, but registers and order differ from the original's.
+At the optimised levels, the largest remaining class is which far-pointer
+locals are kept in registers.
 
 ## Regression probes
 
