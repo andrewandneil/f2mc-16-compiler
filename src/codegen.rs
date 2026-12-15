@@ -20874,6 +20874,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.emit("MOVW", &format!("RW{}, A", sc));
             return Some(Mem::Reg(sc, d));
         }
+        // (in a loop, a simple value: stored through the row's register
+        // itself, last use or not (NOCSBLOOPD))
+        // (not at a member's offset: through RW4 (mod kernel timer_tick))
+        // (one made from an if's test for its arm only: a row's stores in
+        // place (mod lcd_init_icons, tmo_clear))
+        if std::env::var("NOCSBLOOPD").is_err() && d == 0 && crate::opt::CSB_IFT.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) && (self.is_simple(r) || const_of(r).is_some()) && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) {
+            return Some(Mem::Ix(t as u8 | 0x80, if d == 0 { sym } else { format!("{}+{}", sym, d) }));
+        }
         if last {
             if std::env::var("CSBFOLD").is_ok() {
                 let a = if d == 0 { sym } else { format!("{}+{}", sym, d) };
@@ -20887,6 +20895,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         if !(self.is_simple(r) || const_of(r).is_some()) {
             return None;
         }
+        // (in a loop: stored through the row's register itself (NOCSBLOOPD;
+        // gold probe cl m1-m3, m5))
         self.emit("MOVEA", &format!("RW4, @VW{}+{}", t, sym));
         Some(Mem::Reg(4, d))
     }
@@ -27387,7 +27397,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     let k = k as u16;
                     // (no word immediate at a register and a symbol: the
                     // address made into a register first)
-                    if k > 255 && matches!(m, Mem::Ix(..)) && std::env::var("NOWIXMOVEA").is_err() {
+                    // (but a kept row's register in a loop: stored there at once
+                    // (NOWIXLOOP; gold probe cl m5))
+                    let ixloop = std::env::var("NOWIXLOOP").is_err() && matches!(m, Mem::Ix(r, _) if *r >= 0x80) && self.f.as_ref().map_or(false, |f| !f.conts.is_empty());
+                    if k > 255 && matches!(m, Mem::Ix(..)) && !ixloop && std::env::var("NOWIXMOVEA").is_err() {
                         let r = self.rt;
                         self.use_reg(r);
                         self.emit("MOVEA", &format!("RW{}, {}", r, m.fmt()));

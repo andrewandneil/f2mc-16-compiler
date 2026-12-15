@@ -5304,10 +5304,11 @@ pub(crate) fn dbl_ty(t: &Ty) -> bool {
 }
 
 /// A double in memory (not a local or a parameter) under zmul: copied to a
-/// frame temporary all the same.
+/// frame temporary all the same; not a plain global either, `0.0 * d`
+/// (NOZMEMGV; probe l77l z1, z2, z4, z6, z8; an element is, z3, z5, z7).
 pub(super) fn zmul_mem(x: &Expr) -> bool {
     let sx = strip_dcasts(x);
-    dbl(&sx.ty) && is_lvalue(sx) && !matches!(&sx.kind, ExprKind::Var(v) if { let v = v.borrow(); !v.global && !matches!(v.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern) })
+    dbl(&sx.ty) && is_lvalue(sx) && !matches!(&sx.kind, ExprKind::Var(v) if { let v = v.borrow(); std::env::var("NOZMEMGV").is_err() || !v.global && !matches!(v.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern) })
 }
 
 fn zero_of(e: &Expr) -> Expr {

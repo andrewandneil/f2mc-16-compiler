@@ -368,10 +368,27 @@ original's output for the probe:
   copied once to a slot, so its pointer counts as read once when
   deciding to keep a global pointer in a register (cse_gptrs, three
   reads) (NOGPDBL; q29).
-Left: q79 (the same conversion added then subtracted, one slot: the
-original applies them in source order), q12 (the original factors
-`a * c + d * a` as `(c + d) * a`), and the deeper orders of q3, q8, q11,
-q19, q21, q25, q33, q42, q48, q49, q56, q58, q61, q64, q66, q72, q75.
+- Slots made in order: a copy through a pointer before an operation
+  beside it (`p[1] - (b * b)`: p[1] first) (NOFRORDOPC; q75).
+- All the plain terms divide and the one worked-out leaf multiplies
+  (`((a - c) / d) / (c * d)`): the leaf copied first into a slot (its
+  pairs latest-declared first), divided by the divisors' product, its
+  first pair latest-declared first: `slot / ((d * c) * d)` (NOFRDIVALL;
+  q48; l77k v1, v2, v4).
+- An element read again inside an operation leaf (`(d - gd[1] / d) -
+  (gd[1] + c)`) counts as neither a worked-out leaf nor a plain term:
+  fewer than three plain terms, the chain left as written (NOFROPDUP; q11,
+  q61; l77k v5-v7). Read again only as another term of the chain, it is
+  reordered as before (q24).
+- Under a zero product, a plain global double is not copied to a slot
+  (`0.0 * d`, `(c - c) * d`); an element is (`gd[1] * 0.0`) (NOZMEMGV;
+  probe l77l, all levels).
+Probe l77k (18 variants written after these rules, to test them) matches
+at every level. Debug switch DBGFR prints each chain before and after.
+Left in l65: q79 (the same conversion added then subtracted, one slot:
+the original applies them in source order), q12 (the original factors
+`a * c + d * a` as `(c + d) * a`), and the deeper orders of q3, q8, q19,
+q21, q25, q33, q42, q49, q56, q58, q64, q66, q72.
 
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant

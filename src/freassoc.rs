@@ -356,7 +356,22 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             // ones: left as written; three or more: reordered (probe l64
             // m1-m6, m13, m23-m26, m31, m43, m46; m57-m59))
             let ops = v.iter().filter(|x| !var(x.0)).all(|x| matches!(peel(x.0).kind, ExprKind::Bin(..)));
-            if nh >= 1 && ops && v.len() - nh < 3 {
+            // (a copy of an element read twice in the expression counts as
+            // neither: `(d - gd[1] / d) - (gd[1] + c)` left as written
+            // (NOFROPDUP; probe l65 q11))
+            // (read again inside an operation leaf, not only as another
+            // term of the chain: q24 is reordered)
+            let isdup = |x: &Expr| std::env::var("NOFROPDUP").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(peel(x).kind, ExprKind::Deref(..) | ExprKind::Member(..)) && {
+                let s = crate::opt::sx(peel(x));
+                let mut c = 0;
+                for o in v.iter().filter(|o| matches!(peel(o.0).kind, ExprKind::Bin(..))) {
+                    crate::ast::walk_expr(o.0, &mut |y| if matches!(y.kind, ExprKind::Deref(..) | ExprKind::Member(..)) && crate::opt::sx(y) == s { c += 1; });
+                }
+                c >= 1
+            };
+            let ops2 = v.iter().filter(|x| !var(x.0) && !isdup(x.0)).all(|x| matches!(peel(x.0).kind, ExprKind::Bin(..)));
+            let nd = v.iter().filter(|x| !var(x.0) && isdup(x.0)).count();
+            if nh >= 1 && ops && v.len() - nh < 3 || nd >= 1 && nh > nd && ops2 && v.len() - nh < 3 {
                 return None;
             }
         } else if nh == 1 && v.len() < 4 && comm(op) && v.iter().all(|x| x.1) && v.iter().any(|x| !var(x.0) && matches!(peel(x.0).kind, ExprKind::Bin(..))) {
@@ -397,6 +412,24 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
     // that multiplies divided by them; one alone: just the two swapped)
     let n = v.iter().take_while(|x| !x.1).count();
     if n == v.len() {
+        // (all the plain ones divide, one worked-out leaf multiplies,
+        // double: the leaf copied first into a slot, divided by the
+        // divisors' product, its first pair latest-declared first
+        // (NOFRDIVALL; probe l65 q48))
+        if std::env::var("NOFRDIVALL").is_err() && f && n >= 2 && hv.len() == 1 && hv[0].1 && e.ty.size(&crate::ast::Model::default()) == 8 && !v.iter().any(k) {
+            let mut d: Vec<(&Expr, bool)> = v.iter().map(|x| (x.0, true)).collect();
+            if key(d[1].0) > key(d[0].0) {
+                d.swap(0, 1);
+            }
+            let mut den = apply(d[0].0.clone(), &d[1]);
+            for y in &d[2..] {
+                den = apply(den, y);
+            }
+            let mut y = hv[0].0.clone();
+            kswap_pairs(&mut y);
+            HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![y])));
+            return Some(bin(neg, hv[0].0.clone(), den, e));
+        }
         return None;
     }
     let (mut x, rest) = if n == 0 {
@@ -435,7 +468,10 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
                     let cv = |x: &Expr| matches!(x.kind, ExprKind::Cast(..) | ExprKind::Bin(..));
                     // (a conversion on the left first, whether its partner
                     // is a chain or a copy (probe l55))
-                    if la && (!lb && !cv(a) || lb && cv(b) && !cv(a)) {
+                    // (not an operation after a copy through a pointer:
+                    // the copy first (NOFRORDOPC; probe l65 q75))
+                    let opc = std::env::var("NOFRORDOPC").is_err() && matches!(peel(b).kind, ExprKind::Bin(..)) && matches!(peel(a).kind, ExprKind::Deref(..));
+                    if la && (!lb && !cv(a) || lb && cv(b) && !cv(a) && !opc) {
                         order(b, f, top, out);
                         order(a, f, top, out);
                     } else {
@@ -499,16 +535,7 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
         // as for two (NOFROPKEY1; probe l65 q14))
         let mut y = hv[0].0.clone();
         if std::env::var("NOFROPKEY1").is_err() {
-            fn kswap1(y: &mut Expr) {
-                if let ExprKind::Bin(o, a, b) = &mut y.kind {
-                    kswap1(a);
-                    kswap1(b);
-                    if comm(*o) && matches!(peel(a).kind, ExprKind::Var(..)) && matches!(peel(b).kind, ExprKind::Var(..)) && key(b) > key(a) {
-                        std::mem::swap(a, b);
-                    }
-                }
-            }
-            kswap1(&mut y);
+            kswap_pairs(&mut y);
         }
         HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![y])));
     }
@@ -679,6 +706,24 @@ fn cmpd_mul(e: &Expr) -> Option<Expr> {
 }
 
 /// The chain rooted at e, reordered (None: left alone).
+/// In a leaf copied first into its slot: each commutative pair of plain
+/// variables made latest-declared first (NOFROPKEY1).
+fn kswap_pairs(y: &mut Expr) {
+    fn key(e: &Expr) -> u32 {
+        match &peel(e).kind {
+            ExprKind::Var(v) => v.borrow().id,
+            _ => 0,
+        }
+    }
+    if let ExprKind::Bin(o, a, b) = &mut y.kind {
+        kswap_pairs(a);
+        kswap_pairs(b);
+        if comm(*o) && matches!(peel(a).kind, ExprKind::Var(..)) && matches!(peel(b).kind, ExprKind::Var(..)) && key(b) > key(a) {
+            std::mem::swap(a, b);
+        }
+    }
+}
+
 fn reorder(e: &Expr) -> Option<Expr> {
     let x = reorder0(e);
     if std::env::var("DBGFR").is_ok() { eprintln!("FR {} => {}", crate::opt::sx(e), x.as_ref().map_or("-".to_string(), |y| crate::opt::sx(y))); }
