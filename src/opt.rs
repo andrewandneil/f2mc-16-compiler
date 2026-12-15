@@ -4769,6 +4769,77 @@ fn tail_andw(mut body: Vec<Line>) -> Vec<Line> {
     body
 }
 
+/// A branch to a label whose code tests again what the branch has just
+/// tested, a local's or a parameter's value, the same way: straight to that
+/// test's target (NOTHREADT; gold probe jt t1, t2, t4, t5, ext tcp_connect;
+/// not a global's: t3).
+fn thread_same_test(mut body: Vec<Line>) -> Vec<Line> {
+    fn pure_operand(x: &str) -> bool {
+        let x = x.trim();
+        x == "A" || x.starts_with('#') || ((x.starts_with("RW") || x.starts_with("VW")) && x[2..].chars().all(|c| c.is_ascii_digit())) || x.starts_with("@RW3+")
+    }
+    fn pure(o: &str, a: &str) -> bool {
+        matches!(o, "MOVW" | "MOV" | "MOVX" | "MOVN" | "CMPW" | "CMP" | "ZEXT" | "ZEXTW" | "EXTW")
+            && (a.is_empty() || a.split(',').all(pure_operand))
+    }
+    fn is_load(o: &str, a: &str) -> bool {
+        matches!(o, "MOVW" | "MOV" | "MOVX" | "MOVN") && a.starts_with("A, ")
+    }
+    let used: std::collections::HashSet<String> = body.iter().filter_map(|l| if let Line::Br(_, _, x) = l { Some(x.clone()) } else { None }).collect();
+    let labels: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(x) = l { Some((x.clone(), i)) } else { None }).collect();
+    for i in 0..body.len() {
+        let (op, pre, la) = match &body[i] {
+            Line::Br(o, p, l) if o != "BRA" && o.starts_with('B') && p.is_empty() => (o.clone(), p.clone(), l.clone()),
+            _ => continue,
+        };
+        let _ = pre;
+        // the test after the label, up to its branch
+        let Some(&j) = labels.get(&la) else { continue };
+        // (forward only: not a loop's test back to its top (mod af_store_freq))
+        // (and straight over an if's arm: no label branched to between
+        // (mod af_store_freq: out of a loop))
+        if j < i || body[i + 1..j].iter().any(|l| matches!(l, Line::Label(x) if used.contains(x))) {
+            continue;
+        }
+        let mut seq2: Vec<(String, String)> = vec![];
+        let mut br2: Option<(String, String, String)> = None;
+        for l in &body[j + 1..] {
+            match l {
+                Line::Dbg(_) => {}
+                Line::Ins(o, a) => seq2.push((o.clone(), a.clone())),
+                Line::Br(o, p, l2) => { br2 = Some((o.clone(), p.clone(), l2.clone())); break; }
+                _ => break,
+            }
+        }
+        let Some((o2, p2, lb)) = br2 else { continue };
+        if o2 != op || !p2.is_empty() || lb == la || seq2.is_empty() || !seq2.iter().all(|(o, a)| pure(o, a)) {
+            continue;
+        }
+        // (its value loaded afresh: two loads before an A-to-AH compare)
+        let first_cmp = seq2.iter().position(|(o, a)| o.starts_with("CMP") && a == "A");
+        let loads = seq2[..first_cmp.unwrap_or(seq2.len())].iter().filter(|(o, a)| is_load(o, a)).count();
+        if !is_load(&seq2[0].0, &seq2[0].1) || first_cmp.is_some() && loads < 2 {
+            continue;
+        }
+        // the same instructions just before this branch
+        let mut seq1: Vec<(String, String)> = vec![];
+        for l in body[..i].iter().rev() {
+            match l {
+                Line::Dbg(_) => {}
+                Line::Ins(o, a) => { seq1.push((o.clone(), a.clone())); if seq1.len() == seq2.len() { break; } }
+                _ => break,
+            }
+        }
+        seq1.reverse();
+        if seq1 != seq2 {
+            continue;
+        }
+        if std::env::var("DBGTHR").is_ok() { eprintln!("THREAD {} {} -> {} seq {:?}", op, la, lb, seq2); }
+        body[i] = Line::Br(op, String::new(), lb);
+    }
+    body
+}
+
 pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     if std::env::var("NOPEEP").is_ok() {
         return body;
@@ -4779,6 +4850,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
         }
     }
     let body = if std::env::var("NOIXDIST").is_err() { index_distribute(body) } else { body };
+    let body = if std::env::var("NOTHREADT").is_err() { thread_same_test(body) } else { body };
     // (a long stored, read back and stored again in the same register: once
     // (NOLSTTWICE))
     let body = if std::env::var("NOLSTTWICE").is_err() {
@@ -9883,7 +9955,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // not an index itself: RW1 first (NOLHC1))
         let regs: &[u8] = if std::env::var("NOLHC1").is_err() && regs.first() == Some(&0) && !v.borrow().name.starts_with('.') && !indexing.contains(&k) && lhadd.contains(&k) { &[1, 0, 2, 6, 7] } else { regs };
         let regs: &[u8] = if blt.contains(&k) { &[4, 5, 7, 6, 0, 1, 2] } else { regs };
-        if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} {:?} deref0={} idx={} loff={} ac={} else={}", v.borrow().name, regs, deref0.contains(&k), indexing.contains(&k), CSB_LOFF.with(|m| m.borrow().contains(&k)), across_call.contains(&k), CSB_ELSE.with(|m| m.borrow().contains(&k))); }
+        if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} id={} {:?} deref0={} idx={} loff={} ac={} else={}", v.borrow().name, u32::MAX - v.borrow().id, regs, deref0.contains(&k), indexing.contains(&k), CSB_LOFF.with(|m| m.borrow().contains(&k)), across_call.contains(&k), CSB_ELSE.with(|m| m.borrow().contains(&k))); }
         // (a kept scaled index beside a kept long row in RL3: RW5 before RW4)
         let lc3 = std::env::var("NOLCRL3").is_err() && &*v.borrow().name == ".csb" && longs.iter().any(|o| out.get(o) == Some(&6) && inter.contains(&(k, *o)));
         // (one beside a kept long row put in the frame at -K SIZE: RW7
@@ -10670,7 +10742,11 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // the XORW left on RW7, fuzz seed 1482 f2 at -O 4))
             if std::env::var("NOFNEGFIX3").is_err() && is(k, "XORW", "RW7, A") && is(k - 1, "MOVW", "A, #32768") && is(k - 2, "MOVL", "RL3, A") {
                 if let Some(e) = (k + 1..body.len()).take_while(|&i| !matches!(&body[i], Line::Label(_) | Line::Br(..)) && !matches!(&body[i], Line::Ins(o, _) if o.starts_with("CALL"))).find(|&i| is(i, "MOVL", "A, RL3")) {
-                    for i in k - 2..=e {
+                    // (its own lines only: another temporary's between
+                    // renamed with the rest of its span (wrong code
+                    // before: fuzz seed 1580 f5 at -O 4, `(-a) - (pf[1] *
+                    // a)`, the product's RL2 read as RL0 there))
+                    for i in [k - 2, k - 1, k, e] {
                         fixed[i] = true;
                     }
                 }
@@ -16828,6 +16904,11 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         implicit_read: 0,
                     };
                     let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+                    // (kept across an `if (..) continue;` in a loop: as one kept from an
+                    // if's test (NOCSBCONT; gold probe cs2 f4, kp k7))
+                    if std::env::var("NOCSBCONT").is_err() && CSB_LOOPS.with(|l| !l.borrow().is_empty()) && (a..=last).any(|b| matches!(&v[b], Stmt::If(_, x, None, _) if matches!(&**x, Stmt::Continue(_)) || matches!(&**x, Stmt::Block(w, ..) if w.iter().any(|y| matches!(y, Stmt::Continue(_)))))) {
+                        CSB_IFT.with(|m| m.borrow_mut().insert(std::rc::Rc::as_ptr(&tv)));
+                    }
                     // (kept across a break: each use the element's address by
                     // MOVEA, the member's offset the displacement (NOJBRKMV))
                     if over_brk && std::env::var("NOJBRKMV").is_err() {

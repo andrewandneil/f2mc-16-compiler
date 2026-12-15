@@ -6,6 +6,7 @@ mod ast;
 mod codegen;
 mod dbg;
 mod freassoc;
+mod fcse;
 mod funroll;
 mod kmerge;
 mod lex;

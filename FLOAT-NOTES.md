@@ -395,6 +395,24 @@ at every level.
   `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
   `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
   DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
+- Float values shared over statements (src/fcse.rs, NOFCSE; learnt from
+  the original's output, probe l78e): at -O 1 and up a double value made
+  of locals, parameters and constants with negation, the four operations
+  or conversions, the same in two or more statements of a block with
+  none of its variables written between, is worked out once into a frame
+  double (`.fc`) set before the first: `gd[0] = -b; return -b;` sets
+  @RW3-8 to -b by the sign-byte copy and stores and returns it (c1, c2,
+  c7, c8, even with a store to another global between); `b * 2.0` twice
+  is one FMULL (c4). Not one reading a global (`-gx` twice: c5). Wrong
+  code before (fuzz seed 1579 f5 at -O 4): `gf[k & 3] = -b; return -b;`
+  returned -b by the original's direct form (sign byte, then a 7-byte
+  MOVSI from the parameter), but the caller passes the result's place
+  over the arguments, two bytes above b, so the copy ran over its own
+  source; the original, sharing -b, copies from its temporary. (Its
+  direct form has the same hazard whenever b is not shared: n2.) Floats
+  are open: the original holds a shared float in RL0 (c3, c6, and the
+  conversion `(float)-b` shared whole), our allocator has no float
+  temporary yet.
 - Loops unrolled whole (src/funroll.rs, NOFULLUNR; learnt from the
   original's output, probes l78a, l78b, l78d): at -O 3 and up, not
   -K SIZE, a `for` whose counter is an int, unsigned or long local, set
@@ -455,7 +473,10 @@ at every level.
   and moved it to RL0 with RW0/RW1 saved about it, leaving the XORW on
   RW7: the sign never flipped. Those lines are now kept as they are, as
   RL2's were (NOFNEGFIX), and RW6/RW7 held to the read back (NOFNEGFIX3;
-  probe l77p).
+  probe l77p). Only RL3's own four lines are kept: keeping every line to
+  the read back was wrong code too (fuzz seed 1580 f5 at -O 4,
+  `(-a) - (pf[1] * a)`: the product's RL2, renamed RL0 elsewhere, was
+  read as RL2 inside the kept lines).
 - Wrong result against the original (one bit of a double, fuzz seed 1467
   f5 at -O 4, older than these rules): `(32.67 / x0) * (((float)gs.i *
   (double)gl) * b)`. With a constant among the plain terms and all the
