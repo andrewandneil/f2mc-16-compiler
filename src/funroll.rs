@@ -203,8 +203,56 @@ fn reads_outside(whole: &Stmt, lp: *const Stmt, v: &VarRef) -> bool {
     n > 0
 }
 
+/// A body whose continues are all `if (c) continue;` among its own
+/// statements: `if (!c) { the rest }` (NOFULLUNRCONT; probe l78b v12, as
+/// the original's code: `MOVW A, _ga; BNE L; INCW @RW0; L:`).
+fn no_cont(body: &Stmt) -> Option<Stmt> {
+    if std::env::var("NOFULLUNRCONT").is_ok() {
+        return None;
+    }
+    let Stmt::Block(v, l1, l2) = body else { return None };
+    let is_cont = |s: &Stmt| matches!(s, Stmt::Continue(_)) || matches!(s, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Continue(_)));
+    let mut out: Vec<Stmt> = vec![];
+    for x in v.iter().rev() {
+        match x {
+            Stmt::If(c, a, None, line) if is_cont(a) => {
+                let rest = std::mem::take(&mut out);
+                let rest: Vec<Stmt> = rest.into_iter().rev().collect();
+                let nc = Expr { kind: ExprKind::Un(UnOp::LNot, Box::new(c.clone())), ty: Ty::int(), line: c.line };
+                out.push(Stmt::If(nc, Box::new(Stmt::Block(rest, *l1, *l2)), None, *line));
+            }
+            x => out.push(x.clone()),
+        }
+    }
+    out.reverse();
+    Some(Stmt::Block(out, *l1, *l2))
+}
+
+/// `v = a; while (v op k) { ...; v++; }`: the same as a for
+/// (NOFULLUNRWH; probe l78b v18).
+fn while_as_for(init: &Stmt, w: &Stmt) -> Option<Stmt> {
+    if std::env::var("NOFULLUNRWH").is_ok() {
+        return None;
+    }
+    let (Stmt::Expr(i), Stmt::While(c, body, lw, _, llast)) = (init, w) else { return None };
+    let Stmt::Block(v, l1, l2) = &**body else { return None };
+    let (Some(Stmt::Expr(st)), rest) = (v.last(), &v[..v.len().saturating_sub(1)]) else { return None };
+    let ExprKind::Assign(None, x, _) = &i.kind else { return None };
+    let var = the_var(x)?;
+    step_of(st, var)?;
+    let b = Stmt::Block(rest.to_vec(), *l1, *l2);
+    Some(Stmt::For(Some(i.clone()), Some(c.clone()), Some(st.clone()), Box::new(b), *lw, st.line, *llast))
+}
+
 fn plan(s: &Stmt) -> Option<(VarRef, Vec<i64>, i64)> {
     let Stmt::For(Some(init), Some(c), Some(st), body, ..) = s else { return None };
+    let nb;
+    let body = if blocked_cont(body) {
+        nb = no_cont(body)?;
+        &nb
+    } else {
+        &**body
+    };
     let ExprKind::Assign(None, x, a) = &init.kind else { return None };
     let v = the_var(x)?.clone();
     {
@@ -241,31 +289,68 @@ pub fn full_unroll(body: &mut Stmt) {
     if std::env::var("NOFULLUNR").is_ok() {
         return;
     }
+    whiles(body);
     let whole = body.clone();
-    go(body, &whole);
+    go(body, &whole, false);
 }
 
-fn go(s: &mut Stmt, whole: &Stmt) {
+/// The while forms that would be unrolled made fors.
+fn whiles(s: &mut Stmt) {
+    match s {
+        Stmt::Block(b, ..) => {
+            b.iter_mut().for_each(whiles);
+            let mut k = 0;
+            while k + 1 < b.len() {
+                if let Some(f) = while_as_for(&b[k], &b[k + 1]) {
+                    if plan(&f).is_some() {
+                        b.remove(k);
+                        b[k] = f;
+                    }
+                }
+                k += 1;
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            whiles(a);
+            if let Some(b) = b {
+                whiles(b);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(.., b, _, _, _) => whiles(b),
+        _ => {}
+    }
+}
+
+fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     // (inner loops first: one holding a loop is not unrolled, but its
     // inner loop is; judged before the inner one is unrolled)
     let outer = plan(s).is_some();
     match s {
-        Stmt::Block(b, ..) => b.iter_mut().for_each(|x| go(x, whole)),
+        Stmt::Block(b, ..) => b.iter_mut().for_each(|x| go(x, whole, inl)),
         Stmt::If(_, a, b, _) => {
-            go(a, whole);
+            go(a, whole, inl);
             if let Some(b) = b {
-                go(b, whole);
+                go(b, whole, inl);
             }
         }
-        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, whole),
-        Stmt::For(.., b, _, _, _) => go(b, whole),
+        Stmt::Switch(_, b, _) => go(b, whole, inl),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => go(b, whole, true),
+        Stmt::For(.., b, _, _, _) => go(b, whole, true),
         _ => {}
     }
     if !outer {
         return;
     }
     let Some((v, t, fin)) = plan(s) else { return };
-    let Stmt::For(Some(init), _, _, body, lfor, lstep, llast) = &*s else { return };
+    let Stmt::For(Some(init), _, _, body0, lfor, lstep, llast) = &*s else { return };
+    let nb;
+    let body = if blocked_cont(body0) {
+        let Some(b) = no_cont(body0) else { return };
+        nb = Box::new(b);
+        &nb
+    } else {
+        body0
+    };
     let line = *lfor;
     let (lstep, llast, linit) = (*lstep, *llast, init.line);
     // (a line marker alone)
@@ -301,7 +386,11 @@ fn go(s: &mut Stmt, whole: &Stmt) {
     // (the lines, as the original marks them: the init's; each copy's
     // own, then the body's last; then the body's last and the step's
     // once for each time round (probe l78d m1, m2 with -g))
-    let ln = std::env::var("NOFULLUNRLN").is_err();
+    // (in another loop at -O 3, none: the marks keep cse_block from
+    // sharing `i * 2` over the copies, which the original does at -O 3
+    // but not at -O 4 (probe l78b v03); its marks are the same at both,
+    // so at -O 3 only the -g lines differ: open)
+    let ln = std::env::var("NOFULLUNRLN").is_err() && (!inl || crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4);
     let mut out = vec![];
     if ln {
         out.push(mark(linit));
@@ -310,7 +399,13 @@ fn go(s: &mut Stmt, whole: &Stmt) {
         let mut b = (**body).clone();
         subst_s(&mut b, &v, *k);
         drop_nops(&mut b);
-        out.push(b);
+        // (a block's statements in the list themselves, for kmerge; not
+        // in another loop, whose shape the later passes weigh (probe
+        // l78b v03 at -O 3: its counter in RW5))
+        match b {
+            Stmt::Block(v, ..) if !inl => out.extend(v),
+            b => out.push(b),
+        }
         if ln {
             out.push(mark(llast));
         }
@@ -359,5 +454,16 @@ fn drop_nops(s: &mut Stmt) {
         // (its line kept)
         Stmt::Expr(e) if nop(e) => *s = Stmt::Empty(e.line | 0x4000_0000),
         _ => {}
+    }
+}
+
+/// A continue among the body's statements (not inside a loop or switch,
+/// which the body may not hold anyway).
+fn blocked_cont(s: &Stmt) -> bool {
+    match s {
+        Stmt::Continue(_) => true,
+        Stmt::Block(b, ..) => b.iter().any(blocked_cont),
+        Stmt::If(_, a, b, _) => blocked_cont(a) || b.as_ref().map_or(false, |b| blocked_cont(b)),
+        _ => false,
     }
 }

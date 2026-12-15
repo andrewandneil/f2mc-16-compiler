@@ -76,13 +76,26 @@ fn go(s: &mut Stmt) {
             for x in b.drain(..) {
                 flat.push(x);
             }
+            // (over bare line marks between: the merged statement in the
+            // last one's place, the others leaving their lines (probe
+            // l78d f5 with -g))
+            let mark = |s: &Stmt| matches!(s, Stmt::Empty(l) if *l != u32::MAX && *l & 0x4000_0000 != 0);
             let mut out: Vec<Stmt> = vec![];
+            let mut prev: Option<usize> = None;
             for x in flat {
-                if let Some(m) = out.last().and_then(|p| merge(p, &x)) {
-                    *out.last_mut().unwrap() = m;
+                if mark(&x) {
+                    out.push(x);
+                    continue;
+                }
+                if let Some(m) = prev.and_then(|p| merge(&out[p], &x)) {
+                    let p = prev.unwrap();
+                    let Stmt::Expr(e) = &out[p] else { unreachable!() };
+                    out[p] = Stmt::Empty(e.line | 0x4000_0000);
+                    out.push(m);
                 } else {
                     out.push(x);
                 }
+                prev = Some(out.len() - 1);
             }
             *b = out;
         }

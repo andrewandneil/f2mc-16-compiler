@@ -104,8 +104,10 @@ Implemented:
 
 Other known gaps:
 
-- floating point, struct returns and jump-table switches are lightly tested,
-  because the corpus rarely uses them
+- struct returns and jump-table switches are lightly tested, because the
+  corpus rarely uses them
+- floating point is newer than the rest: its rules come from probe files and
+  fuzzing, not from the corpus (see `FLOAT-NOTES.md`)
 - the text of `-E`/`-P` preprocessor output, and diagnostic messages
 
 ## Using it on your own code
@@ -119,14 +121,13 @@ note the following:
   Fujitsu's assembler and linker (FASM907, FLNK907) and the Softune system
   headers (set `INC907`). None of these are included.
 - **Unsupported constructs stop compilation.** Anything the corpus does not
-  use may be missing. For example, floating-point arithmetic currently fails
-  with `internal error: unsupported construct`. The compiler reports this
-  rather than guessing.
-- **Other code is not byte-identical.** On a small test file outside the
-  corpus (struct return, long multiply, switch, recursion, string copy), the
-  output differed from the original's by 18 to 42 lines, depending on the
-  optimisation level. The differences were in register choice, evaluation
-  order and frame layout. They look equivalent, but that has not been
+  use may be missing. Compilation then stops with
+  `internal error: unsupported construct`. The compiler reports this rather
+  than guessing.
+- **Other code is not always byte-identical.** On public F2MC-16 code, every
+  function matches at `-O 0`, but only about half do at the optimised levels
+  (see `docs/progress.md`). The differences are mostly in register choice,
+  evaluation order and label numbering. They look equivalent, but that has not been
   verified.
 - **Treat the output as untrusted.** Many optimiser rules are heuristics
   that are correct for the corpus. They have not been proven correct in
@@ -148,10 +149,11 @@ a toolchain with no Fujitsu software:
 **Compiler**
 - [x] Byte-identical output at `-O 0`, `-O 1` and `-K SIZE` on the corpus
 - [x] Byte-identical output at `-O 3`, `-O 4` and `-K SPEED` on the corpus
-- [ ] Floating point (currently fails as an unsupported construct)
+- [x] Floating point: `float` and `double`, checked against the original
+      with probe files and fuzzing (see `FLOAT-NOTES.md`)
 - [ ] Wider testing beyond the corpus (in progress): fuzzing against the
       original, a second private code base, and public F2MC-16 code (see
-      Acknowledgements)
+      Acknowledgements; figures in `docs/progress.md`)
 - [ ] `-c` without FASM907S: the driver still calls the original
       assembler to make objects (`fasm907` can now take its place)
 
@@ -181,7 +183,8 @@ a toolchain with no Fujitsu software:
       `DIVUL`, `MODW`, `MODUL` (and `DIVL`, `MODL`)
 - [x] `memcpy`, `memset`, `memcmp`
 - [ ] The rest of the C library the headers declare
-- [ ] Floating-point helpers (needed with compiler float support)
+- [x] Floating-point helpers the compiler calls (`asm/lib/rtlfp.asm`,
+      `asm/lib/rtlfpc.c`), checked against the original's library
 - [x] Startup code: stack, copying initialised data, clearing
       zero-initialised data, calling `main`, reset vector
 - [ ] Interrupt vector table

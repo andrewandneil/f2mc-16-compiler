@@ -408,11 +408,19 @@ at every level.
   line, then each copy's lines and the body's last line, then the body's
   last line and the step's line once per time round; a copy left empty
   keeps its line. Run time SAME at -O 3, -O 4, -K SPEED and -K SIZE.
-  Still open: a body with a continue (v12) and the while form (v18),
-  which the original unrolls too; label numbers in the copies (it skips
-  some, v02); the invariant parts of the body worked out once at -O 3
-  (v05, l53 h10); a count above 5 (a6: partial, with the sums split over
-  registers).
+  A body whose continues are `if (c) continue;` among its statements is
+  `if (!c) { the rest }` in each copy (NOFULLUNRCONT; v12, the original's
+  code shape), and `v = a; while (v < k) { ...; v++; }` is taken as the
+  for (NOFULLUNRWH; v18). In a loop holding another, the copies are not
+  spliced into the outer body, and at -O 3 they get no line marks: the
+  marks stop cse_block sharing `i * 2` over the copies, which the
+  original does at -O 3 but not at -O 4 (v03), so there only the -g
+  lines differ. At -O 4 adjacent constant steps across the copies merge
+  (kmerge), the merged one in the last one's place, the others leaving
+  their lines. Still open: label numbers in the copies (the original
+  skips some, v02, v12); the invariant parts of the body worked out once
+  at -O 3 (v05, l53 h10); which global's address is held at -O 4 (v05);
+  a count above 5 (a6: partial, with the sums split over registers).
 - Constant steps merged (src/kmerge.rs, NOKMERGE; probe l78c): at -O 4
   and -K SIZE, adjacent `g += k1; g += k2` (or -=, or `|=` twice) on the
   same plain variable, word or long, are one: `g += 1; g -= 3;` is
