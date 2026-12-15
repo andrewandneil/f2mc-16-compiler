@@ -180,7 +180,11 @@ left in `_ptr_file->info1`.
 | `%%` takes a width; an unknown conversion is copied from its `%` | emu (pf1–pf9) |
 | A zero printed with precision 0 gives no characters at all: no digit and no `+` or space sign (`%+.0d`, `% .0d`) | emu (pf1, pf2) |
 | `%s` with a NULL pointer prints what is at address 0, as the original | emu (pf_n) |
-| `%e`, `%f`, `%g`: the argument (8 bytes) is skipped and nothing printed until `double` is supported | — |
+| `%e`, `%E`, `%f`, `%g`, `%G` with the flags, width and precision above (precision 6 by default; `%g` strips trailing zeros unless `#`; the exponent has at least two digits) | std; emu (f1: 17 values × 17 formats; fp1–fp8: 640 random cases with flags, widths and precisions) |
+| The digits: E = the binary exponent − 1023, first estimate e = (E × 1233) >> 12 (floor); x divided by (e > 0) or multiplied by (e < 0) the product of 1e1, 1e2, 1e4 … 1e256 for the bits of \|e\|, low bit first; then ×10 or ÷10 until 1 ≤ y < 10; the digits are y's exact expansion, rounded half up on the decimal digits | emu (fitted to f2: 103 values at `%.30e` and `%.17g`; f3: 1232 values from 1e-307 to 1e308 at `%.22e`; f5: binary exponents ±681 and ±877; all match) |
+| `%g` chooses `e` or `f` style from the exponent before rounding, but counts the digits after the point from the exponent after it | emu (fp1–fp8) |
+| Infinity prints `Inf` or `-Inf`, a NaN `NaN` (never with a minus sign); the `+`, space and `0` flags still apply (`0000000Inf`); -0.0 prints its sign | emu (f4) |
+| A denormal with a non-zero top word prints as 0; one with a zero top word prints its raw fraction × 2⁻⁵⁶, exponent 0 | emu (f4) |
 
 ### scanf
 
@@ -194,7 +198,46 @@ left in `_ptr_file->info1`.
 | An unknown conversion ends the scan, as an input failure | emu (sf1–sf9) |
 | `%Nc` from a string shorter than N stores nothing; from a stream it stores what it read | emu (sc1, sc2) |
 | After the end of input no further `read` is made | emu (sc2) |
-| `%e`, `%f`, `%g`: not yet (no `double`) | — |
+| `%e`, `%f`, `%g` (not `%E` or `%G`, which are unknown conversions): a sign, digits with at most one point, then `e` or `E`, a sign and digits; no length limit; converted by `strtod`; without `l` or `L` stored as `(float)d` | std; emu (ss0–ss4, ss4 with numbers up to 500 characters) |
+| No digits, or none after the `e`, is a matching failure, or EOF if the input has ended; when the width stops the number, one more character is looked at for EOF | emu (ss0–ss3) |
+
+### Floating point
+
+The arithmetic is the floating-point helpers' (`rtlfp.asm`, from master),
+which take a zero exponent for zero: a denormal argument counts as 0, and
+a result below `DBL_MIN` is 0. `errno` values: `EDOM` 29, `ERANGE` 33.
+
+| Rule | Source |
+|---|---|
+| `MEMCPYFF` (`rtl907.asm`), the block copy the compiler calls for doubles and structs when data are far: the count, the source's and the destination's far addresses on the stack (pushed in that order), `CALLP` in every model, the caller removes the arguments; it changes RW4 and RW5 only | doc (the compiler's call sites, FLOAT-NOTES.md, "Far data"); emu (cp: double and struct copies in compact; f1–f5, fp1–fp8 in compact and large) |
+| `float.h`'s objects `_FFLT_MIN/MAX/EPS`, `_FDBL_MIN/MAX/EPS` and `_huge_val` (`HUGE_VAL`, +inf) have the original's values | hdr; emu (fl) |
+| `strtod`: up to 19 significant digits (leading zeros skipped, the rest truncated) make a 64-bit integer, converted to double with one rounding, then multiplied by 1e±(2^i) for each bit of the exponent, low bit first | emu (fitted; sd0–sd8: random and edge cases, all match) |
+| `strtod`: overflow gives +HUGE_VAL with `ERANGE`, also for negative input; a zero result is +0 with `ERANGE`, also for negative input; a denormal result is kept without an error | emu (sd8, sd9) |
+| `strtod`: an exponent beyond ±511 makes the original read past its table of powers; ours gives the standard result there (+inf or 0, `ERANGE`). The only intended difference: 5 cases of sd9 (`1e-512`, `1e32768`, `1e-99999`, `1e4294967296`, `1e-4294967297`) | std; emu (sd9) |
+| `atof(s)` is `strtod(s, NULL)`, `errno` included | std; emu (sd0–sd9) |
+| `fabs`, `floor`, `ceil`, `modf`, `frexp`, `ldexp`, `fmod`: bit-exact. `floor` and `ceil` never give -0 (`ceil(-0.5)` is +0) and give 0 for a denormal; `modf` of an infinity or NaN returns it with integer part +0, of a denormal returns it, and a zero fraction is +0; `frexp` of an infinity or NaN is a domain error (the NaN as below, `*exp` untouched), of a denormal returns it with exponent 0; `ldexp` returns a denormal, an infinity or a NaN unchanged, adds the exponents as 16-bit `int`s (so `ldexp(1.0, 32767)` is 0) and gives ±HUGE_VAL or ±0 with `ERANGE` out of range | emu (m_fabs … m_fmod: all match) |
+| `fmod(x, y)` = (x/y − trunc(x/y)) × y; x itself when \|x/y\| < 1 (x/y 0 included); +0 when x/y is 2⁵² or more or overflows; x for an infinite or NaN y or a zero or denormal x; y zero or denormal, or x infinite or NaN: domain error | emu (fitted; m_fmod all match) |
+| Domain-error NaNs are made from the argument: `asin`, `acos`, `frexp`, `tan`, `log(-inf)`: x with 7FF8H ORed into its top word; `log`, `log10`, `sqrt` of a negative x, `fmod`: 7FF8H over x's low 48 bits; `sin`, `cos`, `pow`: 7FF8000000000000H; `atan2`: the same with x's sign | emu (m_*) |
+| `pow`'s NaNs differ: for `pow(0, 0)` the original returns 7FF8H over stack contents (A5A5…), for a negative x with a non-integer y bits of an intermediate result; ours returns 7FF8000000000000H | emu (m_pow) |
+| `exp`: overflow (+HUGE_VAL, `ERANGE`) from x = 709.782712893384, the double nearest log DBL_MAX, though e^x is still finite there; a result below DBL_MIN is 0 with `ERANGE`; ±inf and NaN give inf, 0 and the NaN without an error | emu (m_exp, thr) |
+| `cosh`, `sinh` overflow exactly where `exp` does (\|x\| ≥ 709.782712893384), `ERANGE`; `tanh` of a NaN is 1, of -0 is +0 | emu (m_cosh, m_sinh, m_tanh, thr) |
+| `log`, `log10`: 0 or a denormal gives -HUGE_VAL with `ERANGE`; a negative x (−inf included) is a domain error; +inf and NaN are returned | emu (m_log, m_log10) |
+| `sqrt`: a negative x (−inf included) is a domain error; ±0 and a denormal give a zero with their sign; +inf and NaN are returned. Ours is correctly rounded; the original's is up to 3 ulps off | emu (m_sqrt) |
+| `sin`, `cos`, `tan`: 0 (no error) from \|x\| = 2⁵² on; infinity or NaN is a domain error; `tan(-0)` is +0 | emu (m_sin, m_cos, m_tan, thr) |
+| `atan` of a NaN is π/2 with its sign; `atan2` counts a NaN as +inf, gives ±π/2 for a zero or denormal x, and a domain error for two zeros or two infinities | emu (m_atan, m_atan2) |
+| `pow`: a NaN counts as an infinity of its sign; x⁰ is 1 except for x zero, denormal, infinite or NaN (domain error); 1ʸ is 1 for every y; 0ʸ is x's zero for y > 0 and a domain error for y < 0; a negative x needs a finite integer y; ±inf and \|x\| ≠ 1 give inf or 0 without an error; otherwise e^(y log x), overflowing and underflowing as `exp` (so `pow(DBL_MAX, 1)` is +inf with `ERANGE`) | emu (m_pow) |
+| The original gives wrong values for the smallest normal, 2.2250738585072014e-308: `tan` −1353.2, `exp` −7.7e-127, `cosh` −6.5e125. Ours gives x, 1 and 1 | emu (m_tan, m_exp, m_cosh) |
+
+The other functions are written from the definitions (not copied): argument
+reduction, then Taylor series, with the parts that need more than a double's
+precision carried as hi + lo (Knuth's exact sum, Dekker's exact product):
+`exp` reduces by n ln 2 (Cody and Waite), `log` by the nearest sixteenth and
+2 atanh, `sin`/`cos`/`tan` by n π/2 with π/2 in four doubles, `atan` by the
+nearest quarter, `asin`/`acos` through atan and sqrt(1 − x²). Over the
+m_* probes (150 to 429 cases each) every result is within 1 ulp of the
+correctly rounded value, as the original's are, and in most of the cases
+where the two differ ours is the correctly rounded one. These modules are
+built at `-O 1` (see "Compiler issues found").
 
 ## Low-level I/O (`lib905mif.lib`)
 
@@ -289,7 +332,10 @@ Test programs so far: `strings` (random string-function cases), `chr`,
 `qs1`, `qs2`, `qsr` (sorting and searching), `ex*` (exit, atexit, abort,
 assert), `st1`–`st5` (streams, over a logging set of low-level I/O
 functions with in-memory files), `pf*` (random sprintf cases), `sf*`,
-`sc1`, `sc2` (random and edge scanf cases) and `sj1` (setjmp). A program
+`sc1`, `sc2` (random and edge scanf cases), `sj1` (setjmp), and for
+floating point `f1`–`f5`, `fp1`–`fp8` (printf), `ss0`–`ss4` (scanf),
+`sd0`–`sd9` (strtod, atof), `fl` (float.h's constants) and `m_<function>`
+with `thr` (math.h, from `gen_math.py`). A program
 that uses nothing from the library must still have a `LIBCODE` and a
 `CONST` section for FLNK907S's `-sc` list, or the original link fails
 (E4302L). The
@@ -381,9 +427,62 @@ at `-O 0`, `-O 1` and `-O 4` in both models:
     probe (`large-bra-range/`).
 
 Since ae0f834 `mklib.py` builds every model, compact and large
-included, at `-O 4 -K SIZE`, with no module kept at another level
-(`OPTIONS` and `FAR_OPTIONS` are empty). No far-data compiler issue
-found by the library or its probes is open.
+included, at `-O 4 -K SIZE`. No compiler issue found by the
+library or its probes is open.
+
+Found while writing the floating-point functions (cases in the probes'
+`bugs/` directory):
+- **Fixed on master by 63ebab7 (2026-12-14):**
+  - `p->e = (int)(b >= 0 ? b >> 1 : -(b >> 1))` with a long `b` stopped
+    fcc907 in the small and medium models ("MOVL RL0/RL3 overwrites a
+    held register"; `member-cond-shift-crash.c`).
+  - A file-scope initializer referring to itself made fcc907 panic
+    (`filescope-neg-assign-panic.c`).
+- **Fixed on master by e2c8ca0 (2026-12-14):**
+  - Wrong code, `-O 1` and above: `x = -x` on a double parameter copied
+    7 bytes from an unset register (small, medium; compact and large
+    stopped at `-O 4`); `printf("%f", -1.5)` printed `-0.000031`
+    (`double-negate-param-copy.c`). The `-O 3` loop-guard part of it
+    tested the old `x` after `x = -x; while (x >= 10.0)`.
+  - Wrong code, `-O 1` and above: after `u.d = x;`, a store into `u.w[3]`
+    went to `x` (`union-copy-store-to-source.c`; `printf("%f", -1.5)`
+    looped for ever).
+  The library worked round these with `x *= -1.0` and a local; both are
+  gone.
+- **Fixed on master by cf113bd (2026-12-14):** at `-O 4` fcc907
+  reassociated double additions: `c - (c - a)` was computed as
+  `(c + -c) + a`, also with `c` a local set from an expression, where
+  FCC907S `-O 4` keeps the operations as written
+  (`double-reassoc-local-O4.c`; `sin(1e9)` was wrong from the 8th digit).
+  FCC907S `-O 4` itself folds
+  `c - (c - a)` and `(a + b) - a` when the operands are parameters, so
+  exact-arithmetic code (two-sum, Dekker's split) cannot be built at
+  `-O 4` by either compiler: `mklib.py` builds math.h's modules at
+  `-O 1` (`OPTIONS`).
+- **Fixed on master by 5629b6d (2026-12-14):** compact and large, `-O 1`
+  and above: a forward branch past a return path was a short `BRA` out of
+  range (E4541A), where FCC907S writes `BRA16`; instructions with an
+  `SPB:` prefix were sized too short (`far-bra-range-O1.c`; `modf`, `exp`
+  and `pow`).
+- **Fixed on master by 3872f43 (2026-12-14):** compact and large, `-O 1`
+  and above: in `f(&o, va_arg(ap, double), ...)` fcc907 held `&o` in RL2
+  across the `MEMCPYFF` that copies the double, which changes RW4 and
+  RW5; FCC907S holds it in RL3 (`far-arg-rl2-memcpyff.c`;
+  `sprintf("%f")` wrote through a null pointer).
+- **Fixed on master by 450c168 (b41d316, 2026-12-15):** compact and
+  large, `-O 3` and above, a regression of 2026-12-14: the register
+  allocator moved a far pointer's register pair without its halves, so a
+  store went through another pair (`far-cond-store-rl3.c`): `strtod`'s
+  `*endptr = s` wrote over the string, and `free` merging two blocks
+  wrote to I/O addresses 2–4.
+- **Fixed on master by addbdf0 (2026-12-15):** `-O 1` and above, in
+  medium, compact and large: the divisor of a long division loaded into
+  RL3, where `DIVL` takes it in RL2 (`divl-divisor-rl3.c`).
+- **Fixed on master by 22671c1 (2026-12-15):** compact and large, `-O 1`
+  and above: a `MODL` result kept in RW0 was overwritten when the far address of an
+  array element is built in RL0 (`far-modl-rw0-rl0.c`): `_doscan`'s float
+  conversion wrote a wrong exponent digit (`sscanf("1.5", "%lf")` gave
+  15).
 
 Neither compiler predefines a macro for the memory model (FCC907S was
 probed with 18 likely names; only `__CPU_MB90F549G__` is defined, by

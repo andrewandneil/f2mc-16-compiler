@@ -79,7 +79,19 @@ pub fn shape(op: &str, args: &str) -> String {
                 while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
                 }
-                let v: i64 = args[i + 1..j].parse().unwrap_or(0);
+                let mut v: i64 = args[i + 1..j].parse().unwrap_or(0);
+                // (a double's high long: +d+4, the sum)
+                while j + 1 < b.len() && b[j] == b'+' && (b[j + 1].is_ascii_digit() || b[j + 1] == b'-') {
+                    let mut k = j + 1;
+                    if b[k] == b'-' {
+                        k += 1;
+                    }
+                    while k < b.len() && b[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    v += args[j + 1..k].parse::<i64>().unwrap_or(0);
+                    j = k;
+                }
                 out.push('+');
                 out.push_str(dcls(v));
                 i = j;
@@ -94,14 +106,16 @@ pub fn shape(op: &str, args: &str) -> String {
             while j < b.len() && ((b[j] as char).is_ascii_alphanumeric() || b[j] == b'_') {
                 j += 1;
             }
-            // +offset
-            if j < b.len() && b[j] == b'+' {
+            // +offset (more than one: a double's high long)
+            while j < b.len() && b[j] == b'+' {
                 let mut k = j + 1;
                 while k < b.len() && b[k].is_ascii_digit() {
                     k += 1;
                 }
                 if k > j + 1 {
                     j = k;
+                } else {
+                    break;
                 }
             }
             out.push_str(if is_lbl { "LBL" } else { "SYM" });
@@ -231,6 +245,17 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
         } else if args.contains("ADB:@") && std::env::var("NOADBSZ").is_err() {
             // (and ADB: _doscan/fgetc far x++ branches out of range)
             size(op, &args.replace("ADB:@", "@")).map(|n| n + 1)
+        } else if let Some(p) = ["SPB:@", "PCB:@"].into_iter().find(|p| args.contains(p)).filter(|_| std::env::var("NOSPBSZ").is_err()) {
+            // (and SPB:, PCB: (far data stores through RW4 at -O 1 and up
+            // sized 2, a short branch out of range: mrc-rtl
+            // far-bra-range-O1); @RW4-7 with no displacement as +0, as
+            // the assembler encodes them)
+            let a = args.replace(p, "@");
+            size(op, &a).or_else(|| {
+                let b = a.as_bytes();
+                let k = (0..b.len().saturating_sub(3)).find(|&k| &a[k..k + 3] == "@RW" && (b'4'..=b'7').contains(&b[k + 3]) && b.get(k + 4).map_or(true, |c| *c != b'+'))?;
+                size(op, &format!("{}+0{}", &a[..k + 4], &a[k + 4..]))
+            }).map(|n| n + 1)
         } else {
             None
         }

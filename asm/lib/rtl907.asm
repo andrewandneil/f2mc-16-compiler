@@ -14,6 +14,14 @@
 ;   DIVW, MODW    AL = AH / AL, AH % AL  (signed 16-bit)
 ; Everything else is kept.
 ;
+; Far data's block copy (called with CALLP in every model; the compiler
+; copies doubles and structs with it when data are far):
+;   MEMCPYFF      arguments pushed as: the count (a word), the source's
+;                 far address, the destination's (each long pushed high
+;                 word first); the caller removes them (ADDSP #10).
+;                 RW4 and RW5 destroyed, as the original's; everything
+;                 else kept.
+;
 ; C functions (arguments on the stack as words, first argument at the
 ; lowest address; the caller removes them):
 ;   void *memcpy(void *d, const void *s, size_t n)
@@ -23,7 +31,7 @@
 	.PROGRAM	rtl907
 	.SECTION	LIBCODE, CODE, ALIGN=1
 
-	.GLOBAL	MULL, MULUL, DIVUL, MODUL, DIVL, MODL, DIVW, MODW
+	.GLOBAL	MULL, MULUL, DIVUL, MODUL, DIVL, MODL, DIVW, MODW, MEMCPYFF
 ;@nd-begin
 	.GLOBAL	_memcpy, _memset, _memcmp
 ;@nd-end
@@ -233,6 +241,39 @@ udiv_cmp:
 udiv_next:
 	DWBNZ	RW1, udiv_loop
 	RET
+
+; --- far block copy -----------------------------------------------------
+; A byte at a time through 24-bit addresses: the destination in RL0, the
+; source in RL2, the count in RW6 (RW0, RW1, RW6, RW7 and A kept).
+MEMCPYFF:
+	LINK	#0
+	PUSHW	A
+	PUSHW	AH
+	PUSHW	(RW0, RW1, RW6, RW7)
+	MOVL	A, @RW3+6
+	MOVL	RL0, A			; destination
+	MOVL	A, @RW3+10
+	MOVL	RL2, A			; source
+	MOVW	A, @RW3+14
+	MOVW	RW6, A			; count
+	CMPW	A, #0
+	BEQ	memcpyff_out
+memcpyff_loop:
+	MOV	A, @RL2
+	MOV	@RL0, A
+	MOVL	A, RL2
+	ADDL	A, #1
+	MOVL	RL2, A
+	MOVL	A, RL0
+	ADDL	A, #1
+	MOVL	RL0, A
+	DWBNZ	RW6, memcpyff_loop
+memcpyff_out:
+	POPW	(RW0, RW1, RW6, RW7)
+	POPW	AH
+	POPW	A
+	UNLINK
+	RETP
 
 ; --- memory functions ---------------------------------------------------
 ; After LINK #0 the arguments are at @RW3+6, +8 and +10 (RW3 addresses

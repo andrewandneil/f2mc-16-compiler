@@ -88,6 +88,34 @@ probes, or the library's emulator runs.
   the next line, since what the original does there has not been probed.
   Vector probe hexnum.
 
+### 10. At -O 4, `x - x` of floating-point values is folded to 0.0
+- **Wrong:** at -O 4 and with -K SIZE or -K SPEED, the original reorders
+  chains of float or double `+` and `-`. When that puts a variable (or a
+  constant) against itself, it folds `x - x` to the constant 0.0. So
+  `c - (c - a)` with c and a parameters is compiled as `a + 0.0`, and
+  `(a + b) - a` as `b + 0.0`. For an infinite or NaN x the result should
+  be NaN, but it is the other operand. The reordering itself also breaks
+  exact two-sum and two-product code (Dekker's split), so the runtime
+  library builds its math modules at -O 1.
+- **Right:** floating-point `+` and `-` should not be reassociated, and
+  `x - x` should be computed.
+- **Ours:** matched (rule NOFRSELF0 turns the fold off; NOFREASSOC turns
+  off the whole reordering). A variable set from a computed value (`c = 3.0
+  * a;`) is not reordered against itself, as in the original. Gold probes
+  b4/pv (g, k, q1, p4, p6) at -O 4.
+
+### 11. A near pointer cast to a word integer, then widened, keeps the data bank (every level)
+- **Wrong:** in `unsigned long t = (unsigned long)(unsigned int)p;` (p a
+  near data pointer), the original drops the cast to `unsigned int` (both
+  are one word) and widens the pointer as a pointer: `MOV A, DTB` and then
+  the word, so the high word of t is DTB, not 0.
+- **Right:** the `unsigned int` value converted to `unsigned long` keeps
+  its value: the high word is 0 (`ZEXTW`).
+- **Ours:** matched (rule NOPTRWDTB turns it off and gives the correct
+  code). Without the word cast, `(unsigned long)p` giving DTB:offset is the
+  original's chosen pointer-to-integer mapping, not a bug; we follow it
+  (NONEARLONG). Gold probe pl (l1-l7) at -O 0 and -O 1.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

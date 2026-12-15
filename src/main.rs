@@ -5,6 +5,7 @@
 mod ast;
 mod codegen;
 mod dbg;
+mod freassoc;
 mod lex;
 mod opt;
 mod parse;
@@ -354,7 +355,8 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         far_data: matches!(cfg.model.as_str(), "COMPACT" | "LARGE"),
     };
     let files: Vec<String> = pre.files.iter().map(|f| f.name.clone()).collect();
-    let popts = parse::Opts { strict: cfg.strict, uchar: cfg.uchar, ubit: cfg.ubit, model: model.clone(), fold_const: cfg.level() >= 1 && std::env::var("NOCONSTG").is_err(), o0_memarr: cfg.level() == 0 && std::env::var("NOO0MEMARR").is_err(), o0_null: cfg.level() == 0 && std::env::var("NONULLCMP").is_err() };
+    let fconst = cfg.kopts.iter().fold(false, |f, k| match k.to_ascii_uppercase().as_str() { "FCONST" => true, "DCONST" => false, _ => f });
+    let popts = parse::Opts { strict: cfg.strict, uchar: cfg.uchar, fconst, ubit: cfg.ubit, model: model.clone(), fold_const: cfg.level() >= 1 && std::env::var("NOCONSTG").is_err(), o0_memarr: cfg.level() == 0 && std::env::var("NOO0MEMARR").is_err(), o0_null: cfg.level() == 0 && std::env::var("NONULLCMP").is_err(), o0_fpk: cfg.level() == 0 && std::env::var("NOFPKSIGN").is_err() };
     let mut unit = parse::Parser::new(&pre.toks, popts, files.clone()).parse();
     if cfg.inf.is_some() {
         unit.tok_lines = pre.toks.iter().filter(|t| t.file == 0).map(|t| t.line).collect();

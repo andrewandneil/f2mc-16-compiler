@@ -1,7 +1,7 @@
 /* math.h: mathematics (C90 7.5).
  * Part of the f2mc-16-compiler runtime library. SPDX-License-Identifier: MIT
- * Declarations only for now: the functions come with the floating-point
- * support. */
+ * The functions are in the C library (asm/lib/libc); their special values
+ * and errno follow Softune's (asm/LIB-NOTES.md, "Floating point"). */
 
 #ifndef __MATH_H__
 #define __MATH_H__

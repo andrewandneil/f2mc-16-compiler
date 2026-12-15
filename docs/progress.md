@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **14 December 2026**, at commit `2fa15d0`.
+Snapshot taken on **15 December 2026**, at commit `f9f9c5f`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -63,12 +63,12 @@ README). It is compiled only, never run, and none of it is included here.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 25/171 | 715/846 (85%) |
-| `-O 1` | 21/171 | 371/780 (48%) |
-| `-O 3` | 24/171 | 337/780 (43%) |
-| `-O 4` | 22/170 | 322/764 (42%) |
-| `-K SIZE` | 23/171 | 369/780 (47%) |
-| `-K SPEED` | 23/170 | 322/764 (42%) |
+| `-O 0` | 83/171 | 846/846 (100%) |
+| `-O 1` | 54/171 | 438/780 (56%) |
+| `-O 3` | 57/171 | 383/780 (49%) |
+| `-O 4` | 52/170 | 365/764 (48%) |
+| `-K SIZE` | 56/171 | 430/780 (55%) |
+| `-K SPEED` | 53/170 | 365/764 (48%) |
 
 Every file compiles at every level, so there are no compile failures. The
 function totals differ between levels because the optimiser inlines and
@@ -76,10 +76,9 @@ removes functions. At `-O 4` and `-K SPEED` the original rejects one file: it
 calls `strlen` with two arguments, which is an error once `strlen` becomes a
 built-in. That file is left out at those two levels.
 
-At `-O 0` the remaining differences are mostly addressing order and the
-treatment of `volatile` operands. At `-O 1` and above, they are mostly register
-choice and label numbering. A difference early in a file often shifts the
-label numbers of every later function in it.
+At `-O 0` every function is exact. At `-O 1` and above, the remaining
+differences are mostly register choice and label numbering. A difference
+early in a file often shifts the label numbers of every later function in it.
 
 ## Runtime library (98 files, COMPACT and LARGE models)
 

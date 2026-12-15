@@ -91,6 +91,7 @@ debugged or inspected with `strings`, and no shipped source file
 |---|---|
 | `.ALIGN n` with n above the section's ALIGN value pads the location counter (relative to the section start) but leaves the section's alignment alone, with warning W1572A | probe l2 |
 | The difference of two labels of one section is absolute (`.DATA.H E - S` → the distance) | probe (corpus) |
+| `.FDATA.S`/`.FDATA.D` lay down 4 or 8 bytes per value, low byte first (the compiler writes bit patterns, `H'3FF8000000000000`); `.FRES.S n`/`.FRES.D n` reserve 4n or 8n bytes | doc (FASM manual, directives); probe (32 float probes, 4,884 lines, all equal to FASM907S) |
 | `MOV brg,#imm8` (DTB, ADB, SSB, USB, DPR, SPB) is rejected (E4629A) but still emitted as `6F 50+r imm8`; `MOV PCB,#imm` is E4802A | probe p3 |
 
 ### Object records
@@ -179,6 +180,60 @@ routine), comparing results, memory, SP and registers.
 | memcpy, memset, memcmp: C functions, word arguments pushed right to left, caller pops, result in AL; memcmp returns the difference of the first differing bytes | call sites (`PUSHW` ×3, `CALLP`, `ADDSP #6`); emulator |
 | The signed DIV/DIVW instructions are not used: FASM907S warns W1805A that they are invalid on this CPU; DIVUW on magnitudes instead | probe (FASM warning) |
 | MOVS/FILS: AH destination, AL source or fill byte, RW0 count; R0-R7 overlay RW4-RW7 | doc (programming manual, MOVS, FILS, register banks) |
+
+## Floating-point helpers (`asm/lib/rtlfp.asm`, `rtlfpc.c`)
+
+Written from specifications only, like rtl907: the original library's code
+was not read. The arithmetic is C (`rtlfpc.c`), compiled by our own fcc907
+(`asm/tools/mkrtlfp.sh`) into `rtlfpc.asm`; `rtlfp.asm` holds the entry
+stubs that move the operands from registers or the stack into C arguments
+and put the results and flags back. Every rule below was found by linking
+`lib905m.lib` as a black box with drivers of our own, running them in an
+F2MC-16LX emulator and fitting a model to the outputs; the same drivers
+linked with ours give the same output (17 data sets, about 21,000 cases,
+plus the condition codes of 3,248 comparisons and tests).
+
+Conventions (compiler call sites; emulator):
+
+| Helper | Operands and result |
+|---|---|
+| FADD, FMUL, FDIV | A = A op RL2. There is no FSUB: the compiler adds the negated operand, and lib905m.lib has no such symbol (link error) |
+| FCMP, FTEST | condition codes of A against RL2 or zero; A kept |
+| FTOI, FTOUI, FTOL, FTOUL; ITOF, UITOF, LTOF, ULTOF | A converted |
+| FTOD | the double of A pushed: 8 bytes left under the return address |
+| FADDL, FMULL, FDIVL | left operand pushed first, then the right, each as high long then low long; the helper pops 8 bytes and leaves the result in the left operand's place. No FSUBL either |
+| FCMPL, FTESTL | condition codes; 16 or 8 bytes popped |
+| DTOI, DTOUI, DTOL, DTOUL, DTOF | the operand popped, the result in A |
+| ITOD, UITOD, LTOD, ULTOD | A converted, the double pushed |
+| Registers: all kept but A, RW4 and RW5 (as the original); T and the upper PS kept; the C routines reach the stack by near pointers, so the stack must be in the data bank (bank 00 after start907) |
+| Stack: ours needs up to 136 bytes below the caller's SP, the original about 32 |
+
+Single precision (the mantissa is worked in 32 bits: 24 and 8 guard bits):
+
+| Rule | Source |
+|---|---|
+| Rounding to nearest, ties to even | emulator (o_add, o_mul, o_div) |
+| A zero exponent is zero: denormal operands count as zero; results below the smallest normal are zero (add) or, with exponent exactly 0 after rounding, packed as the bare mantissa (mul, div) | emulator (s_e0) |
+| Add: bits shifted out at alignment ORed into the lowest bit; a carry out shifts right and drops the lowest bit; a gap of 32 or more leaves 1 | emulator (o_addc, s1-s3) |
+| Mul, div: a rounding carry out of the mantissa leaves the hidden bit in place, ORed into the exponent field (the result is doubled when the exponent is even) | emulator (o_mul, o_div) |
+| NaN: add returns a NaN a as it is, else b; inf − inf = (a's sign) 7F800001. Mul: NaN a → a with b's sign XORed in, NaN b → b; inf × 0 = sign 7F800001 (0 × inf takes b's sign). Div: any NaN, inf/inf, 0/0 → 7F800001; x/0 = inf; x/inf = 0 | emulator (s_spec) |
+| FTOL: 0 below 1; the mantissa shifted to the units place (a left shift held at 26), cut to 32 bits, negated if negative. FTOI = its low 16 bits. Integer to float: correctly rounded | emulator (s_conv) |
+| FTOD: zero exponent → signed zero; NaN → 7FF1000000000000 | emulator (s_spec) |
+| FCMP: both exponents zero → Z, C as it was, N = V = 0; signs differ → C if a is negative, else none; equal → Z; else N and C when \|a\| < \|b\| XOR a is negative, else none | emulator (fcmpflags) |
+| FTEST: (high word & 7FFFH) = 0 → Z, V kept; else C = sign, N = bit 30, V kept | emulator (fcmpflags) |
+
+Double precision (64-bit mantissa: 53 bits and 11 guard bits):
+
+| Rule | Source |
+|---|---|
+| Add: as single, but a carry out keeps the lost bit as sticky; the exponent gap counts as itself below 40, else as its low byte if that is 40 or more, else drops b (so a gap of 256 + 40...53 shifts by 40...53) | emulator (dadd, dstress) |
+| Add with both exponents zero: the sign AND of the two, with a's low 48 bits kept | emulator (dspec) |
+| Mul, div: no hidden-bit quirk on a rounding carry; exponent 0 after rounding packed bare, below it signed zero | emulator (dround, d1) |
+| NaN: add as single (default NaN 7FF0000000000001 with a's sign for inf − inf). Mul: a NaN a returned as it is, NaN b → b; inf × 0 = a's sign 7FF0000000000001, 0 × inf = b's sign. Div: any NaN, inf/inf, 0/0 → 7FF1000000000000 | emulator (dspec) |
+| DTOL: 0 below 1; the mantissa moved to the units place, cut to 32 bits (0 from 2^84 up), negated if negative; DTOI = its low 16 bits | emulator (dspec, d1) |
+| DTOF: correctly rounded; zero exponent → signed zero; overflow → inf; any NaN → 7F810000 | emulator (dspec, d1) |
+| FCMPL: both exponents zero → Z, C as it was; same signs as FCMP; signs differ: only the high words (sign removed) are compared: a positive → V if larger, else N; a negative → C if larger, else N, V and C | emulator (dcf0-7, 1,624 cases) |
+| FTESTL: (top word & 7FFFH) = 0 → Z alone (V cleared); else C = sign, N = bit 62, V cleared | emulator (dcf0-7) |
 
 ## Startup (`asm/lib/start907.asm`)
 

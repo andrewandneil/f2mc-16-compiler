@@ -33,6 +33,13 @@ KIND = {'N': '__near', 'F': '__far'}
 # sources compiled with other options, to avoid compiler faults
 # (asm/LIB-NOTES.md, "Compiler issues found")
 OPTIONS = {}
+# math.h's functions rely on exact sums and products of doubles (Knuth's
+# two-sum, Dekker's split), which -O 4 breaks: it reassociates floating-point
+# additions, as FCC907S -O 4 does, and folds c - (c - a) to a
+for _m in ('_mdd', '_mexp', '_mlog', '_mtrig', '_matan', '_masin', 'acos', 'asin',
+           'atan', 'atan2', 'cos', 'sin', 'tan', 'cosh', 'sinh', 'tanh', 'exp',
+           'log', 'log10', 'pow', 'sqrt'):
+    OPTIONS[_m] = ['-O', '1']
 # far data only (compact, large)
 FAR_OPTIONS = {}
 
@@ -185,6 +192,11 @@ def main():
 
     objs = [build(n, s, d, obj) for n, s, d in units(far_data)]
     objs.append(build('rtl907', os.path.join(HERE, 'rtl907.asm'), None, obj))
+    # the floating-point helpers: called with CALLP in every model, so the
+    # medium-model objects serve all four (rtlfpc.asm is generated from
+    # rtlfpc.c by asm/tools/mkrtlfp.sh)
+    for f in ('rtlfp', 'rtlfpc'):
+        objs.append(build(f, os.path.join(HERE, f + '.asm'), None, obj))
     lib = os.path.join(out, f'lib905{m}.lib')
     if os.path.exists(lib):
         os.remove(lib)

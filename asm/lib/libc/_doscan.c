@@ -6,10 +6,11 @@
  * size; %x, %o and %u accept a sign; "0x" with no hex digit after it is
  * a matching failure. A conversion that is not known ends the scan as an
  * input failure would. These follow the original library
- * (asm/LIB-NOTES.md, "scanf"). Floating-point conversions are not done
- * yet. */
+ * (asm/LIB-NOTES.md, "scanf"). %e, %f and %g (not %E, %G) read a sign, digits with a
+ * point and an exponent, and convert them as strtod does. */
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include "_stdio.h"
 
 struct in {
@@ -102,6 +103,96 @@ static int integer(struct in *in, int base, int width, unsigned long *vp)
     return 1;
 }
 
+/* Reads a floating constant of at most width characters (width 0: no
+   limit): a sign, digits with at most one point, then e or E, a sign and
+   digits. Returns 1 and the value as strtod gives it, 0 on a matching
+   failure (no digit, or none after the e), EOF when the input ended
+   there. Only what strtod uses is kept: the sign, the first 19
+   significant digits and the exponent, so the number may be any length. */
+#define FDIG 19
+
+/* an incomplete number: EOF if the input ends there, even when the width
+   stopped the reading (the original looks one character further) */
+static int fail(struct in *in, int c)
+{
+    if (c == EOF && !in->eof)
+        c = get(in);
+    unget(in, c);
+    return in->eof ? EOF : 0;
+}
+
+static int fnumber(struct in *in, int width, double *vp)
+{
+    char b[32];
+    int c, left = width > 0 ? width : 32767, nb = 0, nd = 0, any = 0, pt = 0, xneg = 0, i;
+    long e = 0, x = 0;
+
+    c = get(in);
+    if (c == '+' || c == '-') {
+        if (c == '-')
+            b[nb++] = '-';
+        left--;
+        c = left > 0 ? get(in) : EOF;
+    }
+    for (;;) {
+        if (c >= '0' && c <= '9') {
+            any = 1;
+            if (nd == 0 && c == '0') {
+                if (pt)
+                    e--;
+            } else if (nd < FDIG) {
+                b[nb++] = (char)c;
+                nd++;
+                if (pt)
+                    e--;
+            } else if (!pt)
+                e++;
+        } else if (c == '.' && !pt)
+            pt = 1;
+        else
+            break;
+        left--;
+        c = left > 0 ? get(in) : EOF;
+    }
+    if (!any)
+        return fail(in, c);
+    if (c == 'e' || c == 'E') {
+        left--;
+        c = left > 0 ? get(in) : EOF;
+        if (c == '+' || c == '-') {
+            xneg = c == '-';
+            left--;
+            c = left > 0 ? get(in) : EOF;
+        }
+        if (!(c >= '0' && c <= '9'))
+            return fail(in, c);
+        while (c >= '0' && c <= '9') {
+            if (x < 100000L)
+                x = x * 10 + (c - '0');
+            left--;
+            c = left > 0 ? get(in) : EOF;
+        }
+        e += xneg ? -x : x;
+    }
+    unget(in, c);
+    if (nd == 0)
+        b[nb++] = '0';
+    b[nb++] = 'e';
+    if (e < 0) {
+        b[nb++] = '-';
+        e = -e;
+    }
+    for (x = 1; x * 10 <= e; x *= 10)
+        ;
+    for (; x != 0; x /= 10) {
+        i = (int)(e / x % 10);
+        b[nb++] = (char)('0' + i);
+    }
+    b[nb] = '\0';
+    *vp = strtod(b, (char **)0);
+    return 1;
+}
+
 /* Fills set, a 256-bit map, from a scanset (after its '['): bit c is set for the
    characters that match. A ']' first, or after '^', is in the set; "a-z"
    is a range unless the '-' is first or last. Returns where the format
@@ -149,6 +240,7 @@ int _doscan(FILE *stream, const char *s, const char *fmt, va_list ap)
     struct in in;
     int count = 0, c, fc, suppress, width, len, conv, r, i, any;
     unsigned long v;
+    double d;
     char *p, set[32];      /* a bit map: a frame of 255 bytes or more is
                               miscompiled (LIB-NOTES.md, compiler bugs) */
 
@@ -210,6 +302,20 @@ int _doscan(FILE *stream, const char *s, const char *fmt, va_list ap)
                     *va_arg(ap, short *) = (short)v;
                 else
                     *va_arg(ap, int *) = (int)v;
+                count++;
+            }
+            break;
+        case 'e': case 'f': case 'g':  /* not E or G, as the original */
+            r = fnumber(&in, width, &d);
+            if (r == EOF)
+                return count != 0 ? count : EOF;
+            if (r == 0)
+                return count;
+            if (!suppress) {
+                if (len == 'l' || len == 'L')
+                    *va_arg(ap, double *) = d;
+                else
+                    *va_arg(ap, float *) = (float)d;
                 count++;
             }
             break;

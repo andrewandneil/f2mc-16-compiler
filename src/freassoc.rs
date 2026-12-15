@@ -1,0 +1,444 @@
+//! -O 4 and -K SIZE/SPEED: chains of float or double `*` `/` (or `+` `-`)
+//! reordered as the original reorders them (NOFREASSOC).
+//!
+//! Worked out from the original's output on probes (wc ra, rb, rc, rd; fuzz
+//! seeds 446-458 and 506-526 at -O 4 and -K SPEED, where the order changed
+//! the last bit of results):
+//! - `(A op1 B) op2 C`, B and C not part of the chain: `pair(A, C, op2) op1
+//!   B`, where `pair` of a plain A is `C op2 A` for `*` and `+`, `A op2 C`
+//!   for `/` and `-`; of a chain `P opA y`: `(C opA y) op2 P` for `*` `+`,
+//!   `(y op2 C) opA P` for `/` `-` when opA is `*` or `+`. P's terms are
+//!   then applied in order. So `(x * y) / z` is `(x / z) * y`, `((a * b) *
+//!   c) * d` is `((d * b) * a) * c`.
+//! - `x op1 (y op2 z)`, all plain: `(y op1 x) op2 z` for `*` `+`, `(x op1
+//!   y) op2' z` for `/` `-` (op2' the inverse of op2).
+//! - `(a op b) op (c op d)` on `*` (or `+`) alone, all plain: `((b op a) op
+//!   c) op d`.
+//! - A commutative pair, one side worked out by a call and not the other:
+//!   the worked-out one on the right first (`((double)k * b) / 3.0` as
+//!   `(b / 3.0) * (double)k`).
+//! Other shapes are left alone.
+use crate::ast::{BinOp, Expr, ExprKind, Stmt};
+
+fn fam(op: BinOp) -> Option<bool> {
+    match op {
+        BinOp::Mul | BinOp::Div => Some(true),
+        BinOp::Add | BinOp::Sub => Some(false),
+        _ => None,
+    }
+}
+
+/// The sign of a term under `a`, as the second operand of `b`.
+fn compose(a: BinOp, b: BinOp) -> BinOp {
+    let neg = comm(a) != comm(b);
+    match (a, neg) {
+        (BinOp::Mul | BinOp::Div, false) => BinOp::Mul,
+        (BinOp::Mul | BinOp::Div, true) => BinOp::Div,
+        (_, false) => BinOp::Add,
+        (_, true) => BinOp::Sub,
+    }
+}
+
+fn comm(op: BinOp) -> bool {
+    matches!(op, BinOp::Mul | BinOp::Add)
+}
+
+fn inv(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Mul => BinOp::Div,
+        BinOp::Div => BinOp::Mul,
+        BinOp::Add => BinOp::Sub,
+        _ => BinOp::Add,
+    }
+}
+
+/// A node of the chain: a float operation of the family, of type `ty`.
+fn link<'a>(e: &'a Expr, f: bool, ty: &Expr) -> Option<(BinOp, &'a Expr, &'a Expr)> {
+    let e = peel(e);
+    match &e.kind {
+        ExprKind::Bin(op, a, b) if fam(*op) == Some(f) && same_ty(e, ty) => Some((*op, a, b)),
+        _ => None,
+    }
+}
+
+/// A cast to the type it already has (`(double)(b * g)`) is no barrier.
+fn peel(mut e: &Expr) -> &Expr {
+    while let ExprKind::Cast(x, _) = &e.kind {
+        if !same_ty(x, e) {
+            break;
+        }
+        e = x;
+    }
+    e
+}
+
+/// `acc op h`, h the chain's last term. A worked-out double h of a
+/// commutative op goes on the left, so that it is worked out first into a
+/// slot, as the original does (probes l35 n7, l32_rf h3).
+fn last(op: BinOp, acc: Expr, h: &Expr, top: &Expr) -> Expr {
+    if comm(op) && heavy(h) && top.ty.size(&crate::ast::Model::default()) == 8 && std::env::var("NOFHOIST").is_err() {
+        bin(op, h.clone(), acc, top)
+    } else {
+        bin(op, acc, h.clone(), top)
+    }
+}
+
+fn kval(e: &Expr) -> Option<f64> {
+    match peel_any(e).kind {
+        ExprKind::FConst(v) => Some(v),
+        ExprKind::Const(i) => Some(i as f64),
+        _ => None,
+    }
+}
+
+fn peel_any(mut e: &Expr) -> &Expr {
+    while let ExprKind::Cast(x, _) = &e.kind {
+        e = x;
+    }
+    e
+}
+
+/// Two constants the reordering made the operands of one operation:
+/// folded, as the original folds them (`((x * 3.0) * y) * 5.0` is
+/// `(x * 15.0) * y`; NOFRFOLD; probe l38 c4, c5, l37 u1, u3, u6).
+fn fold(e: &mut Expr) {
+    if let ExprKind::Bin(op, a, b) = &mut e.kind {
+        fold(a);
+        fold(b);
+        if let (Some(x), Some(y)) = (kval(a), kval(b)) {
+            let single = e.ty.size(&crate::ast::Model::default()) == 4;
+            let v = match op {
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                BinOp::Add => x + y,
+                _ => x - y,
+            };
+            let v = if single {
+                let (x, y) = (x as f32, y as f32);
+                (match op {
+                    BinOp::Mul => x * y,
+                    BinOp::Div => x / y,
+                    BinOp::Add => x + y,
+                    _ => x - y,
+                }) as f64
+            } else {
+                v
+            };
+            if v.is_finite() {
+                e.kind = ExprKind::FConst(v);
+            }
+        }
+    }
+}
+
+fn konst(e: &Expr) -> bool {
+    let mut x = e;
+    while let ExprKind::Cast(y, _) = &x.kind {
+        x = y;
+    }
+    matches!(x.kind, ExprKind::FConst(_) | ExprKind::Const(_))
+}
+
+fn same_ty(a: &Expr, b: &Expr) -> bool {
+    let m = crate::ast::Model::default();
+    a.ty.is_float() && b.ty.is_float() && a.ty.size(&m) == b.ty.size(&m)
+}
+
+fn bin(op: BinOp, a: Expr, b: Expr, like: &Expr) -> Expr {
+    Expr { kind: ExprKind::Bin(op, Box::new(a), Box::new(b)), ty: like.ty.clone(), line: like.line }
+}
+
+/// Not a plain variable or a constant: an array element, `*p`, a member,
+/// a conversion, a call (the original works these out first and applies
+/// them last; probes rf, rh).
+/// A variable set in the function from a value worked out (`c = 3.0 *
+/// a;`, `c = f();`) is worked out too: the original keeps a chain that
+/// reads it twice as written (`c - (c - a)`, Dekker's split; wrong code
+/// before, made `(c - c) + a`), and applies it last when it reads it once
+/// (`a - (c - a)` is `(a + a) - c`) (NOFRCOMP; mrc-rtl
+/// double-reassoc-local-O4, gold b4/pv).
+fn heavy(e: &Expr) -> bool {
+    base_heavy(e) || matches!(&peel(e).kind, ExprKind::Var(v) if COMPUTED.with(|c| c.borrow().contains(&std::rc::Rc::as_ptr(v))))
+}
+
+fn base_heavy(e: &Expr) -> bool {
+    !matches!(peel(e).kind, ExprKind::Var(..) | ExprKind::FConst(_) | ExprKind::Const(_))
+}
+
+/// A variable or a constant (a leaf the chain reads in place).
+pub(crate) fn plain(e: &Expr) -> bool {
+    !base_heavy(e)
+}
+
+type VPtr = *const std::cell::RefCell<crate::ast::Var>;
+
+thread_local! {
+    /// the function's variables set from a worked-out value (heavy)
+    static COMPUTED: std::cell::RefCell<std::collections::HashSet<VPtr>> = std::cell::RefCell::new(Default::default());
+}
+
+/// `x - x`, x the same plain variable or constant: 0.0, as the original
+/// folds it (`c - (c - a)` of parameters is `a + 0.0`; an infinite or NaN
+/// x gives a, not NaN: ORIGINAL-BUGS; NOFRSELF0; gold b4/pv g, k, q1, p4,
+/// p6).
+fn self_zero(e: &mut Expr) {
+    if let ExprKind::Bin(_, a, b) = &mut e.kind {
+        self_zero(a);
+        self_zero(b);
+    }
+    let z = match &e.kind {
+        ExprKind::Bin(BinOp::Sub, a, b) => {
+            let (a, b) = (peel(a), peel(b));
+            match (&a.kind, &b.kind) {
+                (ExprKind::Var(x), ExprKind::Var(y)) => std::rc::Rc::ptr_eq(x, y) && x.borrow().ty.q & crate::ast::Q_VOLATILE == 0 && !heavy(a),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if z {
+        e.kind = ExprKind::FConst(0.0);
+    }
+}
+
+fn zero(e: &Expr) -> bool {
+    matches!(peel(e).kind, ExprKind::FConst(v) if v == 0.0) || matches!(peel(e).kind, ExprKind::Const(0))
+}
+
+/// Any leaf of the chain at e worked out by a conversion or a call.
+fn hv(e: &Expr, f: bool, top: &Expr) -> bool {
+    match link(e, f, top) {
+        Some((_, a, b)) => hv(a, f, top) || hv(b, f, top),
+        None => heavy(e),
+    }
+}
+
+/// `x op P`, P's chain applied term by term: `(x op P1) opP P2`.
+fn append(x: Expr, op: BinOp, p: &Expr, f: bool, top: &Expr) -> Expr {
+    match link(p, f, top) {
+        Some((opp, p1, p2)) => {
+            let inner = append(x, op, p1, f, top);
+            // x op (p1 opp p2) = (x op p1) opp' p2: op commutative here
+            bin(opp, inner, p2.clone(), top)
+        }
+        None => bin(op, x, p.clone(), top),
+    }
+}
+
+fn pair(a: &Expr, c: &Expr, op2: BinOp, f: bool, top: &Expr) -> Option<Expr> {
+    match link(a, f, top) {
+        // (a constant kept on the right)
+        None => Some(if comm(op2) && !konst(c) { bin(op2, c.clone(), a.clone(), top) } else { bin(op2, a.clone(), c.clone(), top) }),
+        Some((opa, p, y)) => {
+            if link(y, f, top).is_some() {
+                return None;
+            }
+            if comm(op2) {
+                Some(append(bin(opa, c.clone(), y.clone(), top), op2, p, f, top))
+            } else if comm(opa) {
+                Some(append(bin(op2, y.clone(), c.clone(), top), opa, p, f, top))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The chain rooted at e, reordered (None: left alone).
+fn reorder(e: &Expr) -> Option<Expr> {
+    let ExprKind::Bin(op2, l, r) = &peel(e).kind else { return None };
+    let f = fam(*op2)?;
+    if !e.ty.is_float() {
+        return None;
+    }
+    // (`x * 0.0`: folded elsewhere)
+    let mut z = false;
+    crate::ast::walk_expr(e, &mut |y| z |= zero(y) && y.ty.is_float());
+    if z {
+        return None;
+    }
+    let ll = link(l, f, e);
+    let rl = link(r, f, e);
+    match (ll, rl) {
+        // (an operand worked out by a conversion: left where it is when it
+        // is the outer one or both inner ones are; probes rf h1-h14, re)
+        // (the outer operand worked out, the inner pair plain and
+        // commutative: swapped (probe l32_rf h5, h6, h11))
+        (Some((op1, a, b)), None) if heavy(r) && comm(op1) && link(a, f, e).is_none() && link(b, f, e).is_none() && !heavy(a) && !heavy(b) && !konst(a) && !konst(b) && e.ty.size(&crate::ast::Model::default()) == 8 => {
+            Some(bin(*op2, bin(op1, b.clone(), a.clone(), e), (**r).clone(), e))
+        }
+        (Some((op1, a, b)), None) if link(b, f, e).is_none() && !heavy(r) && !(heavy(a) && heavy(b)) && !(heavy(a) && !comm(op1) && link(a, f, e).is_none()) => {
+            // (a commutative pair: the worked-out side on the right)
+            let (a, b) = if comm(op1) && link(a, f, e).is_none() && heavy(a) && !heavy(b) { (b, a) } else { (a, b) };
+            let p = pair(a, r, *op2, f, e)?;
+            // (B on the left of a commutative op1: `K * (b / 3.0)`)
+            Some(if comm(op1) { bin(op1, b.clone(), p, e) } else { bin(op1, p, b.clone(), e) })
+        }
+        // (`x op2 (H op1 z)`, H worked out, op1 `/` or `-`: `(x op z) op2
+        // H`, op the composed sign of z (probes l35 n7, n12, l36 k1-k3))
+        (None, Some((op1, y, z))) if link(y, f, e).is_none() && link(z, f, e).is_none() && !heavy(l) && heavy(y) && !heavy(z) && !comm(op1) => {
+            let oz = compose(*op2, op1);
+            let inner = if comm(oz) { bin(oz, z.clone(), (**l).clone(), e) } else { bin(oz, (**l).clone(), z.clone(), e) };
+            Some(last(*op2, inner, y, e))
+        }
+        // (`x op1 (y op2 (z op3 w))`, all plain: x, then the terms last
+        // first, each with its composed sign (probes l35 n1-n5, l36 k6,
+        // k7); deeper: left alone (l36 k5))
+        (None, Some((op1, y, r2))) if link(y, f, e).is_none() && !heavy(l) && !heavy(y) && link(r2, f, e).map_or(false, |(_, z, w)| link(z, f, e).is_none() && link(w, f, e).is_none() && !heavy(z) && !heavy(w)) => {
+            let (op3, z, w) = link(r2, f, e).unwrap();
+            let oy = *op2;
+            let oz = compose(*op2, op1);
+            let ow = compose(oz, op3);
+            let first = if comm(ow) { bin(ow, w.clone(), (**l).clone(), e) } else { bin(ow, (**l).clone(), w.clone(), e) };
+            Some(bin(oy, bin(oz, first, z.clone(), e), y.clone(), e))
+        }
+        // (`x op1 ((y op2 z) op3 w)`, op2 commutative, all plain: x, z, y,
+        // w, each with its composed sign (probe l35 n6))
+        (None, Some((op3, r2, w))) if !heavy(l) && link(w, f, e).is_none() && !heavy(w) && link(r2, f, e).map_or(false, |(o, y, z)| comm(o) && link(y, f, e).is_none() && link(z, f, e).is_none() && !heavy(y) && !heavy(z)) => {
+            let (op2x, y, z) = link(r2, f, e).unwrap();
+            let oz = compose(*op2, op2x);
+            let first = if comm(oz) { bin(oz, z.clone(), (**l).clone(), e) } else { bin(oz, (**l).clone(), z.clone(), e) };
+            Some(bin(compose(*op2, op3), bin(*op2, first, y.clone(), e), w.clone(), e))
+        }
+        (None, Some((op1, y, z))) if link(y, f, e).is_none() && link(z, f, e).is_none() && !heavy(l) && !(heavy(y) && heavy(z)) && !(heavy(y) && !comm(op1)) => {
+            // (the worked-out one last)
+            let (y, z) = if heavy(y) { (z, y) } else { (y, z) };
+            let p = if comm(*op2) { bin(*op2, y.clone(), (**l).clone(), e) } else { bin(*op2, (**l).clone(), y.clone(), e) };
+            let o = if comm(*op2) { op1 } else { inv(op1) };
+            Some(last(o, p, z, e))
+        }
+        (Some((op1, a, b)), Some((op3, c, d))) if comm(*op2) && op1 == *op2 && op3 == *op2 && [a, b, c, d].iter().all(|x| link(x, f, e).is_none()) => {
+            // (plain leaves first, the first two swapped; then the others,
+            // last first: probes rd m5, rh s3; one plain leaf: left alone)
+            let lv = [a, b, c, d];
+            let p: Vec<&Expr> = lv.iter().copied().filter(|x| !heavy(x)).collect();
+            let h: Vec<&Expr> = lv.iter().rev().copied().filter(|x| heavy(x)).collect();
+            if p.len() < 2 {
+                return None;
+            }
+            let mut x = bin(*op2, p[1].clone(), p[0].clone(), e);
+            for y in p[2..].iter().chain(h.iter()) {
+                x = last(*op2, x, y, e);
+            }
+            Some(x)
+        }
+        _ => None,
+    }
+}
+
+fn walk(e: &mut Expr, in_chain: bool) {
+    let root = !in_chain && matches!(&peel(e).kind, ExprKind::Bin(op, ..) if fam(*op).is_some()) && e.ty.is_float();
+    if root {
+        let mut bad = false;
+        crate::ast::walk_expr(e, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0);
+        if !bad {
+            let mut src = e.clone();
+            if std::env::var("NOFRUNSWAP").is_err() {
+                let f = matches!(&peel(&src).kind, ExprKind::Bin(op, ..) if fam(*op) == Some(true));
+                let top = src.clone();
+                unswap(&mut src, f, &top);
+            }
+            if let Some(mut n) = reorder(&src) {
+                if std::env::var("NOFRSELF0").is_err() {
+                    self_zero(&mut n);
+                }
+                if std::env::var("NOFRFOLD").is_err() {
+                    fold(&mut n);
+                }
+                reswap(&mut n);
+                *e = n;
+            }
+        }
+    }
+    let f = match &e.kind {
+        ExprKind::Bin(op, ..) if e.ty.is_float() => fam(*op),
+        _ => None,
+    };
+    let ty = e.clone();
+    match &mut e.kind {
+        ExprKind::Bin(_, a, b) => {
+            let ia = f.map_or(false, |f| link(a, f, &ty).is_some());
+            let ib = f.map_or(false, |f| link(b, f, &ty).is_some());
+            walk(a, ia);
+            walk(b, ib);
+        }
+        ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            walk(a, false);
+            walk(b, false);
+        }
+        ExprKind::Cond(a, b, c) => {
+            walk(a, false);
+            walk(b, false);
+            walk(c, false);
+        }
+        ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => walk(x, false),
+        ExprKind::Call(g, args) => {
+            walk(g, false);
+            args.iter_mut().for_each(|a| walk(a, false));
+        }
+        _ => {}
+    }
+}
+
+thread_local! {
+    /// The constants folding moved from the left of `+` or `*` to the
+    /// right: (line, bits, op). The original reorders chains in source
+    /// order (probe l39 d1-d4).
+    static SWAPS: std::cell::RefCell<Vec<(u32, u64, BinOp)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn note_swap(line: u32, bits: u64, op: BinOp) {
+    SWAPS.with(|s| s.borrow_mut().push((line, bits, op)));
+}
+
+/// The chain at e with its constants back where the source had them.
+fn unswap(e: &mut Expr, f: bool, top: &Expr) {
+    if link(e, f, top).is_none() {
+        return;
+    }
+    let line = e.line;
+    let e = if let ExprKind::Cast(..) = e.kind { return } else { e };
+    if let ExprKind::Bin(op, a, b) = &mut e.kind {
+        unswap(a, f, top);
+        unswap(b, f, top);
+        if let (ExprKind::FConst(v), false) = (&peel(b).kind, konst(a)) {
+            let k = (line, v.to_bits(), *op);
+            if SWAPS.with(|s| s.borrow().contains(&k)) {
+                std::mem::swap(a, b);
+            }
+        }
+    }
+}
+
+/// Constants moved right again, as folding leaves them for the code.
+fn reswap(e: &mut Expr) {
+    if let ExprKind::Bin(_, a, b) = &mut e.kind {
+        reswap(a);
+        reswap(b);
+    }
+    if let Some(n) = crate::codegen::kswap_pub(e) {
+        *e = n;
+    }
+}
+
+pub fn run(body: &mut Stmt) {
+    if std::env::var("NOFREASSOC").is_ok() {
+        return;
+    }
+    COMPUTED.with(|c| c.borrow_mut().clear());
+    if std::env::var("NOFRCOMP").is_err() {
+        let mut set = std::collections::HashSet::new();
+        crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(op, l, r) = &x.kind {
+                if let ExprKind::Var(v) = &peel(l).kind {
+                    let b = v.borrow();
+                    if !b.global && !matches!(b.storage, crate::ast::Storage::Static | crate::ast::Storage::Extern) && b.ty.is_float() && (op.is_some() || base_heavy(r)) {
+                        set.insert(std::rc::Rc::as_ptr(v));
+                    }
+                }
+            }
+        }));
+        COMPUTED.with(|c| *c.borrow_mut() = set);
+    }
+    crate::opt::stmt_exprs_mut(body, &mut |e| walk(e, false));
+}

@@ -1,0 +1,10 @@
+float a1[1] = { -0.0 };
+float a2[2] = { 1, -0.0 };
+float a3[1] = { -0.0f };
+struct S { float f; double d; } s1 = { -0.0, -0.0 };
+float x1 = -0.0;
+float x2 = { -0.0 };
+float x3 = -0.0f;
+static float x4 = -0.0;
+float x5 = 1.0 * -0.0;
+float x6 = 0.0 * -1.0;
