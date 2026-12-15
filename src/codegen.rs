@@ -582,6 +582,9 @@ pub struct Gen<'a> {
     /// (-O 3: unrolled copies numbered at the function's end: placeholder
     /// range, labels taken first)
     unr_defer: Vec<(u32, u32, u32)>,
+    /// a whole-unrolled loop's later copy being made: the label count to
+    /// go back to, its own first label, the labels before it (funroll)
+    unr_whole_save: Vec<(u32, u32, u32)>,
     unr_n: u32,
     /// (an unrolled copy without its step: its closing line owed too)
     unr_defer_bend: bool,
@@ -793,6 +796,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             prev_ie: None,
             unrolled_any: false,
             unr_defer: Vec::new(),
+            unr_whole_save: Vec::new(),
             unr_n: 0,
             unr_defer_bend: false,
             in_do_body: false,
@@ -6628,6 +6632,8 @@ impl<'a> Gen<'a> {
             Stmt::Empty(l) if float::if_gone_labels(*l) > 0 => {
                 self.label_n += float::if_gone_labels(*l);
             }
+            // (a loop unrolled whole: its labels (funroll))
+            Stmt::Empty(l) if (crate::funroll::UNR_LATE_END..=crate::funroll::UNR_SKIP2).contains(l) => self.unr_whole_mark(*l),
             Stmt::Empty(l) if *l == crate::opt::CONDARM_GONE => {
                 // (a stored conditional's three labels)
                 self.label_n += 3;
@@ -9741,6 +9747,27 @@ impl<'a> Gen<'a> {
             self.unr_marks.push((self.out.len(), bend, cline));
         }
         used
+    }
+    /// A loop unrolled whole (funroll): labels skipped, or a later copy's
+    /// numbered at the function's end as unr_copy_late's.
+    fn unr_whole_mark(&mut self, l: u32) {
+        use crate::funroll::*;
+        match l {
+            UNR_SKIP2 => self.label_n += 2,
+            UNR_SKIP3 => self.label_n += 3,
+            UNR_LATE1 | UNR_LATE2 => {
+                let a = 850000 + 1000 * self.unr_defer.len() as u32;
+                self.unr_whole_save.push((self.label_n, a, if l == UNR_LATE1 { 1 } else { 2 }));
+                self.label_n = a;
+            }
+            _ => {
+                if let Some((save, a, extra)) = self.unr_whole_save.pop() {
+                    let b = self.label_n;
+                    self.label_n = save;
+                    self.unr_defer.push((a, b, extra));
+                }
+            }
+        }
     }
     /// A copy numbered at the function's end, `extra` labels first.
     fn unr_copy_late(&mut self, extra: u32, f: &mut dyn FnMut(&mut Self)) {

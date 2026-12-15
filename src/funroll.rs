@@ -11,6 +11,18 @@
 use crate::ast::*;
 use std::rc::Rc;
 
+/// Label numbering of the copies (codegen's Empty arm; NOFULLUNRLBL):
+/// the original numbers the loop's 2 labels, the first copy, 3 more, the
+/// rest of the function, then each later copy (1 label first, 2 for the
+/// ones after), as it numbers a partly unrolled loop's copies (gold u31
+/// b2-z3, l78b v02: `if`s in the copies at 40, 47, 52, 57, 62, the
+/// function's own labels ending at 33).
+pub const UNR_SKIP2: u32 = u32::MAX - 144;
+pub const UNR_SKIP3: u32 = u32::MAX - 145;
+pub const UNR_LATE1: u32 = u32::MAX - 146;
+pub const UNR_LATE2: u32 = u32::MAX - 147;
+pub const UNR_LATE_END: u32 = u32::MAX - 148;
+
 fn konst(e: &Expr) -> Option<i64> {
     let mut e = e;
     while let ExprKind::Cast(x, _) = &e.kind {
@@ -395,7 +407,15 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     if ln {
         out.push(mark(linit));
     }
-    for k in &t {
+    let lbl = std::env::var("NOFULLUNRLBL").is_err();
+    for (i, k) in t.iter().enumerate() {
+        if lbl {
+            out.push(Stmt::Empty(match i {
+                0 => UNR_SKIP2,
+                1 => UNR_LATE1,
+                _ => UNR_LATE2,
+            }));
+        }
         let mut b = (**body).clone();
         subst_s(&mut b, &v, *k);
         drop_nops(&mut b);
@@ -409,6 +429,16 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
         if ln {
             out.push(mark(llast));
         }
+        if lbl {
+            out.push(Stmt::Empty(if i == 0 { UNR_SKIP3 } else { UNR_LATE_END }));
+        }
+    }
+    // (and one more after the last, at the function's end: seen in the
+    // next function's late numbers, one more for each loop (gold u31 p1,
+    // q2-q22))
+    if lbl {
+        out.push(Stmt::Empty(UNR_LATE1));
+        out.push(Stmt::Empty(UNR_LATE_END));
     }
     if ln {
         for _ in &t {

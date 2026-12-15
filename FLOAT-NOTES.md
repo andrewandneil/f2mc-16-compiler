@@ -582,6 +582,17 @@ at every level.
   the other operations, each group in the order it had; applied as
   before (NOFRDIVMEM; gold u30 t1-t9, v1-v7; l65 q3; probe l78p). Open:
   v7, `a / ((d - b) * b * (p[1] - c) * c)`, applies d - b first.
+- Loops unrolled whole, label numbers (gold u31 a-z3, learnt from the
+  original's output; l78b v02): the original numbers the loop's 2 labels,
+  the first copy's, 3 more, the rest of the function's, then each later
+  copy's at the function's end, 1 label before the first of them and 2
+  before each after, and 1 more at the very end for each loop (seen in
+  the next function's late numbers: u31 p1, q2-q22) (`if`s in five copies at 40, 47, 52, 57, 62 with the
+  function's own labels ending at 33; an `if` after the loop, z3, between
+  the first copy and the second). funroll marks the copies; codegen
+  numbers them as a partly unrolled loop's (NOFULLUNRLBL). Not float:
+  `if (ga[1]) h++; if (ga[1]) g++;` in the copies is one test in ours
+  (jump threading, master too), two in the original's (u31 w3).
 - Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
   in an `if`'s else arm whose condition reads x1, a float local copy of a
   kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the
