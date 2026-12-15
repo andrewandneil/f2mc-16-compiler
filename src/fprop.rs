@@ -67,12 +67,22 @@ struct P {
     cands: Vec<VK>,
     /// locals with a read replaced
     touched: std::cell::RefCell<Vec<VK>>,
+    /// a read replaced in the expression at hand
+    hit: std::cell::Cell<bool>,
 }
 
 impl P {
     /// The reads of known locals in e replaced; a write in e other than
     /// e's own top store: that local left alone in e.
     fn subst(&self, e: &mut Expr, env: &HashMap<VK, Expr>) {
+        self.hit.set(false);
+        self.subst1(e, env);
+        if self.hit.get() {
+            refold(e);
+        }
+    }
+
+    fn subst1(&self, e: &mut Expr, env: &HashMap<VK, Expr>) {
         for (k, src) in env {
             match &mut e.kind {
                 ExprKind::Assign(_, l, r) if key(l) == Some(*k) => {
@@ -93,6 +103,9 @@ impl P {
         let r = float::subst_read(x, k, src);
         if r && !self.touched.borrow().contains(&k) {
             self.touched.borrow_mut().push(k);
+        }
+        if r {
+            self.hit.set(true);
         }
         r
     }
@@ -238,7 +251,7 @@ pub(super) fn run(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
     if cands.is_empty() {
         return vec![];
     }
-    let p = P { cands, touched: Default::default() };
+    let p = P { cands, touched: Default::default(), hit: Default::default() };
     let mut env = HashMap::new();
     p.stmt(body, &mut env);
     if std::env::var("NOFPROPDEAD").is_err() {
@@ -623,6 +636,19 @@ fn drop_stores(s: &mut Stmt, k: VK) {
 // v3, v8, v10; v4 (a call setting it), v5 (a test with a side effect),
 // v6 (a call in the arm) and v9 (in a loop) keep it; l70z z8). From -O 1.
 
+/// Whether every store to k is a plain pure one (a declaration's too).
+fn all_pure_stores(body: &Stmt, k: VK) -> bool {
+    let mut ok = true;
+    crate::opt::each_expr(body, &mut |e| {
+        crate::ast::walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Assign(op, l, r) if key(l) == Some(k) => ok &= op.is_none() && pure(r),
+            ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) if key(l) == Some(k) => ok = false,
+            _ => {}
+        })
+    });
+    ok
+}
+
 fn store_of(e: &Expr, k: VK) -> bool {
     matches!(&e.kind, ExprKind::Assign(_, l, r) if key(l) == Some(k) && pure(r))
 }
@@ -745,7 +771,10 @@ pub(super) fn vanish(body: &mut Stmt, locals: &[VarRef]) {
         }
         let k = std::rc::Rc::as_ptr(l);
         let mut seen = false;
-        if !vanish_ok(body, k, false, &mut seen) || !seen {
+        // (or read only under a test known false, its stores pure (probe
+        // l74n n6, n7))
+        let dead_read = std::env::var("NOFVANDEAD").is_err() && s_reads(body, k) && float::stmt_reads_live(body, k) == Some(0) && all_pure_stores(body, k);
+        if !dead_read && (!vanish_ok(body, k, false, &mut seen) || !seen) {
             continue;
         }
         vanish_in(body, k, false);
@@ -868,4 +897,136 @@ pub(super) fn drop_dead_ifs(s: &mut Stmt, late: bool) {
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => drop_dead_ifs(b, late),
         _ => {}
     }
+}
+
+/// -O 3 and up: a float or double local's constant store sunk into an
+/// `else` as an integer's is (opt::sink_to_else; probe wc8 e7, e8 at -O 4;
+/// NOFSINK).
+pub(crate) fn fsink_ok(x: &VarRef, r: &Expr) -> bool {
+    let b = x.borrow();
+    std::env::var("NOFSINK").is_err() && b.ty.is_float() && !b.global && b.storage == crate::ast::Storage::Auto && float::dconst_bits(r).is_some()
+}
+
+/// An expression a constant was carried into: what is now constant in it
+/// folded, inside out, as the original does (probe l74k k1-k5, k8-k10:
+/// `(int)x0`, `x0 * 2.0`, `x0 + 1.0 + b`, `x0 > 3.0`; fuzz seed 1029 f5;
+/// NOFREFOLD). Only a node whose operands are all constants.
+pub(super) fn refold(e: &mut Expr) {
+    if std::env::var("NOFREFOLD").is_ok() {
+        return;
+    }
+    refold1(e);
+}
+
+/// Whether e was folded to a constant.
+fn refold1(e: &mut Expr) -> bool {
+    let mut left = false;
+    match &mut e.kind {
+        ExprKind::Bin(_, a, b) => {
+            left = refold1(a);
+            refold1(b);
+        }
+        ExprKind::Assign(_, _, b) => {
+            refold1(b);
+        }
+        ExprKind::Comma(a, b) => {
+            refold1(a);
+            refold1(b);
+        }
+        ExprKind::Cond(a, b, c) => {
+            refold1(a);
+            refold1(b);
+            refold1(c);
+        }
+        ExprKind::Un(_, x) | ExprKind::Cast(x, _) => {
+            refold1(x);
+        }
+        ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => {
+            refold1(x);
+        }
+        ExprKind::Call(_, args) | ExprKind::Builtin(_, args) => args.iter_mut().for_each(|a| {
+            refold1(a);
+        }),
+        _ => {}
+    }
+    let k = |x: &Expr| matches!(x.kind, ExprKind::FConst(_) | ExprKind::Const(_));
+    let all_k = match &e.kind {
+        ExprKind::Bin(op, a, b) => !matches!(op, BinOp::LAnd | BinOp::LOr) && k(a) && k(b) && (a.ty.is_float() || b.ty.is_float()),
+        ExprKind::Un(_, x) | ExprKind::Cast(x, _) => matches!(x.kind, ExprKind::FConst(_)) || e.ty.is_float() && k(x),
+        _ => false,
+    };
+    if all_k {
+        if let Some(n) = float::fold_float(e) {
+            if k(&n) {
+                *e = n;
+                return true;
+            }
+        }
+    }
+    // (a constant folded on the left of + or *: put on the right, as a
+    // written one is (k5))
+    if left {
+        if let Some(n) = float::kswap_pub(e) {
+            *e = n;
+        }
+    }
+    false
+}
+
+/// -O 1 and up: every expression under an `if`'s arm that a constant test
+/// never takes, for cond_temps to give no temporary (probe l74w w1-w4: a
+/// float ?: there takes no frame room; fuzz seed 1032 f2; NOFDEADTMP).
+pub(super) fn dead_arm_temps(body: &Stmt, marks: &[(*const Expr, usize)], v: &mut [u32]) {
+    let mut dead = std::collections::HashSet::new();
+    dead_arm_exprs(body, &mut dead);
+    if dead.is_empty() {
+        return;
+    }
+    let mut prev = 0;
+    for (p, n) in marks {
+        if dead.contains(p) {
+            for x in &mut v[prev..*n] {
+                *x = 0;
+            }
+        }
+        prev = *n;
+    }
+}
+
+fn dead_arm_exprs(body: &Stmt, out: &mut std::collections::HashSet<*const Expr>) {
+    if crate::opt::OPT_LEVEL.with(|l| l.get()) < 1 || std::env::var("NOFDEADTMP").is_ok() {
+        return;
+    }
+    fn kv(c: &Expr) -> Option<bool> {
+        match &c.kind {
+            ExprKind::Const(v) => Some(*v != 0),
+            ExprKind::FConst(v) => Some(*v != 0.0),
+            _ => None,
+        }
+    }
+    fn all(s: &Stmt, out: &mut std::collections::HashSet<*const Expr>) {
+        crate::ast::walk_stmt(s, &mut |e| {
+            out.insert(e as *const Expr);
+        });
+    }
+    fn go(s: &Stmt, out: &mut std::collections::HashSet<*const Expr>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter().for_each(|x| go(x, out)),
+            Stmt::If(c, a, b, _) => {
+                match kv(c) {
+                    Some(false) => all(a, out),
+                    _ => go(a, out),
+                }
+                if let Some(b) = b {
+                    match kv(c) {
+                        Some(true) => all(b, out),
+                        _ => go(b, out),
+                    }
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, out);
 }

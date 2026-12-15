@@ -620,6 +620,27 @@ All learnt by running the original on the probes named.
 
 ## -O 1 differences found outside floats (not fixed here)
 
+- `k - x` with x a char or int and k a constant 0 or 1 (also `!5 - gc`,
+  `!(-88.0646f) - gc`): the original makes `MOVN A, #k; MOV A, _gc; SUBW
+  A`, or `MOVW A, _gi; NEGW A` for an int; ours `MOV A, _gc; MOVN A, #0;
+  SUBW A; NEGW A` and `MOVN A, #0; SUBW A, _gi` (probe l74n n1-n5, all
+  levels; fuzz seed 1026 f0). Correct, a different form.
+- An `if (0)` arm (or `if (1)`'s else) takes the labels it would take if
+  generated: 2 for an if, 3 for an if-else or ?:, 2 for && or ||, 5 for a
+  while; ours none, so later labels run low (probe l74w, ints alone too:
+  `if (0) { gi = gi ? 1 : 2; }` gives L_30, ours L_27). Master's LITDEAD
+  and LITDEADF fix the plain cases, but which labels come ahead of the
+  live arm depends on its shape (an else holding an if: 1 ahead with the
+  dead arm first, 3 with it last).
+- With -g, an `if` under a test known false: one `._LINE` more than the
+  original after the else arm (probe l74o o1-o5, ints alone too), and an
+  int local read only in the dead arm keeps its symbol (l74n n8).
+
+- Master (after the merge of 5aadb28): `*pl = *pl * g` with long `*pl`
+  at -O 0 no longer reloads RW0 from `_pl` after `CALLP MULL`, as the
+  original does (probe i01_cmpd f2). The emulator gives the same result
+  (MULL leaves RW0), so it is a byte difference, not wrong code.
+
 - An `if` whose arms hold only dead stores to an int local is not
   dropped: ours makes its test and branch (probe l71r r3: `int x0 = b * 3;
   if (k) x0 = b;` at -O 1 and -O 4; the original makes nothing of it).
@@ -673,6 +694,14 @@ a reduced probe (named):
   (NOZCOMPQ; fuzz seed 440, where ours gave -0.0).
 - At -O 1, a ?:'s value reaching `MOVL RL0, A` at a join is stored there
   too (NOLCSEJOIN0).
+- A written cast of a float or double to its own type is no cast at all:
+  `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
+  does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).
+- -O 4 and the -K levels: `X op (double)k`, X worked out and the
+  conversion copied to a slot at the statement's start, takes a second
+  slot beside the copy's, so the next statement's temporary goes to -16
+  (`gs.f = (b * b) / (double)k; gl = -(double)gl;` gives LINK #16) (NOHELDHID;
+  probes l74e e1, e2, l74a a1-a5; fuzz seed 1028 f2; fixes l37_fold u9).
 
 Fuzz results with this round's compiler (runtime output compared, our
 compiler against the original, both linked with lib905m.lib):
@@ -879,10 +908,25 @@ checked in the emulator there.
   `BRA L_24; L_23: L_24:` there (m f1, l72g, l72i at -O 1): not matched.
 - A dropped store that was a loop's whole body: its line made once (the
   mark used to leak into `._LINE` as 0x40000000 + line; r2).
+- What a carried constant makes constant is folded, inside out, as the
+  original does: `(int)x0` (`MOV A, #24`), `x0 * 2.0`, `(float)x0`, `x0 >
+  3.0`, and `x0 + 1.0 + b` as `b + 25.65` (the folded constant put on the
+  right of + and *, as a written one) (probe l74k k1-k10; fuzz seed 1029
+  f5; NOFREFOLD). Both carriers do it: dcopy_prop's straight-line copies
+  and fprop's.
+- A local read only under a test known false (`if (0)`, `if (!21.99)`)
+  counts as never read: its stores go and it vanishes, symbol and
+  declaration line too (probe l74n n6, n7; fuzz seed 1032 f2; NOFDEADARM,
+  NOFVANDEAD).
+- -O 1 and up: a ?: (or other value needing a frame temporary) under a
+  test known false takes no frame room, though it keeps its label number
+  (probe l74w w1-w4; fuzz seed 1032 f2 `LINK #0`; NOFDEADTMP).
+- -O 3 and up: a float or double local's constant store before an `if`
+  whose then arm sets it is sunk into an else, as an integer's is
+  (opt::sink_to_else; wc8 e7, e8, l70p p6, l72e e3, l72g; NOFSINK).
 - Not matched: the lines and register of a loop whose body was a dead
   `if` (v9, t2, t3: the original ends it on the next token's line and
-  puts k in RW0); e1, e7, e8 at -O 3 and up (the constant's store put in
-  the arm that reads it).
+  puts k in RW0); l72e e1 at -O 3 and up.
 
 ## Wrong code in master, found on the way
 

@@ -758,6 +758,18 @@ fn neg_hidden(a: &Expr, b: &Expr, lh: bool) {
     }
 }
 
+/// The right operand a conversion the statement copied first, still in
+/// its slot, the left one worked out: a slot of its own taken and given
+/// back beside it (NOHELDHID; probe l74e e1, e2: `gs.f = (b * b) /
+/// (double)k; gl = -(double)gl;` at -O 4, the second statement's slot
+/// -16; fuzz seed 1028 f2).
+fn held_hidden(a: &Expr, b: &Expr) -> Option<usize> {
+    if std::env::var("NOHELDHID").is_ok() || !(citem(b) && held_conv(b)) || !nonvar(a) {
+        return None;
+    }
+    alloc_hidden()
+}
+
 fn hidden2() {
     let h: Vec<usize> = (0..2).filter_map(|_| alloc_hidden()).collect();
     for t in h {
@@ -1341,7 +1353,11 @@ impl Planner {
                     // it back (probe o14_dcse e7))
                     let lh = lv_hidden(a, b);
                     self.push(a);
+                    let hh = held_hidden(a, b);
                     self.push(b);
+                    if let Some(t) = hh {
+                        free_slot(t);
+                    }
                     neg_hidden(a, b, lh);
                 } else if comm && !fcopy(b) {
                     let lh = lv_hidden(b, a);
@@ -2020,7 +2036,11 @@ impl<'a> Gen<'a> {
         } else if !heavy(b) && !qf {
             let lh = lv_hidden(a, b);
             self.d_push(a);
+            let hh = held_hidden(a, b);
             self.d_push_n(b, neg);
+            if let Some(t) = hh {
+                free_slot(t);
+            }
             neg_hidden(a, b, lh);
         } else if dcondop(b) && (!comm || std::env::var("NODCONDRC").is_err()) {
             // (a ?: on the right: pushed from its own temporary, negated
@@ -3484,6 +3504,36 @@ fn stmt_reads(s: &Stmt, k: VK) -> Option<usize> {
     tot
 }
 
+/// As stmt_reads, an arm under a constant test that never takes it left
+/// out.
+pub(super) fn stmt_reads_live(s: &Stmt, k: VK) -> Option<usize> {
+    if std::env::var("NOFDEADARM").is_ok() {
+        return stmt_reads(s, k);
+    }
+    fn kv(c: &Expr) -> Option<bool> {
+        match &c.kind {
+            ExprKind::Const(v) => Some(*v != 0),
+            ExprKind::FConst(v) => Some(*v != 0.0),
+            _ => None,
+        }
+    }
+    match s {
+        Stmt::Block(v, ..) => v.iter().try_fold(0usize, |a, x| Some(a + stmt_reads_live(x, k)?)),
+        Stmt::If(c, a, b, _) => {
+            let t = kv(c);
+            let mut n = reads_of(c, k)?;
+            if t != Some(false) {
+                n += stmt_reads_live(a, k)?;
+            }
+            if let (Some(b), true) = (b, t != Some(true)) {
+                n += stmt_reads_live(b, k)?;
+            }
+            Some(n)
+        }
+        _ => stmt_reads(s, k),
+    }
+}
+
 /// Each top-level expression of a statement (Decl initializers too).
 fn collect_top(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
     match s {
@@ -3535,7 +3585,9 @@ fn dead_flocals(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
             continue;
         }
         let k = std::rc::Rc::as_ptr(l);
-        if stmt_reads(body, k) != Some(0) {
+        // (reads under a test known false not counted: the arm is never
+        // made (probe l74n n6, n7; fuzz seed 1032 f2; NOFDEADARM))
+        if stmt_reads_live(body, k) != Some(0) {
             continue;
         }
         // (every store a statement of its own, its value pure)
@@ -3700,7 +3752,17 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
             let Some(p) = plan_list(v, k) else { return };
             for (i, j, src) in p.iter().rev() {
                 for s in &mut v[i + 1..*j] {
-                    crate::opt::stmt_exprs_mut(s, &mut |e| crate::opt::walk_mut(e, &mut |x| subst_read(x, k, src)));
+                    crate::opt::stmt_exprs_mut(s, &mut |e| {
+                        let mut hit = false;
+                        crate::opt::walk_mut(e, &mut |x| {
+                            let r = subst_read(x, k, src);
+                            hit |= r;
+                            r
+                        });
+                        if hit {
+                            super::fprop::refold(e);
+                        }
+                    });
                 }
                 // (the store's line stays)
                 let mark: u32 = 0x4000_0000;
@@ -5021,4 +5083,11 @@ fn has_labels_any(s: &Stmt) -> bool {
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => has_labels_any(b),
         _ => false,
     }
+}
+
+/// A written cast of a float or double to its own type: none at all, as
+/// the original reads it (`(float)ps->f + a` loads ps first, as `ps->f + a`
+/// does, at every level; probe l74b b2; fuzz seed 1028 f2; NOFIDCAST).
+pub(crate) fn id_cast(ty: &crate::ast::Ty, e: &Expr, m: &crate::ast::Model) -> bool {
+    std::env::var("NOFIDCAST").is_err() && ty.is_float() && e.ty.is_float() && ty.size(m) == e.ty.size(m)
 }

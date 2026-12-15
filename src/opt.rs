@@ -18961,7 +18961,7 @@ fn sink_to_else(s: &mut Stmt) {
         let key = match &v[i] {
             Stmt::Expr(e) => match &e.kind {
                 ExprKind::Assign(None, l, r) if const_val(r).is_some() || std::env::var("NOSINKPURE").is_err() && pure_read(r) && (matches!(v.get(i + 1), Some(Stmt::If(..))) || std::env::var("NOSINKRUN").is_err() && sink_run(v, i)) => match &strip_casts(l).kind {
-                    ExprKind::Var(x) if x.borrow().ty.q & Q_VOLATILE == 0 && !x.borrow().addr_taken && x.borrow().ty.is_integer() => Some((vkey(x), x.borrow().global || x.borrow().storage == Storage::Static)),
+                    ExprKind::Var(x) if x.borrow().ty.q & Q_VOLATILE == 0 && !x.borrow().addr_taken && (x.borrow().ty.is_integer() || crate::codegen::fsink_ok(x, r)) => Some((vkey(x), x.borrow().global || x.borrow().storage == Storage::Static)),
                     _ => None,
                 },
                 _ => None,
