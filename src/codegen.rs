@@ -543,6 +543,8 @@ pub struct Gen<'a> {
     fbody_at: usize,
     vol_owe: u32,
     vol_ld: usize,
+    movea_reg: bool,
+    split_tail: (usize, usize),
     in_awr: bool,
     /// a function made again without unrolling (its temporaries had no register)
     no_unroll: bool,
@@ -754,6 +756,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             fbody_at: 0,
             vol_owe: 0,
             vol_ld: usize::MAX,
+            movea_reg: false,
+            split_tail: (usize::MAX, 0),
             in_awr: false,
             no_unroll: false,
             tail_loop: false,
@@ -2035,6 +2039,41 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// NOCMPLPTR: -O 0, `*q cmp e`, q a pointer variable, e computed: q
+    /// into RW0 first, e made, compared with q's word or long in place
+    /// (ext pdo.c proceedPDO, gold probe cf).
+    fn cmp_lptr(&mut self, op: BinOp, a: &Expr, b: &Expr, uns: bool, target: &str) -> bool {
+        if self.level() != 0 || self.rt != 0 || self.value_cmp || self.m.far_data || self.f16 || std::env::var("NOCMPLPTR").is_ok() {
+            return false;
+        }
+        let sa = strip_casts(a);
+        let sz = sa.ty.size(&self.m);
+        if !(sz == 2 || sz == 4) || a.ty.size(&self.m) != sz || !sa.ty.is_integer() || sa.ty.q & Q_VOLATILE != 0 || !matches!(sa.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) {
+            return false;
+        }
+        let Some((pb, d)) = ptr_disp(sa) else { return false };
+        if !matches!(strip_casts(pb).kind, ExprKind::Var(_)) || !pb.ty.is_ptr() || pb.ty.is_far_ptr(&self.m) || !(0..=127).contains(&d) {
+            return false;
+        }
+        let Some(pm) = self.mem_operand(strip_casts(pb)).filter(|x| matches!(x, Mem::Frame(_) | Mem::Sym(_, _, Space::Near))) else { return false };
+        if self.is_simple(b) || const_of(b).is_some() || has_call(b) || calls_helper(b) || needs_r0(b) || b.ty.size(&self.m) != sz {
+            return false;
+        }
+        let mut bad = false;
+        crate::ast::walk_expr(b, &mut |y| bad |= vacc(y) || matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..) | ExprKind::Comma(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || y.ty.is_float());
+        if bad {
+            return false;
+        }
+        self.use_reg(0);
+        self.emit("MOVW", &format!("RW0, {}", pm.fmt()));
+        self.bump(1);
+        self.ev(b);
+        self.unbump(1);
+        self.emit(if sz == 4 { "CMPL" } else { "CMPW" }, &format!("A, {}", Mem::Reg(0, d).fmt()));
+        self.br(branch_op(swap(op), uns), target);
+        true
+    }
+
     fn vol_hoist(&mut self, a: &Expr, b: &Expr) -> bool {
         // (-O 0 too, near data, from RW0: the volatile in RW0, the left kept
         // in RW1 (NOVOLHOIST0; ext flash.c Flash_write, gold probe vf v3,
@@ -2283,12 +2322,34 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (-O 0: an element's stepped value kept (NOSPLITGEN) added to
+        // the register: MOVW A, RWr; ADDW A, RWh; MOVW RWr, A)
+        if self.split_tail.0 + 1 == self.out.len() && self.level() == 0 && std::env::var("NOSPLITGEN").is_err() {
+            let h = self.split_tail.1;
+            if matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "ADDW" && *a == format!("A, RW{}", r)) && matches!(self.out.get(self.out.len().wrapping_sub(2)), Some(Line::Ins(o, a)) if o == "MOVW" && *a == format!("A, RW{}", h)) {
+                self.out.pop();
+                self.out.pop();
+                self.emit("MOVW", &format!("A, RW{}", r));
+                self.emit("ADDW", &format!("A, RW{}", h));
+                self.emit("MOVW", &format!("RW{}, A", r));
+                self.split_tail = (usize::MAX, 0);
+                return r;
+            }
+        }
         // OPW A, RWr; MOVW RWr, A  ->  OPW RWr, A
         if let Some(Line::Ins(op, args)) = self.out.last() {
             if matches!(op.as_str(), "ADDW" | "ANDW" | "ORW" | "XORW") && *args == format!("A, RW{}", r) {
                 let op = op.clone();
                 self.out.pop();
                 self.emit(&op, &format!("RW{}, A", r));
+                return r;
+            }
+            // (-O 0: a frame object's address kept: MOVEA RWr, @RW3+d
+            // (NOMOVEAREG; ext ser.c debug, gold probe ma))
+            if self.level() == 0 && self.movea_reg && op == "MOVEA" && args.starts_with("A, @RW3+") && std::env::var("NOMOVEAREG").is_err() {
+                let m = args[3..].to_string();
+                self.out.pop();
+                self.emit("MOVEA", &format!("RW{}, {}", r, m));
                 return r;
             }
             // (MOVW A, @RWx+d; MOVW RWr, A  ->  MOVW RWr, @RWx+d (VOLRD))
@@ -6282,6 +6343,12 @@ impl<'a> Gen<'a> {
                         && !needs_r0(e) && { let mut bf = false; crate::ast::walk_expr(e, &mut |x| bf |= matches!(&x.kind, ExprKind::Member(_, _, _, Some((_, w))) if *w > 1) || (x.ty.is_integer() || x.ty.is_float()) && x.ty.size(&self.m) > 2); !bf };
                     self.t4p_used = false;
                     self.effect(e);
+                    // (-O 0: a long result discarded, one word of arguments:
+                    // POPW AH (NOLDISCPOP; ext dhcpc.c, gold probe zw p1))
+                    if self.level() == 0 && std::env::var("NOLDISCPOP").is_err() && matches!(&e.kind, ExprKind::Call(..)) && e.ty.size(&self.m) == 4 && e.ty.is_integer() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "ADDSP" && a == "#2") {
+                        self.out.pop();
+                        self.emit("POPW", "AH");
+                    }
                     self.t4p_ok = false;
                     if std::mem::take(&mut self.t4p_used) {
                         self.out.insert(at, Line::Dbg("\u{0}t4m".into()));
@@ -10202,6 +10269,15 @@ impl<'a> Gen<'a> {
                 self.line(n);
             }
         }
+        // (-O 0: the second operand itself a chain led by a memory
+        // read: the spare numbered after that chain's own labels
+        // (NOSPAREDEFER; ext pul.c debug, gold probe lm m2-m6))
+        if self.level() == 0 && !self.in_late && std::env::var("NOSPAREDEFER").is_err() && matches!(b.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) {
+            if let Some(i) = self.extra_at.iter().position(|&(q, _)| q == p) {
+                let (_, root) = self.extra_at.remove(i);
+                SPARE_DEFER.with(|v| v.borrow_mut().push((p as usize, root as usize)));
+            }
+        }
         if let Some(i) = self.extra_at.iter().position(|&(q, _)| q == p) {
             let (_, root) = self.extra_at.remove(i);
             if let Some(k) = self.owner.iter().position(|x| x.1 == root && x.0 == "?") {
@@ -10302,11 +10378,17 @@ impl<'a> Gen<'a> {
             self.owner.clear();
             self.roots.clear();
             self.extra_at.clear();
+            SPARE_DEFER.with(|v| v.borrow_mut().clear());
             RELINED.with(|m| m.borrow_mut().clear());
         }
         let root = !self.spine_child && matches!(e.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..));
         let spare = self.reserve(e);
         let spared = spare.is_some();
+        if let Some((_, root)) = SPARE_DEFER.with(|v| { let mut v = v.borrow_mut(); v.iter().position(|x| x.0 == e as *const Expr as usize).map(|i| v.remove(i)) }) {
+            if let Some(k) = self.owner.iter().position(|x| x.1 as usize == root && x.0 == "?") {
+                self.owner[k].0 = self.new_label();
+            }
+        }
         if let Some(l) = spare {
             self.owner.push((l, e as *const Expr));
         }
@@ -10635,6 +10717,19 @@ impl<'a> Gen<'a> {
                 return;
             }
             _ => {}
+        }
+        // (an unsigned 1-bit field cast explicitly to an integer: its bit
+        // tested all the same (NOBITCAST; ext appLED.c appLED, gold probe
+        // bb))
+        if let ExprKind::Cast(x, false) = &e.kind {
+            let mut y: &Expr = x;
+            while let ExprKind::Cast(z, _) = &y.kind { if !z.ty.is_integer() { break; } y = z; }
+            if e.ty.is_integer() && matches!(y.kind, ExprKind::Member(_, _, _, Some((_, 1)))) && !y.ty.is_signed() && std::env::var("NOBITCAST").is_err() && self.bit_operand(y).is_some() {
+                let y = y.clone();
+                self.cond_other = other.clone();
+                self.cond(&y, when, target);
+                return;
+            }
         }
         // bit test of a 1-bit field
         if let Some((mem, bit)) = self.bit_operand(e) {
@@ -12623,6 +12718,33 @@ impl<'a> Gen<'a> {
                 self.br(branch_op(op, uns), target);
                 return;
             }
+            // (-O 0: the right converted from the other signedness: the
+            // right first, kept in RL0, the left in A (NOLCMPSGN; ext pdo.c
+            // proceedPDO, gold probe ce e1, e2, e7))
+            if self.level() == 0 && self.rt == 0 && !self.value_cmp && std::env::var("NOLCMPSGN").is_err() && !has_call(a) && !has_call(b) && !calls_helper(a) && !calls_helper(b) && !self.m.far_data {
+                if let ExprKind::Cast(x, true) = &b.kind {
+                    if x.ty.is_integer() && x.ty.size(&self.m) == 4 && x.ty.is_signed() != b.ty.is_signed() {
+                        let mut vol = false;
+                        crate::ast::walk_expr(a, &mut |y| vol |= vacc(y));
+                        crate::ast::walk_expr(b, &mut |y| vol |= vacc(y));
+                        if !vol {
+                            self.ev(b);
+                            self.use_reg(0);
+                            self.use_reg(1);
+                            self.emit("MOVL", "RL0, A");
+                            self.bump(2);
+                            self.ev(a);
+                            self.unbump(2);
+                            self.emit("CMPL", "A, RL0");
+                            self.br(branch_op(op, uns), target);
+                            return;
+                        }
+                    }
+                }
+            }
+            if self.cmp_lptr(op, a, b, uns, target) {
+                return;
+            }
             // both computed: the first kept in a long register
             self.ev(a);
             let r = self.rt;
@@ -13239,6 +13361,9 @@ impl<'a> Gen<'a> {
                     return;
                 }
             }
+        }
+        if self.cmp_lptr(op, a, b, uns, target) {
+            return;
         }
         let mut t4_back = false;
         if !self.is_simple(a) && !self.is_simple(b) && !far_a && self.vol_hoist(a, b) {
@@ -17762,10 +17887,23 @@ impl<'a> Gen<'a> {
                                     self.load_mem(&m, &a.ty);
                                     self.emit0("ZEXT");
                                 }
+                                // (-O 0: a volatile or I/O byte: ZEXT after (NOVOLSHL8B;
+                                // ext NDD22.c ReadAdc, gold probe zs))
+                                Some(m) if z && std::env::var("NOVOLSHL8B").is_err() && strip_casts(a).ty.size(&self.m) == 1 && strip_casts(a).ty.q & (Q_VOLATILE | Q_IO) != 0 => {
+                                    self.emit("MOV", &format!("A, {}", m.fmt_pref()));
+                                    // (past NOAXZB)
+                                    self.n_emit += 1;
+                                    self.out.push(Line::Ins("ZEXT".into(), String::new()));
+                                }
                                 Some(m) => self.emit("MOV", &format!("A, {}", m.fmt_pref())),
                                 None => {
                                     self.ev(a);
-                                    if z && !matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXT" || o == "MOV" && x.starts_with("A, ")) {
+                                    let mut sa: &Expr = a;
+                                    while let ExprKind::Cast(y, _) = &sa.kind { if !y.ty.is_integer() { break; } sa = y; }
+                                    if z && std::env::var("NOVOLSHL8B").is_err() && matches!(sa.kind, ExprKind::Var(_)) && sa.ty.size(&self.m) == 1 && sa.ty.q & (Q_VOLATILE | Q_IO) != 0 && matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "MOV" && x.starts_with("A, ")) {
+                                        self.n_emit += 1;
+                                        self.out.push(Line::Ins("ZEXT".into(), String::new()));
+                                    } else if z && !matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXT" || o == "MOV" && x.starts_with("A, ")) {
                                         self.emit0("ZEXT");
                                     }
                                 }
@@ -17782,7 +17920,11 @@ impl<'a> Gen<'a> {
                         // the halves swapped
                         self.ev(a);
                         if op == BinOp::Shl {
-                            self.emit0("ZEXTW");
+                            // (a value just widened by ZEXTW: once (NOSHL16ZZ;
+                            // ext dhcpc.c, gold probe zw z1, z3))
+                            if !(self.level() == 0 && std::env::var("NOSHL16ZZ").is_err() && matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXTW" && x.is_empty())) {
+                                self.emit0("ZEXTW");
+                            }
                             self.emit0("SWAPW");
                         } else {
                             self.emit0("SWAPW");
@@ -18742,6 +18884,7 @@ impl<'a> Gen<'a> {
                             return;
                         }
                     }
+                    let lswapped = helper(a) && !helper(b) && op != BinOp::Sub || arow;
                     let (a, b) = if helper(a) && !helper(b) && op != BinOp::Sub || arow { (b, a) } else { (a, b) };
                     let shl_r0 = needs_r0(a) || {
                         let mut c = false;
@@ -18783,8 +18926,16 @@ impl<'a> Gen<'a> {
                     if self.rt == 0 && self.level() == 0 && matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And) && std::env::var("NOLMASKFIRST").is_err() {
                         let m = self.m.clone();
                         let masked = matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::And, x, k) if const_of(k).is_some() && strip_casts(x).ty.size(&m) == 4 && strip_casts(x).ty.is_integer() && !vacc(strip_casts(x)) && matches!(self.mem_operand(strip_casts(x)), Some(Mem::Frame(_) | Mem::Sym(..))));
+                        // (or a widened value shifted by a constant (NOLSHLFIRST;
+                        // ext bootp.c bootpc_run, gold probe ls))
+                        let masked = masked || std::env::var("NOLSHLFIRST").is_err() && matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::Shl, x, k) if const_of(k).is_some() && matches!(&x.kind, ExprKind::Cast(y, _) if y.ty.size(&m) < 4 && y.ty.is_integer() && !vacc(y) && self.mem_operand(strip_casts(y)).is_some_and(|mm| matches!(mm, Mem::Frame(_) | Mem::Sym(..)))));
                         let widened = matches!(&b.kind, ExprKind::Cast(y, _) if y.ty.size(&m) < 4 && y.ty.is_integer() && !vacc(y) && self.mem_operand(strip_casts(y)).is_some_and(|mm| matches!(mm, Mem::Frame(_) | Mem::Sym(..))));
-                        if masked && widened {
+                        // (and a computed left beside a call: the left first
+                        // too (NOLCALLRIGHT; ext dhcpc.c, gold probe lc))
+                        let callr = std::env::var("NOLCALLRIGHT").is_err() && !lswapped && matches!(strip_casts(b).kind, ExprKind::Call(..)) && !has_call(a) && !calls_helper(a) && !vacc(a)
+                            && { let mut st = false; crate::ast::walk_expr(a, &mut |x| st |= matches!(x.kind, ExprKind::IncDec(..) | ExprKind::Assign(..) | ExprKind::Cond(..))); !st }
+                            && self.mem_operand(strip_casts(a)).is_none() && const_of(strip_casts(a)).is_none() && !a.ty.is_float() && a.ty.size(&m) == 4;
+                        if masked && widened || callr {
                             self.ev(a);
                             self.use_reg(0);
                             self.use_reg(1);
@@ -20743,6 +20894,26 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.store_mem(&lm, &l.ty);
                     return;
                 }
+                // (a computed long: made first, kept in RL0 (NOOPLONGC; ext
+                // bootloader.c ObrCmd `crc += adr & 0xFF`, gold probe cr))
+                let lm = self.mem_operand(strip_casts(l)).filter(|m| matches!(m, Mem::Frame(_) | Mem::Sym(_, _, Space::Near)));
+                if let (Some(lm), true) = (lm, matches!(strip_casts(l).kind, ExprKind::Var(_)) && self.level() == 0 && self.rt == 0 && std::env::var("NOOPLONGC").is_err()) {
+                    let rs = r;
+                    let mut bad = false;
+                    crate::ast::walk_expr(rs, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Cond(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Comma(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || y.ty.is_float() || vacc(y));
+                    if !bad && !calls_helper(rs) && const_of(rs).is_none() && self.mem_operand(strip_casts(rs)).is_none() {
+                        self.ev(rs);
+                        self.use_reg(0);
+                        self.use_reg(1);
+                        self.emit("MOVL", "RL0, A");
+                        self.load_mem(&lm, &l.ty);
+                        self.emit0(if lsz == 1 || l.ty.is_signed() { "EXTW" } else { "ZEXTW" });
+                        let ins = match bop { BinOp::Add => "ADDL", BinOp::Sub => "SUBL", BinOp::And => "ANDL", BinOp::Or => "ORL", _ => "XORL" };
+                        self.emit(ins, "A, RL0");
+                        self.store_mem(&lm, &l.ty);
+                        return;
+                    }
+                }
             }
         }
         // (a stepped byte's new value, kept to be tested and stored: a
@@ -21705,6 +21876,27 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.label(&lend);
             return;
         }
+        if op.is_none() && !want && cond_spill_ix2(l, r).is_some() {
+            // the base and the index spilled, the ?: into its temporary,
+            // the address from the two, then the store
+            let (base, idx, d) = cond_spill_ix2(l, r).unwrap();
+            let sb = self.spill_slot_n(1);
+            let si = self.spill_slot_n(2);
+            self.ev(base);
+            self.store_mem(&sb, &Ty::int());
+            self.ev(idx);
+            self.store_mem(&si, &Ty::int());
+            let c = strip_casts(r);
+            let t = self.cond_to_temp(c);
+            self.f.as_mut().unwrap().temp_next += 2;
+            self.emit("MOVW", &format!("A, {}", sb.fmt()));
+            self.emit("ADDW", &format!("A, {}", si.fmt()));
+            self.use_reg(0);
+            self.emit("MOVW", "RW0, A");
+            self.load_mem(&t, &c.ty);
+            self.store_mem(&Mem::Reg(0, d), &ty);
+            return;
+        }
         if op.is_none() && !want && cond_spill_ptr(l, r) {
             // the pointer spilled, the ?: into its temporary, then the store
             let (pb, d) = ptr_disp(l).unwrap();
@@ -21785,6 +21977,51 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 }
                 self.emit("???", "far frame element = *p++");
                 return;
+            }
+        }
+        // (-O 0, near data: `a[i] = *(__far T *)(v++)`, a an array in the
+        // frame or a global, v a long variable: the index into RW0, v
+        // stepped (its old value in RL2), the array's address added, then
+        // the read through RL2 (NOFARLINC; ext bootloader.c ObrCmd, gold
+        // probe fa))
+        if !want && op.is_none() && sz <= 2 && self.level() == 0 && !self.m.far_data && !self.f16 && self.rt == 0 && l.ty.q & Q_VOLATILE == 0 && !ty.is_struct() && std::env::var("NOFARLINC").is_err() {
+            if let (ExprKind::Deref(lp), ExprKind::Deref(rp)) = (&l.kind, &strip_casts(r).kind) {
+                let mut q: &Expr = rp;
+                while let ExprKind::Cast(y, _) = &q.kind { q = y; }
+                let step_ok = rp.ty.is_far_ptr(&self.m) && matches!(&q.kind, ExprKind::IncDec(_, false, x) if x.ty.is_integer() && x.ty.size(&self.m) == 4 && x.ty.q & Q_VOLATILE == 0 && matches!(self.mem_operand(x), Some(Mem::Frame(_) | Mem::Sym(_, _, Space::Near))));
+                if let (true, ExprKind::Bin(BinOp::Add, base, idx)) = (step_ok && strip_casts(r).ty.size(&self.m) == sz, &lp.kind) {
+                    let bm = match &strip_casts(base).kind {
+                        ExprKind::Addr(v) if matches!(v.kind, ExprKind::Var(_)) && v.ty.is_array() => self.mem_operand(v),
+                        _ => None,
+                    };
+                    let simple_ix = const_of(idx).is_none() && !has_call(idx) && !calls_helper(idx) && idx.ty.size(&self.m) == 2 && { let mut s = false; crate::ast::walk_expr(idx, &mut |z| s |= matches!(z.kind, ExprKind::IncDec(..) | ExprKind::Assign(..)) || vacc(z)); !s };
+                    if let (Some(bm @ (Mem::Frame(_) | Mem::Sym(_, _, Space::Near))), true) = (bm, simple_ix) {
+                        self.ev(idx);
+                        self.use_reg(0);
+                        self.emit("MOVW", "RW0, A");
+                        self.rt = 1;
+                        self.taken_mask |= 1;
+                        self.ev(q);
+                        self.taken_mask &= !1;
+                        self.rt = 0;
+                        if matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVL" && a == "A, RL2") {
+                            self.out.pop();
+                            match &bm {
+                                Mem::Frame(_) => {
+                                    self.emit("MOVEA", &format!("A, {}", bm.fmt()));
+                                    self.emit("ADDW", "RW0, A");
+                                }
+                                Mem::Sym(s, _, _) => self.emit("MOVEA", &format!("RW0, @RW0+{}", s)),
+                                _ => unreachable!(),
+                            }
+                            self.load_mem(&Mem::RegL(2, 0), &strip_casts(r).ty);
+                            self.store_mem(&Mem::Reg(0, 0), &ty);
+                            return;
+                        }
+                        self.emit("???", "far long step not in RL2");
+                        return;
+                    }
+                }
             }
         }
         if !want && op.is_none() && self.call_first_store(l, r, sz as usize) {
@@ -23643,6 +23880,43 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 self.emit("MOVW", &format!("RW{}, {}", rr, pm.fmt()));
                                 self.store_mem(&Mem::Reg(rr as u8, disp), &l.ty);
                                 return;
+                            }
+                        }
+                    }
+                }
+                // (-O 0: a long set to `*q` of the other signedness, q a
+                // pointer variable: q into RW0 first, the destination's
+                // address into RW1 (NOLSIGNSRC; ext sync.c proceedSYNC,
+                // gold probe lr n1, n2, n4, n5))
+                if self.level() == 0 && sz == 4 && op.is_none() && !want && self.rt == 0 && !self.m.far_data && !self.f16 && ty.is_integer() && l.ty.q & Q_VOLATILE == 0 && matches!(l.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && std::env::var("NOLSIGNSRC").is_err() {
+                    if let ExprKind::Cast(x, true) = &r.kind {
+                        let ok = x.ty.is_integer() && x.ty.size(&self.m) == 4 && x.ty.is_signed() != ty.is_signed() && x.ty.q & Q_VOLATILE == 0 && matches!(x.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && !has_call(l);
+                        if let Some((pb, d)) = ptr_disp(x).filter(|(pb, d)| ok && matches!(strip_casts(pb).kind, ExprKind::Var(_)) && pb.ty.is_ptr() && !pb.ty.is_far_ptr(&self.m) && (0..=127).contains(d)) {
+                            if let Some(pm) = self.mem_operand(strip_casts(pb)).filter(|x| matches!(x, Mem::Frame(_) | Mem::Sym(_, _, Space::Near))) {
+                                let n0 = self.out.len();
+                                let tm = self.taken_mask;
+                                self.use_reg(0);
+                                self.emit("MOVW", &format!("RW0, {}", pm.fmt()));
+                                self.rt = 1;
+                                self.taken_mask |= 1;
+                                let m = self.address_operand(l);
+                                self.rt = 0;
+                                self.taken_mask = tm;
+                                let m = match m {
+                                    Mem::AtA => {
+                                        self.use_reg(1);
+                                        self.emit("MOVW", "RW1, A");
+                                        Some(Mem::Reg(1, 0))
+                                    }
+                                    Mem::Reg(1, dd) => Some(Mem::Reg(1, dd)),
+                                    _ => None,
+                                };
+                                if let Some(m) = m {
+                                    self.emit("MOVL", &format!("A, {}", Mem::Reg(0, d).fmt()));
+                                    self.store_mem(&m, &ty);
+                                    return;
+                                }
+                                self.out.truncate(n0);
                             }
                         }
                     }
@@ -25667,7 +25941,92 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     /// An indexed element whose value is used after it is changed: its
     /// registers set up; returns where it is loaded from and the register
     /// its new value is kept in. `split_store` then forms the address again.
+    /// (-O 0: a displaced member of an element, its base computed or
+    /// registers already held: the base and the scaled index in the next
+    /// two registers of RW0, RW1, RW4, RW5, RW7, RW2, their sum in the
+    /// third for the load (NOSPLITGEN; ext sdo.c SDOmGR, gold probe sd3))
+    fn split_gen<'e>(&mut self, x: &'e Expr) -> Option<(Result<String, &'e Expr>, &'e Expr, i32, [usize; 3])> {
+        if self.level() != 0 || x.ty.q & Q_VOLATILE != 0 || x.ty.size(&self.m) > 2 || std::env::var("NOSPLITGEN").is_ok() {
+            return None;
+        }
+        let sz = x.ty.size(&self.m) as i64;
+        let mut e = x;
+        let mut off = 0i32;
+        let mut member = false;
+        while let ExprKind::Member(b, _, o, None) = &e.kind {
+            off += *o as i32;
+            member = true;
+            e = b;
+        }
+        let ExprKind::Deref(p) = &e.kind else { return None };
+        let mut p = &**p;
+        if let ExprKind::Bin(BinOp::Add, q, k) = &p.kind {
+            if let Some(k) = const_of(k) {
+                if q.ty.is_ptr() {
+                    off += k as i32;
+                    p = q;
+                }
+            }
+        }
+        if off == 0 || !member {
+            return None;
+        }
+        let ExprKind::Bin(BinOp::Add, base, m) = &p.kind else { return None };
+        let ExprKind::Bin(BinOp::Mul, i, k) = &m.kind else { return None };
+        let k = const_of(k)?;
+        if const_of(i).is_some() || k == sz && !member || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 || base.ty.is_far_ptr(&self.m) {
+            return None;
+        }
+        let pure = |z: &Expr| { let mut ok = !has_call(z) && !calls_helper(z); crate::ast::walk_expr(z, &mut |y| ok &= !matches!(y.kind, ExprKind::IncDec(..) | ExprKind::Assign(..) | ExprKind::Cond(..)) && !vacc(y)); ok };
+        if !pure(base) || !pure(m) {
+            return None;
+        }
+        let b = if let Some(sym) = self.sym_address(base) {
+            Ok(format!("#{}", sym))
+        } else if base.ty.is_ptr() && base.ty.size(&self.m) == 2 && self.mem_operand(base).is_some() {
+            Ok(self.mem_operand(base).unwrap().fmt())
+        } else if let Some(Mem::Frame(o)) = match &strip_casts(base).kind { ExprKind::Addr(y) => self.mem_operand(y), _ => None } {
+            Ok(format!("&{}", Mem::Frame(o).fmt()))
+        } else if base.ty.size(&self.m) == 2 && const_of(strip_casts(base)).is_none() {
+            Err(&**base)
+        } else {
+            return None;
+        };
+        // (the plain form at RW0 with a base in memory: as before)
+        if self.rt == 0 && b.is_ok() {
+            return None;
+        }
+        let seq = [0usize, 1, 4, 5, 7, 2];
+        let pos = seq.iter().position(|&r| r == self.rt)?;
+        if pos + 2 >= seq.len() {
+            return None;
+        }
+        Some((b, &**m, off, [seq[pos], seq[pos + 1], seq[pos + 2]]))
+    }
+
     fn split_elem(&mut self, x: &Expr) -> Option<(Mem, usize, SplitBase)> {
+        if let Some((b, m, off, [ra, rb, rc])) = self.split_gen(x) {
+            let saved = self.rt;
+            self.use_reg(ra);
+            match b {
+                Ok(s) => self.load_base(ra, &s),
+                Err(be) => {
+                    self.rt = ra;
+                    self.ev(be);
+                    self.emit("MOVW", &format!("RW{}, A", ra));
+                }
+            }
+            self.use_reg(rb);
+            self.rt = rb;
+            self.ev(m);
+            self.emit("MOVW", &format!("RW{}, A", rb));
+            self.rt = saved;
+            self.emit("MOVW", &format!("A, RW{}", ra));
+            self.emit("ADDW", &format!("A, RW{}", rb));
+            self.use_reg(rc);
+            self.emit("MOVW", &format!("RW{}, A", rc));
+            return Some((Mem::Reg(rc as u8, off), rc, SplitBase::Elem2(off, ra, rb)));
+        }
         if self.rt != 0 || x.ty.q & Q_VOLATILE != 0 {
             return None;
         }
@@ -25729,6 +26088,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.ix_sum(0);
                 self.emit("MOVW", "RW0, A");
                 Mem::Reg(0, *off)
+            }
+            SplitBase::Elem2(off, a, b) => {
+                self.emit("MOVW", &format!("A, RW{}", a));
+                self.emit("ADDW", &format!("A, RW{}", b));
+                self.emit("MOVW", &format!("RW{}, A", a));
+                Mem::Reg(*a as u8, *off)
             }
             SplitBase::Ix(base) => {
                 self.ix_recompute(base, 0);
@@ -25950,6 +26315,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
 
     /// True if `x` is an indexed element split_elem handles (nothing emitted).
     fn split_ok(&mut self, x: &Expr) -> bool {
+        if self.split_gen(x).is_some() {
+            return true;
+        }
         if self.rt != 0 || x.ty.q & Q_VOLATILE != 0 {
             return false;
         }
@@ -29594,6 +29962,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
             self.store_mem(&st, &x.ty);
             self.emit("MOVW", &format!("A, RW{}", h));
+            if matches!(b, SplitBase::Elem2(..)) {
+                self.split_tail = (self.out.len(), h);
+            }
             return;
         }
         if sz <= 2 && self.mem_operand(x).is_none() {
@@ -29983,7 +30354,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     } else {
                         self.ev(a);
                     }
+                    self.movea_reg = true;
                     self.to_reg();
+                    self.movea_reg = false;
                 }
                 // a computed byte of the other signedness: converted when pushed
                 let conv = match &a.kind {
@@ -30091,6 +30464,33 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.rt = 4;
                     self.taken_mask |= 0x03;
                     rl0_arg = Some(a0 as *const Expr);
+                }
+            }
+            // (-O 0: a float converted to an integer argument, the rest
+            // constants: the conversion made first, kept in RW0, narrowed
+            // and pushed in its turn (NOARGFRW0; ext pid.c debug, gold
+            // probe ft))
+            let mut rw0_arg: Option<(*const Expr, Option<&'static str>)> = None;
+            if self.level() == 0 && !self.m.far_data && !self.f16 && saved == 0 && rl0_arg.is_none() && !target_first && self.rt == 0 && n >= 2 && std::env::var("NOARGFRW0").is_err() {
+                let m = self.m.clone();
+                let fl: Vec<usize> = (0..n).filter(|&i| args[i].ty.is_integer() && args[i].ty.size(&m) <= 2 && strip_casts(&args[i]).ty.is_float() && !has_call(&args[i])).collect();
+                let rest_k = (0..n).all(|i| fl.contains(&i) || const_of(strip_casts(&args[i])).is_some() && args[i].ty.size(&m) <= 2);
+                if fl.len() == 1 && fl[0] > 0 && rest_k {
+                    let a0 = &args[fl[0]];
+                    self.ev(a0);
+                    let nar = match self.out.last() {
+                        Some(Line::Ins(o, x)) if o == "ZEXT" && x.is_empty() => Some("ZEXT"),
+                        Some(Line::Ins(o, x)) if o == "EXT" && x.is_empty() => Some("EXT"),
+                        _ => None,
+                    };
+                    if nar.is_some() {
+                        self.out.pop();
+                    }
+                    self.use_reg(0);
+                    self.emit("MOVW", "RW0, A");
+                    self.rt = 1;
+                    self.taken_mask |= 0x01;
+                    rw0_arg = Some((a0 as *const Expr, nar));
                 }
             }
             let mut pre_idx: Option<(*const Expr, String, usize, i32, bool)> = None;
@@ -30284,6 +30684,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
             for a in args[saved..].iter().rev() {
                 let sz = a.ty.size(&self.m);
+                if let Some((p, nar)) = rw0_arg.filter(|(p, _)| *p == a as *const Expr) {
+                    let _ = p;
+                    self.rt = 0;
+                    self.taken_mask &= !0x01;
+                    self.emit("MOVW", "A, RW0");
+                    if let Some(z) = nar {
+                        self.n_emit += 1;
+                        self.out.push(Line::Ins(z.into(), String::new()));
+                    }
+                    self.emit("PUSHW", "A");
+                    bytes += 2;
+                    continue;
+                }
                 if rl0_arg == Some(a as *const Expr) {
                     self.rt = 0;
                     self.taken_mask &= !0x03;
@@ -31084,6 +31497,46 @@ fn cond_spill_ptr(l: &Expr, r: &Expr) -> bool {
     }
 }
 
+/// -O 0, near data: `b[i] = c ? x : y`, b a global struct's member array
+/// or a pointer variable: the base and the index both spilled, then the
+/// ?:, then the element's address from the two (NOCSPIX2; ext NDD22.c
+/// DriverNDD, gold probe qa q1, q4-q6).
+fn cond_spill_ix2<'a>(l: &'a Expr, r: &'a Expr) -> Option<(&'a Expr, &'a Expr, i32)> {
+    if FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) || crate::opt::OPT_LEVEL.with(|o| o.get()) != 0 || std::env::var("NOCSPIX2").is_ok() {
+        return None;
+    }
+    let m = Model::default();
+    let sr = strip_casts(r);
+    let ExprKind::Cond(..) = &sr.kind else { return None };
+    if has_call(sr) || calls_helper(sr) || inner_temps(sr) != 0 || sr.ty.is_float() || sr.ty.size(&m) > 2 {
+        return None;
+    }
+    if l.ty.is_float() || l.ty.is_struct() || l.ty.q & Q_VOLATILE != 0 || !matches!(l.ty.size(&m), 1 | 2) {
+        return None;
+    }
+    if cond_distributes(l, r) {
+        return None;
+    }
+    let ExprKind::Deref(p) = &l.kind else { return None };
+    let (p0, d) = split_disp(p);
+    let ExprKind::Bin(BinOp::Add, base, idx) = &p0.kind else { return None };
+    let sb = strip_casts(base);
+    let ok = match &sb.kind {
+        ExprKind::Addr(x) => matches!(&x.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.global && vb.ty.is_struct() }),
+        ExprKind::Var(v) => { let vb = v.borrow(); vb.ty.is_ptr() && !vb.ty.is_array() && !sb.ty.is_far_ptr(&m) },
+        _ => false,
+    };
+    if !ok || const_of(idx).is_some() || matches!(idx.kind, ExprKind::Var(_)) || has_call(idx) || idx.ty.is_ptr() || idx.ty.size(&m) != 2 || !(0..=127).contains(&d) {
+        return None;
+    }
+    let mut st = false;
+    crate::ast::walk_expr(idx, &mut |z| st |= matches!(z.kind, ExprKind::IncDec(..) | ExprKind::Assign(..)) || vacc(z));
+    if st {
+        return None;
+    }
+    Some((&**base, &**idx, d))
+}
+
 fn cond_spill_index(l: &Expr, r: &Expr) -> Option<(&'static str, u32)> {
     let ExprKind::Cond(..) = &cond_in(r).kind else { return None };
     let ExprKind::Deref(p) = &l.kind else { return None };
@@ -31701,6 +32154,10 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             }
             skip.push(strip_casts(r) as *const Expr);
         }
+        ExprKind::Assign(None, l, r) if cond_spill_ix2(l, r).is_some() => {
+            spill.push((strip_casts(r) as *const Expr, 2));
+            spill.push((strip_casts(r) as *const Expr, 2));
+        }
         ExprKind::Assign(None, l, r) if cond_spill_ptr(l, r) => {
             spill.push((strip_casts(r) as *const Expr, 2));
         }
@@ -32245,6 +32702,8 @@ pub(crate) fn ptr_disp(e: &Expr) -> Option<(&Expr, i32)> {
 /// How a split element's address is formed again.
 enum SplitBase {
     Elem(i32),
+    /// (the general form: the address's two registers (NOSPLITGEN))
+    Elem2(i32, usize, usize),
     Ix(IxBase),
     /// a far element: its symbol (the index in RL0)
     Far(String),
@@ -32482,6 +32941,21 @@ fn movea_fuse(lines: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
+        // (a constant stored straight after (NOMOVEAFUSEK; ext bootp.c
+        // bootpc_run))
+        if i + 3 < lines.len() && std::env::var("NOMOVEAFUSEK").is_err() {
+            if let (Line::Ins(o0, a0), Line::Ins(o1, a1), Line::Ins(o2, a2), Line::Ins(o3, a3)) = (&lines[i], &lines[i + 1], &lines[i + 2], &lines[i + 3]) {
+                if let Some(r) = a0.strip_prefix("A, RW").filter(|r| r.len() == 1 && o0 == "MOVW" && o1 == "ADDW" && o2 == "MOVW") {
+                    let sym = a1.strip_prefix("A, #").filter(|x| x.starts_with('_') || x.starts_with("LI_"));
+                    let kst = matches!(o3.as_str(), "MOV" | "MOVW") && (a3.starts_with(&format!("@RW{}, #", r)) || a3.starts_with(&format!("@RW{}+", r)) && a3.contains(", #"));
+                    if let (Some(sym), true, true) = (sym, *a2 == format!("RW{}, A", r), kst) {
+                        out.push(Line::Ins("MOVEA".into(), format!("RW{}, @RW{}+{}", r, r, sym)));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
         if i + 4 < lines.len() {
             if let (Line::Ins(o0, a0), Line::Ins(o1, a1), Line::Ins(o2, a2), Line::Ins(o3, a3), Line::Ins(o4, a4)) = (&lines[i], &lines[i + 1], &lines[i + 2], &lines[i + 3], &lines[i + 4]) {
                 let reg = a0.strip_prefix("A, RW").filter(|r| r.len() == 1);
@@ -32493,6 +32967,37 @@ fn movea_fuse(lines: Vec<Line>) -> Vec<Line> {
                         out.push(Line::Ins("MOVEA".into(), format!("RW{}, @RW{}+{}", r, r, sym)));
                         i += 3;
                         continue;
+                    }
+                    // (a value made in several steps, none touching RWn,
+                    // then stored through it (NOMOVEAFUSE2; ext
+                    // bootloader.c ObrCmd, gold probe se3))
+                    if let (Some(sym), true, true) = (sym, *a2 == format!("RW{}, A", r), std::env::var("NOMOVEAFUSE2").is_err()) {
+                        let rn: usize = r.parse().unwrap_or(9);
+                        let toks = [format!("RW{}", rn), format!("R{}", 2 * rn), format!("R{}", 2 * rn + 1), format!("RL{}", rn / 2)];
+                        let touches = |a: &str| a.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| toks.iter().any(|t| t == w));
+                        let mut k = i + 3;
+                        let mut ok = false;
+                        while k < lines.len() && k < i + 24 {
+                            match &lines[k] {
+                                Line::Ins(o, a) => {
+                                    let st = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL") && (*a == format!("@RW{}, A", r) || a.starts_with(&format!("@RW{}+", r)) && a.ends_with(", A"));
+                                    if st {
+                                        ok = k > i + 3;
+                                        break;
+                                    }
+                                    if touches(a) || o.starts_with("CALL") || o.starts_with("PUSH") || o.starts_with("POP") || o == "RETP" || o == "RET" {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                            k += 1;
+                        }
+                        if ok {
+                            out.push(Line::Ins("MOVEA".into(), format!("RW{}, @RW{}+{}", r, r, sym)));
+                            i += 3;
+                            continue;
+                        }
                     }
                 }
             }
@@ -33485,6 +33990,7 @@ thread_local! {
 thread_local! {
     /// (BRKOR: the || test of a body's leading `if (..) break;`)
     static BRKOR_ROOT: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static SPARE_DEFER: std::cell::RefCell<Vec<(usize, usize)>> = std::cell::RefCell::new(Vec::new());
     /// (BRKOR: label numbers owed at the loop's end)
     static BRKOR_OWE: std::cell::Cell<u32> = std::cell::Cell::new(0);
 }

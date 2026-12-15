@@ -731,6 +731,15 @@ a reduced probe (named):
 - Optimized, a function making no call: RW1 goes to RW5 along with RW0 to
   RW4 when it is used as RW0 may be (NOLEAFR5; probe l74i i4 at -O 1:
   `MOVW RW5, _ps; MOVL A, @RW5+2`).
+- `(c ? x : y) + b` (or `*`), a double ?: on the left and b worked out (a
+  conversion, an operation): the ?: made into its temporary first, then b
+  pushed, then the temporary; ours made b first (NODCONDLF; probe l74j
+  j1-j3, j7, all levels; fuzz seed 1025 f5; fixes l34 t4).
+- -O 1 and up: an operation made constant by `x - x` folding to 0.0 is
+  folded as a written constant one: `(b - b) / (-119.0)` on doubles is
+  +0.0, as the original folds `0.0 / (-119.0)` (its sign wrong, matched);
+  on floats `(a - a) / -2.0f` is -0.0 (NOXMXFOLD; probe l74z t1, y6; fuzz
+  seed 1056 f0, whose run printed -0.0 against the original's +0.0).
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).
@@ -739,6 +748,10 @@ a reduced probe (named):
   slot beside the copy's, so the next statement's temporary goes to -16
   (`gs.f = (b * b) / (double)k; gl = -(double)gl;` gives LINK #16) (NOHELDHID;
   probes l74e e1, e2, l74a a1-a5; fuzz seed 1028 f2; fixes l37_fold u9).
+
+Fresh seeds after the rules above (December 2026): -O 4 1048-1071: 23 of
+24 the same at run time, 1056 then fixed (see the x - x fold); -O 1
+1072-1083: 12 of 12.
 
 Fuzz results with this round's compiler (runtime output compared, our
 compiler against the original, both linked with lib905m.lib):

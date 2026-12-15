@@ -1365,6 +1365,9 @@ impl Planner {
                         free_slot(t);
                     }
                     neg_hidden(a, b, lh);
+                } else if comm && !fcopy(b) && condl_first(a, b) {
+                    self.push(a);
+                    self.push(b);
                 } else if comm && !fcopy(b) {
                     let lh = lv_hidden(b, a);
                     let ta = (heavy(a) || snap_c(a)).then(|| {
@@ -2086,6 +2089,12 @@ impl<'a> Gen<'a> {
             let mb = self.d_cond_temp(strip_dcasts(b));
             self.d_push_temp(ta, false);
             self.d_push_mem(&mb, neg);
+        } else if comm && !fcopy(b) && condl_first(a, b) {
+            // (a ?: on the left, the right worked out: the ?: into its
+            // temporary first, then the right pushed, the temporary after)
+            let ma = self.d_cond_temp(strip_dcasts(a));
+            self.d_push(b);
+            self.d_push_mem(&ma, false);
         } else if comm && !fcopy(b) {
             let lh = lv_hidden(b, a);
             let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap_c(a).then(|| self.d_snap(a)));
@@ -4659,6 +4668,21 @@ pub(crate) fn fold_round_trips(body: &mut Stmt) {
     }
     fn fold(e: &mut Expr) {
         match &mut e.kind {
+            ExprKind::Bin(op, a, b) if e.ty.is_float() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && std::env::var("NOXMXFOLD").is_err() => {
+                let k0 = (dconst_value(a).is_some(), dconst_value(b).is_some());
+                fold(a);
+                fold(b);
+                // (an operand made 0.0 by x - x: the operation folded as
+                // a written constant one, the original's double 0.0 /
+                // -119.0 as +0.0 (probe l74z t1, y6; fuzz seed 1056 f0))
+                let k1 = (dconst_value(a).is_some(), dconst_value(b).is_some());
+                if k1.0 && k1.1 && k0 != k1 {
+                    if let Some(k) = fold_float(e) {
+                        *e = k;
+                        return;
+                    }
+                }
+            }
             ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
                 fold(a);
                 fold(b);
@@ -4792,6 +4816,13 @@ pub(super) fn pin_mark(n: usize) {
 
 /// A ?: value as a non-commutative operation's left operand: kept in its
 /// own temporary (NODCONDL).
+/// `c ? x : y` op b, op `+` or `*`, b worked out (a conversion, an
+/// operation): the ?: made into its temporary before b (NODCONDLF; probe
+/// l74j j1-j3, j7; fuzz seed 1025 f5: `(gu ? b : pd[2]) + (double)k`).
+fn condl_first(a: &Expr, b: &Expr) -> bool {
+    std::env::var("NODCONDLF").is_err() && condop(a) && heavy(b) && !condop(b)
+}
+
 fn condop(a: &Expr) -> bool {
     matches!(strip_dcasts(a).kind, ExprKind::Cond(..)) && dbl(&strip_dcasts(a).ty) && std::env::var("NODCONDL").is_err()
 }
