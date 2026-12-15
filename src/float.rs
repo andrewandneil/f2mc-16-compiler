@@ -2212,6 +2212,13 @@ impl<'a> Gen<'a> {
             let tb = self.d_spill(b);
             self.d_push_mem(&ma, false);
             self.d_push_temp(tb, neg);
+        } else if std::env::var("NOFZRIGHT").is_err() && !heavy(a) && !snap_nc(a) && zmul(strip_dcasts(b)).is_some() {
+            // (a zero product on the right: its operands worked out, then
+            // the left pushed and 0.0 after it, not copied to a slot first
+            // (NOFZRIGHT; probe l65 q35))
+            self.d_zcopy(strip_dcasts(b));
+            self.d_push(a);
+            self.d_push_const(if neg && std::env::var("NODNEGZ").is_err() { 1 << 63 } else { 0 });
         } else {
             let nv = nonvar(a);
             let ta = heavy(a).then(|| self.d_spill(a)).or_else(|| snap_nc(a).then(|| self.d_snap(a)));

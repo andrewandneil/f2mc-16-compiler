@@ -374,6 +374,11 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
                 // (a copy only: a conversion is made first into a slot
                 // (probe l32_re e7))
                 if comm(o) && link(a, f, e).is_none() && dbl_leaf(a) && !matches!(a.kind, ExprKind::Cast(..)) && link(b, f, e).is_some() {
+                    // (an operation, double: copied first into its slot
+                    // (NOFROPSWAPH; probe l65 q43))
+                    if std::env::var("NOFROPSWAPH").is_err() && matches!(peel(a).kind, ExprKind::Bin(..)) && e.ty.size(&crate::ast::Model::default()) == 8 {
+                        HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![a.clone()])));
+                    }
                     return Some(bin(o, b.clone(), a.clone(), e));
                 }
             }
@@ -490,7 +495,22 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
     // (a double one that divides or is subtracted: copied first into a
     // slot, as for two (NOFRTREEH1; probe l58 v37-v60))
     if e.ty.size(&crate::ast::Model::default()) == 8 && hv.len() == 1 && !hv[0].1 && std::env::var("NOFRTREEH1").is_err() {
-        HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![hv[0].0.clone()])));
+        // (its commutative pairs of plain variables latest-declared first,
+        // as for two (NOFROPKEY1; probe l65 q14))
+        let mut y = hv[0].0.clone();
+        if std::env::var("NOFROPKEY1").is_err() {
+            fn kswap1(y: &mut Expr) {
+                if let ExprKind::Bin(o, a, b) = &mut y.kind {
+                    kswap1(a);
+                    kswap1(b);
+                    if comm(*o) && matches!(peel(a).kind, ExprKind::Var(..)) && matches!(peel(b).kind, ExprKind::Var(..)) && key(b) > key(a) {
+                        std::mem::swap(a, b);
+                    }
+                }
+            }
+            kswap1(&mut y);
+        }
+        HGROUPS.with(|g| g.borrow_mut().push((e.line, vec![y])));
     }
     // (a float one: recorded, to be made first (codegen fcvt_first))
     if e.ty.size(&crate::ast::Model::default()) == 4 && hv.len() == 1 {
@@ -660,6 +680,11 @@ fn cmpd_mul(e: &Expr) -> Option<Expr> {
 
 /// The chain rooted at e, reordered (None: left alone).
 fn reorder(e: &Expr) -> Option<Expr> {
+    let x = reorder0(e);
+    if std::env::var("DBGFR").is_ok() { eprintln!("FR {} => {}", crate::opt::sx(e), x.as_ref().map_or("-".to_string(), |y| crate::opt::sx(y))); }
+    x
+}
+fn reorder0(e: &Expr) -> Option<Expr> {
     let ExprKind::Bin(op2, l, r) = &peel(e).kind else { return None };
     let f = fam(*op2)?;
     if !e.ty.is_float() {

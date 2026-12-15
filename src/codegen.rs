@@ -9467,7 +9467,9 @@ impl<'a> Gen<'a> {
             if let (Some(top), Some(b)) = (top, first_ins(&self.out, at_body + 1)) {
                 let body_first = self.out[at_body + 1..b].iter().all(|l| matches!(l, Line::Dbg(_)));
                 if let Some(t) = first_ins(&self.out, top + 1) {
-                    let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && (a.starts_with("A, #") || std::env::var("NOKEEPAVW").is_err() && self.level() >= 1 && (a.starts_with("A, VW") || a.starts_with("A, RW"))));
+                    let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && (a.starts_with("A, #") || std::env::var("NOKEEPAVW").is_err() && self.level() >= 1 && (a.starts_with("A, VW") || a.starts_with("A, RW")
+                        // (or a global's word (NOKEEPAM; gold probe hn h6))
+                        || std::env::var("NOKEEPAM").is_err() && o == "CMPW" && (a.starts_with("A, _") && !a.contains('@') || a.starts_with("A, @RW3+") && std::env::var("NOKEEPAMF").is_err()))));
                     let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))) && !(std::env::var("NOKEEPAGL").is_err() && (a.starts_with("A, @RL") || a.starts_with("A, @VL"))));
                     // (nor through a far pointer kept in a long register
                     // (NOKEEPAGL; gold probe lblreto1 t3))
@@ -12765,7 +12767,15 @@ impl<'a> Gen<'a> {
                 }
             }
             if let Some(mb) = self.mem_operand(bs) {
-                self.ev(a);
+                // (a constant 128..254 first: by MOVW (NOCMPLW; gold probe
+                // c2c p4-p7, p9; lk2 c200))
+                match const_of(a).map(|k| k as i32 as i64) {
+                    Some(k) if (128..=254).contains(&k) && std::env::var("NOCMPLW").is_err() => {
+                        self.emit("MOVW", &format!("A, #{}", k));
+                        self.emit0("ZEXTW");
+                    }
+                    _ => self.ev(a),
+                }
                 self.emit("CMPL", &format!("A, {}", mb.fmt()));
                 self.br(branch_op(op, uns), target);
                 return;
@@ -12898,7 +12908,13 @@ impl<'a> Gen<'a> {
                 // (NOCMPLRVB; gold probe lk2, li l1))
                 // (or the value still in A, just set (mod af))
                 && (self.value_cmp || std::env::var("NOCMPLRVB").is_ok() || matches!(self.out.iter().rev().find(|l| matches!(l, Line::Ins(..))), Some(Line::Ins(o, x)) if o == "MOVL" && *x == format!("{}, A", m.fmt()))))) {
-                self.ev(b);
+                match const_of(b).map(|k| k as i32 as i64) {
+                    Some(k) if (128..=254).contains(&k) && std::env::var("NOCMPLW").is_err() => {
+                        self.emit("MOVW", &format!("A, #{}", k));
+                        self.emit0("ZEXTW");
+                    }
+                    _ => self.ev(b),
+                }
                 self.emit("CMPL", &format!("A, {}", mb.fmt()));
                 self.br(branch_op(swap(op), uns), target);
                 return;
@@ -16910,6 +16926,14 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (a long variable in memory narrowed for a byte argument: read
+        // whole, extended (NOCZXL; gold probe za z1, z5; ext
+        // arp_send_response))
+        if ts == 1 && fs == 4 && self.narrow_loads && std::env::var("NOCZXL").is_err() && self.level() >= 1 && x.ty.size(&self.m) == 4 && x.ty.is_integer() && matches!(x.kind, ExprKind::Var(_) | ExprKind::Member(..)) && matches!(self.mem_operand(x), Some(Mem::Sym(..) | Mem::Frame(_))) {
+            self.ev(x);
+            self.emit0("ZEXT");
+            return;
+        }
         if ts == 1 && fs == 2 {
             // (-O 0: the whole word loaded (NOO0NARW; gold probe nw2 x1-x6,
             // nw w1-w6; ext tftps.c tftps_sendack))
@@ -17028,6 +17052,10 @@ impl<'a> Gen<'a> {
         if ts <= 2 && fs == 4 && self.level() >= 1 && x.ty.is_integer() && std::env::var("NOLNARROWW").is_err() {
             if let (ExprKind::Var(_), Some(Mem::RvL(r))) = (&x.kind, self.mem_operand(x)) {
                 self.emit("MOVW", &format!("A, VW{}", r));
+                // (for a byte argument: extended (NOCZXLR; ext arp_send_response))
+                if ts == 1 && self.narrow_loads && std::env::var("NOCZXLR").is_err() {
+                    self.emit0("ZEXT");
+                }
                 return;
             }
         }

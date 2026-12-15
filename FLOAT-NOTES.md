@@ -350,7 +350,28 @@ from probes l64 (60 functions), l65 (80 random chains) and t1-t8:
   a6, l37_fold u4, l64 m45).
 
 l64 now matches entirely at -O 4; l65 has 29 of 80 differing at -O 4
-(42 before these rules; none made worse); not looked at yet.
+(42 before these rules; none made worse).
+
+Later, from l65 at -O 4 (20 of 80 differ now), each learnt by reading the
+original's output for the probe:
+- One double leaf that divides or is subtracted, copied first into a slot
+  (NOFRTREEH1): its commutative pairs of plain variables made
+  latest-declared first too, `(c + d)` pushed `d` then `c` (NOFROPKEY1;
+  q14).
+- A worked-out leaf times a chain, just swapped (the chain first): an
+  operation leaf, double, is copied first into its slot (`gd[1] * d`
+  before `(double)gi - c`) (NOFROPSWAPH; q1, q43).
+- `x / (0.0-product)`: the product's operands worked out (`(double)gi`
+  into a slot, never read), then x pushed and 0.0 pushed as a constant,
+  not the 0.0 copied to a slot first (NOFZRIGHT; q6, q35).
+- A double element read the same way more than once (`p[1]` thrice) is
+  copied once to a slot, so its pointer counts as read once when
+  deciding to keep a global pointer in a register (cse_gptrs, three
+  reads) (NOGPDBL; q29).
+Left: q79 (the same conversion added then subtracted, one slot: the
+original applies them in source order), q12 (the original factors
+`a * c + d * a` as `(c + d) * a`), and the deeper orders of q3, q8, q11,
+q19, q21, q25, q33, q42, q48, q49, q56, q58, q61, q64, q66, q72, q75.
 
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant

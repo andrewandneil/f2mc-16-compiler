@@ -10668,7 +10668,17 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             && first.iter().all(|r| matches!(r, Reg::L(0) | Reg::L(2) | Reg::W(4) | Reg::W(5)))
             && first.iter().position(|r| *r == Reg::L(2)) < first.iter().position(|r| matches!(r, Reg::W(4) | Reg::W(5)))
             .or(Some(usize::MAX));
-        if ok {
+        // (not with RL2 set for a helper that reads it unnamed, DIVL and the
+        // like (NOFARUPHLP; wrong code before: mrc-rtl divl-divisor-rl3,
+        // the divisor moved to RL3))
+        let hlp = std::env::var("NOFARUPHLP").is_err() && (0..body.len()).any(|i| !fixed[i] && matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL2, "))
+            && body[i + 1..].iter().find_map(|l| match l {
+                Line::Label(_) | Line::Br(..) => Some(false),
+                Line::Ins(o, a) if o.starts_with("CALL") => Some(!a.starts_with('_')),
+                Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(2) | Reg::W(4) | Reg::W(5))) => Some(false),
+                _ => None,
+            }) == Some(true));
+        if ok && !hlp {
             for (i, l) in body.iter_mut().enumerate() {
                 if fixed[i] { continue; }
                 if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
@@ -11263,6 +11273,20 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     if std::env::var("NOLDEFER").is_err() && !vars.contains(&6) && !vars.contains(&7) {
         for (k, r) in temps.iter().enumerate() {
             if matches!(r, Reg::L(_)) && words(*r).iter().all(|w| !vars.contains(w)) {
+                // (not RL2 set for a helper that reads it unnamed, DIVL and
+                // the like: it stays (NORL2DEFER; wrong code before: mrc-rtl
+                // divl-divisor-rl3, the divisor moved to RL3))
+                if *r == Reg::L(2) && std::env::var("NORL2DEFER").is_err() && std::env::var("NORL2CALL").is_err() && segments(r).unwrap_or(vec![span[r]]).iter().any(|s| {
+                    matches!(&body[s.0], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL2, "))
+                        && body[s.0 + 1..].iter().find_map(|l| match l {
+                            Line::Label(_) | Line::Br(..) => Some(false),
+                            Line::Ins(o, a) if o.starts_with("CALL") => Some(!a.starts_with('_')),
+                            Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(2) | Reg::W(4) | Reg::W(5))) => Some(false),
+                            _ => None,
+                        }) == Some(true)
+                }) {
+                    continue;
+                }
                 let sp = span[r];
                 let starts: Vec<usize> = if std::env::var("NOLDEFSEG").is_err() { segments(r).unwrap_or(vec![sp]).iter().map(|x| x.0).collect() } else { vec![sp.0] };
                 // (only the last setting's)
@@ -18465,6 +18489,30 @@ pub fn cse_gptrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
             _ => {}
         })
     });
+    // (a double element read again the same, `p[1]` thrice: copied once
+    // to a slot, so its pointer read once (NOGPDBL; probe l65 q29))
+    if std::env::var("NOGPDBL").is_err() {
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut dup: Vec<VarRef> = vec![];
+        each_expr(body, &mut |e| {
+            crate::ast::walk_expr(e, &mut |x| {
+                if let ExprKind::Deref(a) = &x.kind {
+                    if x.ty.is_float() && x.ty.size(&Default::default()) == 8 && x.ty.q & Q_VOLATILE == 0 {
+                        let mut vs = vec![];
+                        crate::ast::walk_expr(a, &mut |y| if let ExprKind::Var(v) = &y.kind { if is_gp(v) { vs.push(v.clone()); } });
+                        if vs.len() == 1 && !seen.insert(sx(x)) {
+                            dup.push(vs[0].clone());
+                        }
+                    }
+                }
+            })
+        });
+        for v in dup {
+            if let Some(q) = w.iter_mut().find(|q| Rc::ptr_eq(&q.0, &v)) {
+                q.1 = q.1.saturating_sub(1);
+            }
+        }
+    }
     if std::env::var("DBGG").is_ok() {
         for (g, wt, bad) in &w {
             eprintln!("GP {} {} bad={}", g.borrow().name, wt, bad);
