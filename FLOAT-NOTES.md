@@ -385,6 +385,16 @@ original's output for the probe:
   probe l77l, all levels).
 Probe l77k (18 variants written after these rules, to test them) matches
 at every level.
+- Wrong code in the existing compiler, master too, every level (fuzz
+  seed 1482 f1 at -O 4): a comparison's value tested, `if ((b >= b) *
+  1)`, `if ((a < b) * 1)` on ints too. The 0 or 1 is made with `MOVN`,
+  which sets no flags, and the `BEQ` after the join read the flags the
+  comparison left: on one path the opposite answer. The original tests
+  it with `NEGW A`; now so do we (NOBOOLT; probe l77o c1-c3, c6, c7, c9,
+  c11). `!(b < c)` of floats as a value is made with its branch inverted,
+  `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
+  `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
+  DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
 - Wrong result against the original (one bit of a double, fuzz seed 1467
   f5 at -O 4, older than these rules): `(32.67 / x0) * (((float)gs.i *
   (double)gl) * b)`. With a constant among the plain terms and all the

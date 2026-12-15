@@ -1486,6 +1486,7 @@ impl<'a> Gen<'a> {
         self.out.push(Line::Label(l.to_string()));
     }
     fn br(&mut self, op: &str, l: &str) {
+        if std::env::var("DBGBRBT").map_or(false, |w| w == format!("{} {}", op, l)) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
         // the other arm starts from the state at the condition's branch
         if op == "BRA" {
             self.pend = self.fork;
@@ -10997,7 +10998,13 @@ impl<'a> Gen<'a> {
         // (NONARROWT; wrong code: `if ((u16)ll)` tested all of ll, our
         // FMUL's sticky bit in rtlfpc.c, fuzz seed 829))
         let narrowed = sz <= 2 && matches!(&e.kind, ExprKind::Cast(x, _) if x.ty.is_integer() && strip_casts(x).ty.is_integer() && strip_casts(x).ty.size(&self.m) == 4) && std::env::var("NONARROWT").is_err();
-        if narrowed {
+        // (a comparison's 0 or 1 made in A, `(a < b) * 1`: MOVN sets no
+        // flags, tested by NEGW as the original does (NOBOOLT; wrong code
+        // before, master too: the branch read the comparison's flags at
+        // the join, fuzz seed 1482 f1 at -O 4; probe l77o))
+        let n = self.out.len();
+        let boolv = std::env::var("NOBOOLT").is_err() && sz <= 2 && n >= 2 && matches!(&self.out[n - 1], Line::Label(_)) && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "MOVN" && a == "A, #0");
+        if narrowed || boolv {
             self.emit("NEGW", "A");
         } else if sz == 4 && matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::And, _, k) if const_of(k).is_some()) {
             // a long mask is done word by word: the flags from both words
@@ -15260,6 +15267,31 @@ impl<'a> Gen<'a> {
     fn bool_value(&mut self, e: &Expr) {
         // x == 0 style: load, compare, set 1/0
         if let ExprKind::Un(UnOp::LNot, x) = &e.kind {
+            // (a comparison of floats: made with its branch inverted, `!(b <
+            // c)` is `BNC` (NOLNOTCMP; probe l77o c8))
+            if let ExprKind::Bin(op, a, b) = &x.kind {
+                if is_cmp(*op) && a.ty.is_float() && std::env::var("NOLNOTCMP").is_err() {
+                    let n0 = self.out.len();
+                    let saved = self.value_cmp;
+                    self.value_cmp = true;
+                    self.compare(*op, a, b, false, "L_VALUE");
+                    self.value_cmp = saved;
+                    if let Some(Line::Br(bop, pre, t)) = self.out.last() {
+                        if t == "L_VALUE" && pre.is_empty() {
+                            let bop = bop.clone();
+                            self.out.pop();
+                            self.emit0("NCC");
+                            self.emit("MOVN", "A, #1");
+                            let l = self.new_local_label();
+                            self.br(&bop, &l);
+                            self.emit("MOVN", "A, #0");
+                            self.label(&l);
+                            return;
+                        }
+                    }
+                    self.out.truncate(n0);
+                }
+            }
             if x.ty.is_float() {
                 self.float_test(x);
             } else if x.ty.size(&self.m) == 4 && std::env::var("NOLNOTL").is_err() {
