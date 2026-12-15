@@ -20408,6 +20408,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        if op.is_none() && !want && self.fcond_store(l, r) {
+            return;
+        }
         // (-O 0: x op= a value that calls: x read first and kept in a
         // register, the value made, then OPW A, RWn and the store; not a
         // word variable (NOOPCALLRW; gold probe oc; ext NDD21.c Test1_DIN0))
@@ -23119,6 +23122,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 crate::ast::walk_expr(r, &mut |x| fcall |= matches!(x.kind, ExprKind::Call(..)));
                 if !want && self.rt == 0 && matches!(sz, 2 | 4) && !ty.is_struct() && calls_helper(r) && !fcall
                     && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_)))
+                    && !self.fcond_addr_first(l, r)
                 {
                     if let Some((pb, _)) = ptr_disp(l).filter(|(pb, _)| !pb.ty.is_far_ptr(&self.m)) {
                         if self.mem_operand(pb).is_some() {
@@ -31672,7 +31676,7 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
                 spill.push((strip_casts(&args[ci]) as *const Expr, args[i].ty.size(&m).max(2)));
             }
         }
-        ExprKind::Assign(None, l, r) if float::dcond_pin_case(l, r) => {
+        ExprKind::Assign(None, l, r) if float::dcond_pin_case(l, r) || float::fcond_pin_case(l, r) => {
             skip.push(strip_casts(r) as *const Expr);
         }
         ExprKind::Assign(None, l, r) if cond_distributes(l, r) => {

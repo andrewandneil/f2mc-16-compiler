@@ -720,6 +720,17 @@ a reduced probe (named):
   @RW3+-2, A` before the test), each arm addressing through it (`MOVW A,
   @RW3+-2; MOVN A, #6; ADDW A`) with no RW0 save (NODCONDPIN0; the
   same probes).
+- -O 0, a float ?: of floats stored through a plain near pointer
+  variable: as a double's, the pointer kept in a word at -2, each arm then
+  stored as `*p = v` with p a local at -2 (value or pointer first as
+  there; RW1 for a read of the same lvalue) (NOFCONDPIN; probes l74i
+  i1-i4, l74h h1; f04_condst a5, b5).
+- -O 1 to -O 3, the same with an arm calling a helper: the pointer still
+  first, in RW0, kept over the arms (`ps` read through RW1), not the
+  value first as for a plain helper value (NOFCONDADDR; probe l74i i3).
+- Optimized, a function making no call: RW1 goes to RW5 along with RW0 to
+  RW4 when it is used as RW0 may be (NOLEAFR5; probe l74i i4 at -O 1:
+  `MOVW RW5, _ps; MOVL A, @RW5+2`).
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).

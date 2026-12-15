@@ -1062,7 +1062,7 @@ impl Planner {
     fn effect(&mut self, e: &Expr) {
         // (-O 0, a double ?: stored through a pointer: its word (NODCONDPIN))
         if let ExprKind::Assign(None, l, r) = &e.kind {
-            if crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && dcond_pin_case(l, r) {
+            if crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && (dcond_pin_case(l, r) || fcond_pin_case(l, r)) {
                 PLAN_PINW.with(|c| c.set(true));
             }
         }
@@ -3850,10 +3850,15 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
             _ => None,
         }
     };
-    let mut any0 = false;
+    // (RW1 too, into RW5, when it is used as RW0 may be (NOLEAFR5; probe
+    // l74i i4 at -O 1: `MOVW RW5, _ps; MOVL A, @RW5+2`))
+    let r5 = std::env::var("NOLEAFR5").is_err();
+    let mut any = [false; 2];
+    let mut ok1 = r5;
     for l in body.iter() {
         match l {
             Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW0\"") => return,
+            Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW1\"") => ok1 = false,
             Line::Raw(_) => return,
             Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("INT") || o.starts_with("MOVS") || o.starts_with("SC") || o.starts_with("FILS") || o == "RETI" => return,
             _ => {}
@@ -3863,23 +3868,30 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
         if toks.iter().any(|t| matches!(*t, "RW4" | "RW5" | "RL2" | "R0" | "R1" | "R2" | "R3" | "RL0" | "VW0")) {
             return;
         }
-        if toks.contains(&"RW0") {
-            any0 = true;
+        for (k, name, at) in [(0usize, "RW0", "@RW0"), (1, "RW1", "@RW1")] {
+            if !toks.contains(&name) {
+                continue;
+            }
+            any[k] = true;
             // (forms only RW0..RW3 have: @RW0, @RW0+ and @RW0+RW7)
             let mut s = a.as_str();
-            while let Some(i) = s.find("@RW0") {
+            while let Some(i) = s.find(at) {
                 let rest = &s[i + 4..];
                 let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
                 if !ok {
-                    return;
+                    if k == 0 {
+                        return;
+                    }
+                    ok1 = false;
                 }
                 s = rest;
             }
         }
     }
-    if !any0 || !used[0] || used[4] || used[5] {
+    if !any[0] || !used[0] || used[4] || used[5] {
         return;
     }
+    let do1 = ok1 && any[1] && used[1];
     for l in body.iter_mut() {
         if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
             let mut out = String::new();
@@ -3888,7 +3900,7 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
                 if c.is_ascii_alphanumeric() || c == '_' {
                     cur.push(c);
                 } else {
-                    out.push_str(if cur == "RW0" { "RW4" } else { &cur });
+                    out.push_str(if cur == "RW0" { "RW4" } else if do1 && cur == "RW1" { "RW5" } else { &cur });
                     cur.clear();
                     if c != '\0' {
                         out.push(c);
@@ -3900,6 +3912,10 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
     }
     used[0] = false;
     used[4] = true;
+    if do1 {
+        used[1] = false;
+        used[5] = true;
+    }
 }
 
 /// Optimized: a double computed and stored to an object at a fixed
@@ -5209,5 +5225,100 @@ impl<'a> Gen<'a> {
         PIN_AT.with(|c| c.set(self.out.len()));
         self.rt = self.rt.max(1);
         true
+    }
+}
+
+/// -O 0, a float ?: of floats stored through a plain near pointer
+/// variable: the pointer kept in a word at the frame's top, each arm
+/// stored as `*p = v` is, RW0 loaded from the word (NOFCONDPIN; probe
+/// l74i i1-i4, l74h h1 at -O 0: `LINK #2`, no ?: temporary).
+pub(super) fn fcond_pin_case(l: &Expr, r: &Expr) -> bool {
+    if crate::opt::OPT_LEVEL.with(|l| l.get()) != 0 || fard() || std::env::var("NOFCONDPIN").is_ok() {
+        return false;
+    }
+    if dbl(&l.ty) || !l.ty.is_float() || l.ty.q & crate::ast::Q_VOLATILE != 0 {
+        return false;
+    }
+    let sr = strip_casts(r);
+    if !matches!(&sr.kind, ExprKind::Cond(_, a, b) if sr.ty.is_float() && !dbl(&sr.ty) && !dbl(&a.ty) && !dbl(&b.ty)) || r.ty.size(&crate::ast::Model::default()) != 4 || !r.ty.is_float() {
+        return false;
+    }
+    let sl = strip_casts(l);
+    if !matches!(sl.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) {
+        return false;
+    }
+    let Some((pb, _)) = ptr_disp(sl) else { return false };
+    matches!(&strip_casts(pb).kind, ExprKind::Var(v) if v.borrow().ty.is_ptr() && !v.borrow().ty.is_array()) && !pb.ty.is_far_ptr(&crate::ast::Model::default())
+}
+
+impl<'a> Gen<'a> {
+    /// The store of fcond_pin_case: the pointer copied to its word, each
+    /// arm stored through the word as through a pointer local. True if
+    /// done.
+    pub(super) fn fcond_store(&mut self, l: &Expr, r: &Expr) -> bool {
+        if !fcond_pin_case(l, r) || PIN.with(|p| p.borrow().is_some()) || !pinw_planned() {
+            return false;
+        }
+        let ExprKind::Cond(c, a, b) = &strip_casts(r).kind else { return false };
+        let sl = strip_casts(l);
+        let Some((pb, _)) = ptr_disp(sl) else { return false };
+        if pb.ty.size(&self.m) != 2 {
+            return false;
+        }
+        let ExprKind::Var(pv) = &strip_casts(pb).kind else { return false };
+        let Some(pm) = self.mem_operand(strip_casts(pb)) else { return false };
+        let w = new_dtemp(0, 9998);
+        {
+            let mut wb = w.borrow_mut();
+            wb.ty = pv.borrow().ty.clone();
+            wb.offset = -2;
+        }
+        fn swap(e: &Expr, pv: &VarRef, w: &VarRef) -> Expr {
+            let mut x = e.clone();
+            fn go(x: &mut Expr, pv: &VarRef, w: &VarRef) {
+                match &mut x.kind {
+                    ExprKind::Var(v) if std::rc::Rc::ptr_eq(v, pv) => *v = w.clone(),
+                    ExprKind::Deref(y) | ExprKind::Cast(y, _) | ExprKind::Member(y, ..) => go(y, pv, w),
+                    ExprKind::Bin(_, y, z) => {
+                        go(y, pv, w);
+                        go(z, pv, w);
+                    }
+                    _ => {}
+                }
+            }
+            go(&mut x, pv, w);
+            x
+        }
+        let tl = swap(l, pv, &w);
+        self.emit("MOVW", &format!("A, {}", pm.fmt()));
+        self.emit("MOVW", &format!("{}, A", Mem::Frame(-2).fmt()));
+        let else_l = self.new_label();
+        let end = self.new_label();
+        if !(matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LOr, ..)) && std::env::var("NODQORL").is_err()) {
+            self.new_label();
+        }
+        self.cond(c, false, &else_l);
+        for (k, x) in [a, b].into_iter().enumerate() {
+            let st = Expr { kind: ExprKind::Assign(None, Box::new(tl.clone()), x.clone()), ty: l.ty.unqual(), line: r.line };
+            self.effect(&st);
+            if k == 0 {
+                self.br("BRA", &end);
+                self.label(&else_l);
+            }
+        }
+        self.label(&end);
+        true
+    }
+}
+
+impl<'a> Gen<'a> {
+    /// -O 1 to -O 3: a float ?: of floats stored through a pointer, an arm
+    /// calling a helper: the address first all the same, the pointer kept
+    /// in RW0 over the arms (NOFCONDADDR; probe l74i i3: `MOVW RW0, _pf`
+    /// before the test, `ps` read through RW1).
+    pub(super) fn fcond_addr_first(&self, l: &Expr, r: &Expr) -> bool {
+        let lv = self.level();
+        (1..=3).contains(&lv) && !crate::opt::KSIZE_ON.with(|k| k.get()) && !self.cfg.kopts.iter().any(|k| k == "SPEED")
+            && std::env::var("NOFCONDADDR").is_err() && condla_float(l, r)
     }
 }
