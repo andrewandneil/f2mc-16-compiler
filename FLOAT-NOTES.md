@@ -395,6 +395,19 @@ at every level.
   `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
   `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
   DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
+- Wrong code (our own; fuzz seed 1523 f0 at -O 1 and up): a constant
+  `if` whose dead arm holds a ?: needing a frame temporary. The plan gives
+  that temporary no room (size 0, fprop::dead_arm_temps, as the original
+  does), but the arm was never generated, so `temp_next` stayed on it and
+  each later ?: took the slot before its own: a double ?: at -12 and a
+  float ?: after it also at -12, over the double still to be read. Now
+  the constant-if path steps past the dead arm's size-0 entries where the
+  arm would be (NOLITDEADT; probe l77q q2 frame and run time; seen run
+  against the original in the emulator: SAME). Learnt from the original's
+  output: it still spends label numbers on the dead arm (q2's labels run
+  6 higher; LITDEADF reproduces them but also leaks the arm's frame and
+  registers), and it folds `x ? :` after a constant store to x in the
+  same block (q1, q3): both open.
 - Wrong code (our own, from NOFNEGRL3; fuzz seed 1482 f2 at -O 4, a loop
   counter in RW0): `gu = (-(float)gc) * (float)gdd`, the float negated in
   RL3 (`MOVL RL3, A; MOVW A, #32768; XORW RW7, A; ...; MOVL A, RL3`). The

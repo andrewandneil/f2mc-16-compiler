@@ -6738,8 +6738,21 @@ impl<'a> Gen<'a> {
                 let elif_live = b.is_some() && matches!(live, Some(Stmt::If(..)));
                 let lend = if elif_live { Some(self.new_label()) } else { None };
                 let at = self.out.len();
+                // (the dead arm's ?: temporaries, planned with no room
+                // (fprop::dead_arm_temps), passed where the arm would be,
+                // so the next ?: takes its own (NOLITDEADT; wrong code
+                // before: a dead then-arm's ?: left the live one's double
+                // temporary and a later float one in the same place, fuzz
+                // seed 1523 f0 at -O 1 and up))
+                let ldt = std::env::var("NOLITDEADT").is_err();
+                if ldt && v == 0 && dead.is_some() {
+                    self.skip_dead_temps();
+                }
                 if let Some(l) = live {
                     self.stmt(l);
+                }
+                if ldt && v != 0 && dead.is_some() {
+                    self.skip_dead_temps();
                 }
                 if let (Some(d), true) = (dead, std::env::var("LITDEAD").is_ok()) {
                     let at = self.out.len();
@@ -15157,6 +15170,14 @@ impl<'a> Gen<'a> {
 
     /// Evaluates c ? a : b into a frame temporary.
     /// The next ?: frame temporary's offset (taken).
+    /// Past the ?: temporaries planned with no room (a dead arm's).
+    fn skip_dead_temps(&mut self) {
+        let f = self.f.as_mut().unwrap();
+        while f.temp_sizes.get(f.temp_next) == Some(&0) {
+            f.temp_next += 1;
+        }
+    }
+
     pub(crate) fn cond_temp_off(&mut self) -> i32 {
         let f = self.f.as_mut().unwrap();
         // in reverse order, like the locals
