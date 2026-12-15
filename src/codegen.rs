@@ -6233,6 +6233,23 @@ impl<'a> Gen<'a> {
                             if let Stmt::For(_, _, _, b, ..) = &v[k - 1] {
                                 self.tail_loops.insert(&**b as *const Stmt);
                             }
+                            // (one under case labels, the break not the
+                            // block's last (NOTAILLAB; ext font.c
+                            // font_getChar, gold probe sw3))
+                            if k + 1 < v.len() && std::env::var("NOTAILLAB").is_err() {
+                                let mut s = &v[k - 1];
+                                while let Stmt::Block(w, u32::MAX, _) = s {
+                                    match (w.first(), w.get(1)) {
+                                        (Some(Stmt::Case(..) | Stmt::Default(_)), Some(n)) if w.len() == 2 => s = n,
+                                        _ => break,
+                                    }
+                                }
+                                if !std::ptr::eq(s, &v[k - 1]) {
+                                    if let Stmt::For(_, _, _, b, ..) = s {
+                                        self.tail_loops.insert(&**b as *const Stmt);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -6411,6 +6428,23 @@ impl<'a> Gen<'a> {
                         if matches!(v[k], Stmt::Break(..)) {
                             if let Stmt::For(_, _, _, b, ..) = &v[k - 1] {
                                 self.tail_loops.insert(&**b as *const Stmt);
+                            }
+                            // (one under case labels, the break not the
+                            // block's last (NOTAILLAB; ext font.c
+                            // font_getChar, gold probe sw3))
+                            if k + 1 < v.len() && std::env::var("NOTAILLAB").is_err() {
+                                let mut s = &v[k - 1];
+                                while let Stmt::Block(w, u32::MAX, _) = s {
+                                    match (w.first(), w.get(1)) {
+                                        (Some(Stmt::Case(..) | Stmt::Default(_)), Some(n)) if w.len() == 2 => s = n,
+                                        _ => break,
+                                    }
+                                }
+                                if !std::ptr::eq(s, &v[k - 1]) {
+                                    if let Stmt::For(_, _, _, b, ..) = s {
+                                        self.tail_loops.insert(&**b as *const Stmt);
+                                    }
+                                }
                             }
                         }
                     }
@@ -9288,7 +9322,11 @@ impl<'a> Gen<'a> {
                     // (the body's load a branch tests: kept, the test's
                     // compare left other flags (NOKEEPAFL))
                     let tested = std::env::var("NOKEEPAFL").is_err() && matches!(self.out[b + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, p, _)) if o != "BRA" && o != "BRA16" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
-                    if body_first && !cp && !tested && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) {
+                    if body_first && !cp && !tested && load && keeps_a && self.out[b] == self.out[t] && b < top && !(o3_skip && std::env::var("O3RELOAD").is_err()) 
+                        // (a loop entered at its body: not entered at its test
+                        // for it (NOKASKIP; ext font.c font_getChar, gold
+                        // probe sw6))
+                        && !(skip_first && !o3_skip && std::env::var("NOKASKIP").is_err()) {
                         // (-O 3: A holding the variable from its setting)
                         let set_from_a = o3_skip && {
                             let src = match &self.out[t] {
@@ -9899,7 +9937,7 @@ impl<'a> Gen<'a> {
                     self.emit("SUBW", &format!("A, #{}", lo));
                 }
                 self.emit("CMPW", &format!("A, #{}", range));
-            } else if byte && range <= 255 && !(std::env::var("NOSWFWDW").is_err() && self.level() >= 1 && matches!(&se.kind, ExprKind::Deref(x) if !matches!(strip_casts(x).kind, ExprKind::Var(_)))) && !(std::env::var("NOSWRVW").is_err() && matches!(&se.kind, ExprKind::Var(v) if self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)))) {
+            } else if byte && range <= 255 && !(std::env::var("NOSWCALLW").is_err() && matches!(se.kind, ExprKind::Call(..))) && !(std::env::var("NOSWFWDW").is_err() && self.level() >= 1 && matches!(&se.kind, ExprKind::Deref(x) if !matches!(strip_casts(x).kind, ExprKind::Var(_)))) && !(std::env::var("NOSWRVW").is_err() && matches!(&se.kind, ExprKind::Var(v) if self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v)))) {
                 // (a byte local in a register: held as a word)
                 self.emit("CMP", &format!("A, #{}", range));
             } else {
@@ -14592,6 +14630,11 @@ impl<'a> Gen<'a> {
                     self.emit("MOVL", &format!("A, #{}", ks));
                 }
             }
+            // (optimized: a negative constant made a near pointer: its
+            // unsigned value (NOLKPTRU; ext dynamicmem.c sbrk, gold probe m1))
+            ExprKind::Const(k) if sz == 2 && e.ty.is_ptr() && (*k as i32) < 0 && (*k as i32) >= -32768 && self.level() >= 1 && std::env::var("NOLKPTRU").is_err() => {
+                self.emit("MOVW", &format!("A, #{}", *k as i32 as u16));
+            }
             ExprKind::Const(k) => self.load_const(*k, sz.max(2).min(4), e.ty.is_signed()),
             ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_) => {
                 if let Some(m) = self.mem_operand(e) {
@@ -17256,6 +17299,27 @@ impl<'a> Gen<'a> {
             }
         }
         if std::env::var("DBGPIX").is_ok() { eprintln!("PIX {:?} rt={} pr={} a={} b={}", op, self.rt, self.ptr_reg.is_some(), crate::opt::sx(a), crate::opt::sx(b)); }
+        // (optimized: a near symbol's row and a constant: the constant
+        // folded into the symbol (NOSYMKFOLD; ext font.c font_getChar,
+        // gold probe fa))
+        if self.level() >= 1 && op == BinOp::Add && sz == 2 && a.ty.is_ptr() && !a.ty.is_far_ptr(&self.m) && !self.m.far_data && self.ptr_reg.is_none() && std::env::var("NOSYMKFOLD").is_err() {
+            if let (Some(k), ExprKind::Bin(BinOp::Add, p, q)) = (const_of(b).filter(|k| *k > 0 && *k < 0x8000), &strip_casts(a).kind) {
+                let (s, x) = if self.sym_address(p).is_some() { (p, q) } else { (q, p) };
+                if let Some(sym) = self.sym_address(s).filter(|_| !x.ty.is_ptr() && x.ty.is_integer() && x.ty.size(&self.m) == 2 && const_of(x).is_none()) {
+                    if !sym.contains('+') && !sym.contains('-') {
+                        // (not a row kept in a register (mod af))
+                        let n0 = self.out.len();
+                        self.ev(x);
+                        let reg = { let ins: Vec<&Line> = self.out[n0..].iter().filter(|l| !matches!(l, Line::Dbg(_))).collect(); ins.len() == 1 && matches!(ins[0], Line::Ins(o, a) if o == "MOVW" && (a.starts_with("A, RW") || a.starts_with("A, VW"))) };
+                        if !reg {
+                            self.emit("ADDW", &format!("A, #{}+{}", sym, k));
+                            return;
+                        }
+                        self.out.truncate(n0);
+                    }
+                }
+            }
+        }
         // (RW0 taken: so too in RW1 (NOPIXRT1; gold probe ix i1, i2, i5))
         let pxr = self.rt;
         // (-O 0: `p->buf[i]`, the index reading volatile members of *p:

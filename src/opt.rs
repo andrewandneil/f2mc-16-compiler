@@ -10195,7 +10195,10 @@ pub fn split_copy(body: &mut Vec<Line>) {
         let cand = match &body[i] {
             Line::Ins(o, a) if o == "MOVW" => {
                 let t = reg_tokens(a);
-                if t.len() == 2 && matches!(t[0].2, Reg::V(_)) && matches!(t[1].2, Reg::W(w) if w != 3) && a.starts_with("VW") { Some((t[0].2, t[1].2, a[t[0].0..t[0].1].to_string(), a[t[1].0..t[1].1].to_string())) } else { None }
+                // (a register's copy only: not a load through it, `VWn,
+                // @RWm+d` (wrong code before: the load dropped, the pointer
+                // compared; gold probe fw q3, q4))
+                if t.len() == 2 && matches!(t[0].2, Reg::V(_)) && matches!(t[1].2, Reg::W(w) if w != 3) && a.starts_with("VW") && t[1].0 == t[0].1 + 2 && t[1].1 == a.len() { Some((t[0].2, t[1].2, a[t[0].0..t[0].1].to_string(), a[t[1].0..t[1].1].to_string())) } else { None }
             }
             _ => None,
         };
@@ -19253,7 +19256,9 @@ pub fn untested_cases(body: &Stmt) -> std::collections::HashSet<*const Stmt> {
             .collect();
         let is_def = |r: &Vec<&Stmt>| r.iter().any(|y| matches!(y, Stmt::Default(_)));
         for (i, (r, b)) in runs.iter().enumerate() {
-            let with = r.len() > 1 && is_def(r);
+            // (only as the last run: elsewhere tested all the same
+            // (NOCASEDEFLAST; ext font.c font_getWidth, gold probe sw1))
+            let with = r.len() > 1 && is_def(r) && (i + 1 == runs.len() || std::env::var("NOCASEDEFLAST").is_ok());
             let to_end = *b && matches!(runs.get(i + 1), Some((n, true)) if is_def(n)) && std::env::var("NOCASEBRK").is_err();
             if with || to_end {
                 for y in r {
