@@ -2397,12 +2397,21 @@ impl<'a> Gen<'a> {
     /// that is a double ?: itself made in a temporary, then copied to l
     /// (NODARMQ; gold r46 n1, n3, n4 at -O 0; fuzz seed 1872 f5).
     fn d_arm(&mut self, l: &Expr, a: &Expr) {
-        if self.level() == 0 && pinw_word().is_some() && dcondop(a) && dbl(&strip_dcasts(a).ty) && std::env::var("NODARMQ").is_err() {
+        // (-O 1 to -O 3, the pointer pinned in RW0: the same (NODARMQ1;
+        // probe l78l n1, n3, n4 at -O 1))
+        let pinned = self.level() == 0 && pinw_word().is_some() || self.level() >= 1 && PIN.with(|p| p.borrow().is_some()) && std::env::var("NODARMQ1").is_err();
+        if pinned && dcondop(a) && dbl(&strip_dcasts(a).ty) && std::env::var("NODARMQ").is_err() {
             // (the ?:'s own temporary: the frame's, as d_cond_temp)
             let v = new_dtemp(0, 9999);
             v.borrow_mut().offset = self.cond_temp_off();
             let tv = Expr { kind: ExprKind::Var(v), ty: l.ty.unqual(), line: l.line };
             self.d_assign(None, &tv, strip_dcasts(a), false);
+            // (optimized: the line again at the join, as d_cond_temp)
+            if self.level() >= 1 && std::env::var("NODARML").is_err() {
+                if let Some(n) = self.arm_line() {
+                    self.line(n);
+                }
+            }
             self.d_copy(l, &tv);
             return;
         }
@@ -4153,15 +4162,10 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
             _ => None,
         }
     };
-    // (RW1 too, into RW5, when it is used as RW0 may be (NOLEAFR5; probe
-    // l74i i4 at -O 1: `MOVW RW5, _ps; MOVL A, @RW5+2`))
-    let r5 = std::env::var("NOLEAFR5").is_err();
-    let mut any = [false; 2];
-    let mut ok1 = r5;
+    let mut any0 = false;
     for l in body.iter() {
         match l {
             Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW0\"") => return,
-            Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW1\"") => ok1 = false,
             Line::Raw(_) => return,
             Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("INT") || o.starts_with("MOVS") || o.starts_with("SC") || o.starts_with("FILS") || o == "RETI" => return,
             _ => {}
@@ -4171,30 +4175,23 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
         if toks.iter().any(|t| matches!(*t, "RW4" | "RW5" | "RL2" | "R0" | "R1" | "R2" | "R3" | "RL0" | "VW0")) {
             return;
         }
-        for (k, name, at) in [(0usize, "RW0", "@RW0"), (1, "RW1", "@RW1")] {
-            if !toks.contains(&name) {
-                continue;
-            }
-            any[k] = true;
+        if toks.contains(&"RW0") {
+            any0 = true;
             // (forms only RW0..RW3 have: @RW0, @RW0+ and @RW0+RW7)
             let mut s = a.as_str();
-            while let Some(i) = s.find(at) {
+            while let Some(i) = s.find("@RW0") {
                 let rest = &s[i + 4..];
                 let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
                 if !ok {
-                    if k == 0 {
-                        return;
-                    }
-                    ok1 = false;
+                    return;
                 }
                 s = rest;
             }
         }
     }
-    if !any[0] || !used[0] || used[4] || used[5] {
+    if !any0 || !used[0] || used[4] || used[5] {
         return;
     }
-    let do1 = ok1 && any[1] && used[1];
     for l in body.iter_mut() {
         if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
             let mut out = String::new();
@@ -4203,7 +4200,7 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
                 if c.is_ascii_alphanumeric() || c == '_' {
                     cur.push(c);
                 } else {
-                    out.push_str(if cur == "RW0" { "RW4" } else if do1 && cur == "RW1" { "RW5" } else { &cur });
+                    out.push_str(if cur == "RW0" { "RW4" } else { &cur });
                     cur.clear();
                     if c != '\0' {
                         out.push(c);
@@ -4215,10 +4212,57 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
     }
     used[0] = false;
     used[4] = true;
-    if do1 {
-        used[1] = false;
-        used[5] = true;
+    // (its scratch RW1 as well in RW5, by the same tests (NOLEAFR5; gold
+    // probe cm m1, m6, m9))
+    if std::env::var("NOLEAFR5").is_ok() || !used[1] {
+        return;
     }
+    let mut any1 = false;
+    for l in body.iter() {
+        if matches!(l, Line::Dbg(d) if d.contains("._SYMBOL") && d.contains(", R, \"RW1\"")) {
+            return;
+        }
+        let Some(a) = args(l) else { continue };
+        let toks: Vec<&str> = a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+        if toks.iter().any(|t| matches!(*t, "RW5" | "R2" | "R3" | "VW1")) {
+            return;
+        }
+        if toks.contains(&"RW1") {
+            any1 = true;
+            let mut s = a.as_str();
+            while let Some(i) = s.find("@RW1") {
+                let rest = &s[i + 4..];
+                let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+                if !ok {
+                    return;
+                }
+                s = rest;
+            }
+        }
+    }
+    if !any1 {
+        return;
+    }
+    for l in body.iter_mut() {
+        if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+            let mut out = String::new();
+            let mut cur = String::new();
+            for c in a.chars().chain(std::iter::once('\0')) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    cur.push(c);
+                } else {
+                    out.push_str(if cur == "RW1" { "RW5" } else { &cur });
+                    cur.clear();
+                    if c != '\0' {
+                        out.push(c);
+                    }
+                }
+            }
+            *a = out;
+        }
+    }
+    used[1] = false;
+    used[5] = true;
 }
 
 /// Optimized: a double computed and stored to an object at a fixed

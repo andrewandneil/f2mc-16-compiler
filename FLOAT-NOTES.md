@@ -545,6 +545,25 @@ at every level.
     applied in the same split, conversions first (NOFROPLAST2; u24 v1-v8
     but v7, where a plain term is subtracted and the original applies the
     added conversions in the order made: open).
+- -O 4 division chains (fuzz seed 1939 f0, a different last bit; master
+  refuses the function; learnt from the original's output, gold u26
+  p1-p11, q2-q9, w1-w7; probe l78m):
+  - a worked-out divisor on the chain's left spine is multiplied into
+    the divisors' product when a product (the right of a `/` a chain)
+    follows it, or when a plain divisor comes before it and it is not
+    the last; otherwise it divides last, as before: `gc / gs.i / (b *
+    gx)` and `gc / b / gs.i / gx` are `gc / ((b * gx) * gs.i)`; `gc /
+    gs.i / b / gx` is `gc / (b * gx) / gs.i` (NOFRDIVSEQ);
+  - a root left as written whose left is a worked-out conversion or
+    operation and whose right is a chain with copies made first: the
+    left made first, then the right's copies (NOFRKEPTL, NOFRKEPTLOP;
+    `(double)a - ((gc / gs.i) / (1e-10 * b))`);
+  - a root left as written for a value shared over statements read on
+    its left: its right left as written too (NOFRFCRIGHT; `*pd = a;
+    gd[2] = (double)a - (...)`; with the read on the right, w3, p1, the
+    left chain is reordered).
+  - open: w1, the shared value's slot taken again for a copy after its
+    last read (-8 in the original; we take a new one).
 - Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
   in an `if`'s else arm whose condition reads x1, a float local copy of a
   kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the
@@ -568,6 +587,11 @@ at every level.
   itself: the inner ?: made in the ?:'s temporary (the frame's top,
   `LINK #10` with the word), then copied through the word by the block
   copy, as a variable arm is (NODARMQ; r46 n1, n3, n4; probe l78l n1-n4).
+  -O 1 to -O 3, the pointer pinned in RW0: the same, the statement's line
+  again at the join (NODARMQ1, NODARML; l78l n1, n3, n4 at -O 1, -O 3).
+  Open: after `BEQ` on k, a nested `k > 1` reads k from A in the
+  original; we load it again. Master does the same for ints (u27 r1, r4:
+  also `LINK #2` for a nothing-used word); not float code, left alone.
 - The original fails on `gd[k & 3] -= -b;` (k an int parameter, every level):
   `Internal Error at BE4@r_table.c@create_rn_inf()@443 /*The type is not
   exist process.*/` (a probe line, dropped from l78j).

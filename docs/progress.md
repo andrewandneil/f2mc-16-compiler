@@ -64,11 +64,11 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 83/171 | 846/846 (100%) |
-| `-O 1` | 54/171 | 439/780 (56%) |
-| `-O 3` | 57/171 | 383/780 (49%) |
-| `-O 4` | 52/170 | 365/764 (48%) |
-| `-K SIZE` | 56/171 | 431/780 (55%) |
-| `-K SPEED` | 53/170 | 365/764 (48%) |
+| `-O 1` | 54/171 | 440/780 (56%) |
+| `-O 3` | 57/171 | 384/780 (49%) |
+| `-O 4` | 52/170 | 366/764 (48%) |
+| `-K SIZE` | 56/171 | 432/780 (55%) |
+| `-K SPEED` | 53/170 | 366/764 (48%) |
 
 Every file compiles at every level, so there are no compile failures. The
 function totals differ between levels because the optimiser inlines and

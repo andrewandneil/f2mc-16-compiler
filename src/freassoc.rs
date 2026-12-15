@@ -469,7 +469,30 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             for y in &d[2..] {
                 den = apply(den, y);
             }
-            let direct = |y: &(&Expr, bool)| spine.iter().any(|p| std::ptr::eq(*p, y.0));
+            // (the divisors on the spine in source order, a product
+            // group (the right of a `/` a chain) as itself: a worked-out
+            // one followed by a group, or after a plain one and not
+            // last, is multiplied in too (NOFRDIVSEQ; gold u26 q2-q9, p1:
+            // `gc / (double)gs.i / (b * gx)` is `gc / ((b * gx) *
+            // gs.i)`, `gc / b / gs.i / gx` is `gc / ((b * gx) * gs.i)`;
+            // fuzz seed 1939 f0 at -O 4, a different last bit))
+            let mut seq: Vec<&Expr> = vec![];
+            let mut cur2 = e;
+            while let Some((_, a, b)) = link(cur2, f, e) {
+                seq.push(b);
+                cur2 = a;
+            }
+            seq.reverse();
+            let hvp = |x: &Expr| hv.iter().any(|h| std::ptr::eq(h.0, x));
+            let grp = |x: &Expr| link(x, f, e).is_some();
+            let dseq = std::env::var("NOFRDIVSEQ").is_err();
+            let mult_in = |y: &Expr| {
+                let Some(i) = seq.iter().position(|q| std::ptr::eq(*q, y)) else { return false };
+                let next_grp = seq.get(i + 1).map_or(false, |q| grp(q));
+                let prev_plain = i > 0 && !grp(seq[i - 1]) && !hvp(seq[i - 1]);
+                next_grp || prev_plain && i + 1 < seq.len()
+            };
+            let direct = |y: &(&Expr, bool)| spine.iter().any(|p| std::ptr::eq(*p, y.0)) && !(dseq && mult_in(y.0));
             for y in hv.iter().rev().filter(|y| !y.1 && !direct(y)) {
                 den = apply(den, &(y.0, true));
             }
@@ -948,8 +971,14 @@ fn firstkey(e: &mut Expr) {
     }
 }
 
+thread_local! {
+    /// Chains left as written: right of a shared value's read in a root
+    /// kept for it (NOFRFCRIGHT).
+    static FCHOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn walk(e: &mut Expr, in_chain: bool) {
-    let root = !in_chain && matches!(&peel(e).kind, ExprKind::Bin(op, ..) if fam(*op).is_some()) && e.ty.is_float();
+    let root = !in_chain && matches!(&peel(e).kind, ExprKind::Bin(op, ..) if fam(*op).is_some()) && e.ty.is_float() && !FCHOLD.with(|c| c.get());
     // (a root left as written, one operand negated: the other a chain of
     // its own (NOFRNEGSPLIT; gold u21 s1, s8, u22 d1, d8; fuzz seed 1907
     // f4 at -K SIZE, a different last bit): `((a * b) * 11.2) * (-a)` is
@@ -1000,7 +1029,31 @@ fn walk(e: &mut Expr, in_chain: bool) {
             let ia = ia && !(split && neg(b));
             let ib = ib && !(split && neg(a));
             walk(a, ia);
+            // (a root kept for a shared value read in its left: its right
+            // left as written too (NOFRFCRIGHT; gold u26 w1, w4, w6, p4:
+            // `*pd = a; gd[2] = (double)a - ((gc / gs.i) / (1e-10 * b))`
+            // divides as written; with the read on the right, w3, p1, the
+            // left is reordered; fuzz seed 1939 f0 at -O 4))
+            let fca = root && std::env::var("NOFRFCRIGHT").is_err() && {
+                let mut q = false;
+                crate::ast::walk_expr(a, &mut |y| q |= matches!(&y.kind, ExprKind::Var(v) if &*v.borrow().name == ".fc"));
+                q
+            };
+            // (a kept root's left a worked-out conversion, its right a
+            // chain whose leaves are copied first: the left copied before
+            // them (NOFRKEPTL; gold u26 p2, p3))
+            let kl = kept && !ib && std::env::var("NOFRKEPTL").is_err() && ty.ty.size(&crate::ast::Model::default()) == 8
+                && (matches!(&a.kind, ExprKind::Cast(x, _) if x.ty.size(&crate::ast::Model::default()) != 8 || !x.ty.is_float())
+                    // (or a worked-out operation (NOFRKEPTLOP; gold u26 w2))
+                    || std::env::var("NOFRKEPTLOP").is_err() && matches!(&peel(a).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, ..)))
+                && matches!(&peel(b).kind, ExprKind::Bin(..));
+            let n0 = HGROUPS.with(|g| g.borrow().len());
+            let was = FCHOLD.with(|c| c.replace(c.get() || fca));
             walk(b, ib);
+            FCHOLD.with(|c| c.set(was));
+            if kl && HGROUPS.with(|g| g.borrow()[n0..].iter().any(|x| x.0 == ty.line)) {
+                HGROUPS.with(|g| g.borrow_mut().insert(n0, (ty.line, vec![(**a).clone()])));
+            }
         }
         ExprKind::Assign(Some(op), a, b) => {
             walk(a, false);
