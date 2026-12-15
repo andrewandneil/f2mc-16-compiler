@@ -640,9 +640,36 @@ at every level.
   alone. A byte keeps the temporary (NOCSPTRW; gold probe l78s s1-s7).
 - `gt.m = k ? ga : gb;` (a member at a fixed address) is stored in each
   arm from -O 1, as `ga2[3] = ...` already was, not through a register
-  temporary (NOCONDFIXM; gold probe f04_condst b3). `ga2[k] = ...`
-  (b6, the index first into RW0, then `MOVW @RW0+_ga2, A` after the
-  join) is open.
+  temporary (NOCONDFIXM; gold probe f04_condst b3).
+- `ga2[k] = k ? ga : gb;` and `gf[k] = k ? y : x;` (k a parameter, the
+  index scaled): from -O 1 the scaled index first into RW0, the value
+  left in A, then `MOVW @RW0+_ga2, A` / `MOVL @RW0+_gf, A` after the
+  join, no temporary (NOCONDIXS, NOCONDIXF; gold probe f04_condst b6,
+  b7). A float ?: left in A has the line again at the join, as a word's
+  does, and the closing line is then not repeated after the store
+  (NOCONDLAFL; a5, b5, b7). Open: at -O 0 b6 and b7.
+- condsplit widened (-O 4, -K): a float as well as a word
+  (NOCONDSPLITF; f04_condst a5), through a global pointer not volatile
+  (NOCONDSPLITG), and a member through the pointer, not a bitfield
+  (NOCONDSPLITM): the pointer loaded in each arm, the store after the
+  join (gold u35 t.c t1-t6, m.c m1-m6; probe l78t). A bitfield (m4) is
+  not split by the original; ours differs there anyway (open). Only with
+  near data and the conditional as wide as the store: `p->e = (int)(b >=
+  0 ? b >> 1 : -(b >> 1))`, b long, compact model, keeps its conditional
+  (NOCSNEAR; bug case member-cond-shift-crash).
+- Wrong code found and fixed (master too): a leaf's if/else whose arms
+  each store through the same pointer (`if (k) p->n = ga; else p->n =
+  gb;`, -O 1 up) had the arms' RW4 spans (t4m..t4n) made RW0, two spans
+  being too many, while the store cross-jumped after the join kept RW4,
+  never loaded. Cross-jumping now wraps the merged copy in a span marked
+  as joining the ones it came from (`t4jN`), and the spans count as one:
+  RW4 kept, as the original does (NOXJT4; gold u35 w.c w1, w2; l78t).
+- Open (l78t t1, t2, t5, m5 at -O 1 and -O 3): a word ?: stored through
+  a global pointer: the original reads the pointer into RW0 (RW4 with a
+  displacement) before the test, the value left in A. Ours makes the
+  `.lq` copy (NOCONDTMPP) but it is folded back into the global by
+  codegen when the value has no temporary (with NOCONDTMPPW set it
+  stays, in RW1); no switch finds the fold.
 - Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
   in an `if`'s else arm whose condition reads x1, a float local copy of a
   kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the

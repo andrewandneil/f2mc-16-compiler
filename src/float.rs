@@ -5610,6 +5610,12 @@ pub(crate) fn id_cast(ty: &crate::ast::Ty, e: &Expr, m: &crate::ast::Model) -> b
 /// Optimized: a float ?: of floats stored through an address, as a long
 /// one: each arm's value left in A, no temporary (NOCONDLAF; probe l74h
 /// h1 at -O 1: `ps->f = gi ? b : gf[1]`; fuzz seed 1028 f4).
+thread_local! {
+    /// A float ?: left in A had the line again at its join: the closing
+    /// line is not repeated after the store (NOCONDLAFL).
+    pub(super) static FJOIN: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
 pub(super) fn condla_float(l: &Expr, r: &Expr) -> bool {
     std::env::var("NOCONDLAF").is_err() && !dbl(&l.ty) && l.ty.is_float() && !dbl(&r.ty) && r.ty.is_float()
         && matches!(&strip_casts(r).kind, ExprKind::Cond(_, a, b) if strip_casts(r).ty.is_float() && !dbl(&strip_casts(r).ty) && !dbl(&a.ty) && !dbl(&b.ty))

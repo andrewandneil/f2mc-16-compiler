@@ -2552,6 +2552,32 @@ fn cond_temp(s: &mut Stmt) {
     let ExprKind::Assign(None, l, r) = &e.kind else { return };
     let ExprKind::Cond(..) = &strip_casts(r).kind else { return };
     let cv = strip_casts(r);
+    // (a float stored to a global array's element indexed by a scaled
+    // parameter: the index into a register first, the value from A
+    // (NOCONDIXF; gold probe f04_condst b7))
+    if std::env::var("NOCONDIXF").is_err() && OPT_LEVEL.with(|o| o.get()) >= 1 && { let f4 = |t: &Ty| t.is_float() && t.size(&Default::default()) == 4; f4(&l.ty) && f4(&r.ty) && matches!(&cv.kind, ExprKind::Cond(_, a, b) if f4(&cv.ty) && f4(&a.ty) && f4(&b.ty)) } {
+        if let ExprKind::Deref(p) = &l.kind {
+            if let ExprKind::Bin(BinOp::Add, x, y) = &p.kind {
+                let g = |z: &Expr| matches!(&z.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global));
+                let sc = |z: &Expr| z.ty.size(&Default::default()) == 2 && matches!(&strip_casts(z).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, a, k) if matches!(&strip_casts(a).kind, ExprKind::Var(v) if v.borrow().param) && const_val(k).is_some());
+                let (gx, o) = if g(x) && sc(y) { (true, y) } else if g(y) && sc(x) { (false, x) } else { (false, x) };
+                if gx || g(y) && sc(x) {
+                    let mut ti = atemp(&o.ty);
+                    if let ExprKind::Var(v) = &ti.kind {
+                        v.borrow_mut().name = ".lv".into();
+                    }
+                    ti.line = line;
+                    let pre = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(ti.clone()), o.clone()), ty: o.ty.clone(), line });
+                    let base = if gx { x.clone() } else { y.clone() };
+                    let np = Expr { kind: ExprKind::Bin(BinOp::Add, base, Box::new(ti)), ty: p.ty.clone(), line: p.line };
+                    let l2 = Expr { kind: ExprKind::Deref(Box::new(np)), ty: l.ty.clone(), line: l.line };
+                    let st = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(l2), r.clone()), ty: e.ty.clone(), line: 0 });
+                    *s = Stmt::Block(vec![pre, st], line, 0);
+                    return;
+                }
+            }
+        }
+    }
     if matches!(r.kind, ExprKind::Cond(..)) && matches!(l.kind, ExprKind::Var(_)) {
         return;
     }
@@ -2592,6 +2618,7 @@ fn cond_temp(s: &mut Stmt) {
     // register first)
     let mut l2 = (**l).clone();
     let mut pre = vec![];
+    let mut ixs = false;
     if std::env::var("NOCONDIX").is_err() {
         if let ExprKind::Deref(p) = &mut l2.kind {
             if let ExprKind::Bin(BinOp::Add, x, y) = &mut p.kind {
@@ -2602,7 +2629,12 @@ fn cond_temp(s: &mut Stmt) {
                 let lix = |o: &Expr| matches!(&o.kind, ExprKind::Cast(z, _) if matches!(&z.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.param && !b.name.starts_with('.') && !b.global && b.storage != Storage::Static && b.ty.size(&Default::default()) == 1 }));
                 let o = if g(x) { Some(y) } else if g(y) { Some(x) } else if la(x) && lix(y) { Some(y) } else if la(y) && lix(x) { Some(x) } else { None };
                 if let Some(o) = o {
-                    if (matches!(&strip_casts(o).kind, ExprKind::Var(v) if v.borrow().param) || lix(o)) && o.ty.size(&Default::default()) == 2 {
+                    // (a parameter scaled by the element size too (NOCONDIXS;
+                    // gold probe f04_condst b6))
+                    let pv = |z: &Expr| matches!(&strip_casts(z).kind, ExprKind::Var(v) if v.borrow().param);
+                    let scaled = std::env::var("NOCONDIXS").is_err() && matches!(&strip_casts(o).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, a, k) if pv(a) && const_val(k).is_some());
+                    if (pv(o) || scaled || lix(o)) && o.ty.size(&Default::default()) == 2 {
+                        ixs = scaled && !pv(o);
                         let mut ti = atemp(&o.ty);
                         if let ExprKind::Var(x) = &ti.kind {
                             x.borrow_mut().name = ".lv".into();
@@ -2614,6 +2646,13 @@ fn cond_temp(s: &mut Stmt) {
                 }
             }
         }
+    }
+    // (the scaled index first: a word stored straight from A, no
+    // temporary (NOCONDIXS; gold probe f04_condst b6))
+    if ixs && l2.ty.size(&Default::default()) == 2 && cv.ty.size(&Default::default()) == 2 && !is_bitfield(&l2) && !reuse {
+        pre.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(l2), r.clone()), ty: e.ty.clone(), line: 0 }));
+        *s = Stmt::Block(pre, line, 0);
+        return;
     }
     // (the store's pointer first, in a register of its own (NOCONDTMPP;
     // gold probe cq c1-c9))
@@ -4327,9 +4366,19 @@ fn cross_jump_x(mut body: Vec<Line>, only_bra: bool) -> Vec<Line> {
                     }
                 }
             }
+            // (each way in leaving a statement's RW4 span (t4m..t4n): the
+            // merged copy a span of its own, joined to theirs (NOXJT4;
+            // wrong code before: the spans' RW4 made RW0, the copy left
+            // with RW4; gold u35 w.c w1, w2))
+            let mut moved = moved;
+            if std::env::var("NOXJT4").is_err() && preds.iter().zip(&tails).all(|(&e, t)| body[t[0] + 1..e].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}t4n"))) {
+                let k = moved.iter().position(|l| !matches!(l, Line::Dbg(_))).unwrap_or(0);
+                moved.insert(k, Line::Dbg(format!("\u{0}t4j{}", preds.len())));
+                moved.insert(k, Line::Dbg("\u{0}t4m".into()));
+                moved.push(Line::Dbg("\u{0}t4n".into()));
+            }
             // after the label's first line marker
             let mut at = i + 1;
-            let mut moved = moved;
             if matches!(body.get(at), Some(Line::Dbg(d)) if d.contains("._LINE")) {
                 at += 1;
             } else if body[at..].iter().all(|l| matches!(l, Line::Dbg(_))) {

@@ -37,6 +37,12 @@ fn strip(e: &Expr) -> &Expr {
 
 /// The address a local's or parameter's pointer: `*p`, `*(p + k)`.
 fn local_target(l: &Expr) -> bool {
+    // (a member through the pointer too, not a bitfield (NOCONDSPLITM; gold
+    // u35 t.c t1, t4))
+    let l = match &strip(l).kind {
+        ExprKind::Member(y, _, _, None) if std::env::var("NOCONDSPLITM").is_err() && matches!(y.kind, ExprKind::Deref(_)) => &**y,
+        _ => l,
+    };
     let ExprKind::Deref(a) = &strip(l).kind else { return false };
     let mut a = strip(a);
     if let ExprKind::Bin(BinOp::Add | BinOp::Sub, x, k) = &a.kind {
@@ -45,7 +51,11 @@ fn local_target(l: &Expr) -> bool {
         }
         a = strip(x);
     }
-    matches!(&a.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !b.addr_taken && matches!(b.storage, Storage::Auto | Storage::Register | Storage::None) && !b.name.starts_with('.') })
+    // (or a global pointer, not volatile (NOCONDSPLITG; gold u35 t.c t1-t6))
+    // (near data, a near pointer only (NOCSNEAR; bug case member-cond-shift-crash,
+    // compact: kept a conditional))
+    matches!(&a.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.name.starts_with('.') && (std::env::var("NOCSNEAR").is_ok() || !crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) && !b.ty.is_far_ptr(&Default::default())) && (!b.global && !b.addr_taken && matches!(b.storage, Storage::Auto | Storage::Register | Storage::None)
+        || b.global && b.ty.is_ptr() && !b.ty.is_array() && b.ty.q & Q_VOLATILE == 0 && std::env::var("NOCONDSPLITG").is_err()) })
 }
 
 fn split(s: &mut Stmt) {
@@ -64,14 +74,18 @@ fn split(s: &mut Stmt) {
             let ty = &l.ty;
             // (a byte: not; its value put in a temporary first, RW4, the
             // conditional kept (gold l78s s7))
-            if !ty.is_integer() || ty.size(&Default::default()) != 2 || !local_target(l) || ![&**l, &**c, &**x, &**y].iter().all(|z| quiet(z)) {
+            // (a float too (NOCONDSPLITF; gold probe f04_condst a5))
+            let fl = ty.is_float() && ty.size(&Default::default()) == 4 && std::env::var("NOCONDSPLITF").is_err();
+            // (the conditional as wide as the store (NOCSNEAR))
+            let cw = std::env::var("NOCSNEAR").is_ok() || strip(r).ty.size(&Default::default()) == ty.size(&Default::default());
+            if !(ty.is_integer() && ty.size(&Default::default()) == 2 || fl) || !cw || !local_target(l) || ![&**l, &**c, &**x, &**y].iter().all(|z| quiet(z)) {
                 return;
             }
             let line = e.line;
             let arm = |v: &Expr| {
                 let mut v = v.clone();
                 let m = Default::default();
-                if v.ty.size(&m) != ty.size(&m) || v.ty.is_signed() != ty.is_signed() || !v.ty.is_integer() {
+                if v.ty.size(&m) != ty.size(&m) || v.ty.is_signed() != ty.is_signed() || v.ty.is_integer() != ty.is_integer() || v.ty.is_float() != ty.is_float() {
                     v = Expr { kind: ExprKind::Cast(Box::new(v), true), ty: ty.clone(), line };
                 }
                 Stmt::Expr(Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(v)), ty: ty.clone(), line })

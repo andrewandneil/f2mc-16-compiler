@@ -5895,7 +5895,9 @@ impl<'a> Gen<'a> {
             let inside = |i: usize| spans.iter().any(|&(a, b)| a <= i && i <= b);
             let other = body.iter().enumerate().any(|(i, l)| !inside(i) && matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if tok(a, &["RW0", "RL0", "RW4", "RL2", "R0", "R1"])) || matches!(l, Line::Dbg(d) if d.contains("\"RW4\"") || d.contains("\"RW0\"")));
             let in4 = spans.iter().any(|&(a, b)| body[a..=b].iter().any(|l| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if tok(x, &["RW0", "RL0", "RL2", "R0", "R1"]))));
-            let back = spans.len() > 1 || other || in4;
+            // (a cross-jumped copy's span joins those it came from (NOXJT4))
+            let joined: usize = body.iter().filter_map(|l| match l { Line::Dbg(d) if d.starts_with("\u{0}t4j") => d[4..].parse::<usize>().ok(), _ => None }).sum();
+            let back = spans.len().saturating_sub(joined) > 1 || other || in4;
             if back {
                 for &(a, b) in &spans {
                     for l in body[a..=b].iter_mut() {
@@ -5912,7 +5914,7 @@ impl<'a> Gen<'a> {
                 f.used[0] = u0;
                 f.used[4] = u4;
             }
-            body.retain(|l| !matches!(l, Line::Dbg(d) if d == "\u{0}t4m" || d == "\u{0}t4n"));
+            body.retain(|l| !matches!(l, Line::Dbg(d) if d == "\u{0}t4m" || d == "\u{0}t4n" || d.starts_with("\u{0}t4j")));
         }
         // (a leaf's temporary in RW4 (marked spans) in a function using RW0
         // anyway: RW0, when free there (NOT4R0; probe irq1 p5))
@@ -6183,7 +6185,8 @@ impl<'a> Gen<'a> {
         // (the body ending in code already under the closing line: not again)
         // (only the closing line put there itself: a one-line function's
         // last statement on the same line keeps its own, probe libq1 a3)
-        let dup = std::env::var("NOXJDUP").is_err() && tail.is_empty() && (std::env::var("NOXJDUP1").is_ok() || CLOSE_TAIL.with(|c| c.get()) || {
+        let fjoin = float::FJOIN.with(|c| c.replace(false));
+        let dup = std::env::var("NOXJDUP").is_err() && tail.is_empty() && (std::env::var("NOXJDUP1").is_ok() || CLOSE_TAIL.with(|c| c.get()) || fjoin || {
             fn last_ln(s: &Stmt) -> u32 {
                 match s {
                     Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(0, last_ln),
@@ -15571,10 +15574,14 @@ impl<'a> Gen<'a> {
                 }
                 self.ev(b);
                 self.label(&lend);
-                // (a word's: the line again at the join (NOCONDTMPPW))
-                if e.ty.size(&self.m) == 2 {
+                // (a word's or a float's: the line again at the join
+                // (NOCONDTMPPW; NOCONDLAFL, gold probe f04_condst a5, b5, b7))
+                if e.ty.size(&self.m) == 2 || e.ty.is_float() && std::env::var("NOCONDLAFL").is_err() {
                     if let Some(n) = arm_line {
                         self.line(n);
+                        if e.ty.is_float() {
+                            float::FJOIN.with(|c| c.set(true));
+                        }
                     }
                 }
             }
@@ -33873,7 +33880,7 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
         // (a word ?: stored through a pointer put aside first: each arm's
         // value left in A (NOCONDTMPPW; gold probe cq c2, c4))
         ExprKind::Assign(None, l, r) if std::env::var("NOCONDTMPPW").is_err() && crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1
-            && { fn lq(x: &Expr) -> bool { match &x.kind { ExprKind::Member(y, ..) => lq(y), ExprKind::Deref(p) => matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".lq"), _ => false } } lq(l) }
+            && { fn lq(x: &Expr) -> bool { match &x.kind { ExprKind::Member(y, ..) => lq(y), ExprKind::Deref(p) => matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".lq") || std::env::var("NOCONDIXS").is_err() && { let lv = |z: &Expr| matches!(&strip_casts(z).kind, ExprKind::Var(v) if &*v.borrow().name == ".lv"); let ga = |z: &Expr| matches!(&z.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(var) if var.borrow().global)); matches!(&p.kind, ExprKind::Bin(BinOp::Add, a, b) if ga(a) && lv(b) || lv(a) && ga(b)) }, _ => false } } lq(l) }
             && matches!(&strip_casts(r).kind, ExprKind::Cond(..) if strip_casts(r).ty.size(&m) == 2 && !strip_casts(r).ty.is_float() && r.ty.size(&m) == 2) => {
             skip.push(strip_casts(r) as *const Expr);
             CONDLA.with(|c| c.borrow_mut().insert(strip_casts(r) as *const Expr));
