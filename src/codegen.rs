@@ -19,6 +19,7 @@ mod fhoist;
 mod fprop;
 pub(crate) use fprop::fsink_ok;
 pub(crate) use float::id_cast as fid_cast;
+pub(crate) use float::reload_for_conv as freload_for_conv;
 pub(crate) use float::{fold_float, kswap_pub};
 
 // ---------------------------------------------------------------- output
@@ -16386,12 +16387,17 @@ impl<'a> Gen<'a> {
         // optimized: an unsigned byte promoted to int, then to a long: zero-extended
         if self.level() >= 1 && fs == 2 && ts == 4 && std::env::var("NOZXL").is_err() {
             if let ExprKind::Cast(y, _) = &x.kind {
-                if y.ty.size(&self.m) == 1 && !y.ty.is_signed() && !y.ty.is_float() {
+                if y.ty.size(&self.m) == 1 && !y.ty.is_signed() && !y.ty.is_float() && !float::uch_of_float(y) {
                     self.ev(x);
                     self.emit0("ZEXTW");
                     return;
                 }
             }
+        }
+        if fs == 1 && ts == 4 && !from.is_signed() && float::uch_of_float(x) {
+            self.ev(x);
+            self.emit0("EXTW");
+            return;
         }
         if fs == 1 && ts >= 2 {
             // a byte re-typed by a cast, then widened: extended as the cast type
@@ -23357,7 +23363,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // value first (held while the address is formed)
                 let mut fcall = false;
                 crate::ast::walk_expr(r, &mut |x| fcall |= matches!(x.kind, ExprKind::Call(..)));
-                if !want && self.rt == 0 && matches!(sz, 2 | 4) && !ty.is_struct() && calls_helper(r) && !fcall
+                if !want && self.rt == 0 && matches!(sz, 2 | 4) && !ty.is_struct() && (calls_helper(r) && !fcall || fcall && self.fcall_val_first(&ty))
                     && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_)))
                     && !self.fcond_addr_first(l, r)
                 {

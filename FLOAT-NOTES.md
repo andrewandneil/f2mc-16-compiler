@@ -740,6 +740,31 @@ a reduced probe (named):
   +0.0, as the original folds `0.0 / (-119.0)` (its sign wrong, matched);
   on floats `(a - a) / -2.0f` is -0.0 (NOXMXFOLD; probe l74z t1, y6; fuzz
   seed 1056 f0, whose run printed -0.0 against the original's +0.0).
+- -O 1 and up: a word integer made a float or a double and then a byte
+  (`gc = (float)k`, `guc = (double)k`) is the integer narrowed, no
+  ITOF/FTOI: exact as the wider round trips are (NOFRTRIPN; probe l74r
+  r1, r2, r5, r6; fuzz seed 1056 f2).
+- An unsigned byte made from a float or a double and widened to a long
+  (`return (unsigned char)b;` in a long function) goes as an int widened:
+  `DTOI; ZEXT; EXTW`, not ZEXTW, at every level (NOFUCHL; probe l74r r7,
+  r9, r10; fuzz seed 1064 f1).
+- -O 4 and the -K levels: a float made by a call (its value, or converted
+  from it) stored through a global pointer: the call first, then the
+  pointer in RW0 (`ps->f = f2(...)`; -O 1 to 3 load the pointer first)
+  (NOFCALLVAL; probe l74c c1, c2, c5; fuzz seed 1065 f3; suite l47 t1-t4,
+  l49 t1, o27_parg p1 fixed at -O 4 and both -K levels).
+- -O 1 and up: a variable just stored and then converted by a helper
+  (ITOD, UITOD, ITOF, UITOF, LTOD, ULTOD, LTOF, ULTOF) is read again from
+  memory before the call (word, long or byte, at a symbol), not taken
+  from A as for integer use (NORLCONV; probe l74e2; fuzz seed 1043 f0).
+- -O 1 and up: a float local made a copy of another float (or of a
+  constant) is carried into its reads as a double's copy is (dcopy_prop),
+  its store and frame room gone: `float x1 = a; gf = x1;` stores `a`
+  directly, `LINK #0` (NOSCOPY; probe l74w2, l74x v1-v6; fuzz seed 1049
+  f0). A copy's range runs on past another local's declaration that
+  neither reads it nor changes its source, and into a `return`, for
+  doubles too (NOCOPYDR; l74x x1-x5). Still different: a copy read by
+  another local's declaration (`float z = y;`, x6).
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).
@@ -752,6 +777,12 @@ a reduced probe (named):
 Fresh seeds after the rules above (December 2026): -O 4 1048-1071: 23 of
 24 the same at run time, 1056 then fixed (see the x - x fold); -O 1
 1072-1083: 12 of 12.
+
+Master differences (int code, not wrong) seen with l74c c3 and its
+follow-up: an int call value stored through `ps->i` loads the pointer
+first into RW0 at -O 0 and -O 1 in the original (we store with
+`MOVW A, _ps; MOVW @AL, AH`); at -O 4 `*pi = g2(3)` and `st[gk].i =
+g2(3)` differ too.
 
 Fuzz results with this round's compiler (runtime output compared, our
 compiler against the original, both linked with lib905m.lib):

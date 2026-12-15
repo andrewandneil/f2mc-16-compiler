@@ -3483,20 +3483,26 @@ fn copy_def(s: &Stmt, k: VK) -> Option<Option<Expr>> {
     match s {
         Stmt::Expr(e) => match &e.kind {
             ExprKind::Assign(None, l, r) if matches!(&l.kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) == k) => {
-                let ok = dconst_bits(r).is_some() || matches!(&strip_dcasts(r).kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) != k && dbl(&v.borrow().ty) && v.borrow().ty.q & crate::ast::Q_VOLATILE == 0);
+                let ok = dconst_bits(r).is_some() || matches!(&strip_dcasts(r).kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) != k && same_fl(&v.borrow().ty, &l.ty) && v.borrow().ty.q & crate::ast::Q_VOLATILE == 0);
                 Some(ok.then(|| (**r).clone()))
             }
             _ => None,
         },
         Stmt::Decl(v, _) if std::rc::Rc::as_ptr(v) == k => match &v.borrow().init {
             Some(crate::ast::Init::Expr(r)) => {
-                let ok = dconst_bits(r).is_some() || matches!(&strip_dcasts(r).kind, ExprKind::Var(w) if std::rc::Rc::as_ptr(w) != k && dbl(&w.borrow().ty) && w.borrow().ty.q & crate::ast::Q_VOLATILE == 0);
+                let ok = dconst_bits(r).is_some() || matches!(&strip_dcasts(r).kind, ExprKind::Var(w) if std::rc::Rc::as_ptr(w) != k && same_fl(&w.borrow().ty, &v.borrow().ty) && w.borrow().ty.q & crate::ast::Q_VOLATILE == 0);
                 Some(ok.then(|| r.clone()))
             }
             _ => Some(None).filter(|_| false),
         },
         _ => None,
     }
+}
+
+/// A copy's source of the copy's own kind: both doubles, or (NOSCOPY
+/// unset) both floats.
+fn same_fl(a: &crate::ast::Ty, b: &crate::ast::Ty) -> bool {
+    dbl(a) && dbl(b) || sgl(a) && sgl(b) && a.is_float() && b.is_float() && std::env::var("NOSCOPY").is_err()
 }
 
 /// The plan for `k` in one statement list: (def index, end, source).
@@ -3514,6 +3520,18 @@ fn plan_list(v: &[Stmt], k: VK) -> Option<Vec<(usize, usize, Expr)>> {
                     match &v[j] {
                         Stmt::Expr(e) if !kills(e, &src) => j += 1,
                         Stmt::Empty(_) => j += 1,
+                        // (another local's declaration that neither reads
+                        // k nor changes the source, and a return, which
+                        // ends the list (NOCOPYDR; probe l74x x1-x6))
+                        Stmt::Decl(w, _) if std::rc::Rc::as_ptr(w) != k && std::env::var("NOCOPYDR").is_err() && match &w.borrow().init {
+                            None => true,
+                            Some(crate::ast::Init::Expr(e)) => reads_of(e, k) == Some(0) && !kills(e, &src),
+                            _ => false,
+                        } => j += 1,
+                        Stmt::Return(Some(e), _) if !kills(e, &src) && std::env::var("NOCOPYDR").is_err() => {
+                            j += 1;
+                            break;
+                        }
                         _ => break,
                     }
                 }
@@ -3749,7 +3767,7 @@ pub(crate) fn dcopy_prop(body: &mut Stmt, locals: &[VarRef]) -> Vec<VK> {
     // though nothing reads it now (z3 at -O 1))
     PINNED.with(|p| *p.borrow_mut() = if lv < 3 && std::env::var("NOFPIN").is_err() { touched.clone() } else { vec![] });
     for l in locals {
-        let ok = { let b = l.borrow(); dbl(&b.ty) && !b.addr_taken && b.ty.q & crate::ast::Q_VOLATILE == 0 && b.storage != crate::ast::Storage::Static && !b.name.starts_with('.') };
+        let ok = { let b = l.borrow(); (dbl(&b.ty) || b.ty.is_float() && sgl(&b.ty) && std::env::var("NOSCOPY").is_err()) && !b.addr_taken && b.ty.q & crate::ast::Q_VOLATILE == 0 && b.storage != crate::ast::Storage::Static && !b.name.starts_with('.') };
         if !ok {
             continue;
         }
@@ -4765,7 +4783,11 @@ pub(crate) fn fold_round_trips(body: &mut Stmt) {
                 // (a long too, signed, or from an unsigned word (NOFRTRIPL;
                 // gold probe o34_znest z5))
                 let wide = e.ty.size(&m) == 4 && i.ty.size(&m) <= 2 && (e.ty.is_signed() || !i.ty.is_signed()) && std::env::var("NOFRTRIPL").is_err();
-                if e.ty.is_integer() && x.ty.is_float() && i.ty.is_integer() && (e.ty.size(&m) <= 2 || wide) && i.ty.size(&m) <= 2 && (i.ty.size(&m) < e.ty.size(&m) || i.ty.size(&m) == e.ty.size(&m) && i.ty.is_signed() == e.ty.is_signed()) {
+                // (narrower too, a word to a byte: exact all the same
+                // (NOFRTRIPN; probe l74r r1, r2, r5, r6; fuzz seed 1056 f2:
+                // `gc = (float)k`))
+                let narrow = e.ty.size(&m) == 1 && i.ty.size(&m) == 2 && std::env::var("NOFRTRIPN").is_err();
+                if e.ty.is_integer() && x.ty.is_float() && i.ty.is_integer() && (e.ty.size(&m) <= 2 || wide) && i.ty.size(&m) <= 2 && (narrow || i.ty.size(&m) < e.ty.size(&m) || i.ty.size(&m) == e.ty.size(&m) && i.ty.is_signed() == e.ty.is_signed()) {
                     let i = (**i).clone();
                     let ty = e.ty.clone();
                     *e = if i.ty.size(&m) == ty.size(&m) && i.ty.is_signed() == ty.is_signed() {
@@ -5352,4 +5374,41 @@ impl<'a> Gen<'a> {
         (1..=3).contains(&lv) && !crate::opt::KSIZE_ON.with(|k| k.get()) && !self.cfg.kopts.iter().any(|k| k == "SPEED")
             && std::env::var("NOFCONDADDR").is_err() && condla_float(l, r)
     }
+}
+
+/// An unsigned byte made from a float or a double: widened to a long as
+/// an int is, EXTW after its ZEXT (NOFUCHL; probe l74r r7, r9, r10 at all
+/// levels: `DTOI; ZEXT; EXTW`; fuzz seed 1064 f1).
+pub(crate) fn uch_of_float(x: &Expr) -> bool {
+    if std::env::var("NOFUCHL").is_ok() || x.ty.is_float() || x.ty.size(&crate::ast::Model::default()) != 1 || x.ty.is_signed() {
+        return false;
+    }
+    let mut y: &Expr = x;
+    while let ExprKind::Cast(z, _) = &y.kind {
+        if z.ty.is_float() {
+            return true;
+        }
+        y = z;
+    }
+    false
+}
+
+impl<'a> Gen<'a> {
+    /// -O 4 and the -K levels: a float made by a call (the call's value,
+    /// or converted from it) stored through a pointer: the value first,
+    /// then the pointer, as for a helper's value (NOFCALLVAL; probe l74c
+    /// c1, c2, c5; fuzz seed 1065 f3: `ps->f = f2(...)`).
+    pub(super) fn fcall_val_first(&self, ty: &crate::ast::Ty) -> bool {
+        ty.is_float() && !dbl(ty) && std::env::var("NOFCALLVAL").is_err()
+            && (self.level() >= 4 || crate::opt::KSIZE_ON.with(|k| k.get()) || self.cfg.kopts.iter().any(|k| k == "SPEED"))
+    }
+}
+
+/// -O 1 and up: a word just stored, then converted to a float or a double
+/// by a helper: read again from memory before the call, not taken from A
+/// (NORLCONV; probe l74e2 e4-e8, e10-e13, fuzz seed 1043 f0: `gu = ...; return
+/// (6.92 < (float)gu);` is `MOVW _gu, A; MOVW A, _gu; CALLP UITOD`).
+pub(crate) fn reload_for_conv(rest: &[Line]) -> bool {
+    std::env::var("NORLCONV").is_err()
+        && matches!(rest.iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "CALLP" && matches!(a.as_str(), "ITOD" | "UITOD" | "ITOF" | "UITOF" | "LTOD" | "ULTOD" | "LTOF" | "ULTOF"))
 }

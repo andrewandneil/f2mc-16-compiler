@@ -3543,7 +3543,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let src = &a[3..];
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let vol = out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}volrd"));
-                if !vol && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) {
+                if !vol && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) && !crate::codegen::freload_for_conv(&body[i + 1..]) {
                     continue;
                 }
             }
@@ -3633,7 +3633,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         // probe o40_fqr))
                         || std::env::var("NOFCQRELDC").is_err() && p.starts_with("FTO")))
                     && std::env::var("NOFCQRELD").is_err();
-                if !join && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) {
+                if !join && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVL" && *p == format!("{}, A", &a[3..])) && !(a.starts_with("A, _") && crate::codegen::freload_for_conv(&body[i + 1..])) {
                     continue;
                 }
             }
@@ -3861,7 +3861,7 @@ fn reuse_stored_byte(body: Vec<Line>) -> Vec<Line> {
                     let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                     // (not a volatile loop variable's first test (NOVOLFTP; gold probe vl f3))
                     let vol = std::env::var("NOVOLFTP").is_err() && out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}volrd"));
-                    if !vol && !x.starts_with('#') && !x.starts_with("R") && matches!(prev, Some(Line::Ins(o, p)) if o == "MOV" && *p == format!("{}, A", x)) {
+                    if !vol && !x.starts_with('#') && !x.starts_with("R") && matches!(prev, Some(Line::Ins(o, p)) if o == "MOV" && *p == format!("{}, A", x)) && !(x.starts_with('_') && crate::codegen::freload_for_conv(&body[i + 1..])) {
                         out.push(Line::Ins(if o1 == "MOV" { "ZEXT" } else { "EXT" }.into(), String::new()));
                         // (through a pointer, then masked for a test: the word masked)
                         if o1 == "MOV" && x.starts_with('@') && std::env::var("NORSBT").is_err() {
