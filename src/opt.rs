@@ -1039,6 +1039,11 @@ fn if_to_value(s: &mut Stmt) {
 /// a global) or a store to x ends where the value holds; one reaching back
 /// to the loop's test: none.
 thread_local! {
+    /// the reads of each local before the copies are put in their place
+    static NARUSES: std::cell::RefCell<std::collections::HashMap<VKey, usize>> = Default::default();
+}
+
+thread_local! {
     /// the line markers made for empty statements
     pub static EMPTY_LINES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
@@ -5510,7 +5515,16 @@ fn update(e: &Expr, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
     }
     if let ExprKind::Assign(None, l, r) = &e.kind {
         if let ExprKind::Var(v) = &l.kind {
-            if cands.contains(&vkey(v)) {
+            // (optimized: a global narrowed, the local read twice or
+            // more: not put in its reads' place (NONARPROPG; gold probe cp
+            // c1, c5))
+            let narg = std::env::var("NONARPROPG").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && match &r.kind {
+                ExprKind::Cast(x, _) => r.ty.size(&Default::default()) < x.ty.size(&Default::default()) && x.ty.is_integer()
+                    && matches!(&strip_casts(x).kind, ExprKind::Var(g) if g.borrow().global)
+                    && NARUSES.with(|m| m.borrow().get(&vkey(v)).copied().unwrap_or(0) >= 2),
+                _ => false,
+            };
+            if cands.contains(&vkey(v)) && !narg {
                 if let Some((deps, m)) = simple(r, cands) {
                     if !deps.contains(&vkey(v)) {
                         av.map.push((vkey(v), (**r).clone(), deps, m));
@@ -6071,6 +6085,11 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         COPY_W.with(|m| *m.borrow_mut() = out);
     }
     let mut av = Avail::new();
+    {
+        let mut n0 = std::collections::HashMap::new();
+        count_uses(body, &mut n0);
+        NARUSES.with(|m| *m.borrow_mut() = n0);
+    }
     propagate(body, &mut av, &cands);
     let mut n = std::collections::HashMap::new();
     count_uses(body, &mut n);
@@ -6379,6 +6398,17 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
             first_leaf(a)
         }
         ExprKind::Assign(None, l, r) if matches!(strip_casts(l).kind, ExprKind::Var(_)) => first_leaf(r),
+        // (a global's member, not a bit-field: stored after (NOFLGMEM; ext
+        // ethernet.c inNE2000, gold probe ta t1, t2))
+        ExprKind::Assign(None, l, r) if std::env::var("NOFLGMEM").is_err() && l.ty.size(&Default::default()) <= 2 && !l.ty.is_float() && {
+            let mut x = strip_casts(l);
+            let mut ok = false;
+            while let ExprKind::Member(b, _, _, None) = &x.kind {
+                x = b;
+                ok = true;
+            }
+            ok && matches!(&x.kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))
+        } => first_leaf(r),
         // (an element of a frame array at a constant place: stored after)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLEL").is_err() && const_place(l) => first_leaf(r),
         // (a call's last argument: pushed first)
@@ -6655,16 +6685,35 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     let nn = cs.len() as i64;
                                     (nn >= 6 || std::env::var("NOSWLINKEEP").is_err() && nn >= std::env::var("SWLKN").ok().and_then(|x| x.parse().ok()).unwrap_or(2)) && !(nn >= 6 && cs[cs.len() - 1] - cs[0] + 1 < 2 * nn)
                                 });
+                                // (a volatile read: not moved past anything
+                                // (NOFWDVOL; gold probe ta t5))
+                                let rvol = std::env::var("NOFWDVOL").is_err() && {
+                                    let mut h = false;
+                                    walk_expr(r, &mut |y| h |= y.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&y.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0));
+                                    h
+                                };
+                                // (the variables the value reads: a store to
+                                // one ends the run passed (wrong code before:
+                                // t = g; g = 5; u = t stored 5))
+                                let rreads: Vec<VKey> = { let mut rv = vec![]; walk_expr(r, &mut |y| if let ExprKind::Var(g) = &y.kind { rv.push(vkey(g)); }); rv };
+                                let rmem = { let mut h = false; walk_expr(r, &mut |y| h |= matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, _)) && !matches!(&y.kind, ExprKind::Member(b, ..) if matches!(strip_casts(b).kind, ExprKind::Var(_) | ExprKind::Member(..)))); h };
+                                let base_of = |l2: &Expr| -> Option<VKey> { let mut x = strip_casts(l2); loop { match &x.kind { ExprKind::Var(g) => return Some(vkey(g)), ExprKind::Member(b, ..) => x = strip_casts(b), _ => return None } } };
+                                // (a call made where it stands, its value kept in A: no clash)
+                                let rcall = matches!(strip_casts(r).kind, ExprKind::Call(..));
+                                let clash = |l2: &Expr| -> bool { !rcall && (rmem || base_of(l2).map_or(true, |g| rreads.contains(&g))) };
                                 // (past stores of a nonzero constant to a global byte: A untouched)
                                 let mut j = k + 1;
-                                if std::env::var("NOFWDK").is_err() {
-                                    while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if l2.ty.size(&Default::default()) == 1 && matches!(const_val(r2), Some(c) if c != 0) && matches!(&strip_casts(l2).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static)) && l2.ty.q & Q_VOLATILE == 0)) {
+                                if std::env::var("NOFWDK").is_err() && !rvol {
+                                    while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if !clash(l2) && l2.ty.size(&Default::default()) == 1 && matches!(const_val(r2), Some(c) if c != 0 && (!rcall || std::env::var("NOFWDK16").is_ok() || c as u8 > 15)) && matches!(&strip_casts(l2).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static)) && l2.ty.q & Q_VOLATILE == 0)) {
                                         j += 1;
                                     }
                                 }
                                 // (past a global's one bit set or cleared: A untouched)
-                                if std::env::var("NOFWDBIT").is_err() {
-                                    while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if matches!(const_val(r2), Some(0 | 1)) && matches!(&strip_casts(l2).kind, ExprKind::Member(b2, _, _, Some((_, 1))) if l2.ty.q & Q_VOLATILE == 0 && matches!(&b2.kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static))))) {
+                                // (a volatile one's too, the value read not
+                                // volatile (NOFWDBITV; gold probe ta t4))
+                                let bitv = std::env::var("NOFWDBITV").is_err() && std::env::var("NOFWDVOL").is_err() && !rvol;
+                                if std::env::var("NOFWDBIT").is_err() && !rvol {
+                                    while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if !clash(l2) && matches!(const_val(r2), Some(0 | 1)) && matches!(&strip_casts(l2).kind, ExprKind::Member(b2, _, _, Some((_, 1))) if (l2.ty.q & Q_VOLATILE == 0 || bitv) && { let mut x = strip_casts(b2); while bitv { if let ExprKind::Member(y, _, _, None) = &x.kind { x = strip_casts(y); } else { break; } } matches!(&x.kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static)) }))) {
                                         j += 1;
                                     }
                                 }

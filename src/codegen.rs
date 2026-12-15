@@ -2430,6 +2430,34 @@ impl<'a> Gen<'a> {
         let ExprKind::Deref(p) = &l.kind else { return false };
         // (a long's pointer in memory, not a register (iic at -O 1))
         let pb = match &p.kind { ExprKind::Bin(BinOp::Add, b, _) => b.as_ref(), _ => p.as_ref() };
+        // (optimized: a pointer in the frame: the call first (NOCALLSTF;
+        // ext i2c_Func.c HighDensByteRead, gold probes dc, dc2))
+        if self.level() >= 1 && std::env::var("NOCALLSTF").is_err() && matches!(self.mem_operand(pb), Some(Mem::Frame(_))) {
+            // (the call alone, the pointer at a constant displacement: the
+            // pointer loaded after it, into A for none, else into the
+            // first temporary)
+            if !nested && !l4 && !l.ty.is_far_ptr(&self.m) && l.ty.q & Q_VOLATILE == 0 {
+                if let Some((q, d)) = ptr_disp(l) {
+                    if matches!(strip_casts(q).kind, ExprKind::Var(_)) && !q.ty.is_far_ptr(&self.m) && (0..=127).contains(&d) {
+                        if let Some(pm @ Mem::Frame(_)) = self.mem_operand(q) {
+                            let ty = l.ty.clone();
+                            self.ev(r);
+                            if d == 0 {
+                                self.emit("MOVW", &format!("A, {}", pm.fmt()));
+                                self.emit(if ty.size(&self.m) == 1 { "MOV" } else { "MOVW" }, "@AL, AH");
+                            } else {
+                                let rr = self.rt;
+                                self.use_reg(rr);
+                                self.emit("MOVW", &format!("RW{}, {}", rr, pm.fmt()));
+                                self.store_mem(&Mem::Reg(rr as u8, d), &ty);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         if l4 && matches!(self.mem_operand(pb), Some(Mem::Rv(_)) | None) {
             return false;
         }
@@ -14796,6 +14824,14 @@ impl<'a> Gen<'a> {
                     // (a word in a register: no byte of it read apart, the
                     // word narrowed (NOREGNARROW))
                     let loadable = loadable && !(std::env::var("NOREGNARROW").is_err() && matches!(self.mem_operand(y), Some(Mem::Rv(_))));
+                    // (a volatile or I/O word: read whole, the byte extended
+                    // (NOVOLNARRV; gold probe vn v6))
+                    if xs == 2 && loadable && std::env::var("NOVOLNARRV").is_err() && y.ty.is_integer() && y.ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) != 0 && matches!(self.mem_operand(y), Some(Mem::Sym(..))) {
+                        let m = self.mem_operand(y).unwrap();
+                        self.load_mem(&m, &y.ty);
+                        self.emit0(if signed { "EXT" } else { "ZEXT" });
+                        return;
+                    }
                     if xs == 2 && loadable {
                         // a byte read of the word
                         let m = match self.mem_operand(y) {
@@ -16748,7 +16784,10 @@ impl<'a> Gen<'a> {
         if ts == 1 && fs == 2 {
             // (-O 0: the whole word loaded (NOO0NARW; gold probe nw2 x1-x6,
             // nw w1-w6; ext tftps.c tftps_sendack))
-            if let Some(m @ Mem::Sym(..)) = self.mem_operand(x).filter(|_| self.level() >= 1 || std::env::var("NOO0NARW").is_ok()) {
+            // (optimized: but a volatile or I/O word's read whole
+            // (NOVOLNARRV; gold probe vn v4, v6))
+            let volw = std::env::var("NOVOLNARRV").is_err() && x.ty.is_integer() && x.ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) != 0;
+            if let Some(m @ Mem::Sym(..)) = self.mem_operand(x).filter(|_| (self.level() >= 1 && !volw) || std::env::var("NOO0NARW").is_ok()) {
                 self.load_mem(&m, to);
                 return;
             }
@@ -23246,6 +23285,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 self.store_to(&m, &ty, r);
                                 return;
                             }
+                            // (optimized: a byte global's, the other a call's: the
+                            // global read first, kept over the call (NOBGCALL;
+                            // ext NDD21.c Test0_DIN1, gold probe oc))
+                            if o1 && matches!(m, Mem::Sym(..)) && same_lvalue(a, l) && has_call(b) && std::env::var("NOBGCALL").is_err() && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                                self.store_to(&m, &ty, r);
+                                return;
+                            }
                             let other = if same_lvalue(a, l) {
                                 if sz == 1 && *bop != BinOp::Sub && const_of(b).is_none() {
                                     self.ev(b);
@@ -25127,6 +25173,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             }
                             self.ev(r);
                             self.emit(rmw_ins(bop, 1), &format!("{}, A", m.fmt()));
+                            return;
+                        }
+                        // (optimized: a byte global's, the value a call's: the
+                        // global read first, kept over the call (NOBGCALL; ext
+                        // NDD21.c Test0_DIN1, gold probe oc))
+                        if self.level() >= 1 && sz == 1 && matches!(m, Mem::Sym(..)) && !self.m.far_data && has_call(r) && !r.ty.is_float() && r.ty.size(&self.m) <= 2 && std::env::var("NOBGCALL").is_err() && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                            let tmp = Expr { kind: ExprKind::Bin(bop, Box::new(l.clone()), Box::new(r.clone())), ty: r.ty.clone(), line: l.line };
+                            self.ev(&tmp);
+                            self.store_mem(&m, &ty);
                             return;
                         }
                         if sz == 1 && bop != BinOp::Sub && const_of(r).is_none() && !no_far {

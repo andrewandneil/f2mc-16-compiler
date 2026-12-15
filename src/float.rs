@@ -733,6 +733,9 @@ fn alloc_slot() -> usize {
         }
         if std::env::var("DBGSLOT").is_ok() {
             eprintln!("alloc {} plan={} busy={:?}", i, d.plan, d.busy);
+            if std::env::var("DBGSLOTBT").is_ok() {
+                eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            }
         }
         d.busy[i] = true;
         d.top = d.top.max(i + 1);
@@ -1368,7 +1371,12 @@ impl Planner {
                         free_slot(ta);
                         free_slot(tb);
                     }
-                } else if qf && !heavy(b) {
+                // (as the code: a ?: on the right with an arm worked out
+                // too (NOPQFH; fuzz seed 1250 f1, refused before))
+                } else if qf && dcond2(a) && (!(crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && !heavy(b) && std::env::var("NODCONDFF").is_err()) || std::env::var("NODCONDBOTH0").is_err()) {
+                    self.push(a);
+                    self.push(b);
+                } else if qf && (!heavy(b) || std::env::var("NOPQFH").is_err()) {
                     let ta = (heavy(a) || snap(a)).then(|| {
                         self.push(a);
                         // (-O 0: at the frame's top, above the ?:'s
@@ -1587,6 +1595,11 @@ impl Drop for HeldReset {
 /// A double ?:, under casts (NODCONDOP).
 fn dcondop(e: &Expr) -> bool {
     std::env::var("NODCONDOP").is_err() && matches!(strip_dcasts(e).kind, ExprKind::Cond(..))
+}
+
+/// A double ?: as the left operand when the right is one too (NODCONDBOTH).
+fn dcond2(a: &Expr) -> bool {
+    std::env::var("NODCONDBOTH").is_err() && dcondop(a) && dbl(&strip_dcasts(a).ty)
 }
 
 /// `-(?:)`, a double: the ?: (NODCONDOP).
@@ -1976,13 +1989,19 @@ impl<'a> Gen<'a> {
         // (NODSPILLNEG; probe l66h h12 at -O 0))
         if let ExprKind::Un(UnOp::Neg, x) = &e.kind {
             let x = strip_dcasts(x);
+            // (RW0 holding a pinned address: through RW1, as the original
+            // does (probe l76w w1 at -O 1; at -O 0 the pin's word reloads
+            // RW0, so RW0 is free); RW0 before was wrong code
+            // (fuzz seed 1294 f2 at -O 1: `*pd = (-(double)gu * a) /
+            // (?:)`, the pointer overwritten))
             if std::env::var("NODSPILLNEG").is_err() && heavy(x) && !is_lvalue(x) && dconst_bits(x).is_none() && dbl(&x.ty) && !dcondop(x) {
                 let t = self.d_spill(x);
                 let m = self.d_tmem(t);
-                self.use_reg(0);
-                self.d_addr_to(0, &m);
+                let r = if PIN.with(|p| p.borrow().is_some()) && PINW.with(|c| c.get()).is_none() { 1 } else { 0 };
+                self.use_reg(r);
+                self.d_addr_to(r, &m);
                 self.emit("MOV", "A, #128");
-                self.emit("XOR", "@RW0+7, A");
+                self.emit("XOR", &format!("@RW{}+7, A", r));
                 return t;
             }
         }
@@ -2103,6 +2122,15 @@ impl<'a> Gen<'a> {
             // for a subtraction (NODCONDOP; gold probe o11_ice q6))
             // (-O 0, the planner's held front slot (NODCONDFF))
             let o0 = qf && !heavy(b) && self.level() == 0 && std::env::var("NODCONDFF").is_err();
+            // (a ?: on the left too: each into its own temporary, the left
+            // first, pushed from them, no copy (NODCONDBOTH; probe l76q
+            // q1-q6; fuzz seed 1250 f1))
+            if dcond2(a) && (!o0 || std::env::var("NODCONDBOTH0").is_err()) {
+                let ma = self.d_cond_temp(strip_dcasts(a));
+                let mb = self.d_cond_temp(strip_dcasts(b));
+                self.d_push_mem(&ma, false);
+                self.d_push_mem(&mb, neg);
+            } else {
             let ta = if o0 && heavy(a) && negcond(a).is_none() {
                 self.d_push(a);
                 FRONT_FIRST.with(|c| c.set(true));
@@ -2123,6 +2151,7 @@ impl<'a> Gen<'a> {
                 None => self.d_push(a),
             }
             self.d_push_mem(&mb, neg);
+            }
         } else if comm && !fcopy(b) && heavy(a) && matches!(strip_dcasts(b).kind, ExprKind::Cond(..)) && std::env::var("NODCONDR").is_err() {
             // (a ?: on the right: into its temporary, then the operands in
             // order (gold probe d17_seed4 h4))
@@ -2963,10 +2992,12 @@ impl<'a> Gen<'a> {
                 // place (gold probe l30_negd v6, v7))
                 self.d_copy_temp_from(t, x);
                 let m = self.d_tmem(t);
-                self.use_reg(0);
-                self.d_addr_to(0, &m);
+                // (RW0 pinned: through RW1, as above)
+                let r = if PIN.with(|p| p.borrow().is_some()) && PINW.with(|c| c.get()).is_none() { 1 } else { 0 };
+                self.use_reg(r);
+                self.d_addr_to(r, &m);
                 self.emit("MOV", "A, #128");
-                self.emit("XOR", "@RW0+7, A");
+                self.emit("XOR", &format!("@RW{}+7, A", r));
             }
             return t;
         }
@@ -5399,7 +5430,14 @@ pub(super) fn dcond_pin_case(l: &Expr, r: &Expr) -> bool {
     if fard() || std::env::var("NODCONDPIN").is_ok() || crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 && std::env::var("NODCONDPIN0").is_ok() {
         return false;
     }
-    if !dbl(&l.ty) || !l.ty.is_float() || !matches!(strip_dcasts(r).kind, ExprKind::Cond(..)) {
+    // (or a value with a double ?: anywhere in it (NODCONDPINA; probe l76p
+    // p3-p6 at -O 0 and -O 1))
+    let inner = std::env::var("NODCONDPINA").is_err() && {
+        let mut q = false;
+        crate::ast::walk_expr(r, &mut |x| q |= matches!(x.kind, ExprKind::Cond(..)) && dbl(&x.ty));
+        q
+    };
+    if !dbl(&l.ty) || !l.ty.is_float() || !(matches!(strip_dcasts(r).kind, ExprKind::Cond(..)) || inner) {
         return false;
     }
     let sl = strip_casts(l);

@@ -866,6 +866,29 @@ a reduced probe (named):
   quotient, joins it (`l1 / (r2 * l2)`): `x *= (b / gx) * ((double)a /
   3.0)` is `(b / (gx * 3.0)) * (double)a`. (Probes l74b and l74h were
   overwritten by these by mistake in ba798be and are restored.)
+- Refusal fixed (fuzz seed 1250 f1 at -O 4, "double temporary not
+  planned"): the planner took a double ?: on the right only when it had
+  no worked-out arm, the code generation whatever its arms; now both
+  (NOPQFH).
+- A double ?: on each side of an operation: each into its own temporary,
+  the left first, both pushed from there, no copy of the left (at every
+  level; NODCONDBOTH, NODCONDBOTH0 for -O 0's front slot; probe l76p
+  p5, p6, q1-q6; gold d17_seed4 h4, l37_fold u12, o29_lbl g0 now
+  match). Checked at run time at -O 0, -O 1 and -O 4.
+- -O 0 to -O 3: a double stored through a pointer variable whose value
+  holds a double ?: anywhere, not only at its top: the pointer loaded
+  first and held, as for a ?: value (NODCONDPINA; l76p p3-p6).
+  Not done: an array element's index made first at -O 0 and -O 1
+  (p7), and `gi` known in A after its test in the other arm (q1).
+  Wrong code found by fuzz seed 1294 (-O 1) in this change before it was
+  pushed: `-x`, x worked out, put in a slot and its sign flipped there
+  through RW0 (NODSPILLNEG) while RW0 held the pinned pointer. The
+  same fault was already in the pushed builds for a ?: value
+  (`*pd = gi ? (-(double)gu * a) : b;` at -O 1 to -O 3, probe l76w w1).
+  The original flips the sign through RW1 while RW0 is pinned, and so
+  now do we, in both sign flips (d_spill, d_snap); at -O 0 the pin's
+  word reloads RW0, so RW0 is used there as before. Checked at run time
+  at -O 0, -O 1 and -O 4.
 - A written cast of a float or double to its own type is no cast at all:
   `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
   does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).
