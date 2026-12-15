@@ -507,12 +507,24 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
             // (`-`, all of them subtracted: in the order made (probe l64
             // m45, m60; added: reversed, l37_fold u4))
             let isop = |i: &usize| matches!(peel(hv[*i].0).kind, ExprKind::Bin(..));
-            let nonop: Vec<usize> = idx.iter().copied().filter(|i| !isop(i)).collect();
-            let mut it: Vec<usize> = if f || hv.iter().any(|x| x.1) || std::env::var("NOFRTREEHRA").is_ok() { nonop.into_iter().rev().collect() } else { nonop };
+            // (a local set from a worked-out value: not copied, applied
+            // last (NOFRVARLEAF; fuzz seed 1467 f5 `32.67 / x0`))
+            let isvar = |i: &usize| std::env::var("NOFRVARLEAF").is_err() && matches!(peel(hv[*i].0).kind, ExprKind::Var(..));
+            if std::env::var("NOFRVARLEAF").is_err() {
+                src.retain(|y| !matches!(peel(y).kind, ExprKind::Var(..)));
+            }
+            let nonop: Vec<usize> = idx.iter().copied().filter(|i| !isop(i) && !isvar(i)).collect();
+            // (a constant among the plain terms, `/` or `*`: in the order
+            // made (NOFRTREEHRK; probe l77m h1, h13; fuzz seed 1467 f5 at
+            // -O 4, a different last bit))
+            // (all of them multiplying: l37_fold u9, one dividing, reversed)
+            let kin = std::env::var("NOFRTREEHRK").is_err() && f && v.iter().any(k) && (0..hv.len()).filter(|i| !isvar(i)).all(|i| hv[i].1);
+            let mut it: Vec<usize> = if (f || hv.iter().any(|x| x.1) || std::env::var("NOFRTREEHRA").is_ok()) && !kin { nonop.into_iter().rev().collect() } else { nonop };
             // (operations after the others, in the order made (probe l60
             // a2, l64 m60, t8))
             if std::env::var("NOFROPLAST").is_err() {
                 it.extend(idx.iter().copied().filter(isop));
+                it.extend(idx.iter().copied().filter(isvar));
             } else {
                 it = if f || hv.iter().any(|x| x.1) { idx.iter().rev().copied().collect() } else { idx.clone() };
             }
@@ -530,7 +542,7 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
     }
     // (a double one that divides or is subtracted: copied first into a
     // slot, as for two (NOFRTREEH1; probe l58 v37-v60))
-    if e.ty.size(&crate::ast::Model::default()) == 8 && hv.len() == 1 && !hv[0].1 && std::env::var("NOFRTREEH1").is_err() {
+    if e.ty.size(&crate::ast::Model::default()) == 8 && hv.len() == 1 && !hv[0].1 && std::env::var("NOFRTREEH1").is_err() && !(std::env::var("NOFRVARLEAF").is_err() && matches!(peel(hv[0].0).kind, ExprKind::Var(..))) {
         // (its commutative pairs of plain variables latest-declared first,
         // as for two (NOFROPKEY1; probe l65 q14))
         let mut y = hv[0].0.clone();

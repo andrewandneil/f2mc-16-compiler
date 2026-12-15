@@ -11762,7 +11762,14 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     // nothing jumping back over it)
                     let ldl = |w: u8, s: (usize, usize)| -> bool {
                         let vl = format!("VL{}", w & !1);
+                        // (a word local sharing the pair's word read too
+                        // (NOLDLVW; wrong code before: mrc-rtl
+                        // far-modl-rw0-rl0, i in RW0 after the far pointer
+                        // there died, overwritten by an address in RL0))
+                        let vw = format!("VW{}", w);
+                        let lvw = std::env::var("NOLDLVW").is_err();
                         let Some(last) = body.iter().rposition(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vl))) else { return false };
+                        let last = if lvw { body.iter().rposition(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vw) && reg_tokens(a).iter().any(|t| t.2 == Reg::V(w)))).map_or(last, |x| x.max(last)) } else { last };
                         if last >= s.0 || held.iter().any(|(h, x)| *h == w && x.0 <= s.1 && s.0 <= x.1) {
                             return false;
                         }

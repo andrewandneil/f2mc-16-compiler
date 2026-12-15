@@ -384,7 +384,16 @@ original's output for the probe:
   (`0.0 * d`, `(c - c) * d`); an element is (`gd[1] * 0.0`) (NOZMEMGV;
   probe l77l, all levels).
 Probe l77k (18 variants written after these rules, to test them) matches
-at every level. Debug switch DBGFR prints each chain before and after.
+at every level.
+- Wrong result against the original (one bit of a double, fuzz seed 1467
+  f5 at -O 4, older than these rules): `(32.67 / x0) * (((float)gs.i *
+  (double)gl) * b)`. With a constant among the plain terms and all the
+  worked-out leaves multiplying, they are applied in the order made, not
+  reversed (NOFRTREEHRK; probe l77m h1, h13; one dividing: reversed as
+  before, l37_fold u9). A local double set from a worked-out value (`x0`)
+  is neither copied to a slot nor applied first: applied last, after the
+  operations (NOFRVARLEAF; probe l77n g1, g5, g6, own code in the
+  seed's shape). Debug switch DBGFR prints each chain before and after.
 Left in l65: q79 (the same conversion added then subtracted, one slot:
 the original applies them in source order), q12 (the original factors
 `a * c + d * a` as `(c + d) * a`), and the deeper orders of q3, q8, q19,
