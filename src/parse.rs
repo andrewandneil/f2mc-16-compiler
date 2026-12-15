@@ -2073,7 +2073,7 @@ impl<'a> Parser<'a> {
         };
         let mut cargs = vec![];
         for (k, a) in args.into_iter().enumerate() {
-            let a = self.decay(a);
+            let a = self.decay_top(a);
             if fty.proto && k < fty.params.len() {
                 let pt = fty.params[k].clone();
                 cargs.push(self.convert(a, &pt));
@@ -2262,6 +2262,39 @@ impl<'a> Parser<'a> {
     }
 
     // ---- conversions ----
+    /// A value decayed as a whole (an argument or a value assigned):
+    /// -O 0, a variable row of a global's member array, `&g.m + x`, made
+    /// `(&g + x) + offset`, the offset added last, apart (NOROWTOP; ext
+    /// Uart.c GetPak_Uart memmove(program.Pack_IN_[ch], ...), gold probe rw
+    /// r1, r2, r4); in a subscript or a sum the offset is the symbol's
+    pub fn decay_top(&self, e: Expr) -> Expr {
+        if self.o.o0_memarr && std::env::var_os("NOROWTOP").is_none() {
+            if let (TyKind::Array(el, _), ExprKind::Deref(inner)) = (&e.ty.kind, &e.kind) {
+                if el.is_scalar() && e.ty.q & (Q_FAR | Q_IO | Q_DIRECT | Q_NEAR) == 0 {
+                    if let ExprKind::Bin(BinOp::Add, q, x) = &inner.kind {
+                        if let (ExprKind::Addr(m), None) = (&q.kind, const_of_expr(x)) {
+                            let mut y: &Expr = m;
+                            let mut total = 0i64;
+                            while let ExprKind::Member(bb, _, o2, None) = &y.kind {
+                                total += *o2 as i64;
+                                y = bb;
+                            }
+                            if !std::ptr::eq(y, &**m) && total > 0 && matches!(&y.kind, ExprKind::Var(v) if v.borrow().global) {
+                                let ty = Ty::ptr((**el).clone());
+                                let line = e.line;
+                                let base = self.mk(ExprKind::Addr(Box::new(y.clone())), ty.clone(), line);
+                                let s = self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), x.clone()), ty.clone(), line);
+                                let c = self.mk(ExprKind::Const(total), Ty::int(), line);
+                                return self.mk(ExprKind::Bin(BinOp::Add, Box::new(s), Box::new(c)), ty, line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.decay(e)
+    }
+
     pub fn decay(&self, e: Expr) -> Expr {
         match &e.ty.kind {
             TyKind::Array(el, _) => {
@@ -2487,7 +2520,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn convert(&self, e: Expr, to: &Ty) -> Expr {
-        let mut e = self.decay(e);
+        let mut e = self.decay_top(e);
         // a far row's address taken as a value, `&sym + e1 + e2`: the
         // subscripts summed, the symbol added last (NOFARROWSUM)
         if e.ty.is_ptr() && std::env::var_os("NOFARROWSUM").is_none() {
