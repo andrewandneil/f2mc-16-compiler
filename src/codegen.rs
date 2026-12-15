@@ -2194,6 +2194,10 @@ impl<'a> Gen<'a> {
         // rest of the right side then (NOCALLFIRST; gold probe ca))
         if self.level() >= 1 && sz <= 2 && std::env::var("NOCALLFIRST").is_err() && !self.m.far_data && self.mem_operand(l).is_none()
             && matches!(strip_casts(l).kind, ExprKind::Deref(_)) && !has_call(l) && l.ty.q & Q_VOLATILE == 0
+            // (not `*p`, p a variable: the value, then `MOVW A, p` and
+            // `MOVW @AL, AH`, as the original at -O 4 (NOCFPLAIN; gold
+            // probe c04_pcall q, r, s))
+            && !(std::env::var("NOCFPLAIN").is_err() && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if self.mem_operand(p).is_some() && !p.ty.is_far_ptr(&self.m)))
         {
             let mut calls = 0;
             crate::ast::walk_expr(r, &mut |x| if matches!(x.kind, ExprKind::Call(..)) { calls += 1; });
@@ -2210,7 +2214,12 @@ impl<'a> Gen<'a> {
                 // (past the low temporaries: RW4)
                 let r1 = if self.rt < 2 { self.to_reg() } else { self.use_reg(4); self.emit("MOVW", "RW4, A"); 4 };
                 let rt0 = self.rt;
-                self.rt = if r1 == 4 { 5 } else { 4 };
+                // (the value in RW0: the address in RW1, the other low
+                // temporary (NOCFNEXT; gold probe c04_pcall v); not with
+                // a local in RW0 or RW1 (ext i2c HighDensSequentialRead at
+                // -K SIZE: i in RW0, the value in RW1, the address in RW4))
+                let lowv = self.reg_vars.values().any(|r| *r <= 1);
+                self.rt = if r1 == 4 { 5 } else if std::env::var("NOCFNEXT").is_err() && r1 == 0 && !lowv { 1 } else { 4 };
                 let tm = self.taken_mask;
                 self.taken_mask |= 1 << r1;
                 // (a byte element at `x - k`: the constant into the

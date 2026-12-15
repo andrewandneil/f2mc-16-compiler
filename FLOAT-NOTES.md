@@ -395,6 +395,14 @@ at every level.
   `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
   `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
   DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
+- -O 4 (and -K SIZE, -K SPEED), a call's value stored through a pointer
+  (gold probe c04_pcall, learnt from the original's output): `*pi = h(k)`
+  with pi a variable is the value, then `MOVW A, _pi` and `MOVW @AL, AH`,
+  not the call-first form through RW0 and RW4 (NOCFPLAIN); `pi[k] = h(k)`
+  keeps the value in RW0 and the address in RW1, the next register up,
+  not RW4 (NOCFNEXT), but only with no local in RW0 or RW1 (ext i2c
+  HighDensSequentialRead at -K SIZE: i in RW0, the value in RW1, the
+  address in RW4; the first form of this rule lost it in the ext gate). c04 q, r, s, v and s09 g4 now match; run time SAME.
 - Wrong code (our own; fuzz seed 1523 f0 at -O 1 and up): a constant
   `if` whose dead arm holds a ?: needing a frame temporary. The plan gives
   that temporary no room (size 0, fprop::dead_arm_temps, as the original
