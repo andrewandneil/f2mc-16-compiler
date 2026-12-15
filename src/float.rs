@@ -1962,6 +1962,25 @@ impl<'a> Gen<'a> {
                 self.effect(a);
                 self.d_push(b);
             }
+            // (`(v = E)` as a value, v a double variable: E pushed, stored,
+            // pushed back from v (NODASSIGNV; gold probe l78j j7, the
+            // original's own shared values too))
+            ExprKind::Assign(None, l, r) if matches!(&l.kind, ExprKind::Var(_)) && l.ty.q & Q_VOLATILE == 0 && self.level() >= 1 && std::env::var("NODASSIGNV").is_err() => {
+                // (-O 0 not done: there through a statement temporary,
+                // copied to v, pushed from the temporary (gold u15 v1))
+                self.d_push(r);
+                let m = self.d_mem(l);
+                self.d_pop_mem(&m);
+                // (pushed again, not copied from the stack as a statement's
+                // store read next is)
+                let m = self.d_read_mem(l);
+                self.emit("MOVL", &format!("A, {}", Self::hi(&m)));
+                self.emit("PUSHW", "AH");
+                self.emit("PUSHW", "A");
+                self.emit("MOVL", &format!("A, {}", m.fmt()));
+                self.emit("PUSHW", "AH");
+                self.emit("PUSHW", "A");
+            }
             _ => self.emit("???", "double value"),
         }
     }
@@ -2294,7 +2313,12 @@ impl<'a> Gen<'a> {
             self.emit("XOR", &format!("@RW{}+7, A", r));
             return;
         }
-        let (rd, rs) = if o1 { (1, 4) } else { (0, 1) };
+        // (a compound's element index held in RW1 (ix_pin): RW4 and RW5,
+        // -O 0 RW0 and RW4
+        // (NODNEGIX1; wrong code before: fuzz seed 1790 f3 at -K SIZE,
+        // `gd[(k + 2) & 3] += -b - a`, the index lost to the copy))
+        let held = IXPIN.with(|p| matches!(&*p.borrow(), Some((_, 1, _)))) && std::env::var("NODNEGIX1").is_err();
+        let (rd, rs) = if held && o1 { (4, 5) } else if held { (0, 4) } else if o1 { (1, 4) } else { (0, 1) };
         self.use_reg(0);
         self.use_reg(rd);
         self.use_reg(rs);
@@ -4249,30 +4273,69 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
         });
         hit
     };
+    // (the statement read in: the first of a block, or of an `if` on a
+    // constant other than 0 (NODSTFWDIN; gold u17 y1-y3))
+    fn first_expr(s: &Stmt) -> Option<&Expr> {
+        match s {
+            Stmt::Expr(e) => Some(e),
+            Stmt::Block(v, ..) if std::env::var("NODSTFWDIN").is_err() => v.iter().find(|x| !matches!(x, Stmt::Empty(_))).and_then(first_expr),
+            Stmt::If(c, a, None, _) if std::env::var("NODSTFWDIN").is_err() && (matches!(&c.kind, ExprKind::Const(k) if *k != 0) || matches!(&c.kind, ExprKind::FConst(k) if *k != 0.0)) => first_expr(a),
+            _ => None,
+        }
+    }
+    fn first_expr_mut(s: &mut Stmt) -> Option<&mut Expr> {
+        match s {
+            Stmt::Expr(e) => Some(e),
+            Stmt::Block(v, ..) => v.iter_mut().find(|x| !matches!(x, Stmt::Empty(_))).and_then(first_expr_mut),
+            Stmt::If(_, a, None, _) => first_expr_mut(a),
+            _ => None,
+        }
+    }
+    let calls = |e: &Expr| { let mut f = false; crate::ast::walk_expr(e, &mut |y| f |= matches!(y.kind, ExprKind::Call(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0); f };
     visit_lists_mut(body, &mut |v| {
         let mut i = 0;
         while i + 1 < v.len() {
-            let hit = match (&v[i], &v[i + 1]) {
-                (Stmt::Expr(e1), Stmt::Expr(e2)) => match &e1.kind {
+            let ok1 = match &v[i] {
+                Stmt::Expr(e1) => match &e1.kind {
                     ExprKind::Assign(None, l, r) => {
                         let r = strip_dcasts(r);
                         dbl(&l.ty) && !matches!(l.kind, ExprKind::Var(_)) && l.ty.q & crate::ast::Q_VOLATILE == 0
                             && (!is_lvalue(r) || matches!(r.kind, ExprKind::Var(_)) && fixed(r, true) && r.ty.q & crate::ast::Q_VOLATILE == 0 && std::env::var("NODSTFWDV").is_err()) && dconst_bits(r).is_none() && fixed(l, true)
-                            && reads(e2, l) > 0 && !stores_into(e2, l)
-                            && !matches!(&e2.kind, ExprKind::Assign(_, l2, _) if crate::codegen::same_lvalue(l2, l))
                     }
                     _ => false,
                 },
                 _ => false,
             };
-            if hit {
+            // (the statement reading it: the next, or past statements that
+            // neither read it nor store where it could be, nor call (NODSTFWDGAP;
+            // gold u17 y4))
+            let mut tj = None;
+            if ok1 {
+                let Stmt::Expr(e1) = &v[i] else { unreachable!() };
+                let ExprKind::Assign(None, l, _) = &e1.kind else { unreachable!() };
+                let mut j = i + 1;
+                while j < v.len() {
+                    let Some(e2) = first_expr(&v[j]) else { break };
+                    if reads(e2, l) > 0 {
+                        if !stores_into(e2, l) && !matches!(&e2.kind, ExprKind::Assign(_, l2, _) if crate::codegen::same_lvalue(l2, l)) {
+                            tj = Some(j);
+                        }
+                        break;
+                    }
+                    if std::env::var("NODSTFWDGAP").is_ok() || !matches!(v[j], Stmt::Expr(_)) || calls(e2) || stores_into(e2, l) {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            if let Some(j) = tj {
                 let Stmt::Expr(e1) = v[i].clone() else { unreachable!() };
                 let ExprKind::Assign(None, l, r) = e1.kind else { unreachable!() };
                 let line = e1.line;
                 // (a variable's value stored: the variable read instead)
                 if let ExprKind::Var(_) = strip_dcasts(&r).kind {
                     let src = strip_dcasts(&r).clone();
-                    if let Stmt::Expr(e2) = &mut v[i + 1] {
+                    if let Some(e2) = first_expr_mut(&mut v[j]) {
                         crate::opt::walk_mut(e2, &mut |x| {
                             if same(x, &l) {
                                 *x = Expr { line: x.line, ..src.clone() };
@@ -4293,7 +4356,7 @@ pub(crate) fn dstore_fwd(body: &mut Stmt) {
                 let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), r), ty: l.ty.unqual(), line });
                 let store = Stmt::Expr(Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(t.clone())), ty: l.ty.unqual(), line: 0 });
                 v[i] = Stmt::Block(vec![set, store], line, 0);
-                if let Stmt::Expr(e2) = &mut v[i + 1] {
+                if let Some(e2) = first_expr_mut(&mut v[j]) {
                     // (the temporary the left operand of a sum or product)
                     if std::env::var("NODSTFWDSW").is_err() {
                         crate::opt::walk_mut(e2, &mut |x| {
@@ -4940,6 +5003,24 @@ pub(crate) fn fold_round_trips(body: &mut Stmt) {
                     if let Some(k) = fold_float(e) {
                         *e = k;
                         return;
+                    }
+                }
+            }
+            ExprKind::Assign(None, a, b) => {
+                fold(a);
+                fold(b);
+                // (a float stored, the negation of a +0.0 the folding made
+                // (x - x, x * 0.0): +0.0, as doubles are (NOFNEGZST; probe
+                // l78h m1, m4, m6, n1, nd; fuzz seed 1681 f1 at -O 1; inside
+                // an operation the negation is kept, nc))
+                if crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOFNEGZST").is_err() && b.ty.is_float() && b.ty.size(&crate::codegen::Model::default()) == 4 {
+                    if let ExprKind::Un(crate::ast::UnOp::Neg, y) = &b.kind {
+                        // (or x * 0.0 with x worked out, made 0.0 when it
+                        // is made: x converted, then +0.0 stored (nb))
+                        if dconst_bits(y) == Some(0) || std::env::var("NOFNEGZST2").is_err() && zmul(y).is_some() && znest(y).is_none() {
+                            let y = (**y).clone();
+                            **b = y;
+                        }
                     }
                 }
             }
@@ -5723,6 +5804,41 @@ pub(crate) fn garr_elem(x: &Expr) -> bool {
 pub(crate) fn reload_for_fconv(rest: &[Line]) -> bool {
     std::env::var("NORLFCONV").is_err()
         && matches!(rest.iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "CALLP" && matches!(a.as_str(), "FTOI" | "FTOUI" | "FTOL" | "FTOUL" | "FTOD"))
+}
+
+/// -O 1 and up, after an integer global's constant is carried in (opt
+/// gconst_prop): a float stored that is x * (that constant 0 converted),
+/// negated or not, x free of side effects: +0.0, x not read (NOFZLATE;
+/// probe l78h p1-p4; fuzz seed 1681 f1 at -O 1, `guc = 0.00033;
+/// gf[2] = -((float)gdd * (float)guc);` stores +0.0). A zero written as
+/// 0.0f keeps a worked-out x (`-((float)gdx * 0.0f)` converts gdx: nb),
+/// the fold before (fold_round_trips) is for that.
+pub(crate) fn zero_late(body: &mut Stmt) {
+    if std::env::var("NOFZLATE").is_ok() || crate::opt::OPT_LEVEL.with(|l| l.get()) < 1 {
+        return;
+    }
+    fn izero(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Cast(x, _) if matches!(x.kind, ExprKind::Const(0)) && x.ty.is_integer())
+    }
+    fn pure(e: &Expr) -> bool {
+        e.ty.q & crate::ast::Q_VOLATILE == 0 && !{ let mut f = false; crate::ast::walk_expr(e, &mut |y| f |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0); f }
+    }
+    crate::opt::stmt_exprs_mut(body, &mut |e| {
+        if let ExprKind::Assign(None, _, r) = &mut e.kind {
+            if !(r.ty.is_float() && r.ty.size(&crate::codegen::Model::default()) == 4) {
+                return;
+            }
+            let y = match &r.kind {
+                ExprKind::Un(crate::ast::UnOp::Neg, y) => &**y,
+                _ => &**r,
+            };
+            if let ExprKind::Bin(BinOp::Mul, a, b) = &y.kind {
+                if (izero(a) && pure(b) || izero(b) && pure(a)) && y.ty.size(&crate::codegen::Model::default()) == 4 {
+                    **r = Expr { kind: ExprKind::FConst(0.0), ty: r.ty.clone(), line: r.line };
+                }
+            }
+        }
+    });
 }
 
 /// -O 1 and up: a float or double global set to a constant, read later in

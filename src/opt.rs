@@ -151,6 +151,8 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         gconst_prop(&mut body);
     }
     crate::codegen::fgconst_float(&mut body);
+    // (a float product by an integer global's constant 0 carried in: +0.0)
+    crate::codegen::fzero_late(&mut body);
     // (-O 4, not -K SIZE, the file storing or reading through no parameter or global
     // pointer: a global set from a global struct's member, later reads of
     // the member read the global (NOBFFWD; md_show, probe mdr J1-J5))
@@ -10655,6 +10657,47 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         let pushed_rw0 = matches!(&body[k], Line::Ins(o, a) if o == "PUSHW" && a == "A") && (matches!(body[..k].iter().rev().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVW" && (a == "RW0, A" || a == "VW0, A"))
             || std::env::var("NOPUSHRW0X").is_err() && matches!(body[k + 1..].iter().find(|x| matches!(x, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "MOVEA" && a.starts_with("A, ")));
         if pushed_rw0 || matches!(&body[k], Line::Ins(o, a) if o == "MOVW" && a == "A, RW0") && matches!(body.get(k + 1), Some(Line::Ins(o, a)) if o == "PUSHW" && a == "A") {
+            // (the copy's tail shared by two arms, this one branching to
+            // it: its lines and the tail's kept (NOMOVSBRA; wrong code
+            // before: fuzz seed 1813 f0 at -O 3, a ?: of two double
+            // copies, the first arm's count and RW0's save renamed RW7,
+            // the shared MOVSI counting with RW0))
+            if std::env::var("NOMOVSBRA").is_err() {
+                let mut j = k + 2;
+                let mut span = vec![k, k + 1];
+                let mut done = false;
+                let mut hops = 0;
+                while j < body.len() && hops < 2 {
+                    match &body[j] {
+                        Line::Br(o, _, t) if o == "BRA" => {
+                            span.push(j);
+                            match body.iter().position(|l| matches!(l, Line::Label(n) if n == t)) {
+                                Some(p) if p > j => { j = p; hops += 1; }
+                                _ => break,
+                            }
+                        }
+                        Line::Br(..) | Line::Label(_) if hops == 0 => break,
+                        Line::Ins(o, _) if o.starts_with("CALL") => break,
+                        Line::Ins(o, a) if o == "MOVW" && a == "RW0, A" && matches!(&body[j - 1], Line::Ins(p, q) if p == "POPW" && q == "A") => {
+                            span.push(j);
+                            done = true;
+                            break;
+                        }
+                        _ => span.push(j),
+                    }
+                    j += 1;
+                }
+                if done && hops == 1 && span.iter().any(|&i| matches!(&body[i], Line::Ins(o, _) if o.starts_with("MOVS"))) {
+                    for &i in &span {
+                        let other = matches!(&body[i], Line::Ins(o, a) if !o.starts_with("MOVS") && reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != Reg::W(0) && t.2 != Reg::W(3) && !words(t.2).contains(&0)));
+                        if !other {
+                            fixed[i] = true;
+                        }
+                    }
+                    k += 1;
+                    continue;
+                }
+            }
             if let Some(e) = (k + 2..body.len()).find(|&j| matches!(&body[j], Line::Ins(o, a) if o == "MOVW" && a == "RW0, A") && matches!(&body[j - 1], Line::Ins(o, a) if o == "POPW" && a == "A")) {
                 if body[k..e].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("MOVS"))) && !body[k + 2..e].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
                     // (only RW0's own lines and the copy: another

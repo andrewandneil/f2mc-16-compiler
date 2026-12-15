@@ -445,6 +445,70 @@ at every level.
   gd[1]` is `(fa' / (c * b)) / gd[1]`. A float operation of plain
   objects converted to double counts as a worked-out term (NOFRTREEHF).
   Fuzz seed 1582 f4 (a different last bit) now runs the same.
+- A float store of a negated zero the folding made (probe l78h, learnt
+  from the original's output): `gf[2] = -(a - a)` and `-(x * 0.0f)` with
+  x worked out store +0.0, as doubles already did (NOFNEGZST,
+  NOFNEGZST2); inside an operation the negation is kept and made at run
+  time (`-(gx * 0.0f) + 1.0f`, nc: still open, our order of the FADD
+  operands and our folding of the sum differ). After an integer global's
+  constant is carried in, a float stored as x * (that 0 converted) is
+  +0.0 and x is not read, `(float)gdd` included (NOFZLATE, float.rs
+  zero_late; p1-p4; a written 0.0f keeps a worked-out x: nb). Fuzz seed
+  1681 f1 at -O 1 stored -0.0 where the original stores +0.0.
+- -O 4: a `?:` of doubles in a chain is a worked-out term (NOFRTREEHQ;
+  probe l78i f, g; fuzz seed 1694 f3 at -K SPEED, a different last bit):
+  `180.0 * ((gi ? b : 99.0) * (b * a))` is `((b * 180.0) * q) * a'`. The
+  values now agree; the original makes the `?:` first, then a' into a
+  slot, then the product, and ours makes the product first (open).
+- Where a shared value is set (probe l78j, gold probes u15-u18, learnt
+  from the original's output): not in a statement before its first
+  reader but where it is first read, stored and pushed back, as a
+  written `(t = E)` is: `POPW A; POPW AH; MOVL @RW3+-16, A; ...; PUSHW
+  AH; PUSHW A; MOVL A, @RW3+-16; PUSHW AH; PUSHW A` (NOFCINPLACE; j4);
+  set before the statement still when that statement reads it twice. A
+  run also passes over statements of expressions alone: a block, an
+  `if` on a constant other than 0 (NOFCPASS; j3, fuzz seed 1740 f3 at
+  -O 4, a different last bit). A chain holding a shared value is not
+  reordered at -O 4: `P * (G / (a' * 820.109))` is made in source order
+  (NOFRFCKEEP, freassoc walk; j3).
+- A double assignment used as a value, `b * (t = a * 3.0)`, the target a
+  variable (NODASSIGNV; u15 v1): -O 1 and up the value is pushed, stored
+  and pushed back (not the stack copy `MOVSI SPB, SPB` a statement's
+  store read by the next uses: w1, w2). We refused it before at every
+  level (`???	double value`), master too. -O 0 is still refused: there the
+  original stores to a statement temporary, copies that to t (MOVSI)
+  and pushes from the temporary (open). A float or double local assigned
+  within an expression is named `._SYMBOL "t", V, 12, A, 0`, not in RW0
+  (NOFEMBSYM, fcse::embedded; u18 z1-z5); its later dead stores are not
+  dropped as the original drops them (z2, z4: open).
+- A double stored to a member or through a pointer and read again
+  (dstore_fwd): the read need not be in the next statement; statements
+  between that neither read it, nor call, nor store where it could be
+  are passed over (NODSTFWDGAP; u17 y4), and the reading statement may
+  be the first of a block or of an `if` on a nonzero constant
+  (NODSTFWDIN; y1-y3). Before, `gs.d = b * a; if (1) { gu = gs.d; }`
+  stored gs.d directly and read it back.
+- Debug lines, open: a folded `if` on a float constant (`if (5.55)`),
+  when code comes before it, has its line given again just before the
+  function's closing line, as do the lines of statements before it whose
+  code was dropped (u19 m1, m3, m4, m6, n4, n7-nb, nd, ne; not m2, n5,
+  where the `if` is the first code; j3 in l78j). Not matched yet.
+- Wrong code fixed (fuzz seed 1813 f0 at -O 3): a `?:` of two double
+  copies (`gdd = c ? gd[(k + 1) & 3] : -((double)k / a)`) shares the
+  copy's tail `MOVSI DTB, DTB; POPW A; MOVW RW0, A`; the first arm's RW0
+  save and count were renamed RW7 by the finalisation (opt.rs, a block
+  copy's count kept in RW0 only when the copy and its restore were in a
+  straight line), so the shared MOVSI counted with k and ran over the
+  globals. The arm that branches to the tail is now kept as it is
+  (NOMOVSBRA).
+- Wrong code fixed (fuzz seed 1790 f3 at -K SIZE): `gd[(k + 2) & 3] +=
+  ((-b) - a)` holds the element's index in RW1 (ix_pin); the negated
+  copy of b went through RW1 and RW4 and lost it, the store going to
+  another element. With the index held the original copies through RW4
+  and RW5 (-O 0: RW0 and RW4) (NODNEGIX1; probe l78j j5).
+- The original fails on `gd[k & 3] -= -b;` (k an int parameter, every level):
+  `Internal Error at BE4@r_table.c@create_rn_inf()@443 /*The type is not
+  exist process.*/` (a probe line, dropped from l78j).
 - Loops unrolled whole (src/funroll.rs, NOFULLUNR; learnt from the
   original's output, probes l78a, l78b, l78d): at -O 3 and up, not
   -K SIZE, a `for` whose counter is an int, unsigned or long local, set

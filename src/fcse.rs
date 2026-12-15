@@ -219,8 +219,44 @@ fn named(l: &Expr, var: &VarRef) -> bool {
 }
 
 /// One sharing made in the block, if one can be.
+/// A statement of expressions only, passed over (not shared into): a
+/// block of them, or an `if` on a constant other than 0 (NOFCPASS; fuzz
+/// seed 1740 f3 at -O 4: `(double)a` shared over `if (5.55) { gu = gs.d;
+/// }`, a plain term of the chain then).
+fn flat(s: &Stmt) -> Option<Vec<&Expr>> {
+    if std::env::var("NOFCPASS").is_ok() {
+        return None;
+    }
+    match s {
+        Stmt::Expr(e) => Some(vec![e]),
+        Stmt::Empty(_) => Some(vec![]),
+        Stmt::Block(v, ..) => {
+            let mut out = vec![];
+            for x in v {
+                out.extend(flat(x)?);
+            }
+            Some(out)
+        }
+        Stmt::If(c, a, None, _) if matches!(&c.kind, ExprKind::Const(k) if *k != 0) || matches!(&c.kind, ExprKind::FConst(k) if *k != 0.0) => {
+            let mut out = vec![c];
+            out.extend(flat(a)?);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Its expressions, if one the run takes.
+fn run_item(s: &Stmt) -> Option<Vec<&Expr>> {
+    match stmt_expr(s) {
+        Some(e) => Some(vec![e]),
+        None => flat(s),
+    }
+}
+
 fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
-    // (runs of expression statements and returns)
+    // (runs of expression statements and returns, and statements of
+    // expressions passed over)
     let mut i = 0;
     while i < v.len() {
         if stmt_expr(&v[i]).is_none() {
@@ -228,20 +264,22 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
             continue;
         }
         let mut j = i;
-        while j < v.len() && stmt_expr(&v[j]).is_some() {
+        while j < v.len() && run_item(&v[j]).is_some() {
             j += 1;
         }
         // (each candidate: the statements it is in)
         let mut cs: Vec<(String, usize)> = vec![];
         for s in &v[i..j] {
-            cands(stmt_expr(s).unwrap(), &mut cs);
+            if let Some(e) = stmt_expr(s) {
+                cands(e, &mut cs);
+            }
         }
         cs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         cs.dedup();
         for (key, _) in &cs {
             // (the first statement holding it, then those after while
             // none writes its variables)
-            let Some(first) = (i..j).find(|&k| find(stmt_expr(&v[k]).unwrap(), key).is_some()) else { continue };
+            let Some(first) = (i..j).find(|&k| stmt_expr(&v[k]).map_or(false, |e| find(e, key).is_some())) else { continue };
             let x = find(stmt_expr(&v[first]).unwrap(), key).unwrap().clone();
             let mut vs = vec![];
             shape(&x, &mut vs);
@@ -251,7 +289,13 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
                 continue;
             }
             for k in first + 1..j {
-                let e = stmt_expr(&v[k]).unwrap();
+                let Some(e) = stmt_expr(&v[k]) else {
+                    // (passed over: none of its variables written there)
+                    if run_item(&v[k]).unwrap().iter().any(|e| writes_any(e, &vs)) {
+                        break;
+                    }
+                    continue;
+                };
                 if find(e, key).is_some() {
                     uses += 1;
                     last = k;
@@ -270,11 +314,13 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
             // element or member, e5, e6: a temporary))
             if std::env::var("NOFCVAR").is_err() {
                 if let Some(var) = stored_in(&v[first], key) {
-                    if (first + 1..=last).all(|k| keeps(stmt_expr(&v[k]).unwrap(), &var, k == last)) {
+                    if (first + 1..=last).all(|k| run_item(&v[k]).unwrap().iter().all(|e| keeps(e, &var, k == last))) {
                         let mut t = Expr { kind: ExprKind::Var(var.clone()), ty: x.ty.clone(), line: x.line };
                         t.ty.q &= !Q_VOLATILE;
                         for k in first + 1..=last {
-                            replace(stmt_expr_mut(&mut v[k]).unwrap(), key, &t);
+                            if let Some(e) = stmt_expr_mut(&mut v[k]) {
+                                replace(e, key, &t);
+                            }
                         }
                         return true;
                     }
@@ -294,16 +340,24 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
             if std::env::var("NOFCDEAD").is_err() {
                 if let Some(var) = stored_in(&v[first], key) {
                     let is_v = |l: &Expr| matches!(&l.kind, ExprKind::Var(w) if std::rc::Rc::ptr_eq(w, &var));
-                    if let Some(k0) = (first + 1..j).find(|&k| matches!(&stmt_expr(&v[k]).unwrap().kind, ExprKind::Assign(o, l, _) if is_v(l) && matches!(o, None | Some(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)))) {
-                        let ok = (first + 1..k0).all(|k| keeps(stmt_expr(&v[k]).unwrap(), &var, false)) && matches!(&stmt_expr(&v[k0]).unwrap().kind, ExprKind::Assign(_, _, r) if keeps(r, &var, false)) && matches!(v[k0], Stmt::Expr(_));
+                    if let Some(k0) = (first + 1..j).find(|&k| matches!(stmt_expr(&v[k]).map(|e| &e.kind), Some(ExprKind::Assign(o, l, _)) if is_v(l) && matches!(o, None | Some(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)))) {
+                        // (no statement passed over between: its reads of
+                        // the variable would not be the temporary's)
+                        let ok = (first + 1..k0).all(|k| stmt_expr(&v[k]).map_or(false, |e| keeps(e, &var, false))) && matches!(&stmt_expr(&v[k0]).unwrap().kind, ExprKind::Assign(_, _, r) if keeps(r, &var, false)) && matches!(v[k0], Stmt::Expr(_));
                         if ok {
                             dead = Some((var.clone(), k0));
                         }
                     }
                 }
             }
+            let mut n_first = 0;
             for k in first..=last {
-                replace(stmt_expr_mut(&mut v[k]).unwrap(), key, &t);
+                if let Some(e) = stmt_expr_mut(&mut v[k]) {
+                    let n = replace(e, key, &t);
+                    if k == first {
+                        n_first = n;
+                    }
+                }
             }
             if let Some((ref var, k0)) = dead {
                 let vk = Expr { kind: ExprKind::Var(var.clone()), ty: x.ty.clone(), line: x.line };
@@ -334,7 +388,16 @@ fn once(v: &mut Vec<Stmt>, out: &mut Vec<VarRef>) -> bool {
                 v[first] = Stmt::Expr(set);
                 return true;
             }
-            v.insert(first, Stmt::Expr(set));
+            // (set where it is first read, its value stored and pushed
+            // back (NOFCINPLACE; gold probe l78j j3, j4: `t = E` before the
+            // statement kept E on the stack, the original stores it in
+            // place); before the statement when read twice there)
+            if n_first == 1 && std::env::var("NOFCINPLACE").is_err() {
+                let tk = fkey(&t);
+                replace(stmt_expr_mut(&mut v[first]).unwrap(), &tk, &set);
+            } else {
+                v.insert(first, Stmt::Expr(set));
+            }
             if std::env::var("DBGFCSE").is_ok() {
                 eprintln!("FCSE made {} uses {} stmts {}..={}", key, uses, first, last);
             }
@@ -376,8 +439,66 @@ thread_local! {
 /// value first: probe l78g ea, `a / (b * b) / a` after `gd = b * b` is
 /// `(a / a) / gd`).
 pub fn early(body: &mut Stmt) {
+    let a = assigned_in(body);
+    EMBED.with(|x| *x.borrow_mut() = a);
     let t = if crate::opt::OPT_LEVEL.with(|l| l.get()) >= 1 { cse_float(body) } else { vec![] };
     TEMPS.with(|x| *x.borrow_mut() = t);
+}
+
+thread_local! {
+    /// The float and double locals assigned within an expression.
+    static EMBED: std::cell::RefCell<std::collections::HashSet<*const std::cell::RefCell<Var>>> = std::cell::RefCell::new(Default::default());
+}
+
+/// A float or double local assigned within an expression, its value used:
+/// named in the frame at 0 (NOFEMBSYM; gold u18 z1-z5, probe l78j j7).
+pub fn embedded(v: *const std::cell::RefCell<Var>) -> bool {
+    std::env::var("NOFEMBSYM").is_err() && EMBED.with(|x| x.borrow().contains(&v))
+}
+
+fn assigned_in(body: &Stmt) -> std::collections::HashSet<*const std::cell::RefCell<Var>> {
+    // (the expressions whose value is not used: statements, a for's first
+    // and third, a comma's left)
+    fn roots(s: &Stmt, d: &mut std::collections::HashSet<*const Expr>) {
+        match s {
+            Stmt::Expr(e) => {
+                d.insert(e as *const Expr);
+            }
+            Stmt::Block(v, ..) => v.iter().for_each(|x| roots(x, d)),
+            Stmt::If(_, a, b, _) => {
+                roots(a, d);
+                if let Some(b) = b {
+                    roots(b, d);
+                }
+            }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => roots(b, d),
+            Stmt::For(i, _, st, b, ..) => {
+                for e in [i, st].into_iter().flatten() {
+                    d.insert(e as *const Expr);
+                }
+                roots(b, d);
+            }
+            _ => {}
+        }
+    }
+    let mut d = std::collections::HashSet::new();
+    roots(body, &mut d);
+    walk_stmt(body, &mut |e| {
+        if let ExprKind::Comma(a, _) = &e.kind {
+            d.insert(&**a as *const Expr);
+        }
+    });
+    let mut out = std::collections::HashSet::new();
+    walk_stmt(body, &mut |e| {
+        if let ExprKind::Assign(_, l, _) = &e.kind {
+            if let ExprKind::Var(v) = &l.kind {
+                if !d.contains(&(e as *const Expr)) && v.borrow().ty.is_float() {
+                    out.insert(std::rc::Rc::as_ptr(v));
+                }
+            }
+        }
+    });
+    out
 }
 
 /// The temporaries early made, for the function's locals.

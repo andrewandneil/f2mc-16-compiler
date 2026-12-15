@@ -312,6 +312,9 @@ fn tree(e: &Expr, op: BinOp, f: bool) -> Option<Expr> {
                 // (an operation of the other family, double, of plain
                 // objects (NOFRTREEHB; probe l60 a2, fuzz seed 958))
                 || std::env::var("NOFRTREEHB").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, x, y) if arith(x) && arith(y))
+                // (a ?: of doubles, made first into its slot (NOFRTREEHQ;
+                // probe r33a f, g; fuzz seed 1694 f3 at -K SPEED))
+                || std::env::var("NOFRTREEHQ").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&peel(e).kind, ExprKind::Cond(..))
                 // (a float operation of plain objects converted to double
                 // (NOFRTREEHF; probe l78f w1-w3, fuzz seed 1582 f4))
                 || std::env::var("NOFRTREEHF").is_err() && e.ty.size(&crate::ast::Model::default()) == 8 && matches!(&e.kind, ExprKind::Cast(x, _) if x.ty.is_float() && x.ty.size(&crate::ast::Model::default()) == 4 && matches!(&x.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, p, q) if arith(p) && arith(q))),
@@ -927,6 +930,10 @@ fn walk(e: &mut Expr, in_chain: bool) {
     if root {
         let mut bad = false;
         crate::ast::walk_expr(e, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || y.ty.q & crate::ast::Q_VOLATILE != 0);
+        // (a value shared over statements in it (fcse): left as written
+        // (NOFRFCKEEP; fuzz seed 1740 f3 at -O 4, `(double)a` read again
+        // in the return: `P * (G / (a' * 820.109))` made in source order))
+        crate::ast::walk_expr(e, &mut |y| bad |= std::env::var("NOFRFCKEEP").is_err() && matches!(&y.kind, ExprKind::Var(v) if &*v.borrow().name == ".fc"));
         if !bad {
             let mut src = e.clone();
             if std::env::var("NOFRUNSWAP").is_err() {
