@@ -4651,12 +4651,16 @@ impl<'a> Gen<'a> {
         locs.retain(|l| !bflast.iter().any(|t| std::rc::Rc::ptr_eq(t, l)));
         if std::env::var("NOLCOVER").is_err() && !self.frame_tmps.is_empty() {
             let mut f0 = 0i32;
-            for t in self.frame_tmps.iter().filter(|t| !bflast.iter().any(|b| std::rc::Rc::ptr_eq(b, t))) {
+            // (a value shared over statements (fcse): a local of its own, not
+            // over the statement temporaries (fuzz seeds 1596, 1609 at -O 4:
+            // a statement's slot made over it before its last read))
+            let own = |t: &VarRef| &*t.borrow().name == ".fc";
+            for t in self.frame_tmps.iter().filter(|t| !bflast.iter().any(|b| std::rc::Rc::ptr_eq(b, t)) && !own(t)) {
                 f0 += t.borrow().ty.size(&self.m) as i32;
                 t.borrow_mut().offset = -f0;
             }
             frame = frame.max(f0);
-            locs.retain(|l| !self.frame_tmps.iter().any(|t| std::rc::Rc::ptr_eq(t, l)));
+            locs.retain(|l| !self.frame_tmps.iter().any(|t| std::rc::Rc::ptr_eq(t, l) && !own(t)));
         }
         // word scalars, byte scalars, structs and unions of words, of bytes,
         // then arrays

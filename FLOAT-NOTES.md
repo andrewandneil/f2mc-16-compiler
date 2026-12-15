@@ -429,7 +429,10 @@ at every level.
   value (and keys a conversion by size only), so `b * 3.0` and `b * 5.0`
   were one key, wrong code in the first version (l70z z6); probe r30
   (values differing only in a constant) runs the same at every level,
-  on master too.
+  on master too. The temporary is a local of its own: laid over the
+  statement temporaries, as the other frame temporaries are (NOLCOVER),
+  a statement's slot was made over it before its last read (wrong code
+  in the first version: fuzz seeds 1596, 1609 at -O 4).
 - -O 4, a chain of `/` whose plain terms all divide, one worked-out term
   the dividend, with constants among the divisors or worked-out divisors
   too (NOFRDIVALL2; probe l78f, learnt from the original's output): all
