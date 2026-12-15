@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **15 December 2026**, at commit `8e6663b`.
+Snapshot taken on **15 December 2026**, at commit `17801d2`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 

@@ -182,14 +182,17 @@ a toolchain with no Fujitsu software:
 - [x] Integer helpers the compiler calls: `MULL`, `MULUL`, `DIVW`,
       `DIVUL`, `MODW`, `MODUL` (and `DIVL`, `MODL`)
 - [x] `memcpy`, `memset`, `memcmp`
-- [ ] The rest of the C library the headers declare
+- [x] The rest of the C library the headers declare: all 181 functions,
+      floating point included, in all four memory models (`asm/lib/`, notes
+      in `asm/LIB-NOTES.md`)
 - [x] Floating-point helpers the compiler calls (`asm/lib/rtlfp.asm`,
       `asm/lib/rtlfpc.c`), checked against the original's library
 - [x] Startup code: stack, copying initialised data, clearing
       zero-initialised data, calling `main`, reset vector
-- [ ] Interrupt vector table
-- [ ] Headers: freely licensed replacements for the standard headers and
-      MCU register definitions
+- [x] Interrupt vector table (`#pragma intvect` and `defvect`, as the
+      original)
+- [x] Headers: freely licensed replacements for the standard headers and
+      MCU register definitions (`include/`)
 
 **End-to-end check**
 - [x] Rebuild a complete firmware image with only these tools, and confirm

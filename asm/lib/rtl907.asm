@@ -1,5 +1,6 @@
-; rtl907: a runtime library for F2MC-16LX programs built with fcc907
-; (medium model: far code, near data).
+; rtl907: a runtime library for F2MC-16LX programs built with fcc907.
+; Written for the medium model (far code, near data); mklib.py derives the
+; other models' versions from the markers (see variant() there).
 ;
 ; Written from specifications only: what each routine computes, where its
 ; arguments and results are, and what it must keep, as seen at the
@@ -13,6 +14,14 @@
 ;   DIVW, MODW    AL = AH / AL, AH % AL  (signed 16-bit)
 ; Everything else is kept.
 ;
+; Far data's block copy (called with CALLP in every model; the compiler
+; copies doubles and structs with it when data are far):
+;   MEMCPYFF      arguments pushed as: the count (a word), the source's
+;                 far address, the destination's (each long pushed high
+;                 word first); the caller removes them (ADDSP #10).
+;                 RW4 and RW5 destroyed, as the original's; everything
+;                 else kept.
+;
 ; C functions (arguments on the stack as words, first argument at the
 ; lowest address; the caller removes them):
 ;   void *memcpy(void *d, const void *s, size_t n)
@@ -22,8 +31,10 @@
 	.PROGRAM	rtl907
 	.SECTION	LIBCODE, CODE, ALIGN=1
 
-	.GLOBAL	MULL, MULUL, DIVUL, MODUL, DIVL, MODL, DIVW, MODW
+	.GLOBAL	MULL, MULUL, DIVUL, MODUL, DIVL, MODL, DIVW, MODW, MEMCPYFF
+;@nd-begin
 	.GLOBAL	_memcpy, _memset, _memcmp
+;@nd-end
 
 ; --- multiplication -----------------------------------------------------
 ; The low 32 bits of a product do not depend on the operands' signs:
@@ -231,9 +242,49 @@ udiv_next:
 	DWBNZ	RW1, udiv_loop
 	RET
 
+; --- far block copy -----------------------------------------------------
+; A byte at a time through 24-bit addresses: the destination in RL0, the
+; source in RL2, the count in RW6 (RW0, RW1, RW6, RW7 and A kept).
+MEMCPYFF:
+	LINK	#0
+	PUSHW	A
+	PUSHW	AH
+	PUSHW	(RW0, RW1, RW6, RW7)
+	MOVL	A, @RW3+6
+	MOVL	RL0, A			; destination
+	MOVL	A, @RW3+10
+	MOVL	RL2, A			; source
+	MOVW	A, @RW3+14
+	MOVW	RW6, A			; count
+	CMPW	A, #0
+	BEQ	memcpyff_out
+memcpyff_loop:
+	MOV	A, @RL2
+	MOV	@RL0, A
+	MOVL	A, RL2
+	ADDL	A, #1
+	MOVL	RL2, A
+	MOVL	A, RL0
+	ADDL	A, #1
+	MOVL	RL0, A
+	DWBNZ	RW6, memcpyff_loop
+memcpyff_out:
+	POPW	(RW0, RW1, RW6, RW7)
+	POPW	AH
+	POPW	A
+	UNLINK
+	RETP
+
 ; --- memory functions ---------------------------------------------------
 ; After LINK #0 the arguments are at @RW3+6, +8 and +10 (RW3 addresses
 ; the stack bank by default). Near pointers address the DTB bank.
+; The compiler calls the helpers above with CALLP in every model; the C
+; functions below are called near in the small model, where mklib.py
+; turns RETP into RET and moves the argument offsets down by 2. With far
+; data (compact, large) they are left out: their pointers are far there,
+; and the library has them from the C sources instead.
+;@nd-begin
+;@near-calls
 _memcpy:
 	LINK	#0
 	PUSHW	(RW0)
@@ -286,5 +337,7 @@ memcmp_out:
 	POPW	(RW0-RW2)
 	UNLINK
 	RETP
+
+;@nd-end
 
 	.END

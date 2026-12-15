@@ -10,3 +10,4 @@ pub mod value;
 pub mod abs;
 pub mod link;
 pub mod srec;
+pub mod archive;
