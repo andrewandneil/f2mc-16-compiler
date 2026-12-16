@@ -805,6 +805,14 @@ at every level.
     (NOINLPDIR; `d->sz - qu(d)` reads d->sz through the same RW4). At
     -O 1 the original keeps a copy apart (k1, k2, k5 open).
   - inline_pragma now runs with the level set (it was 0 there).
+  - the value kept for NOINLRFIRST is stored inside the inlined line, before
+    the caller's `._LINE` again.
+  - an inline candidate calling another inline function: inlined in turn
+    also when the arguments went in directly (the repeat counted only
+    copies made) (NOINLREPS; ext fifo.c fifo_push_*'s fifo_is_full).
+  - an inlined value tested (`if (isf(d))`, `!isf(d)`, `?:`): the value made
+    whole, a word narrowed to the byte returned read whole and ZEXT, then
+    `NEGW A` for the flags (NOINLTEST; gold u61 nt.c t1-t5). Probe l79l.
   Probe l79k.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
