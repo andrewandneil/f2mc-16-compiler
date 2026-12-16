@@ -6024,6 +6024,10 @@ fn simple(e: &Expr, cands: &std::collections::HashSet<VKey>) -> Option<(Vec<VKey
             }
             if cands.contains(&vkey(v)) {
                 Some((vec![vkey(v)], false))
+            } else if std::env::var("NOPARAMCP").is_err() && b.param && !b.addr_taken && (b.ty.is_integer() || b.ty.is_ptr()) && b.ty.size(&Default::default()) <= 2 {
+                // (a parameter, its address not taken: copied as a local
+                // (NOPARAMCP; gold u85 cp.c c4))
+                Some((vec![vkey(v)], false))
             } else if b.global || b.storage == Storage::Static {
                 Some((vec![vkey(v)], true))
             } else {
@@ -6228,7 +6232,10 @@ fn update(e: &Expr, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
                     && NARUSES.with(|m| m.borrow().get(&vkey(v)).copied().unwrap_or(0) >= 2),
                 _ => false,
             };
-            if cands.contains(&vkey(v)) && !narg {
+            // (a parameter copied into a temporary of ours: left (gold
+            // probes l78s, l78t, f04_condst b2))
+            let ptemp = v.borrow().name.starts_with('.') && matches!(&strip_casts(r).kind, ExprKind::Var(p) if p.borrow().param && !cands.contains(&vkey(p)));
+            if cands.contains(&vkey(v)) && !narg && !ptemp {
                 if let Some((deps, m)) = simple(r, cands) {
                     if !deps.contains(&vkey(v)) {
                         av.map.push((vkey(v), (**r).clone(), deps, m));
@@ -6366,6 +6373,18 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
         Stmt::Block(v, ..) => {
             for x in v {
                 propagate(x, av, cands);
+            }
+        }
+        // (an if doing nothing: passed over, all known values kept
+        // (NOEMPTYIFAV; gold u85 cp.c c1, c5))
+        Stmt::If(c, a, b, _) if std::env::var("NOEMPTYIFAV").is_err() && crate::codegen::stmt_empty(a) && b.as_deref().map_or(true, crate::codegen::stmt_empty) && crate::codegen::expr_pure(c) && !has_branch(c) => {
+            subst(c, av);
+            // (-O 1: a constant still carried past it, its store kept, as
+            // past any if (gold u84 vk.c k1, k4))
+            let lv1 = (OPT_LEVEL.with(|l| l.get()) == 1 || ks("ifk")) && std::env::var("NOIFKEEP1").is_err() && std::env::var("NOIFKEEPK").is_err();
+            if lv1 {
+                let before = av.crossed.clone();
+                av.crossed = av.map.iter().filter(|x| x.2.is_empty() && !x.3 && const_val(&x.1).is_some()).map(|x| (x.0, av_crossed_line(&before, x.0).unwrap_or(x.1.line))).collect();
             }
         }
         Stmt::If(c, a, b, _) => {

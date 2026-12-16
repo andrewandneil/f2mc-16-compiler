@@ -34174,7 +34174,7 @@ pub(crate) fn fixed_lvalue(e: &Expr) -> bool {
 /// A temporary has the size of the ?: value itself; a spill slot follows
 /// its ?: temporary.
 /// A statement that generates nothing.
-fn stmt_empty(s: &Stmt) -> bool {
+pub(crate) fn stmt_empty(s: &Stmt) -> bool {
     match s {
         Stmt::Empty(_) => true,
         Stmt::Block(v, _, _) => v.iter().all(stmt_empty),

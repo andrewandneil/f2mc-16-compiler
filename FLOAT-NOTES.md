@@ -995,6 +995,17 @@ at every level.
   (NOLCNEST; vm.c m4 at -O 1). Open: `switch (a) {}` with no cases (vw.c
   n3, and its -O 0 test), ve.c w5 (`e = a` copied into the return past an
   empty if), w6 (`return e + f` of two constants not folded).
+- From -O 1 a parameter (address not taken, a word or less) copied into a
+  local is put in the local's reads' place as a local's would be, past
+  stores to memory and calls (NOPARAMCP; gold u85 cp.c c4, pc.c d2-d5,
+  d9). An if doing nothing (pure test, empty arms) is passed over by that
+  propagation, every known value kept (NOEMPTYIFAV; cp.c c1, c5 and
+  l80b w5); at -O 1 a constant is still counted as carried past it, its
+  store kept as past any if (vk.c k1, k4). A parameter copied into a
+  temporary of ours (a ?:'s) is left (probes l78s, l78t, f04_condst b2).
+  Open: pc.c d1, d7 (the parameter written after the copy: the copy takes
+  the parameter's slot, the parameter a register), d6 and d8 at -O 4.
+  Probe l80c.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
