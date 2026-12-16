@@ -64,10 +64,10 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 83/171 | 846/846 (100%) |
-| `-O 1` | 54/171 | 464/780 (59%) |
+| `-O 1` | 54/171 | 466/780 (60%) |
 | `-O 3` | 58/171 | 412/780 (53%) |
 | `-O 4` | 53/170 | 394/764 (52%) |
-| `-K SIZE` | 56/171 | 451/780 (58%) |
+| `-K SIZE` | 56/171 | 452/780 (58%) |
 | `-K SPEED` | 54/170 | 394/764 (52%) |
 
 Every file compiles at every level, so there are no compile failures. The

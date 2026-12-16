@@ -491,18 +491,46 @@ fn local_const(body: &mut Stmt) {
             }
         }
     }
-    let mut todo: Vec<(VKey, Expr, usize)> = vec![];
+    let mut todo: Vec<(VKey, Expr, usize, usize)> = vec![];
     for (i, s) in v.iter().enumerate() {
         let Stmt::Expr(e) = s else { continue };
         let ExprKind::Assign(None, l, r) = &e.kind else { continue };
         let ExprKind::Var(w) = &l.kind else { continue };
         let k = vkey(w);
-        let Some(c) = const_val(strip_casts(r)) else { continue };
+        // (a pointer set to a static's own address, offset none: that
+        // address read instead, but not as the base of a variable index
+        // (NOLCADDR; ext arp.c arp_init, gold probe ca c1-c5, cb d1-d8))
+        let asym = std::env::var("NOLCADDR").is_err() && w.borrow().ty.is_ptr() && sym_addr0(r);
+        let c = match const_val(strip_casts(r)) { Some(c) => c, None if asym => 0, None => continue };
         let b = w.borrow();
-        if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !b.ty.is_integer() || b.ty.size(&Default::default()) > 2 || b.name.starts_with('.') {
+        if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !(b.ty.is_integer() || asym) || b.ty.size(&Default::default()) > 2 || b.name.starts_with('.') {
             continue;
         }
-        if writes.get(&k).copied() != Some(1) || bad.contains(&k) {
+        if bad.contains(&k) {
+            continue;
+        }
+        // (an address: up to the next statement writing the pointer
+        // (NOLCADDRW; gold probe cb d4, d5))
+        let ty = l.ty.clone();
+        if asym {
+            let mut end = v.len();
+            if writes.get(&k).copied() != Some(1) {
+                if std::env::var("NOLCADDRW").is_ok() || v.iter().any(has_label) {
+                    continue;
+                }
+                for (j, x) in v.iter().enumerate().skip(i + 1) {
+                    let mut w = false;
+                    each_expr(x, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind { w |= matches!(&strip_casts(l).kind, ExprKind::Var(q) if vkey(q) == k) }));
+                    if w || matches!(x, Stmt::Label(..)) {
+                        end = j;
+                        break;
+                    }
+                }
+            }
+            todo.push((k, Expr { kind: ExprKind::Cast(Box::new((**r).clone()), true), ty, line: 0 }, i, end));
+            continue;
+        }
+        if writes.get(&k).copied() != Some(1) {
             continue;
         }
         // (not read before it)
@@ -513,15 +541,25 @@ fn local_const(body: &mut Stmt) {
         if early {
             continue;
         }
-        let ty = l.ty.clone();
-        todo.push((k, Expr { kind: ExprKind::Const(c), ty, line: 0 }, i));
+        todo.push((k, Expr { kind: ExprKind::Const(c), ty, line: 0 }, i, v.len()));
     }
-    for (k, c, i) in todo {
-        for s in v[i + 1..].iter_mut() {
+    for (k, c, i, end) in todo {
+        let asym = !matches!(c.kind, ExprKind::Const(_));
+        for s in v[i + 1..end].iter_mut() {
             stmt_exprs_mut(s, &mut |e| {
                 walk_mut(e, &mut |x| {
                     if let ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Addr(..) = &x.kind {
                         return false;
+                    }
+                    // (the base of a variable index kept)
+                    if asym {
+                        if let ExprKind::Bin(BinOp::Add | BinOp::Sub, p, q) = &mut x.kind {
+                            let (pp, ix) = if strip_casts(p).ty.is_ptr() || strip_casts(p).ty.is_array() { (p, q) } else { (q, p) };
+                            if const_val(strip_casts(ix)).is_none() && mentions(pp, k) {
+                                let _ = pp;
+                                return false_walk_ix(ix, k, &c);
+                            }
+                        }
                     }
                     if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) {
                         let line = x.line;
@@ -534,6 +572,41 @@ fn local_const(body: &mut Stmt) {
             });
         }
     }
+}
+
+/// A static's own address, offset none: `&s`, `a`, `&a[0]`.
+fn sym_addr0(e: &Expr) -> bool {
+    fn stat(v: &VarRef) -> bool {
+        let b = v.borrow();
+        (b.global || matches!(b.storage, Storage::Static | Storage::Extern)) && !b.ty.is_func()
+    }
+    match &strip_casts(e).kind {
+        ExprKind::Var(v) => v.borrow().ty.is_array() && stat(v),
+        ExprKind::Addr(x) => match &strip_casts(x).kind {
+            ExprKind::Var(v) => stat(v),
+            ExprKind::Deref(y) => match &strip_casts(y).kind {
+                ExprKind::Var(v) => v.borrow().ty.is_array() && stat(v),
+                ExprKind::Bin(BinOp::Add, a, b) => const_val(strip_casts(b)) == Some(0) && matches!(&strip_casts(a).kind, ExprKind::Var(v) if v.borrow().ty.is_array() && stat(v)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// local_const's address read in a variable index only, the base kept.
+fn false_walk_ix(ix: &mut Expr, k: VKey, c: &Expr) -> bool {
+    walk_mut(ix, &mut |x| {
+        if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) {
+            let line = x.line;
+            let ty = x.ty.clone();
+            *x = Expr { kind: c.kind.clone(), ty, line };
+            return true;
+        }
+        false
+    });
+    true
 }
 
 /// A global stored a constant: read again in the straight code after,
@@ -842,6 +915,15 @@ fn gconst_prop(s: &mut Stmt) {
                                     drop(lb);
                                     let other_g = std::env::var("NOGFWDG").is_err() && same && is_g(lv) && !Rc::ptr_eq(g, lv);
                                     if is_g(g) && (local || other_g) {
+                                        copies.push((g.clone(), lv.clone()));
+                                    }
+                                    // (a local set from a global: reads of the
+                                    // local read the global (NOGFWDL; ext arp.c,
+                                    // gold probe gp p1-p5, mt t1, t2))
+                                    let gb = g.borrow();
+                                    let dl = !gb.global && !gb.param && !matches!(gb.storage, Storage::Extern | Storage::Static) && !gb.addr_taken && gb.ty.q & Q_VOLATILE == 0 && gb.ty.is_integer() && !gb.name.starts_with('.');
+                                    drop(gb);
+                                    if dl && same && is_g(lv) && std::env::var("NOGFWDL").is_err() {
                                         copies.push((g.clone(), lv.clone()));
                                     }
                                 }
@@ -5529,7 +5611,9 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let mut ins = body[i + 2..].iter().filter(|x| !matches!(x, Line::Dbg(_)) && !(lab && matches!(x, Line::Label(_))));
                     let next = ins.next();
                     // (a load into A then an operation on both: the old A read)
-                    let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(_, a)) if a == "A");
+                    // (only an operation on both: a push or a shift reads the
+                    // new A only (NOPDBOTHP; gold probe gp p1, p5))
+                    let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(o, a)) if a == "A" && (std::env::var("NOPDBOTHP").is_ok() || matches!(o.as_str(), "CMPW" | "CMP" | "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "ADD" | "SUB" | "AND" | "OR" | "XOR" | "ADDC" | "SUBC" | "MULUW" | "MULU" | "MULW" | "MUL" | "DIVU" | "DIVUW" | "DIVW" | "DIV" | "XCHW" | "XCH")));
                     let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')

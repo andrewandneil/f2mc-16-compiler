@@ -9911,9 +9911,34 @@ impl<'a> Gen<'a> {
             cline
         } else {
             if let Some(st) = step {
+                // (the body's trailing empty statements: their lines after
+                // the step (NOEMPTYSTEP; ext arp.c arp_init, gold probe em
+                // e1, e4))
+                let mut moved: Vec<Line> = vec![];
+                if self.level() >= 1 && !self.loops_late() && self.cfg.inf.is_none() && std::env::var("NOEMPTYSTEP").is_err() {
+                    let mut ls: Vec<u32> = vec![];
+                    if let Stmt::Block(v, ..) = body {
+                        for x in v.iter().rev() {
+                            match x {
+                                Stmt::Empty(l) if *l != u32::MAX && *l & crate::ast::EMPTY_STMT != 0 && *l & 0x4000_0000 == 0 => ls.push(*l & !crate::ast::EMPTY_STMT),
+                                Stmt::Block(w, ..) if w.is_empty() => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                    ls.reverse();
+                    let n = ls.len();
+                    // (at the start of the markers ending the body)
+                    let isl = |l: &Line| matches!(l, Line::Dbg(s) if s.trim_start_matches('\u{0}').starts_with("._LINE"));
+                    let start = self.out.iter().rposition(|l| !isl(l)).map_or(0, |p| p + 1);
+                    if n > 0 && self.out.len() >= start + n && self.out[start..start + n].iter().zip(ls.iter()).all(|(l, k)| matches!(l, Line::Dbg(s) if s.trim_start_matches('\u{0}') == format!("._LINE\t0, {}", k))) {
+                        moved = self.out.drain(start..start + n).collect();
+                    }
+                }
                 if !self.step_plus1(st) {
                     self.effect(st);
                 }
+                self.out.extend(moved);
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
                 if !o3_skip && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(outstep && std::env::var("NOOSNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first && !(std::env::var("NOSKOPIF").is_err() && !self.loops_late() && ends_open_if(body)) || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
@@ -18992,8 +19017,9 @@ impl<'a> Gen<'a> {
                     Some(m @ Mem::Rv(_)) if self.level() >= 1 && !strip_casts(other).ty.is_signed() && std::env::var("NORVMUL").is_err() => Some(m),
                     // (a signed one too, a parameter's copy never written,
                     // loaded sign-extended (NORVMULS; ext udp.c udp_open,
-                    // gold probe mu m1, m2))
-                    Some(m @ Mem::Rv(_)) if self.level() >= 1 && std::env::var("NORVMULS").is_err() && matches!(&strip_casts(other).kind, ExprKind::Var(v) if crate::opt::PSTAND_RO.with(|s| s.borrow().contains(&std::rc::Rc::as_ptr(v)))) => Some(m),
+                    // gold probe mu m1, m2); any signed one, held extended
+                    // (NORVMULSW; ext arp.c arp_init, gold probe ms s1-s8))
+                    Some(m @ Mem::Rv(_)) if self.level() >= 1 && std::env::var("NORVMULS").is_err() && (std::env::var("NORVMULSW").is_err() || matches!(&strip_casts(other).kind, ExprKind::Var(v) if crate::opt::PSTAND_RO.with(|s| s.borrow().contains(&std::rc::Rc::as_ptr(v))))) => Some(m),
                     _ => None,
                 };
                 if let Some(m) = self.mem_operand(so).filter(|_| so.ty.size(&self.m) == 2).or(rv) {
