@@ -4090,6 +4090,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
                     tmps.extend(crate::opt::cse_ifpmem(&mut b2));
+                    if self.level() >= 1 { tmps.extend(crate::pmem2::cse_pmem2(&mut b2)); }
                     tmps.extend(crate::opt::cse_gpair(&mut b2));
                     // (-O 4 as -K SIZE: the pointer read again (NORAO4))
                     tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE") && (self.level() < 4 || std::env::var("NORAO4").is_ok())));

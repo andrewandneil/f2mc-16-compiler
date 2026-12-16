@@ -15,6 +15,7 @@ mod deadloop;
 mod kmerge;
 mod lex;
 mod loopa;
+mod pmem2;
 mod opt;
 mod parse;
 mod pp;

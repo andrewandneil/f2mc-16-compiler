@@ -10353,6 +10353,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (not a named local held to a branch's target (NOBRHI))
         // (in a leaf function with one kept global address, read fewer than
         // seven times: its named locals kept low)
+        // (a named local beside a kept member (pmem2): low, the member and
+        // what is made after it in RW4/RW5 (NOPMLOW; gold u62 mc.c m1, m5,
+        // ext fifo.c fifo_pull_*))
+        // (only one set before the member is, a pointer kept beside them)
+        let regs: &[u8] = if std::env::var("NOPMLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && !v.borrow().name.starts_with('.')
+            && live.iter().any(|x| vkey(x) != k && deref0.contains(&vkey(x)) && x.borrow().name.starts_with(".cse"))
+            && live.iter().any(|x| &*x.borrow().name == ".pm" && inter.contains(&(k, vkey(x))) && {
+                let first = |q: VKey| fl.nodes.iter().position(|n| n.defs.contains(&q) || n.uses.contains(&q));
+                matches!((first(k), first(vkey(x))), (Some(a), Some(b)) if a < b)
+            }) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOLEAFGN").is_err() && (regs == &[4, 5, 2, 1, 0, 6, 7] || std::env::var("NOLEAFGN2").is_err() && regs == &[4, 5, 1, 2, 0, 6, 7]) && !v.borrow().name.starts_with('.') && !(std::env::var("NOBRHI").is_err() && BRL.with(|m| m.borrow().contains(&k))) && (live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 || std::env::var("NOLEAFGN2").is_err() && live.iter().any(|x| &*x.borrow().name == ".g")) && live.iter().filter(|x| &*x.borrow().name == ".g").all(|x| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(x))).count() < 7) { &[0, 1, 2, 6, 7] } else { regs };
         // (a leaf function with a nested loop, no pointer or common value
         // about: RW6/RW7 before RW1/RW0)

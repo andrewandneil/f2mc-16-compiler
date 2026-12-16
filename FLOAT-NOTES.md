@@ -814,6 +814,18 @@ at every level.
     whole, a word narrowed to the byte returned read whole and ZEXT, then
     `NEGW A` for the flags (NOINLTEST; gold u61 nt.c t1-t5). Probe l79l.
   Probe l79k.
+- A word member of a pointer parameter (never written) read twice or
+  more in a run of plain statements storing only locals and calling
+  nothing (the statement after the run too when its reads come first):
+  read once into a temporary `.pm` (pmem2.rs, NOPMEM2; gold u62 mc.c m1,
+  m5, ext fifo.c fifo_pull_uint8/16_nocheck). Set in place at the first
+  read (`(t = d->m) >> 1`: MOVW A, @RW1+8 / MOVW RW4, A), or before the
+  statement when that read is a right operand (`i & d->m`: MOVW RW4,
+  @RW1+8 first). A named local set before it, beside a kept pointer, goes
+  low (RW0), the temporary and later values in RW4/RW5 (NOPMLOW). Not
+  beside a long local (l3: the original puts the long in RL3, open). Open:
+  m2 (the pointer not kept), m3/m4 (declarations with initialisers).
+  Probe l79m.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
