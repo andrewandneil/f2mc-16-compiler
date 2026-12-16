@@ -1354,7 +1354,8 @@ impl<'a> Parser<'a> {
                     let cl = self.line();
                     self.expect(")");
                     let b = self.stmt();
-                    let bend = self.prev_line();
+                    // (NOFORIFEND, as for a for)
+                    let bend = if std::env::var("NOFORIFEND").is_err() && open_tail(&b) { self.line() } else { self.prev_line() };
                     return Stmt::While(c, Box::new(b), line, cl, bend);
                 }
                 "do" => {
@@ -1384,7 +1385,9 @@ impl<'a> Parser<'a> {
                     let cl = if std::env::var("NOFORCPLINE").is_err() { self.line() } else { cl0 };
                     self.expect(")");
                     let s = self.stmt();
-                    let bend = self.prev_line();
+                    // (a body an if without an else: the next token read for one, its
+                    // line the end's (NOFORIFEND; gold probe w7 b2, b3, b5))
+                    let bend = if std::env::var("NOFORIFEND").is_err() && open_tail(&s) { self.line() } else { self.prev_line() };
                     return Stmt::For(a, b, c, Box::new(s), line, cl, bend);
                 }
                 "switch" => {
@@ -2807,4 +2810,15 @@ thread_local! {
     /// each variable's references in the whole file (by its cell's
     /// address): the original's count, never reset between functions
     pub static REF_COUNT: RefCell<std::collections::HashMap<usize, u32>> = Default::default();
+}
+
+/// A statement whose parse ends by reading the token after it: an if
+/// without an else (looked for), at the end of an else or a loop's body.
+fn open_tail(s: &Stmt) -> bool {
+    match s {
+        Stmt::If(_, _, None, _) => true,
+        Stmt::If(_, _, Some(b), _) => open_tail(b),
+        Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) => open_tail(b),
+        _ => false,
+    }
 }

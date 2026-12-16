@@ -115,7 +115,8 @@ in emission order.
   initial values of initialised variables (DCONST to INIT, DIRCONST to
   DIRINIT), clears DATA, DIRDATA and DIR, and calls `main`. It also supplies
   the reset vector and mode data. The comments at the top list what the
-  link must provide.
+  link must provide. `asm/lib/mklib.py -m small|compact|large` builds the
+  other models' start files and libraries (see `asm/LIB-NOTES.md`).
 
 A typical link:
 

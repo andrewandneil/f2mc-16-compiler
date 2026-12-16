@@ -97,6 +97,41 @@ fn split(s: &mut Stmt) {
     }
 }
 
+thread_local! {
+    static OPEN: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// At SPLIT_MARK: where the if's code starts and the label number it
+/// takes back.
+pub fn mark(at: usize, n: usize) {
+    OPEN.with(|o| o.borrow_mut().push((at, n)));
+}
+
+/// At SPLIT_END: the number taken back may be a label already placed
+/// (an enclosing if's or a loop's: _strinit.c `f->bsize = f->bptr != NULL
+/// ? BUFSIZ : 0;` in an if in a loop, L_27 twice, E4106A). The if's own
+/// label of that number is never branched to (no && or || in the test),
+/// so it is not placed (NOSPLITLAB).
+pub fn end(out: &mut Vec<crate::codegen::Line>) {
+    use crate::codegen::Line;
+    let Some((at, n)) = OPEN.with(|o| o.borrow_mut().pop()) else { return };
+    if std::env::var("NOSPLITLAB").is_ok() || at > out.len() {
+        return;
+    }
+    let name = format!("L_{}", n);
+    if out[at..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == name)) {
+        return;
+    }
+    let mut i = at;
+    while i < out.len() {
+        if matches!(&out[i], Line::Label(t) if *t == name) {
+            out.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 pub fn run(body: &mut Stmt) {
     if std::env::var("NOCONDSPLIT").is_err() {
         split(body);

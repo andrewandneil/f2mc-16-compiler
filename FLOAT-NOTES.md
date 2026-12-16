@@ -657,6 +657,29 @@ at every level.
   near data and the conditional as wide as the store: `p->e = (int)(b >=
   0 ? b >> 1 : -(b >> 1))`, b long, compact model, keeps its conditional
   (NOCSNEAR; bug case member-cond-shift-crash).
+- Fixed: condsplit's if-else takes back one label number (to number its
+  labels as the original numbers the conditional's), and placed its own
+  label of that number even though nothing branches to it. When the
+  number was already an enclosing if's or a loop's label, the output had
+  it twice and the assembler stopped (E4106A). Found by the user merging
+  into master: the library's `_strinit.c`, `f->bsize = f->bptr != NULL ?
+  BUFSIZ : 0;` in an if in a loop, SMALL and MEDIUM at -O 4, -K SIZE and
+  -K SPEED (L_27 twice at -K SIZE). The label is now left out when
+  nothing in the if branches to it (NOSPLITLAB). Medium `-K SIZE`
+  `_strinit` is then identical to the original's output (gold, own copy
+  of the library source). Probe l78w (w1, w2): -K SIZE identical; -O 4
+  differs only in label numbers (the unrolled w1 uses 12 fewer, and in
+  w2 the split if's else is one further on than the original's: open).
+  The gate now compiles and assembles every library source in all four
+  models at every level (`lib ASM FAIL`), which would have caught it.
+- Wrong code found and fixed (master too): at -O 4 and -K a long call
+  result stored through an indexed far address (`h[i] = get0()`, h a
+  frame array of pointers, compact and large) put only the address's
+  low word in RW4 and stored with `MOVL @RW4, A`, so through DTB, not
+  the stack's bank. The "call first, then the address" path now takes
+  near addresses only (NOCALLFAR); far ones go the general way, `MOV
+  ADB, A` / `MOVL ADB:@RW7, A` as at -O 1 (bug case
+  far-member-call-store `_g`; the original drops the dead store there).
 - Wrong code found and fixed (master too): a leaf's if/else whose arms
   each store through the same pointer (`if (k) p->n = ga; else p->n =
   gb;`, -O 1 up) had the arms' RW4 spans (t4m..t4n) made RW0, two spans
