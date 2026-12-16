@@ -373,6 +373,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         return false;
     }
     if cfg.level() >= 1 {
+        opt::OPT_LEVEL.with(|l| l.set(cfg.level()));
         opt::inline_pragma(&mut unit);
     }
     // (the module name: lower case, each character but a letter, digit or

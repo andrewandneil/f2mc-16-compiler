@@ -795,6 +795,17 @@ at every level.
 - From master's merge (its own binary does the same): ext sdo.c at -O 3,
   labels from resetSDOline numbered 4 lower than the original's (getSDO*
   lost on label names only); an `L_66998` label in that file.
+- `#pragma inline` (gold u61 il.c, ext fifo.c fifo_get_free_size):
+  - an inlined value on the right of + - & | ^: made first, kept in the
+    next register, then the left, `OPW A, RWn` (no NEGW) (NOINLRFIRST);
+  - the inlined parameter's copy in RW0 is no bar to the leaf move to
+    RW4/RW5, as a parameter's stand-in (NOLEAFR4I);
+  - from -O 3 and with -K, a caller's own plain parameter as the argument
+    is read in place: the caller's other reads share its register
+    (NOINLPDIR; `d->sz - qu(d)` reads d->sz through the same RW4). At
+    -O 1 the original keeps a copy apart (k1, k2, k5 open).
+  - inline_pragma now runs with the level set (it was 0 there).
+  Probe l79k.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

@@ -25605,7 +25605,11 @@ fn inline_values(unit: &mut crate::parse::Unit) {
             // dropped unread)
             let se = side_effects(a);
             let reads_mem = { let mut r = false; crate::ast::walk_expr(body, &mut |y| r |= matches!(&y.kind, ExprKind::Deref(_)) || matches!(&y.kind, ExprKind::Var(v) if !v.borrow().param)); r };
-            if kaddr || uses == 1 && !(se && reads_mem) || uses == 0 && !se {
+            // (-O 3 up and -K: the caller's own parameter, plain: read in place, so
+            // that it is kept as the caller's other reads of it are
+            // (NOINLPDIR; gold u61 il.c k1, k2, k5))
+            let pdir = std::env::var("NOINLPDIR").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 && matches!(&a.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.param && !vb.addr_taken && vb.ty.q & Q_VOLATILE == 0 && !vb.ty.is_float() && !vb.ty.is_struct() });
+            if kaddr || pdir || uses == 1 && !(se && reads_mem) || uses == 0 && !se {
                 let ty = p.borrow().ty.unqual();
                 let same = |x: &Ty, y: &Ty| x.size(&Default::default()) == y.size(&Default::default()) && x.is_signed() == y.is_signed() && x.is_ptr() == y.is_ptr() && x.is_integer() == y.is_integer();
                 let rv = if same(&a.ty, &ty) { a.clone() } else { Expr { kind: ExprKind::Cast(Box::new(a.clone()), true), ty: ty.clone(), line } };

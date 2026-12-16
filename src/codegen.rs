@@ -6293,7 +6293,9 @@ impl<'a> Gen<'a> {
         // fifo_get_used_size, gold probe u43 v1.c))
         // (the only variable kept: beside another, as NE2000's `buf` in
         // RW1, it stays (ext ethernet.c outNE2000againbuf))
-        let pst = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOLEAFR4P").is_err() && self.reg_vars.len() == 1 && self.promoted.iter().any(|x| x.0 == *k);
+        // (an inlined function's parameter copy the same (NOLEAFR4I; gold
+        // u61 il.c k1-k7, ext fifo.c fifo_get_free_size))
+        let pst = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOLEAFR4P").is_err() && self.reg_vars.len() == 1 && (self.promoted.iter().any(|x| x.0 == *k) || std::env::var("NOLEAFR4I").is_err() && unsafe { (**k).borrow().name.starts_with(".inl") });
         let ctd0 = crate::loopa::CTD0_HIT.with(|c| c.replace(false));
         if self.level() >= 1 && !ctd0 && std::env::var("NOLEAFR4").is_err() && (std::env::var("NOLEAFR4V").is_ok() || !self.reg_vars.iter().any(|(k, &r)| r == 0 && !(ctok && unsafe { &*(**k).borrow().name == ".ct" }) && !pst(k))) {
             let rv01 = self.reg_vars.values().any(|&r| r <= 1);
@@ -18204,6 +18206,27 @@ impl<'a> Gen<'a> {
                         return;
                     }
                 }
+            }
+        }
+        // (an inlined function's value on the right: made first, kept in
+        // RWn, then the left, OPW A, RWn (NOINLRFIRST; gold u61 il.c k1,
+        // k2, k4-k6, ext fifo.c fifo_get_free_size))
+        if self.level() >= 1 && sz == 2 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && !self.m.far_data && std::env::var("NOINLRFIRST").is_err() {
+            let mut sb = strip_casts(b);
+            while let ExprKind::Comma(_, y) = &sb.kind { sb = strip_casts(y); }
+            let isinl = matches!(&sb.kind, ExprKind::Builtin(n, _) if n == "__inl");
+            let bad = |e: &Expr| { let mut v = false; crate::ast::walk_expr(e, &mut |y| v |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Builtin(..)) || y.ty.is_float()); v };
+            if isinl && !bad(a) && !calls_helper(a) && a.ty.size(&self.m) == 2 && b.ty.size(&self.m) == 2 && const_of(a).is_none() {
+                self.ev(b);
+                let r = self.rt;
+                self.use_reg(r);
+                self.emit("MOVW", &format!("RW{}, A", r));
+                self.bump(1);
+                self.ev(a);
+                self.unbump(1);
+                let opn = match op { BinOp::Add => "ADDW", BinOp::Sub => "SUBW", BinOp::And => "ANDW", BinOp::Or => "ORW", _ => "XORW" };
+                self.emit(opn, &format!("A, RW{}", r));
+                return;
             }
         }
         // (-O 0: a volatile word read on the right, a variable or a member
