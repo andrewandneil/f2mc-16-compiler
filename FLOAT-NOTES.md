@@ -835,6 +835,26 @@ at every level.
   read-modify-write for keeping p in a register, as `p->m op= k` did:
   two such and the pointer goes to RW0 (NOPRMWD; gold u65 rd.c r1, r3,
   r4, ext i2c_Func.c bit_in). Probe l79o.
+- A parameter's stand-in read in a loop only as a table row
+  (`T[b][i]`: `b * 64`), live across a call: not placed before a named
+  local as NOPXNP does; the loop counter takes RW0, the parameter RW1
+  (NOPXROW; gold u66 nv.c v6, ns.c n2, ext nmtMaster.c
+  masterReadNodeState). Open: -O 4 n1 (the original never keeps the
+  row offsets `b * 64` there and keeps b; at -O 1/-O 3 it keeps them and
+  leaves b in the frame, as ours; dropping the offsets first on a miss
+  (tried) made ext sdo.c SDOmGR much worse). Open: -O 1 n1/v4/v6 (a hoisted row
+  offset and the counter in the other order), v5 (an unrolled loop: the
+  original keeps the row offsets in RW5/RW4, the parameter in RW2).
+  Probe l79p.
+- WRONG CODE fixed (master too): a byte variable held in a register
+  returned as a byte of the other sign (`signed char f() { unsigned char
+  i; ... return i; }`) was returned without EXT. The original's callers
+  use the whole word (gold u68 cx.c: `if (r9(3) < 0)` is CMPW on A after
+  the call, `return r9(3)` as int is the word unchanged), so i = 200 came
+  back as +200. Now extended as the function's type (EXT, or ZEXT the
+  other way) (NORETRV; gold u68 rz.c z1, z2, z4, ry.c, ext tcp.c
+  tcp_mapsocket). Probe l79q. Open there: y1 prints `MOVX A, #156` where
+  the original has `#-100` (the same value), z4/y2 registers.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

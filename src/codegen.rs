@@ -27515,6 +27515,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return;
             }
         }
+        // (a byte variable held in a register returned as a byte of the
+        // other sign: extended as the function's; the caller reads the
+        // word (NORETRV; gold u68 rz.c z1, z2, z4, cx.c c2; without it a
+        // value from 128 came back positive, wrong code, master too))
+        if let ExprKind::Cast(x, _) = &e.kind {
+            if self.level() >= 1 && std::env::var("NORETRV").is_err() && e.ty.size(&self.m) == 1 && x.ty.size(&self.m) == 1 && e.ty.is_integer() && x.ty.is_integer() && e.ty.is_signed() != x.ty.is_signed() && matches!(&x.kind, ExprKind::Var(v) if self.reg_vars.contains_key(&std::rc::Rc::as_ptr(v))) {
+                self.ev(x);
+                self.emit0(if e.ty.is_signed() { "EXT" } else { "ZEXT" });
+                return;
+            }
+        }
         // (-O 0: a long returned as a byte: loaded whole, extended
         // (NORETL1; ext bootloader OstatokDiv10))
         if let ExprKind::Cast(x, _) = &e.kind {

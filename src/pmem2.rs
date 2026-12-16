@@ -142,3 +142,15 @@ pub fn cse_pmem2(body: &mut Stmt) -> Vec<VarRef> {
     }
     out
 }
+
+/// Whether every read of `k` in `e` is a row scaling, `k * c` or `k << c`
+/// with c constant, and there is one (NOPXROW).
+pub fn scaled_only(e: &Expr, k: VKey) -> bool {
+    let (mut all, mut sc) = (0, 0);
+    walk_expr(e, &mut |x| match &x.kind {
+        ExprKind::Var(v) if vkey(v) == k => all += 1,
+        ExprKind::Bin(BinOp::Mul | BinOp::Shl, a, b) if matches!(&strip(a).kind, ExprKind::Var(v) if vkey(v) == k) && matches!(&strip(b).kind, ExprKind::Const(_)) => sc += 1,
+        _ => {}
+    });
+    sc > 0 && sc == all
+}
