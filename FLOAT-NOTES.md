@@ -672,6 +672,15 @@ at every level.
   w2 the split if's else is one further on than the original's: open).
   The gate now compiles and assembles every library source in all four
   models at every level (`lib ASM FAIL`), which would have caught it.
+- An if-else written without braces as the then arm of an if with an
+  else: from -O 1 the original marks the inner if's line again at the
+  inner join, before the jump over the outer else (`._LINE 5` / `BRA
+  L_27`); with braces it does not, and nor for such an if as the else arm
+  (gold u38 a.c, b.c a1-a7, c.c c1-c7; probe l78x). The same for the if
+  made by condsplit (l78w w2, -K SIZE). NOUNBRIF. Open: an unbraced loop
+  as the then arm (c2, y2 in l78x) has more differences there; l78w w1 at
+  -O 4: the original unrolls the loop and keeps both conditionals
+  unsplit, with label numbers 1 higher.
 - Wrong code found and fixed (master too): at -O 4 and -K a long call
   result stored through an indexed far address (`h[i] = get0()`, h a
   frame array of pointers, compact and large) put only the address's

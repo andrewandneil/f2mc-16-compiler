@@ -7655,6 +7655,22 @@ impl<'a> Gen<'a> {
                     self.bab_skip = std::env::var("NOBABX").is_err() && self.in_late && stmt_falls(b);
                     // (or after its then arm's closing break, the arm more than it; NOBABBRK)
                     self.bab_brk = std::env::var("NOBABBRK").is_err() && matches!(&**a, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2 && matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Break(..))));
+                    // (optimized: the then arm an if-else not in braces: its
+                    // line again at its end, before the jump over the else
+                    // (NOUNBRIF; gold u38 a.c a1, c.c c1, c3, c5-c7, probe
+                    // l78w w2))
+                    if self.level() >= 1 && std::env::var("NOUNBRIF").is_err() {
+                        // (or such an if made from a stored conditional (condsplit))
+                        let inner = match &**a {
+                            Stmt::Block(v, ..) if v.iter().any(|x| matches!(x, Stmt::Empty(l) if *l == crate::condsplit::SPLIT_MARK)) => v.iter().find(|x| matches!(x, Stmt::If(..))).unwrap_or(&**a),
+                            x => x,
+                        };
+                        if let Stmt::If(_, _, Some(_), l2) = inner {
+                            if stmt_falls(a) && *l2 != crate::opt::NOLINE {
+                                self.out.push(Line::Dbg(format!("._LINE\t0, {}", l2)));
+                            }
+                        }
+                    }
                     self.br("BRA", &lend);
                     self.bab_skip = false;
                     self.bab_brk = false;
