@@ -154,3 +154,98 @@ pub fn scaled_only(e: &Expr, k: VKey) -> bool {
     });
     sc > 0 && sc == all
 }
+
+/// A far address anywhere about `e` (its type, or a far array inside).
+fn far_any(e: &Expr, m: &Model) -> bool {
+    let mut f = e.ty.is_far_ptr(m);
+    walk_expr(e, &mut |x| f |= x.ty.is_far_ptr(m) || x.ty.q & Q_FAR != 0 || matches!(&x.kind, ExprKind::Var(v) if v.borrow().ty.q & Q_FAR != 0 || v.borrow().ty.is_far_ptr(m)));
+    f
+}
+
+/// From -O 1, an element at a constant past an index, `base[x + c]`, read
+/// as `(&base[x])[c]`: the scaled constant taken out of the index
+/// (`(base + x * k) + c * k`), placed later in the symbol, a displacement or
+/// an add of its own, as the original (NOIXPLUS; gold u69 mk.c k1-k6, mu.c
+/// u1-u4, mx.c m1).
+pub fn index_plus(body: &mut Stmt, md: &Model) {
+    if md.far_data || std::env::var("NOIXPLUS").is_ok() {
+        return;
+    }
+    // (an index `(x + c) * k` used twice or more: left whole, the
+    // original keeps it, `i * 2 + 14`, for both (NOIXPLUS2; corpus lcd.c
+    // lcd_send_seg_a))
+    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    crate::opt::each_expr(body, &mut |e| walk_expr(e, &mut |x| {
+        if let ExprKind::Bin(BinOp::Mul, ix, k) = &x.kind {
+            if matches!(strip(k).kind, ExprKind::Const(_)) && matches!(&strip(ix).kind, ExprKind::Bin(BinOp::Add, _, c) if matches!(strip(c).kind, ExprKind::Const(_))) {
+                *seen.entry(sx(x)).or_default() += 1;
+            }
+        }
+    }));
+    let twice: std::collections::HashSet<String> = if std::env::var("NOIXPLUS2").is_err() { seen.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k).collect() } else { Default::default() };
+    stmt_exprs_mut(body, &mut |e| {
+        walk_mut(e, &mut |x| {
+            // (only an element read or written: an address as a value,
+            // `&tab[i + 1]`, matched already, and the store beside it
+            // shares the row (NOIXPLUSA; corpus af.c rds_decoder_init))
+            if std::env::var("NOIXPLUSA").is_err() {
+                if let ExprKind::Deref(p) = &mut x.kind {
+                    ix_plus(p, md, &twice);
+                }
+            } else {
+                ix_plus(x, md, &twice);
+            }
+            false
+        })
+    });
+}
+
+fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>) {
+    let fx = far_any(x, md);
+    // (`&p[x] + c` with p a pointer in a variable likewise:
+    // `p + (x * k + c)` (NOIXPLUSP; gold u69 mj.c j6))
+    if std::env::var("NOIXPLUSP").is_err() {
+        if let ExprKind::Bin(BinOp::Add, a, c) = &mut x.kind {
+            if let (ExprKind::Bin(BinOp::Add, base, m), ExprKind::Const(_)) = (&mut a.kind, &strip(c).kind) {
+                let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
+                if base.ty.is_ptr() && base.ty.q & Q_FAR == 0 && x.ty.q & Q_FAR == 0 && !fx && !sym && matches!(&m.kind, ExprKind::Bin(BinOp::Mul, _, k) if matches!(strip(k).kind, ExprKind::Const(_))) {
+                    let (mty, line) = (m.ty.clone(), m.line);
+                    let ix2 = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), c.clone()), ty: mty, line };
+                    let b = base.clone();
+                    x.kind = ExprKind::Bin(BinOp::Add, b, Box::new(ix2));
+                    return;
+                }
+            }
+        }
+    }
+    let ExprKind::Bin(BinOp::Add, base, m) = &mut x.kind else { return };
+    if !base.ty.is_ptr() || base.ty.q & Q_FAR != 0 || x.ty.q & Q_FAR != 0 || fx {
+        return;
+    }
+    if twice.contains(&sx(m)) {
+        return;
+    }
+    let ExprKind::Bin(BinOp::Mul, ix, k) = &mut m.kind else { return };
+    let ExprKind::Const(kk) = strip(k).kind else { return };
+    let ExprKind::Bin(BinOp::Add, xi, c) = &strip(ix).kind else { return };
+    let ExprKind::Const(cc) = strip(c).kind else { return };
+    if matches!(strip(xi).kind, ExprKind::Const(_)) || !xi.ty.is_integer() || xi.ty.size(&Default::default()) > 2 {
+        return;
+    }
+    let (mty, line) = (m.ty.clone(), m.line);
+    let xi = (**xi).clone();
+    // the index without its constant, scaled
+    let k2 = (**k).clone();
+    **m = Expr { kind: ExprKind::Bin(BinOp::Mul, Box::new(xi), Box::new(k2)), ty: mty.clone(), line };
+    let off = Expr { kind: ExprKind::Const(cc * kk), ty: mty.clone(), line };
+    // (a pointer in a variable: the constant added to the scaled index,
+    // then the pointer (NOIXPLUSP; gold u69 mk.c k6, mj.c j6))
+    let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
+    if !sym && std::env::var("NOIXPLUSP").is_err() {
+        let ix2 = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), Box::new(off)), ty: mty, line };
+        **m = ix2;
+        return;
+    }
+    let inner = Expr { kind: ExprKind::Bin(BinOp::Add, base.clone(), m.clone()), ty: x.ty.clone(), line: x.line };
+    x.kind = ExprKind::Bin(BinOp::Add, Box::new(inner), Box::new(off));
+}

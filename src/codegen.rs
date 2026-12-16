@@ -3909,6 +3909,7 @@ impl<'a> Gen<'a> {
             if std::env::var("NOZSWAP").is_err() {
                 crate::opt::zero_left(&mut b0);
             }
+            crate::pmem2::index_plus(&mut b0, &self.m);
             float::fold_round_trips(&mut b0);
             // (-O 4: constants carried before the chains are put in order,
             // as the original's (fuzz seed 1021 f3; NOFPROPEARLY))
@@ -22424,9 +22425,21 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     fn sym_address(&mut self, e: &Expr) -> Option<String> {
         if let ExprKind::Bin(BinOp::Add, a, c) = &e.kind {
             // &sym + k, from a constant in an index
-            if let (ExprKind::Addr(_), Some(k)) = (&a.kind, const_of(c)) {
+            let c_k = const_of(c).or_else(|| if std::env::var("NOSYMNEST").is_err() { match &c.kind { ExprKind::Bin(BinOp::Mul, x, y) => const_of(x).zip(const_of(y)).map(|(x, y)| x * y), _ => None } } else { None });
+            if let (ExprKind::Addr(_), Some(k)) = (&a.kind, c_k) {
                 let n = self.sym_address(a)?;
                 return Some(if k < 0 { format!("{}{}", n, k) } else { format!("{}+{}", n, k) });
+            }
+            // (&sym + k1 + k2, an unrolled `tab[i + c]` (index_plus):
+            // one offset (NOSYMNEST; probe l78d m2))
+            if let (ExprKind::Bin(BinOp::Add, ..), Some(k), true) = (&a.kind, const_of(c), std::env::var("NOSYMNEST").is_err()) {
+                let n = self.sym_address(a)?;
+                let (base, k0) = match n.rfind(|ch| ch == '+' || ch == '-') {
+                    Some(i) if i > 0 && n[i + 1..].parse::<i64>().is_ok() => (n[..i].to_string(), n[i..].trim_start_matches('+').parse::<i64>().unwrap_or(0)),
+                    _ => (n.clone(), 0),
+                };
+                let t = k0 + k;
+                return Some(if t == 0 { base } else if t < 0 { format!("{}{}", base, t) } else { format!("{}+{}", base, t) });
             }
             return None;
         }
@@ -29030,7 +29043,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // as written, sign-extended)
         if sz == 1 && ty.is_signed() && std::env::var("NOMOVX255").is_err() {
             if let Some(c) = const_of(r).filter(|c| (-128..0).contains(c)) {
-                self.emit("MOVX", &format!("A, #{}", c as u8));
+                // (into a register variable: signed, `#-100`; into memory
+                // `#156`, however written (NOMOVXNEG; gold u69 mx.c m1, m3,
+                // u71 ff.c f2, f6 LARGE))
+                let neg = std::env::var("NOMOVXNEG").is_err() && matches!(m, Mem::Rv(_));
+                self.emit("MOVX", &if neg { format!("A, #{}", c) } else { format!("A, #{}", c as u8) });
                 self.store_mem(m, ty);
                 return;
             }
@@ -35464,6 +35481,16 @@ pub fn split_disp(p: &Expr) -> (&Expr, i32) {
     if let ExprKind::Bin(BinOp::Add, a, b) = &p.kind {
         if a.ty.is_ptr() {
             if let Some(k) = const_of(b) {
+                // (p + k1 + k2, an unrolled `tab[i + c]`: p, displaced by
+                // both (NOSYMNEST; probe l78d m2, l78b v21))
+                if std::env::var("NOSYMNEST").is_err() && !p.ty.is_far_ptr(&Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() }) {
+                    if let ExprKind::Bin(BinOp::Add, a1, c1) = &a.kind {
+                        let k1 = const_of(c1).or_else(|| match &c1.kind { ExprKind::Bin(BinOp::Mul, x, y) => const_of(x).zip(const_of(y)).map(|(x, y)| x * y), _ => None });
+                        if let (Some(k1), true) = (k1, a1.ty.is_ptr() && a1.ty.q & Q_FAR == 0) {
+                            return (a1, (k + k1) as i32);
+                        }
+                    }
+                }
                 let (a2, k2) = split_disp(a);
                 if k2 != 0 && !std::ptr::eq(a2, a.as_ref()) && a.ty.is_far_ptr(&Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() }) && std::env::var("NOFARMD").is_err() {
                     return (a2, k as i32 + k2);

@@ -855,6 +855,40 @@ at every level.
   other way) (NORETRV; gold u68 rz.c z1, z2, z4, ry.c, ext tcp.c
   tcp_mapsocket). Probe l79q. Open there: y1 prints `MOVX A, #156` where
   the original has `#-100` (the same value), z4/y2 registers.
+- From -O 1 an index with a constant added, `tab[i + c]`, is compiled as
+  `*(&tab[i] + c)` (gold u69: mk.c k1-k6 and mj.c j1-j8 give the same code
+  in pairs): the scaled constant taken out of the index. With an array
+  symbol, `(tab + i * k) + c * k`: it goes into the symbol (`ADDW A,
+  #_tab+200`), a displacement (`@RW1+200`) or a MOVEA (`@RW0+_tab+200`).
+  With a pointer in a variable, `p + (i * k + c * k)` (`LSLW A / MOVN A, #4
+  / ADDW A / ADDW A, @RW3+8`), and `&p[i] + c` is put in that order too
+  (pmem2.rs index_plus: NOIXPLUS, NOIXPLUSP). Only for an element read or
+  written, not an address taken as a value, `&tab[i + 1]`, which matched
+  already (NOIXPLUSA; corpus af.c rds_decoder_init, learnt from the corpus
+  gate); not with far data or a far array (corpus audio.c
+  audio_set_fader); not when the same `(i + c) * k` appears twice in the
+  function: the original keeps `i * 2 + 14` whole for both (NOIXPLUS2;
+  corpus lcd.c lcd_send_seg_a). Unrolled (-O 3 up), `p + k1 + k2` is read
+  as p displaced by both (NOSYMNEST; probes l78b v21, l78d m2, which the
+  first version lost). Not at -O 0 (k1 there adds 1, then shifts). Byte
+  arrays already matched. Long-standing (master too).
+- A leaf's one temporary read at a displacement past -128..127 (only
+  RW0-RW3 take a 16-bit one) is not moved to RW5 by NOLEAF1V: the counter
+  stays in RW0 and the address in RW1, `MOVW @RW1+200, A` (NOLEAF1VD16;
+  gold u69 md.c d1, d6; d5 at +120 still RW4/RW5).
+- A negative constant put into a signed byte: into a register variable
+  printed signed, `MOVX A, #-100`; into memory unsigned, `MOVX A, #255`,
+  however it was written (`p->n = -1` too) (NOMOVXNEG; gold u69 mx.c m1,
+  m3, u71 ff.c f2, f6 with -model LARGE; the first version, by the sign
+  as written, lost corpus af.c rds_ps_collect in LARGE). Open in l79r:
+  m5, j8/u3 (a second MOVEA reuses the dead index register), the
+  unrolled word loops d3/d4/u2.
+- A byte local set once to a constant and stored widened to a word, `i =
+  -5; gx = i`: the word's constant, `MOVW _gx, #65531`, as `gx = -5`
+  (NOLCWIDE; gold u70 ci.c e9, cp.c c2). Only on a store's right side: in
+  a test the comparison of two constants was then left unfolded (corpus
+  tuner.c tuner_band_next, 140 functions' labels moved). Open: c5 (to a
+  byte, `MOV _gb, #156`). Probe l79s.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

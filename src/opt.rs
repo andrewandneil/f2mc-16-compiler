@@ -548,6 +548,24 @@ fn local_const(body: &mut Stmt) {
         for s in v[i + 1..end].iter_mut() {
             stmt_exprs_mut(s, &mut |e| {
                 walk_mut(e, &mut |x| {
+                    // (stored: a byte's constant widened to a word, the
+                    // word's constant (NOLCWIDE; gold u70 ci.c e9, cp.c c2;
+                    // not in a test, where `2 == 2` is then left unfolded,
+                    // corpus tuner.c tuner_band_next))
+                    if !asym && std::env::var("NOLCWIDE").is_err() {
+                        if let ExprKind::Assign(None, _, r) = &mut x.kind {
+                            if let ExprKind::Cast(y, _) = &r.kind {
+                                if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k) && r.ty.is_integer() && !r.ty.is_ptr() && r.ty.size(&Default::default()) == 2 && y.ty.size(&Default::default()) == 1 {
+                                    if let ExprKind::Const(cv) = c.kind {
+                                        let v = if r.ty.is_signed() { cv as i16 as i64 } else { cv & 0xffff };
+                                        let line = r.line;
+                                        let ty = r.ty.clone();
+                                        **r = Expr { kind: ExprKind::Const(v), ty, line };
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Addr(..) = &x.kind {
                         return false;
                     }
@@ -11775,7 +11793,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // (by a shift: not with a parameter read from the frame
             // (NOLEAF1VPAR; gold probe l7 d1, d2, ext Timer.c del_timer))
             let par = sh && std::env::var("NOLEAF1VPAR").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains("@RW3+")));
-            if others.len() == 1 && !par && matches!(others[0], Reg::W(t) if t != 4 && t != 5 && !(sh && plain(t))) {
+            // (not a temporary read at a displacement past a byte's: RW5
+            // has none such (NOLEAF1VD16; gold u69 md.c d1, d6))
+            let d16 = |t: u8| std::env::var("NOLEAF1VD16").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.split(&format!("@RW{}+", t)).skip(1).any(|r| r.split(|c: char| !c.is_ascii_digit() && c != '-').next().and_then(|d| d.parse::<i32>().ok()).map_or(false, |d| !(-128..=127).contains(&d)))));
+            if others.len() == 1 && !par && matches!(others[0], Reg::W(t) if t != 4 && t != 5 && !(sh && plain(t)) && !d16(t)) {
                 keep4 = Some((others, 5));
                 continue;
             }
