@@ -911,6 +911,15 @@ at every level.
   (NORVCALLX). Open in zd.c: a parameter overwritten before any read is
   not loaded at all by the original, which then needs no LINK (d1-d6 at
   -O 1). Probe l79u.
+- From -O 1 a parameter whose first access, in the body itself, is a
+  plain store not reading it (`a = f(1);`, after other statements too) is
+  not loaded on entry: its register is a new variable, and with nothing
+  else in the frame there is no LINK (NOPDEAD; gold u75 dp.c p1-p3, p5,
+  p6, dq.c s3, s4, s6, s7). Not when the store is in an if: s1 keeps the
+  parameter in its frame slot, unpromoted (open). Open too: p4 and s8 (the
+  original puts the global, or `&g`, in for the copy), p7 (a long
+  parameter: stored back to its slot), p8 (a second register copy).
+  Probe l79v.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

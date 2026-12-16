@@ -18616,7 +18616,22 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
             if !narrow {
                 // on entry, ahead of the first line (in the parameters' order)
                 let at = if std::env::var("NOPARAMORD").is_err() { promoted.len().min(v.len()) } else { 0 };
-                v.insert(at, Stmt::Expr(set));
+                // (the parameter first met, in the body itself, as a plain
+                // store not reading it: no copy on entry, the stand-in a
+                // new variable (NOPDEAD; gold u75 dp.c p1-p6, dq.c s3, s4,
+                // s6, s7; not s1, the store in an if))
+                let kt = vkey(&tv);
+                let dead = std::env::var("NOPDEAD").is_err() && written && {
+                    let mut gl = false;
+                    for x in v.iter() { stmts_ref(x, &mut |y| gl |= matches!(y, Stmt::Goto(..) | Stmt::Label(..))); }
+                    !gl
+                } && {
+                    let store = |x: &Stmt| matches!(x, Stmt::Expr(Expr { kind: ExprKind::Assign(None, l, r), .. }) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == kt) && !mentions(r, kt));
+                    v.iter().find(|x| store(x) || { let mut hit = false; each_expr(x, &mut |e| { hit |= mentions(e, kt); crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == kt))); }); hit }).map_or(false, |x| store(x))
+                };
+                if !dead {
+                    v.insert(at, Stmt::Expr(set));
+                }
                 *body = b2;
                 promoted.push((vkey(&tv), k));
                 out.push(tv);
