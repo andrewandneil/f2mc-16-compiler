@@ -10708,6 +10708,22 @@ fn reg_tokens(s: &str) -> Vec<(usize, usize, Reg)> {
     out
 }
 
+/// A function whose registers ran out: its names made plain, for the
+/// message only (it is made again, or refused).
+fn finish_clash(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
+    LSPILL_EXTRA.with(|c| c.set(0));
+    let map: std::collections::HashMap<Reg, Reg> = vars.iter().map(|v| (Reg::V(*v), Reg::W(*v))).collect();
+    for l in body.iter_mut() {
+        if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+            for n in [0u8, 2, 4, 6] {
+                *a = a.replace(&format!("VL{}", n), &format!("RL{}", n / 2));
+            }
+            *a = rename(a, &map);
+        }
+    }
+    ((0..8).filter(|w| *w != 3).collect(), Default::default())
+}
+
 /// The word registers a register name covers.
 fn words(r: Reg) -> Vec<u8> {
     match r {
@@ -12123,6 +12139,25 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     if std::env::var("NOR0W7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(o, a) if (o.starts_with("LS") || o.starts_with("AS")) && a.ends_with(", R0"))) {
                         pick = Some(Reg::W(7));
                     }
+                    // (a shift's count: read through R0, which is RW4 and no
+                    // other. RW4, where its local is set afresh after the
+                    // shift in straight code (NOSHCNT4; wrong code before: the
+                    // count put in RW5; ext util.c putBIN at -O 3))
+                    if std::env::var("NOSHCNT4").is_err() && *r == Reg::W(4) && pick != Some(Reg::W(4)) {
+                        let cnt = |i: usize| body[i + 1..].iter().find_map(|l| match l {
+                            Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::B(0) | Reg::B(1))) => Some(true),
+                            Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::W(4) | Reg::L(2))) => Some(false),
+                            Line::Label(_) | Line::Br(..) => Some(false),
+                            _ => None,
+                        }) == Some(true);
+                        let end = (sp.1 + 1..body.len()).find(|&i| matches!(&body[i], Line::Ins(_, a) if a.contains("VW4") || a.contains("VL4")) || matches!(&body[i], Line::Label(_) | Line::Br(..)));
+                        let afresh = end.map_or(false, |e| matches!(&body[e], Line::Ins(o, a) if o.starts_with("MOV") && (a.starts_with("VW4, ") || a.starts_with("VL4, ")) && !a[5..].contains("VW4") && !a[5..].contains("VL4"))
+                            && !held.iter().any(|(h, x)| *h == 4 && x.0 <= e && sp.0 <= x.1));
+                        let inside = body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)) || matches!(l, Line::Ins(_, a) if a.contains("VW4") || a.contains("VL4")));
+                        if cnt(sp.1) && afresh && !inside {
+                            pick = Some(Reg::W(4));
+                        }
+                    }
                     if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?} at {:?} seq2={:?} d4={} d5={} e4={} e5={} v4={:?} v5={:?}", r, sp, pick, held, &body[sp.0], seq2, dead(4), dead(5), dl_end(4), dl_end(5), span.get(&Reg::V(4)), span.get(&Reg::V(5))); }
                     if !r4 && matches!(pick, Some(Reg::W(x)) if x >= 5) && dlow(1) { Some(Reg::W(1)) } else { pick }
                 }
@@ -12204,7 +12239,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         let mut chosen = vec![];
                         let mut hl = held.clone();
                         for s in &segs {
-                            match [0u8, 2, 3].iter().find(|l| !lsh(2 * **l, *s) && !lsh(2 * **l + 1, *s) && (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
+                            // (never RL2 over a call, which changes it: RL3,
+                            // as the original (NOLSEGCALL; bug case qs1))
+                            let over = std::env::var("NOLSEGCALL").is_err() && body[(s.0 + 1).min(s.1)..s.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                            match [0u8, 2, 3].iter().find(|l| !(over && **l == 2) && !lsh(2 * **l, *s) && !lsh(2 * **l + 1, *s) && (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
                                 Some(l) => {
                                     hl.push((2 * *l, *s));
                                     hl.push((2 * *l + 1, *s));
@@ -12526,6 +12564,33 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     }
     for v in vars {
         map.insert(Reg::V(*v), Reg::W(*v));
+    }
+    // (a temporary set in a register where a local is still wanted, not
+    // saved about it: the code would be wrong. Refused, so that the
+    // function is made again with fewer values in registers (NOREGCLASH))
+    let mut clash: Option<usize> = None;
+    if std::env::var("NOREGCLASH").is_err() && !vars.is_empty() {
+        let lv = vlive(body);
+        for (i, l) in body.iter().enumerate() {
+            let Line::Ins(o, a) = l else { continue };
+            if fixed[i] || !o.starts_with("MOV") || lspill.iter().any(|(v, _)| v.iter().any(|s| s.0 <= i && i <= s.1)) || ftemp.iter().any(|v| v.contains(&i)) {
+                continue;
+            }
+            let Some(t) = reg_tokens(a).into_iter().next() else { continue };
+            if t.0 != 0 || !a[t.1..].starts_with(", ") || matches!(t.2, Reg::V(_)) {
+                continue;
+            }
+            let f = posmap.get(&i).and_then(|v| v.iter().find(|x| x.0 == t.2).map(|x| x.1)).or_else(|| map.get(&t.2).copied()).unwrap_or(t.2);
+            if words(f).iter().any(|w| lv[i].1 & (1 << w) != 0) {
+                if std::env::var("DBGCLASH").is_ok() { eprintln!("CLASH {} {} -> {:?} live {:#x}", o, a, f, lv[i].1); }
+                clash = Some(i);
+                break;
+            }
+        }
+    }
+    if let Some(i) = clash {
+        body.insert(i, Line::Ins("???".into(), "a register set over a live local".into()));
+        return finish_clash(body, vars);
     }
     let mut used: std::collections::BTreeSet<u8> = Default::default();
     for (i, l) in body.iter_mut().enumerate() {
