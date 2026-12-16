@@ -3,6 +3,7 @@
 //! output identical to V30L10.
 
 mod ast;
+mod bankchk;
 mod codegen;
 mod dbg;
 mod freassoc;
@@ -387,7 +388,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     } else {
         stem.clone()
     };
-    codegen::hold_fns(Default::default());
+    codegen::retry_fns(Default::default(), Default::default());
     let mut asm = codegen::generate(cfg, &unit, &files, &modname, &model);
     // (a function the registers did not do for: again, its calls' held
     // arguments all in the frame (NOHOLDRETRY; FCC_TWICE: always again, to
@@ -400,7 +401,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         let c = |x: Option<char>| x.map_or(false, |c| c.is_ascii_alphanumeric() || c == '_');
         !c(l[..i].chars().last()) && !c(l[i + r.len()..].chars().next())
     }));
-    if asm.lines().any(runs_out) && std::env::var("NOHOLDRETRY").is_err() {
+    let failed = |asm: &str| {
         let mut cur = String::new();
         let mut bad = std::collections::HashSet::new();
         for l in asm.lines() {
@@ -411,8 +412,19 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
                 bad.insert(cur.clone());
             }
         }
-        codegen::hold_fns(bad);
+        bad
+    };
+    let mut hold = failed(&asm);
+    if !hold.is_empty() && std::env::var("NOHOLDRETRY").is_err() {
+        codegen::retry_fns(hold.clone(), Default::default());
         asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        // (still not: as at -O 0, the locals in the frame too (NOPLAINRETRY))
+        let plain = failed(&asm);
+        if !plain.is_empty() && cfg.level() > 0 && std::env::var("NOPLAINRETRY").is_err() {
+            hold.extend(plain.iter().cloned());
+            codegen::retry_fns(hold, plain);
+            asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        }
     }
     // a construct the code generator does not handle: refuse rather than
     // write code that is wrong

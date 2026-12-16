@@ -10847,6 +10847,22 @@ fn reg_tokens(s: &str) -> Vec<(usize, usize, Reg)> {
     out
 }
 
+/// A function whose registers ran out: its names made plain, for the
+/// message only (it is made again, or refused).
+fn finish_clash(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
+    LSPILL_EXTRA.with(|c| c.set(0));
+    let map: std::collections::HashMap<Reg, Reg> = vars.iter().map(|v| (Reg::V(*v), Reg::W(*v))).collect();
+    for l in body.iter_mut() {
+        if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+            for n in [0u8, 2, 4, 6] {
+                *a = a.replace(&format!("VL{}", n), &format!("RL{}", n / 2));
+            }
+            *a = rename(a, &map);
+        }
+    }
+    ((0..8).filter(|w| *w != 3).collect(), Default::default())
+}
+
 /// The word registers a register name covers.
 fn words(r: Reg) -> Vec<u8> {
     match r {
@@ -12340,6 +12356,25 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     if std::env::var("NOR0W7").is_err() && pick == Some(Reg::W(6)) && (free(&held, 7, sp) || unborn(7) || dead(7)) && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(o, a) if (o.starts_with("LS") || o.starts_with("AS")) && a.ends_with(", R0"))) {
                         pick = Some(Reg::W(7));
                     }
+                    // (a shift's count: read through R0, which is RW4 and no
+                    // other. RW4, where its local is set afresh after the
+                    // shift in straight code (NOSHCNT4; wrong code before: the
+                    // count put in RW5; ext util.c putBIN at -O 3))
+                    if std::env::var("NOSHCNT4").is_err() && *r == Reg::W(4) && pick != Some(Reg::W(4)) {
+                        let cnt = |i: usize| body[i + 1..].iter().find_map(|l| match l {
+                            Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::B(0) | Reg::B(1))) => Some(true),
+                            Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::W(4) | Reg::L(2))) => Some(false),
+                            Line::Label(_) | Line::Br(..) => Some(false),
+                            _ => None,
+                        }) == Some(true);
+                        let end = (sp.1 + 1..body.len()).find(|&i| matches!(&body[i], Line::Ins(_, a) if a.contains("VW4") || a.contains("VL4")) || matches!(&body[i], Line::Label(_) | Line::Br(..)));
+                        let afresh = end.map_or(false, |e| matches!(&body[e], Line::Ins(o, a) if o.starts_with("MOV") && (a.starts_with("VW4, ") || a.starts_with("VL4, ")) && !a[5..].contains("VW4") && !a[5..].contains("VL4"))
+                            && !held.iter().any(|(h, x)| *h == 4 && x.0 <= e && sp.0 <= x.1));
+                        let inside = body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)) || matches!(l, Line::Ins(_, a) if a.contains("VW4") || a.contains("VL4")));
+                        if cnt(sp.1) && afresh && !inside {
+                            pick = Some(Reg::W(4));
+                        }
+                    }
                     if std::env::var("DBGSEG").is_ok() { eprintln!("WPICK {:?} {:?} {:?} held={:?} at {:?} seq2={:?} d4={} d5={} e4={} e5={} v4={:?} v5={:?}", r, sp, pick, held, &body[sp.0], seq2, dead(4), dead(5), dl_end(4), dl_end(5), span.get(&Reg::V(4)), span.get(&Reg::V(5))); }
                     if !r4 && matches!(pick, Some(Reg::W(x)) if x >= 5) && dlow(1) { Some(Reg::W(1)) } else { pick }
                 }
@@ -12421,7 +12456,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         let mut chosen = vec![];
                         let mut hl = held.clone();
                         for s in &segs {
-                            match [0u8, 2, 3].iter().find(|l| !lsh(2 * **l, *s) && !lsh(2 * **l + 1, *s) && (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
+                            // (never RL2 over a call, which changes it: RL3,
+                            // as the original (NOLSEGCALL; bug case qs1))
+                            let over = std::env::var("NOLSEGCALL").is_err() && body[(s.0 + 1).min(s.1)..s.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                            match [0u8, 2, 3].iter().find(|l| !(over && **l == 2) && !lsh(2 * **l, *s) && !lsh(2 * **l + 1, *s) && (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
                                 Some(l) => {
                                     hl.push((2 * *l, *s));
                                     hl.push((2 * *l + 1, *s));
@@ -12743,6 +12781,33 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     }
     for v in vars {
         map.insert(Reg::V(*v), Reg::W(*v));
+    }
+    // (a temporary set in a register where a local is still wanted, not
+    // saved about it: the code would be wrong. Refused, so that the
+    // function is made again with fewer values in registers (NOREGCLASH))
+    let mut clash: Option<usize> = None;
+    if std::env::var("NOREGCLASH").is_err() && !vars.is_empty() {
+        let lv = vlive(body);
+        for (i, l) in body.iter().enumerate() {
+            let Line::Ins(o, a) = l else { continue };
+            if fixed[i] || !o.starts_with("MOV") || lspill.iter().any(|(v, _)| v.iter().any(|s| s.0 <= i && i <= s.1)) || ftemp.iter().any(|v| v.contains(&i)) {
+                continue;
+            }
+            let Some(t) = reg_tokens(a).into_iter().next() else { continue };
+            if t.0 != 0 || !a[t.1..].starts_with(", ") || matches!(t.2, Reg::V(_)) {
+                continue;
+            }
+            let f = posmap.get(&i).and_then(|v| v.iter().find(|x| x.0 == t.2).map(|x| x.1)).or_else(|| map.get(&t.2).copied()).unwrap_or(t.2);
+            if words(f).iter().any(|w| lv[i].1 & (1 << w) != 0) {
+                if std::env::var("DBGCLASH").is_ok() { eprintln!("CLASH {} {} -> {:?} live {:#x}", o, a, f, lv[i].1); }
+                clash = Some(i);
+                break;
+            }
+        }
+    }
+    if let Some(i) = clash {
+        body.insert(i, Line::Ins("???".into(), "a register set over a live local".into()));
+        return finish_clash(body, vars);
     }
     let mut used: std::collections::BTreeSet<u8> = Default::default();
     for (i, l) in body.iter_mut().enumerate() {
@@ -22138,7 +22203,32 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     bf_elseif(c, b, out);
                 }
                 if let Some(b) = b {
+                    let n = out.len();
                     try_else_step(c, b, out, false);
+                    // (the then arm stepping the word tested, the else
+                    // storing it: the value kept, both stores one at the
+                    // join (NOCSEIFTE; gold u58 js.c j1, j4, j5, j7-j9))
+                    if out.len() == n && std::env::var("NOCSEIFTE").is_err() {
+                        let tk = match &strip_casts(c).kind {
+                            ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r) if const_val(strip_casts(r)).is_some() => sx(strip_casts(l)),
+                            _ => sx(strip_casts(c)),
+                        };
+                        let one = |st: &Stmt| -> Option<Expr> {
+                            match st {
+                                Stmt::Expr(e) => Some(e.clone()),
+                                Stmt::Block(v, ..) => {
+                                    let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+                                    match w.as_slice() { [Stmt::Expr(e)] => Some(e.clone()), _ => None }
+                                }
+                                _ => None,
+                            }
+                        };
+                        let est = one(b).map_or(false, |e| matches!(&e.kind, ExprKind::Assign(None, x, r) if sx(strip_casts(x)) == tk && { let mut rd = false; crate::ast::walk_expr(r, &mut |y| rd |= sx(y) == tk || matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); !rd }));
+                        let tst = one(a).map_or(false, |e| matches!(&e.kind, ExprKind::IncDec(_, _, x) | ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), x, _) | ExprKind::Assign(None, x, _) if sx(strip_casts(x)) == tk));
+                        if est && tst {
+                            try_else_step(c, a, out, true);
+                        }
+                    }
                 } else if std::env::var("NOCSEIFT").is_err() {
                     // (the then arm: x = x + k, no else)
                     let first = match &**a {
@@ -22177,7 +22267,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
                     s => Some(s),
                 };
-                if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..) | ExprKind::IncDec(..))) {
+                if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..) | ExprKind::IncDec(..)) || std::env::var("NOCSEIFRD").is_err() && matches!(&e.kind, ExprKind::Assign(None, ..))) {
                     let n = out.len();
                     try_else_step(c, b, out, true);
                     let _ = n;
@@ -22889,6 +22979,72 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             return;
         }
         let Some(Stmt::Expr(e1)) = first else { return };
+        // (the arm's first statement storing elsewhere a value made from
+        // it: the value kept from the test, read there (NOCSEIFRD; gold
+        // u56 om.c a1-a8, b1-b3, b5, u51 ct.c c10))
+        if std::env::var("NOCSEIFRD").is_err() {
+            if let ExprKind::Assign(None, x, r) = &mut e1.kind {
+                let mut n = 0usize;
+                let mut bad = false;
+                crate::ast::walk_expr(r, &mut |y| {
+                    n += (sx(y) == key) as usize;
+                    bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..));
+                });
+                let mut inx = false;
+                crate::ast::walk_expr(x, &mut |y| inx |= sx(y) == key || matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)));
+                if n == 1 && !bad && !inx && x.ty.is_integer() && !r.ty.is_float() {
+                    let ty = f.ty.unqual();
+                    let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                        name: ".ct".into(),
+                        ty: ty.clone(),
+                        storage: Storage::Auto,
+                        global: false,
+                        defined: true,
+                        has_init: false,
+                        offset: 0,
+                        param: false,
+                        id: 0,
+                        used: true,
+                        label: None,
+                        line: 0,
+                        file: 0,
+                        init: None,
+                        addr_taken: false,
+                        ord: 0,
+                        referenced: true,
+                        implicit: false,
+                        implicit_read: 0,
+                    }));
+                    let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
+                    let mut done = false;
+                    walk_mut(c, &mut |y| {
+                        if !done && sx(strip_casts(y)) == key && !matches!(y.kind, ExprKind::Cast(..)) {
+                            let line = y.line;
+                            *y = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(y.clone())), ty: y.ty.clone(), line };
+                            done = true;
+                            return true;
+                        }
+                        false
+                    });
+                    if !done {
+                        return;
+                    }
+                    walk_mut(r, &mut |y| {
+                        if sx(y) == key {
+                            let line = y.line;
+                            let t = y.ty.clone();
+                            *y = tvar.clone();
+                            y.line = line;
+                            y.ty = t;
+                            return true;
+                        }
+                        false
+                    });
+                    out.push(tv);
+                    return;
+                }
+            }
+        }
         let step: i64 = match &e1.kind {
             ExprKind::IncDec(inc, _, x) if sx(strip_casts(x)) == key => if *inc { 1 } else { -1 },
             // (x += k, x -= k: the same (NOCSEIFWC; gold probe rv v6, v8))

@@ -16,7 +16,7 @@ use super::*;
 use std::cell::RefCell;
 
 /// A float helper that takes its right operand in RL2.
-pub(super) fn reads_rl2(h: &str) -> bool {
+pub(crate) fn reads_rl2(h: &str) -> bool {
     matches!(h, "FADD" | "FSUB" | "FMUL" | "FDIV" | "FCMP")
 }
 
@@ -934,7 +934,8 @@ pub(super) fn plan_dtemps_f(body: &Stmt, far: bool) -> (Vec<VarRef>, Vec<usize>)
     PLAN_PINWF.with(|c| c.set(false));
     let mut p = Planner;
     p.stmt(body);
-    let n = DT.with(|d| d.borrow().max);
+    // (made as at -O 0 from a body already optimized: some to spare)
+    let n = DT.with(|d| d.borrow().max) + if super::PLAIN_ON.with(|c| c.get()) { 8 } else { 0 };
     let front = DT.with(|d| d.borrow().front.clone());
     let hold = DT.with(|d| d.borrow().hold.clone());
     let slots: Vec<VarRef> = (0..n).map(|k| new_dtemp(0, k)).collect();

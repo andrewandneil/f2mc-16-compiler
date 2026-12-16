@@ -767,6 +767,33 @@ at every level.
 - DBNZ/DWBNZ also on a counter through a register at a small
   displacement, `do f->n--; while (f->n);` -> `DWBNZ @RW4+4, L` (NODBNZD;
   gold u51 dw.c w1, w6, ct.c c13). Probe l79g.
+- A test on a word member (through a pointer or of a global) whose arm,
+  or a while's body, first stores elsewhere a value made from it
+  (`if (f->n) f->no = f->n - 1;`, `gx = f->n + 1`, `f->n * 2`): the
+  value kept from the test (RW4) and read there, as for a step (NOCSEIFRD;
+  gold u56 om.c a1-a8, b1-b3, b5; ct.c c10). Then the parameter is read
+  twice, not three times, and stays in the frame. Probe l79h: -O 1 163 ->
+  11, -K SIZE 154 -> 0, -O 4 106 -> 6. Open: rb4 (`while (gs.n) gs.no =
+  gs.n - 1;`, the original computes gs.n - 1 once before the loop), rb3
+  at -O 3+ (the pointer loaded once before the loop).
+- `if (*p) (*p)--; else *p = k;` (through a pointer or member, a step in
+  the then arm, the else storing the same word): the value kept from the
+  test, the step made in A, the two stores one at the join (NOCSEIFTE;
+  gold u58 js.c j1, j4, j7-j9). Open: j5 (a member: the pointer kept in
+  RW5). Probe l79i.
+- Wrong code found (master too, 8cc89b3): `x & 0xFF` of a word in a
+  register gave `MOV A, RWn`, no instruction (the assembler refuses it,
+  E4535A). Now the word is read and `ZEXT` (gold u59 nz.c n3, rv.c r1).
+  Exposed by NOCSEIFRD in lib fgetc (`n = stream->rs & 0xFF`). Probe l79j
+  (open: n1, n2, r2 reusing A, r3).
+- Master's register check (bankchk alloc) counted `PUSHW PS`/`POPW PS`,
+  kept about a reload before a branch, as effects, and the flags as lost:
+  it refused correct code and the function was made again with its locals
+  in the frame (l53 h10 at -K SIZE). The flags are kept and restored in
+  the check (NOCHKPS).
+- From master's merge (its own binary does the same): ext sdo.c at -O 3,
+  labels from resetSDOline numbered 4 lower than the original's (getSDO*
+  lost on label names only); an `L_66998` label in that file.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
