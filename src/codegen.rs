@@ -20766,7 +20766,9 @@ impl<'a> Gen<'a> {
                     if (0..=15).contains(&k) {
                         self.emit("MOVN", &format!("A, #{}", k));
                         self.emit(&format!("{}W", ins), "A");
-                    } else if op == BinOp::And && is_ubyte_load(a) && !matches!(self.mem_operand(strip_casts(a)), Some(Mem::Rv(_))) {
+                    // (a byte local kept in A: a word (NOINAANDW; gold probe
+                    // u49 an.c n2, n5, n6, ext Main.c get_resetsource))
+                    } else if op == BinOp::And && is_ubyte_load(a) && !matches!(self.mem_operand(strip_casts(a)), Some(Mem::Rv(_))) && !(std::env::var("NOINAANDW").is_err() && matches!(self.mem_operand(strip_casts(a)), Some(Mem::InA))) {
                         self.emit("AND", &format!("A, #{}", k as u8));
                     } else if k < 0 && std::env::var("NOKNEGW").is_err() {
                         // (a signed constant below 0 as written: #-4 (NOKNEGW;

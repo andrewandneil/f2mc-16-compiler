@@ -8866,6 +8866,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
         let mut conds = vec![];
         ifconds(body, &mut conds);
+        // (a variable each of whose sets (no call) goes straight to one
+        // join: stored there, once, from A; no bar (NOBRJOINK; gold probe
+        // u49 rs.c r1, l79c jr3, ext Main.c get_resetsource))
+        let kjoin = |o: VKey| -> bool {
+            if std::env::var("NOBRJOINK").is_ok() { return false; }
+            let ds: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].defs.contains(&o)).collect();
+            ds.len() >= 2 && ds.iter().all(|&i| fl.nodes[i].succ.len() == 1 && fl.nodes[i].succ[0] == fl.nodes[ds[0]].succ[0] && fl.nodes[i].expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == o) && { let mut c = false; walk_expr(r, &mut |y| c |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); !c }) }))
+        };
         for i in 0..fl.nodes.len() {
             let n = &fl.nodes[i];
             if !leafok || !n.expr.map_or(false, |e| conds.contains(&e)) { continue; }
@@ -8880,7 +8888,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     others.extend(m.defs.iter().copied());
                     others.extend(m.uses.iter().copied());
                     for o in others {
-                        if o != k && named(o) {
+                        if o != k && named(o) && !kjoin(o) {
                             if inter.insert((k, o)) { BRL.with(|m| m.borrow_mut().insert(k)); }
                             inter.insert((o, k));
                         }

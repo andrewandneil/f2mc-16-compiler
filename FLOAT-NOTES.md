@@ -726,6 +726,15 @@ at every level.
   copy (NOFWDVOLB; before, it went through RW4; the read is not moved:
   a plain read is moved after them instead). Gold u47 ia.c, probe l79b:
   26 lines differed from -O 1 up, now none.
+- A byte local kept in A (a volatile read held there, as above) and
+  ANDed with a constant: `ANDW A, #k`, as a word; a plain byte read put
+  straight into the test is ANDed as a byte (NOINAANDW; gold u49 an.c
+  n1-n6). In a leaf, a named value last read in an if's test is held to
+  the test's farther target (NOBRLIVE), but not against a variable each
+  of whose sets (no calls) goes straight to one join, where it is stored
+  once from A (NOBRJOINK; `ret` in RW4 beside `rst`, ext Main.c
+  get_resetsource, gold u49 rs.c). Probe l79c: 16 lines differed from -O
+  1 up, now none.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
