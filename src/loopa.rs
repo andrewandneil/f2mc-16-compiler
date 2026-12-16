@@ -56,3 +56,8 @@ thread_local! {
     /// function being made: its RW0 stays (the leaf RW0-to-RW4 move off).
     pub static CTD0_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+thread_local! {
+    /// The model's data pointers are far (compact, large): set per function.
+    pub static FAR_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}

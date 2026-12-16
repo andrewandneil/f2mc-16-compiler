@@ -18178,6 +18178,22 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                             }
                         }
                     }
+                    // (`p->m++`, `(*p)--` too (NOPRMWID; gold probe u54
+                    // rm.c e1, e2, e5, e6, e8, l79d wc7))
+                    if let ExprKind::IncDec(_, _, l) = &x.kind {
+                        // (a near pointer only: not a far one (bug case
+                        // far-modl-rw0-rl0 get))
+                        if std::env::var("NOPRMWID").is_err() && l.ty.q & Q_VOLATILE == 0 && psz == 2 && !crate::loopa::FAR_DATA.with(|c| c.get()) {
+                            let base = match &l.kind {
+                                ExprKind::Member(b, _, _, None) => match &b.kind { ExprKind::Deref(q) => Some(q), _ => None },
+                                ExprKind::Deref(q) => Some(q),
+                                _ => None,
+                            };
+                            if base.map_or(false, |q| matches!(&strip_casts(q).kind, ExprKind::Var(v) if vkey(v) == k)) {
+                                rmw += 1;
+                            }
+                        }
+                    }
                     false
                 })
             });

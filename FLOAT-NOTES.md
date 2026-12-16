@@ -758,6 +758,15 @@ at every level.
   d1-d6, all levels; also fixes ct.c c3, c11). The NOLOOPA reload drop
   takes plain Bcc branches only (lib gets: after CWBNE the original
   reloads). Probe l79e.
+- A parameter pointer's reads for keeping it in a register: `p->m++`,
+  `p->m--`, `(*p)--` count two, as `p->m op= k` already did (NOPRMWID;
+  gold u54 rm.c e1-e9; `f->f--; f->n = 1;` keeps f in RW4). Probe l79f:
+  35 lines differed from -O 1 up, now none; also l79d wc7. Near data
+  only: in compact and large a far parameter pointer is not kept for it
+  (bug case far-modl-rw0-rl0 get).
+- DBNZ/DWBNZ also on a counter through a register at a small
+  displacement, `do f->n--; while (f->n);` -> `DWBNZ @RW4+4, L` (NODBNZD;
+  gold u51 dw.c w1, w6, ct.c c13). Probe l79g.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

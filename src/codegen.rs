@@ -3991,6 +3991,7 @@ impl<'a> Gen<'a> {
             self.lcf_slot = None;
             self.lcf_carry = None;
             crate::opt::RESV01.with(|c| c.set(self.far_base.is_some()));
+            crate::loopa::FAR_DATA.with(|c| c.set(self.m.far_data));
             loop {
                 let mut b2 = body.clone();
                 let mut tmps = if no_ct { vec![] } else { crate::opt::cse_xload(&mut b2) };
@@ -35360,7 +35361,10 @@ fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
             // (a saved register's only, RW0..RW3: never a scratch one
             // (NODBNZLO; gold probe at4 c2))
             let rwn = std::env::var("NODBNZRW").is_err() && bop == "DWBNZ" && x.len() == 3 && x.starts_with("RW") && (std::env::var("NODBNZLO").is_ok() || x.as_bytes()[2] < b'4');
-            if !(x.starts_with('_') || x.starts_with("@RW") && !x.contains('+') || rwn) || x.starts_with("S:") {
+            // (through a register at a small displacement too (NODBNZD;
+            // gold probe u51 dw.c w1, w6, ct.c c13))
+            let disp = std::env::var("NODBNZD").is_err() && x.starts_with("@RW") && x[3..].split_once('+').map_or(false, |(r, d)| r.len() == 1 && d.parse::<i32>().map_or(false, |d| (-128..=127).contains(&d)));
+            if !(x.starts_with('_') || x.starts_with("@RW") && !x.contains('+') || rwn || disp) || x.starts_with("S:") {
                 continue;
             }
             let mut j = i + 1;
