@@ -272,6 +272,27 @@ fn held_count(args: &[Expr]) -> usize {
     n
 }
 
+/// Argument `i`, not a double, is worked out at its push: it needs no
+/// helper itself and no later argument calls a function (a helper for a
+/// later one, or a double's copy, is done before any push, and holds
+/// nothing up) (NOARGTURN; gold probes ag, ah: held before, the values ran
+/// out of registers and one was lost).
+thread_local! {
+    /// Functions whose calls keep every held argument in the frame: those
+    /// the registers did not do for, generated again (NOHOLDRETRY).
+    pub(crate) static HOLD_FNS: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// The function being generated is one of them.
+    pub(crate) static HOLD_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn hold_all() -> bool {
+    HOLD_ALL.with(|c| c.get())
+}
+
+fn in_turn(args: &[Expr], i: usize) -> bool {
+    !dbl(&args[i].ty) && !heavy(&args[i]) && !args[i + 1..].iter().any(crate::codegen::has_call) && std::env::var("NOARGTURN").is_err()
+}
+
 pub(super) fn set_dkind(k: Option<u8>) {
     DKIND.with(|c| c.set(k));
 }
@@ -1058,7 +1079,9 @@ impl Planner {
         let saved = held_count(&args);
         let mut held = vec![];
         let h0 = HELD4.with(|h| h.get());
-        for a in &args[..saved] {
+        // (as d_call: past two pairs of registers, the frame)
+        let mut words = 0;
+        for (ai, a) in args[..saved].iter().enumerate() {
             if const_of(a).is_some() || dconst_bits(a).is_some() || loc_arg(a) {
             } else if dbl(&a.ty) {
                 if !is_lvalue(a) {
@@ -1070,6 +1093,12 @@ impl Planner {
                 if held4(a) {
                     HELD4.with(|h| h.set(true));
                 }
+                if std::env::var("NOHELDSAFE").is_err() && !in_turn(&args, ai) && !matches!(strip_dcasts(a).kind, ExprKind::Var(_)) && !a.ty.is_struct() {
+                    words += if a.ty.size(&crate::codegen::Model::default()) == 4 || a.ty.is_ptr() && fard() { 2 + (words & 1) } else { 1 };
+                    if words > 4 || hold_all() {
+                        held.push(alloc_slot());
+                    }
+                }
             }
         }
         for a in args[saved..].iter().rev() {
@@ -1080,6 +1109,12 @@ impl Planner {
             }
         }
         HELD4.with(|h| h.set(h0));
+        // (and for what its arguments use beside the plan)
+        if hold_all() {
+            for _ in 0..3 {
+                held.push(alloc_slot());
+            }
+        }
         for t in held {
             pend_free(t);
         }
@@ -1154,6 +1189,9 @@ enum Held {
     Temp(usize),
     RegL(usize),
     Reg(usize),
+    // in a double's slot: no register left
+    SlotL(usize),
+    SlotW(usize),
 }
 
 impl<'a> Gen<'a> {
@@ -2156,12 +2194,18 @@ impl<'a> Gen<'a> {
         let fm0 = self.free_mask;
         let mut guard: Option<usize> = None;
         let mut held = vec![];
+        // the registers holding arguments, and where each was set
+        let mut taken = 0u8;
+        let mut marks: Vec<(u8, usize)> = vec![];
+        let safe = std::env::var("NOHELDSAFE").is_err();
         let h0 = HELD4.with(|h| h.get());
         let _h4 = HeldReset(h0);
         let ca0 = CONV_AVAIL.with(|c| c.borrow().len());
         for (ai, a) in args[..saved].iter().enumerate() {
             let sz = a.ty.size(&self.m);
             if const_of(a).is_some() || dconst_bits(a).is_some()
+                || in_turn(&args, ai)
+                || (!dbl(&a.ty) && self.held_kaddr(a))
                 || (!dbl(&a.ty) && is_lvalue(a) && std::env::var("NOHELDLV").is_err() && self.mem_operand(a).is_some())
                 // (a float object reached through a pointer or an index:
                 // loaded at its push, its address worked out then
@@ -2189,6 +2233,17 @@ impl<'a> Gen<'a> {
                         CONV_AVAIL.with(|c| c.borrow_mut().push((x.clone(), m)));
                     }
                     held.push(Held::Temp(t));
+                }
+            } else if hold_all() {
+                self.ev(a);
+                let t = self.d_alloc();
+                let m = self.d_tmem(t);
+                if sz == 4 {
+                    self.emit("MOVL", &format!("{}, A", m.fmt()));
+                    held.push(Held::SlotL(t));
+                } else {
+                    self.emit("MOVW", &format!("{}, A", m.fmt()));
+                    held.push(Held::SlotW(t));
                 }
             } else if sz == 4 {
                 self.ev(a);
@@ -2228,11 +2283,29 @@ impl<'a> Gen<'a> {
                     // (RW4/RW5 passed over: free)
                     self.free_mask |= 0x30;
                 }
+                if safe && (r >= 8 || taken & (3 << r) != 0) {
+                    // (that pair holds an argument already: another, else
+                    // the frame (NOHELDSAFE; gold probe w w1, w2))
+                    self.free_mask = fm0;
+                    match self.held_pair(taken, rt0) {
+                        Some(x) => r = x,
+                        None => {
+                            let t = self.d_alloc();
+                            let m = self.d_tmem(t);
+                            self.emit("MOVL", &format!("{}, A", m.fmt()));
+                            held.push(Held::SlotL(t));
+                            self.rt = self.held_rt(taken, rt0);
+                            continue;
+                        }
+                    }
+                }
                 self.rt = r;
                 self.use_reg(r);
                 self.use_reg(r + 1);
                 self.emit("MOVL", &format!("RL{}, A", r / 2));
                 held.push(Held::RegL(r));
+                taken |= 3 << r;
+                marks.push((3 << r, self.out.len()));
                 self.bump(2);
                 // (past RW7, RW1 holding the pointer and RW0 free once its
                 // copies are done: RW0 again (NORW0AGAIN; gold probe
@@ -2254,11 +2327,37 @@ impl<'a> Gen<'a> {
                     // s11_mcall g1 at -O 1))
                     self.rt = 1;
                 }
+                if safe && (self.rt >= 8 || taken & (1 << self.rt) != 0) {
+                    self.rt = self.held_rt(taken, rt0);
+                }
             } else {
                 self.ev(a);
+                // (nor RW4, RW5 over a call or a helper, nor RW0 over a
+                // double copied by MOVSI, which counts in it (gold probe
+                // fl s11t13, s12t8))
+                let bad = |r: usize| r >= 8 || taken & (1 << r) != 0 || (4..6).contains(&r) && args[ai + 1..].iter().any(|x| heavy(x) || crate::codegen::has_call(x))
+                    || r == 0 && !fard() && args[ai + 1..saved].iter().any(|x| dbl(&x.ty) && is_lvalue(x) && !loc_arg(x) && dconst_bits(x).is_none());
+                if safe && bad(self.rt) {
+                    match [0usize, 1, 7, 6].into_iter().find(|&x| x >= rt0.min(6) && !bad(x) && !self.reg_vars.values().any(|v| *v as usize == x)) {
+                        Some(x) => self.rt = x,
+                        None => {
+                            let t = self.d_alloc();
+                            let m = self.d_tmem(t);
+                            self.emit("MOVW", &format!("{}, A", m.fmt()));
+                            held.push(Held::SlotW(t));
+                            self.rt = self.held_rt(taken, rt0);
+                            continue;
+                        }
+                    }
+                }
                 let r = self.to_reg();
                 held.push(Held::Reg(r));
+                taken |= 1 << r;
+                marks.push((1 << r, self.out.len()));
                 self.bump(1);
+                if safe && (self.rt >= 8 || taken & (1 << self.rt) != 0) {
+                    self.rt = self.held_rt(taken, rt0);
+                }
             }
         }
         let bytes: u32 = args.iter().map(|a| (a.ty.size(&self.m) + 1) & !1).map(|s| s.max(2)).sum();
@@ -2279,12 +2378,31 @@ impl<'a> Gen<'a> {
                     pend_free(t);
                 }
                 Held::Temp(t) => self.d_push_temp(t, false),
+                Held::SlotL(t) => {
+                    let m = self.d_tmem(t);
+                    self.emit("MOVL", &format!("A, {}", m.fmt()));
+                    self.emit("PUSHW", "AH");
+                    self.emit("PUSHW", "A");
+                    pend_free(t);
+                }
+                Held::SlotW(t) => {
+                    let m = self.d_tmem(t);
+                    self.emit("MOVW", &format!("A, {}", m.fmt()));
+                    self.emit("PUSHW", "A");
+                    pend_free(t);
+                }
                 Held::RegL(r) => {
+                    if safe {
+                        self.held_check(&mut marks);
+                    }
                     self.emit("MOVL", &format!("A, RL{}", r / 2));
                     self.emit("PUSHW", "AH");
                     self.emit("PUSHW", "A");
                 }
                 Held::Reg(r) => {
+                    if safe {
+                        self.held_check(&mut marks);
+                    }
                     self.emit("MOVW", &format!("A, RW{}", r));
                     self.emit("PUSHW", "A");
                 }
@@ -2332,6 +2450,55 @@ impl<'a> Gen<'a> {
         } else if bytes > 0 {
             self.emit("ADDSP", &format!("#{}", bytes));
         }
+    }
+
+    /// A register pair for a held argument, none of `taken`: RL0 or RL3
+    /// (RL2 is the helpers' and calls').
+    fn held_pair(&self, taken: u8, rt0: usize) -> Option<usize> {
+        [0usize, 6].into_iter().find(|&r| r >= rt0.min(6) && taken & (3 << r) == 0 && !self.reg_vars.values().any(|v| *v as usize == r || *v as usize == r + 1))
+    }
+
+    /// The first scratch register past those holding arguments.
+    fn held_rt(&self, taken: u8, rt0: usize) -> usize {
+        let free = |r: usize| taken & (3 << r) == 0 && !self.reg_vars.values().any(|v| *v as usize == r || *v as usize == r + 1);
+        [4usize, 0, 6].into_iter().find(|&r| free(r) && (r != 0 || rt0 == 0)).unwrap_or(8)
+    }
+
+    /// The last argument held in registers about to be pushed: nothing has
+    /// written them since.
+    fn held_check(&mut self, marks: &mut Vec<(u8, usize)>) {
+        let Some((m, at)) = marks.pop() else { return };
+        let regs = |t: &str| -> u8 {
+            let t = t.trim();
+            match t.strip_prefix("RW").and_then(|x| x.parse::<u32>().ok()) {
+                Some(n) if n < 8 => 1 << n,
+                _ => match t.strip_prefix("RL").and_then(|x| x.parse::<u32>().ok()) {
+                    Some(n) if n < 4 => 3 << (2 * n),
+                    _ => match t.strip_prefix('R').and_then(|x| x.parse::<u32>().ok()) {
+                        Some(n) if n < 8 => 1 << (4 + n / 2),
+                        _ => 0,
+                    },
+                },
+            }
+        };
+        let bad = self.out.get(at..).map_or(false, |v| v.iter().any(|l| match l {
+            Line::Ins(o, a) => match o.as_str() {
+                "CALL" | "CALLP" => m & 0x30 != 0 && !matches!(a.as_str(), "DIVW" | "MODW"),
+                "PUSHW" | "CMP" | "CMPW" | "CMPL" | "CBNE" | "CWBNE" => false,
+                _ => regs(a.split(',').next().unwrap_or("")) & m != 0,
+            },
+            _ => false,
+        }));
+        if bad {
+            self.emit("???", "a held argument overwritten");
+        }
+    }
+
+    /// A constant address (a string's, a static object's): nothing to hold.
+    fn held_kaddr(&mut self, a: &Expr) -> bool {
+        let s = crate::codegen::strip_casts(a);
+        std::env::var("NOHELDKADDR").is_err()
+            && (matches!(&s.kind, ExprKind::Str(_)) || matches!(&s.kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Str(_))) || self.sym_address(s).is_some())
     }
 
     /// An argument pushed.

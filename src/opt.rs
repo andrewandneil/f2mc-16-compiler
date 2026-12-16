@@ -11042,7 +11042,23 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(2) | Reg::W(4) | Reg::W(5))) => Some(false),
                 _ => None,
             }) == Some(true));
-        if ok && !hlp {
+        // (nor RL0 held over a call, which changes RL2 (NOFARUPCALL; wrong
+        // code before: fl s16t9, s19t3 -model COMPACT -O 1))
+        let over = std::env::var("NOFARUPCALL").is_err() && {
+            let mut set = false;
+            let mut call = false;
+            let mut bad = false;
+            for (i, l) in body.iter().enumerate() {
+                if let Line::Ins(o, a) = l {
+                    if o.starts_with("CALL") { call = true; }
+                    if fixed[i] { continue; }
+                    if o == "MOVL" && a == "RL0, A" { set = true; call = false; }
+                    else if set && call && a.contains("RL0") { bad = true; }
+                }
+            }
+            bad
+        };
+        if ok && !hlp && !over {
             for (i, l) in body.iter_mut().enumerate() {
                 if fixed[i] { continue; }
                 if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
@@ -12059,6 +12075,16 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                 return false;
                             }
                         }
+                        // (nor one a long local's other half, that local
+                        // read past it (NODLOWLONG; wrong code before:
+                        // fl s16t1 -model COMPACT -O 4, a word in RW1 over
+                        // the pointer in RL0))
+                        if std::env::var("NODLOWLONG").is_err() {
+                            let vl = format!("VL{}", w & !1);
+                            if body[sp.0..].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&vl))) {
+                                return false;
+                            }
+                        }
                         vs.1 < sp.0
                     };
                     let r4 = free(&held, 4, sp) || unborn(4) || dead(4);
@@ -12245,7 +12271,19 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     }
                     // (no pair free: one taken over, the words it holds
                     // saved in the frame about it (NOLSPILL))
-                    if t.is_none() && std::env::var("NOLSPILL").is_err() && !ftmp {
+                    // (one held across a call that destroys RL2, read and
+                    // set plainly: the frame itself, as the original, never
+                    // a pair taken over (NOXCFRAME; wrong code before: RL2
+                    // taken, the call changed it))
+                    let xcf = std::env::var("NOXCFRAME").is_err();
+                    let crosses = |s: (usize, usize)| xcf && body[(s.0 + 1).min(s.1)..s.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                    let plain = |s: (usize, usize)| (s.0..=s.1).filter(|&i| !fixed[i]).all(|i| match &body[i] {
+                        Line::Ins(o, a) if reg_tokens(a).iter().any(|t| t.2 == *r) => matches!(r, Reg::L(l) if o == "MOVL" && (*a == format!("RL{}, A", l) || *a == format!("A, RL{}", l))),
+                        Line::Br(_, a, _) => !reg_tokens(a).iter().any(|t| t.2 == *r),
+                        _ => true,
+                    });
+                    let xcall = segs.iter().any(|s| crosses(*s)) && segs.iter().all(|s| plain(*s));
+                    if t.is_none() && std::env::var("NOLSPILL").is_err() && !ftmp && !xcall {
                         let inner_var = |l: u8| segs.iter().any(|s| body[s.0..=s.1].iter().any(|x| matches!(x, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::V(_)) && (words(t.2).contains(&(2 * l)) || words(t.2).contains(&(2 * l + 1)))) || a.contains(&format!("VL{}", 2 * l)))));
                         let inner_var1 = |l: u8, s: (usize, usize)| body[s.0..=s.1].iter().any(|x| matches!(x, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::V(_)) && (words(t.2).contains(&(2 * l)) || words(t.2).contains(&(2 * l + 1)))) || a.contains(&format!("VL{}", 2 * l))));
                         // (nor one a temporary already placed is used in
@@ -12260,7 +12298,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             }),
                             _ => false,
                         });
-                        let spill_pair = |s: (usize, usize)| [2u8, 3, 0].into_iter().filter(|l| !inner_var1(*l, s) && !inner_tmp(*l, s)).min_by_key(|l| [2 * *l, 2 * *l + 1].iter().filter(|w| vars.contains(w)).count());
+                        let spill_pair = |s: (usize, usize)| [2u8, 3, 0].into_iter().filter(|l| !inner_var1(*l, s) && !inner_tmp(*l, s) && !(*l == 2 && crosses(s))).min_by_key(|l| [2 * *l, 2 * *l + 1].iter().filter(|w| vars.contains(w)).count());
                         // (settings in straight code: each the first pair free
                         // there, the others taken over (NOLSPILLSEG))
                         if segs.len() > 1 && flat && std::env::var("NOLSPILLSEG").is_err() {
@@ -12268,8 +12306,13 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             let mut chosen: Vec<((usize, usize), u8, bool)> = vec![];
                             for s in &segs {
                                 let pf = |hl: &Vec<(u8, (usize, usize))>, w: u8| free(hl, w, *s) || lsd && ldl(w, *s) || lsub && lub(hl, w, *s);
-                                match [0u8, 2, 3].into_iter().find(|l| pf(&hl, 2 * l) && pf(&hl, 2 * l + 1)) {
+                                match [0u8, 2, 3].into_iter().find(|l| pf(&hl, 2 * l) && pf(&hl, 2 * l + 1) && !(*l == 2 && crosses(*s))) {
                                     Some(l) => chosen.push((*s, l, false)),
+                                    // (held plainly across a call: the frame)
+                                    None if crosses(*s) && plain(*s) => {
+                                        chosen.push((*s, u8::MAX, false));
+                                        continue;
+                                    }
                                     None => match spill_pair(*s) { Some(l) => chosen.push((*s, l, true)), None => break },
                                 }
                                 let l = chosen.last().unwrap().1;
@@ -12281,6 +12324,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                 split.insert(*r);
                                 let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
                                 for (sp, l, sv) in chosen {
+                                    if l == u8::MAX {
+                                        ftemp.push(pos.iter().copied().filter(|&i| i >= sp.0 && i <= sp.1).collect());
+                                        continue;
+                                    }
                                     for &i in pos.iter().filter(|&&i| i >= sp.0 && i <= sp.1) {
                                         posmap.entry(i).or_default().push((*r, Reg::L(l)));
                                     }
@@ -12296,7 +12343,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         // code: a local's pair restored from a slot never
                         // saved on a path skipping the first setting))
                         let csegs = if std::env::var("NOLSPCLOSED").is_ok() { Some(segs.clone()) } else if segs.iter().all(|s| lsp_closed(body, &fixed, *r, *s).map_or(false, |v| v.len() == 1)) { Some(segs.clone()) } else if segs.len() == 1 { lsp_closed(body, &fixed, *r, segs[0]) } else { None };
-                        if let (Some(&p), Some(segs)) = ([2u8, 3, 0].iter().filter(|l| !inner_var(**l) && segs.iter().all(|s| !inner_tmp(**l, *s))).min_by_key(|l| [2 * **l, 2 * **l + 1].iter().filter(|w| vars.contains(w)).count()), csegs) {
+                        if let (Some(&p), Some(segs)) = ([2u8, 3, 0].iter().filter(|l| !inner_var(**l) && !(**l == 2 && segs.iter().any(|s| crosses(*s))) && segs.iter().all(|s| !inner_tmp(**l, *s))).min_by_key(|l| [2 * **l, 2 * **l + 1].iter().filter(|w| vars.contains(w)).count()), csegs) {
                             lspill.push((segs.clone(), p));
                             for w in [2 * p, 2 * p + 1] {
                                 for s in &segs {
@@ -12318,7 +12365,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             let ps: Vec<usize> = segs.iter().flat_map(|s| s.0..=s.1).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
                             let shape = ps.iter().all(|&i| matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && (*a == format!("{}, A", nm) || *a == format!("A, {}", nm))));
                             let fdef = ps.iter().any(|&i| matches!(&body[i], Line::Ins(_, a) if *a == format!("{}, A", nm)) && i > 0 && matches!(&body[i - 1], Line::Ins(o, a) if o == "CALLP" && (a.starts_with('F') || a.ends_with("TOF"))));
-                            if !ps.is_empty() && shape && fdef {
+                            if !ps.is_empty() && shape && (fdef || xcall) {
                                 ftemp.push(ps);
                                 continue;
                             }
@@ -18835,6 +18882,10 @@ pub fn cse_gptrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
         }
     }
     let min = std::env::var("GPT").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(3);
+    let mut calls = false;
+    if std::env::var("NOGPCALL").is_err() {
+        each_expr(body, &mut |e| calls |= crate::codegen::has_call(e));
+    }
     // (a store through a pointer: the pointer itself may be what changes)
     let mut ptr_store = false;
     if std::env::var("NOGPSTORE").is_err() {
@@ -18858,6 +18909,13 @@ pub fn cse_gptrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
     let mut out = vec![];
     for (g, wt, bad) in w {
         let gk = vkey(&g);
+        // (with a call in the function, which may change it: read afresh
+        // each time, unless declared const (NOGPCALL; wrong code before, a
+        // list's static head kept over the call that changed it; gold
+        // probes sh, sp))
+        if calls && g.borrow().ty.q & crate::ast::Q_CONST == 0 {
+            continue;
+        }
         if bad || ptr_store || wt < min || skip.contains(&gk) {
             continue;
         }
