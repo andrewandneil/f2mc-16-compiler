@@ -11970,6 +11970,15 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 }
             }
         }
+        // (so too busy, the local a member kept over an if's exit
+        // (NOPMIF5; gold u87 gd.c d2, d3, d5))
+        if busy && !indexes && v == 4 && !hi && std::env::var("NOPMIF5").is_err() && crate::pmem2::PMIF.with(|c| c.get()) && vars.len() == 1 && keep4.is_none() && !temp_words.contains(&5) && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+            let others: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_))).collect();
+            if others.len() == 1 && matches!(others[0], Reg::W(t) if t < 4) {
+                keep4 = Some((others, 5));
+                continue;
+            }
+        }
         // (a leaf function's only local in RW4, not busy: its one
         // temporary, a saved register, moved to a free RW5 instead
         // (NOLEAFT5; gold probes vm v4, v7 u2-u6))
@@ -12604,6 +12613,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     // straight code, nothing jumping back over it)
                     let unborn = |w: u8| -> bool {
                         if std::env::var("NOTMPVAR").is_ok() || w == 0 || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                            return false;
+                        }
+                        // (not a local moved there off RW4/RW5, beside a
+                        // member kept over an if's exit (NOUBPMIF; gold u87
+                        // ff.c g2))
+                        if std::env::var("NOUBPMIF").is_err() && crate::pmem2::PMIF.with(|c| c.get()) && vmap.values().any(|t| *t == w) {
                             return false;
                         }
                         let Some(&vs) = span.get(&Reg::V(w)) else { return false };

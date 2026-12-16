@@ -1025,6 +1025,27 @@ at every level.
   ?: temporary's line and the return's both before it), and an
   assignment's ?: with a non-constant live arm (l80f fg). Probes l80d,
   l80e, l80f.
+- From -O 1, `if (test) return ...;` (no else, nothing called or stored
+  in the test, no && || ?: in it) whose test reads a pointer parameter's
+  word member `p->m`, the same member read again in the plain statements
+  after it (and a tail store, its address included): the member set into
+  a temporary in the test, the later reads made from it (NOPMEMIF; gold
+  u87 gc.c c1, c3, gd.c d2, d3, ff.c g2). Its register: RW4 with the
+  pointer reloaded into RW5 when it is the only local (NOPMIF5); beside
+  other locals a saved one, the scratch for the test's own temporary
+  RW4 and not a local's register before it is set (NOUBPMIF), the
+  local/pointer swap of NOPPLSWAP not made (NOPPLPMIF). Set as an
+  operation's right operand: the left first, then `MOVW RW2, @RW0+8`
+  straight into the register (NOPMSET). A register word on the left of
+  `+` with a member through a pointer held in the frame on the right:
+  the pointer loaded, then the left, the member the operand (NOPMRIGHT;
+  u87 gh.c d2, e1, e2: a named local in RW4 so too). Learnt for plain
+  globals: not kept (d1); a global struct's member is kept (d6), and a
+  global pointer's (d7), both open; an else arm (d5), a store between
+  (d9), a parameter compared (d8) open; with -g the original drops the
+  dead last store to `w` in c1 and describes `w` as in the frame. ext
+  fifo.c fifo_push_*: the test there an inlined value function
+  (fifo_is_full), which this does not see into: open. Probe l80g.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

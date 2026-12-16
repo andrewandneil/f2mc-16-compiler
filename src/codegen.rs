@@ -5858,7 +5858,9 @@ impl<'a> Gen<'a> {
             // (a named word local moved off RW4 to a low word above a
             // parameter's kept pointer: the two swapped, the local lower
             // (NOPPLSWAP; gold probe ff, ext fifo.c fifo_push_*))
-            if self.level() >= 1 && std::env::var("NOPPLSWAP").is_err() {
+            // (not beside a member kept over an if's exit (pmem2 if_exit;
+            // gold u87 ff.c g2))
+            if self.level() >= 1 && std::env::var("NOPPLSWAP").is_err() && !(std::env::var("NOPPLPMIF").is_err() && crate::pmem2::PMIF.with(|c| c.get())) {
                 let moved: Vec<(crate::opt::VKey, u8)> = pre_regs.iter().filter_map(|(k, r0)| {
                     let n = *self.reg_vars.get(k)?;
                     let b = unsafe { &**k }.borrow();
@@ -19031,6 +19033,28 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (-O 1: a register's word on the left, a word
+        // member through a pointer held in memory on the right: the
+        // pointer loaded, then the left, the member the operand
+        // (NOPMRIGHT; gold u87 gh.c d2, e1, e2))
+        if std::env::var("NOPMRIGHT").is_err() && self.level() >= 1 && sz == 2 && op == BinOp::Add && strip_casts(a).ty.size(&self.m) == 2 && strip_casts(b).ty.size(&self.m) == 2 {
+            let sb = strip_casts(b);
+            let base = match &sb.kind {
+                ExprKind::Member(x, _, _, None) if sb.ty.q & (Q_VOLATILE | Q_IO) == 0 => match &x.kind {
+                    ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if !v.borrow().global) => Some((**p).clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(ma @ Mem::Rv(_)), Some(p)) = (self.mem_operand(strip_casts(a)), base) {
+                if matches!(self.mem_operand(strip_casts(&p)), Some(Mem::Frame(..))) {
+                    let mb = self.read_operand(sb);
+                    self.emit("MOVW", &format!("A, {}", ma.fmt()));
+                    self.emit("ADDW", &format!("A, {}", mb.fmt()));
+                    return;
+                }
+            }
+        }
         // optimized: a computed value and a local in a register (a byte one
         // held as a word): the value, then the register added
         if self.level() >= 1 && sz == 2 && op == BinOp::Add && std::env::var("NORVADD").is_err() {
@@ -21618,6 +21642,22 @@ impl<'a> Gen<'a> {
                             self.emit("SUBW", "A");
                         }
                         return;
+                    }
+                }
+                // (the right a kept member's setting (pmem2 if_exit): the
+                // left, then the member set straight into its register, the
+                // register the operand (NOPMSET; gold u87 ff.c g2))
+                if sz == 2 && op != BinOp::Sub && std::env::var("NOPMSET").is_err() && !self.is_simple(a) {
+                    if let ExprKind::Assign(None, t, m) = &strip_casts(b).kind {
+                        if matches!(&strip_casts(t).kind, ExprKind::Var(v) if &*v.borrow().name == ".pm") && matches!(strip_casts(m).kind, ExprKind::Member(..)) && m.ty.size(&self.m) == 2 {
+                            if let Some(rv @ Mem::Rv(_)) = self.mem_operand(strip_casts(t)) {
+                                self.ev(a);
+                                let mm = self.read_operand(strip_casts(m));
+                                self.emit("MOVW", &format!("{}, {}", rv.fmt(), mm.fmt()));
+                                self.emit(&format!("{}W", ins), &format!("A, {}", rv.fmt()));
+                                return;
+                            }
+                        }
                     }
                 }
                 // (a volatile word read on the right: read at its turn
