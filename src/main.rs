@@ -386,10 +386,36 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     } else {
         stem.clone()
     };
-    let asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+    codegen::hold_fns(Default::default());
+    let mut asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+    // (a function the registers did not do for: again, its calls' held
+    // arguments all in the frame (NOHOLDRETRY; FCC_TWICE: always again, to
+    // check that a second run gives the same code))
+    if std::env::var_os("FCC_TWICE").is_some() {
+        asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+    }
+    // (a register past the last, RW8 on: run out too)
+    let runs_out = |l: &str| l.contains("???") || l.starts_with('\t') && !l.starts_with("\t.") && ["RW8", "RW9", "RW10", "RL4", "RL5"].iter().any(|r| l.match_indices(r).any(|(i, _)| {
+        let c = |x: Option<char>| x.map_or(false, |c| c.is_ascii_alphanumeric() || c == '_');
+        !c(l[..i].chars().last()) && !c(l[i + r.len()..].chars().next())
+    }));
+    if asm.lines().any(runs_out) && std::env::var("NOHOLDRETRY").is_err() {
+        let mut cur = String::new();
+        let mut bad = std::collections::HashSet::new();
+        for l in asm.lines() {
+            if l.starts_with('_') && l.contains(':') {
+                cur = l[1..l.find(':').unwrap()].to_string();
+            }
+            if runs_out(l) {
+                bad.insert(cur.clone());
+            }
+        }
+        codegen::hold_fns(bad);
+        asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+    }
     // a construct the code generator does not handle: refuse rather than
     // write code that is wrong
-    if let Some(l) = asm.lines().find(|l| l.contains("???")) {
+    if let Some(l) = asm.lines().find(|l| runs_out(l)) {
         eprintln!("*** internal error: unsupported construct (generated `{}`)", l.trim());
         // (FCC907_DUMP=path: the output kept for study)
         if let Ok(p) = std::env::var("FCC907_DUMP") {

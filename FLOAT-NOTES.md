@@ -693,6 +693,28 @@ at every level.
   (NOPINLOW): k RW0, f RW1, both saved. Before: 12 of the 152 matched.
   Open: three parameters (l78y ym8); `return k` beside them (u38 h.c h9:
   the leaf RW0-to-RW4 pass, NOLEAFR4V, is the nearest switch).
+- A volatile word on the right of + - & | ^ whose left is a volatile
+  word too (`(d->write_index - d->read_index) & d->mask`, ext fifo.c
+  fifo_get_used_size; `ga - gb`; `gs.w - gs.r`): the left read into A
+  first, then the right into a register, the operation on the register
+  (NOVOLOPRL; before, the right was the memory operand). At -O 0 the
+  same and the plain-left case, from RW0, saved (NOVOLOPR0). With the
+  pointer kept in a register the read goes to the next one (`MOVW RW5,
+  @RW4+2`). In a leaf the parameter's copy kept in RW0 no longer stops
+  the RW0-to-RW4 move when it is the only variable kept; it moves with
+  the scratch, its `._SYMBOL` too (NOLEAFR4P). Beside another kept
+  variable it stays (ext ethernet.c outNE2000againbuf: `len` RW0, `buf`
+  RW1, as the original). A parameter copied in from its slot when the next
+  instruction loads a register through it and A is loaded after: copied
+  direct, not through A (NOPDRM). Gold u43 vm.c, vg.c, vr.c (learnt by
+  compiling those probes); probe l78z: 39 lines differed at -O 1, -O 4
+  and -K SIZE, 29 at -O 0; now 1 (zv7, older: the pointer loaded twice).
+- Learnt from ext bootloader.c (bisected with my own copies, gold u41):
+  once a function containing an `__asm` statement has been compiled, the
+  original marks the lines of later empty-bodied loops differently (-O 1
+  and up: the empty statement gets no `._LINE`, and one label fewer is
+  used); `#pragma asm` at file level does not do it. Open: only 2 of the
+  25 misses in the two ext files that use `__asm` are this alone.
 - Wrong code found and fixed (master too): at -O 4 and -K a long call
   result stored through an indexed far address (`h[i] = get0()`, h a
   frame array of pointers, compact and large) put only the address's

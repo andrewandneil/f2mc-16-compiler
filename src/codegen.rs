@@ -668,6 +668,11 @@ thread_local! {
     static PRAGMA_LOCS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The functions to generate with held arguments in the frame.
+pub fn hold_fns(names: std::collections::HashSet<String>) {
+    float::HOLD_FNS.with(|h| *h.borrow_mut() = names);
+}
+
 pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Model) -> String {
     crate::ast::CUR_MODEL.with(|c| *c.borrow_mut() = m.clone());
     PRAGMA_LOCS.with(|l| l.borrow_mut().clear());
@@ -1285,6 +1290,36 @@ impl<'a> Gen<'a> {
         } else {
             bits(dst)
         };
+        // (lines taken back since, and made another way, still counted: the
+        // code as it stands decides (NOPENDSCAN))
+        if self.pend & wr != 0 && std::env::var("NOPENDSCAN").is_err() && !self.out.is_empty() {
+            let mut left = self.pend & wr;
+            let mut real = 0u8;
+            for l in self.out.iter().rev() {
+                if left == 0 {
+                    break;
+                }
+                let Line::Ins(o, a) = l else {
+                    if matches!(l, Line::Label(_) | Line::Br(..)) {
+                        real |= left;
+                        break;
+                    }
+                    continue;
+                };
+                if matches!(o.as_str(), "CALL" | "CALLP") {
+                    break;
+                }
+                let (d, s) = match a.split_once(',') { Some((d, s)) => (d.trim(), s), None => (a.as_str(), "") };
+                let mov = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVEA" | "MOVN" | "MOVX" | "POPW") && !d.contains('@');
+                let rd = bits(s) | if mov { 0 } else { bits(d) };
+                left &= !rd;
+                if mov {
+                    real |= left & bits(d);
+                    left &= !bits(d);
+                }
+            }
+            self.pend = self.pend & !wr | real;
+        }
         if self.pend & wr != 0 {
             if std::env::var_os("FCC_CLOBBER").is_some() {
                 eprintln!("CLOBBER? pending {:#x}: {} {} after {:?}", self.pend, op, args, &self.out[self.out.len().saturating_sub(12)..]);
@@ -3676,6 +3711,7 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &Func) {
+        float::HOLD_ALL.with(|c| c.set(float::HOLD_FNS.with(|h| h.borrow().contains(&*f.var.borrow().name))));
         // (-O 3 and -K: a void function ending in `if (c) f(its own
         // parameters);` made a loop back to its start (NOTAILREC; ext
         // Timer.c setTime16))
@@ -6135,8 +6171,24 @@ impl<'a> Gen<'a> {
         // (a kept test value, no symbol, is no bar (NOLEAFR4CT; gold probe
         // bf b2, b4, b6))
         let ctok = std::env::var("NOLEAFR4CT").is_err() && self.reg_vars.keys().all(|k| unsafe { &*(**k).borrow().name == ".ct" });
-        if self.level() >= 1 && std::env::var("NOLEAFR4").is_err() && (std::env::var("NOLEAFR4V").is_ok() || !self.reg_vars.iter().any(|(k, &r)| r == 0 && !(ctok && unsafe { &*(**k).borrow().name == ".ct" }))) {
-            if let Some(f) = self.f.as_mut() { float::leaf_r4(&mut body, &mut f.used); }
+        // (a parameter's stand-in in RW0 is no bar: it moves with the
+        // scratch, its symbol too (NOLEAFR4P; ext fifo.c
+        // fifo_get_used_size, gold probe u43 v1.c))
+        // (the only variable kept: beside another, as NE2000's `buf` in
+        // RW1, it stays (ext ethernet.c outNE2000againbuf))
+        let pst = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOLEAFR4P").is_err() && self.reg_vars.len() == 1 && self.promoted.iter().any(|x| x.0 == *k);
+        if self.level() >= 1 && std::env::var("NOLEAFR4").is_err() && (std::env::var("NOLEAFR4V").is_ok() || !self.reg_vars.iter().any(|(k, &r)| r == 0 && !(ctok && unsafe { &*(**k).borrow().name == ".ct" }) && !pst(k))) {
+            let rv01 = self.reg_vars.values().any(|&r| r <= 1);
+            if let Some(f) = self.f.as_mut() {
+                let u0 = f.used;
+                float::leaf_r4(&mut body, &mut f.used);
+                let u1 = f.used;
+                if rv01 && u0 != u1 {
+                    for r in self.reg_vars.values_mut() {
+                        if *r == 0 && !u1[0] && u1[4] && !u0[4] { *r = 4; } else if *r == 1 && !u1[1] && u1[5] && !u0[5] { *r = 5; }
+                    }
+                }
+            }
         }
         if std::env::var("NODISP8").is_err() {
             body = crate::opt::disp8_legal(body);
@@ -11818,6 +11870,29 @@ impl<'a> Gen<'a> {
             }
             Some((op, a, false))
         };
+        // (far data: a long register holding a value read later, set before
+        // `i`: the words read again before either is set (NOBNKLIVE; wrong
+        // code before: a call's argument held in RL0, lost to the long kept
+        // there across a bank load))
+        let rl_live = |i: usize, rl: u8| -> bool {
+            if std::env::var("NOBNKLIVE").is_ok() {
+                return false;
+            }
+            let names = [format!("RL{}", rl), format!("RW{}", 2 * rl), format!("RW{}", 2 * rl + 1)];
+            for l in body.iter().skip(i) {
+                if let Line::Ins(o, a) | Line::Br(o, a, _) = l {
+                    if o == "POPW" && a.starts_with('(') || !names.iter().any(|n| a.contains(n.as_str())) {
+                        if rl == 2 && o.starts_with("CALL") {
+                            return !a.starts_with('_');
+                        }
+                        continue;
+                    }
+                    let set = o.starts_with("MOV") && names.iter().any(|n| a.starts_with(&format!("{}, ", n))) && !names.iter().any(|n| a[3..].contains(n.as_str()));
+                    return !set;
+                }
+            }
+            false
+        };
         let mut need0 = false;
         // (the next bank load's symbol, by a marker (NOBNKHINT))
         let mut bnk_hint: Option<String> = None;
@@ -12033,6 +12108,7 @@ impl<'a> Gen<'a> {
                         let pair = plain_load && next_op_a && matches!(out.last(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVX" | "MOVW") && a.starts_with("A, ADB:"));
                         let byte_loaded = false;
                         if far && cur.is_some() && cur.as_ref() != Some(&key) && byte_loaded && args.starts_with("A, ADB:") && matches!(op, "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW")
+                            && !rl_live(i + 1, 0)
                             && !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW0") || x.contains("RL0")))
                         {
                             // a byte and a word from another bank: the word
@@ -12050,7 +12126,7 @@ impl<'a> Gen<'a> {
                                 continue;
                             }
                         }
-                        if far && cur.is_some() && cur.as_ref() != Some(&key) && (keep_a || pair) && (store_a && wl && word_loaded || rmw_mem || plain_load && next_op_a) {
+                        if far && cur.is_some() && cur.as_ref() != Some(&key) && (keep_a || pair) && (store_a && wl && word_loaded || rmw_mem || plain_load && next_op_a) && !rl_live(i + 1, 0) {
                             if let Some((lop, opnd, popped_bank)) = take_load(&mut out, start) {
                                 let lsym = far_sym(&opnd).unwrap();
                                 let lkey = self.far_keys.get(&lsym).cloned().unwrap_or_else(|| lsym.clone());
@@ -12132,7 +12208,7 @@ impl<'a> Gen<'a> {
                         if far && cur.as_ref() == Some(&key) && plain_load {
                             keep_a = true;
                         }
-                        let rw0_free = !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW0") || x.contains("RL0")));
+                        let rw0_free = !rl_live(i + 1, 0) && !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW0") || x.contains("RL0")));
                         let commutes = matches!(body.get(i + 1), Some(Line::Ins(o, _)) if matches!(o.as_str(), "ADDW" | "ANDW" | "ORW" | "XORW" | "MULUW"));
                         let no_call = !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(o, _) if o == "CALL" || o == "CALLP"));
                         if far && cur.as_ref() != Some(&key) && start_cur.as_ref() == Some(&key) && plain_load && commutes && !long && out.len() > start && computed(&out[start..]) && rw0_free && no_call {
@@ -12148,12 +12224,12 @@ impl<'a> Gen<'a> {
                         }
                         let rw4_free = !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW4") || x.contains("RL2") || x.contains("R0")));
                         if far && cur.as_ref() != Some(&key) && plain_load && next_op_a && !long && out.len() > at && computed(&out[at..]) && !rw0_free
-                            && (!out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW1") || x.contains("RL0")))
+                            && (!rl_live(i + 1, 0) && !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW1") || x.contains("RL0")))
                                 || rw4_free && body[i..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RL2") || x.contains("RW4"))))
                         {
                             // (RW0 taken: RW4)
                             op_swaps = true;
-                            let rw1_free = !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW1") || x.contains("RL0")));
+                            let rw1_free = !rl_live(i + 1, 0) && !out[start.min(out.len())..].iter().any(|l| matches!(l, Line::Ins(_, x) if x.contains("RW1") || x.contains("RL0")));
                             let r = if rw1_free { regs_used[1] = true; "RW1" } else { "RW4" };
                             out.push(ins("MOVW", &format!("{}, A", r)));
                             out.extend(bank(&sym));
@@ -12207,12 +12283,45 @@ impl<'a> Gen<'a> {
                             let n = out.len();
                             let again = n >= 2 && matches!(&out[n - 2], Line::Ins(o, a) if o == "MOVL" && a == "A, RL0")
                                 && matches!(&out[n - 1], Line::Ins(o, a) if o == "MOVL" && a.ends_with(", A") && !a.starts_with("RL"));
-                            if !again {
-                                out.push(ins("MOVL", "RL0, A"));
+                            if !again && rl_live(i + 1, 0) {
+                                // (RL0 holds a value: the bank before the
+                                // code that makes the long, its pointer
+                                // loaded after it, where that uses no bank
+                                // and no call, as the original; else the
+                                // long in RL2, or on the stack)
+                                let is_l = |l: &Line, f: &dyn std::ops::Fn(&str) -> bool| matches!(l, Line::Ins(o, a) if o == "MOVL" && f(a));
+                                let pt = if at >= start + 2 && at <= n && is_l(&out[at - 1], &|a| a.starts_with("RL") && a.ends_with(", A")) && is_l(&out[at - 2], &|a| a.starts_with("A, @RW3")) { at - 2 } else { at };
+                                let hoist = !ret_a && pt < n
+                                    && matches!(&out[pt], Line::Ins(o, a) if o == "MOVN" || matches!(o.as_str(), "MOV" | "MOVW" | "MOVX" | "MOVL") && a.starts_with("A, "))
+                                    && !out[pt..].iter().any(|l| matches!(l, Line::Ins(o, a) if a.contains("ADB") || o.starts_with("CALL")) || matches!(l, Line::Label(_) | Line::Br(..)));
+                                if hoist {
+                                    for (k, b) in bank(&sym).into_iter().enumerate() {
+                                        out.insert(pt + k, b);
+                                    }
+                                    for x in [&mut saved, &mut reg_saved] {
+                                        if *x > pt {
+                                            *x += 2;
+                                        }
+                                    }
+                                } else if !rl_live(i + 1, 2) && !args.contains("RW4") && !args.contains("RL2") {
+                                    out.push(ins("MOVL", "RL2, A"));
+                                    out.extend(bank(&sym));
+                                    out.push(ins("MOVL", "A, RL2"));
+                                } else {
+                                    out.push(ins("PUSHW", "AH"));
+                                    out.push(ins("PUSHW", "A"));
+                                    out.extend(bank(&sym));
+                                    out.push(ins("POPW", "A"));
+                                    out.push(ins("POPW", "AH"));
+                                }
+                            } else {
+                                if !again {
+                                    out.push(ins("MOVL", "RL0, A"));
+                                }
+                                out.extend(bank(&sym));
+                                out.push(ins("MOVL", "A, RL0"));
+                                regs_used = [true, true];
                             }
-                            out.extend(bank(&sym));
-                            out.push(ins("MOVL", "A, RL0"));
-                            regs_used = [true, true];
                             cur = Some(key);
                         } else if cur.as_ref() != Some(&key) && far && store_a && !popped && (out.len() > at || ret_a) && (keep_a || computed(&out[at..out.len() - (op == "MOVB" && matches!(out.last(), Some(Line::Ins(o, _)) if o == "AND")) as usize])) {
                             // far data: the value in A kept across the bank load
@@ -18358,11 +18467,32 @@ impl<'a> Gen<'a> {
         // plain: the volatile read first into a register, the left made
         // in A, the operation on the register (NOVOLOPR; gold probe vo o2,
         // o4-o6, ext fifo.c fifo_get_used_size))
-        if self.level() >= 1 && sz == 2 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && std::env::var("NOVOLOPR").is_err() && self.rt < 7 && !self.m.far_data {
+        // (a volatile left too: the left first, then the right read into
+        // the register (NOVOLOPRL; ext fifo.c fifo_get_used_size, gold
+        // probe u43 vm.c v1, vg.c g1/g5); -O 0 too, from RW0 (NOVOLOPR0;
+        // vg.c g1, g3))
+        let l0 = self.level() == 0 && self.rt == 0 && std::env::var("NOVOLOPR0").is_err();
+        if (self.level() >= 1 || l0) && sz == 2 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && std::env::var("NOVOLOPR").is_err() && self.rt < 7 && !self.m.far_data {
             let sb = strip_casts(b);
             let vol = |x: &Expr| { let mut v = false; crate::ast::walk_expr(x, &mut |y| v |= y.ty.q & Q_VOLATILE != 0 && matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..) | ExprKind::Var(_))); v };
-            if sb.ty.size(&self.m) == 2 && sb.ty.is_integer() && b.ty.size(&self.m) == 2 && sb.ty.q & Q_VOLATILE != 0 && !matches!(sb.kind, ExprKind::Member(_, _, _, Some(_))) && !vol(a) && !has_call(a) && !calls_helper(a) && const_of(a).is_none() {
-                let r = self.rt;
+            let lfirst = vol(a) && std::env::var("NOVOLOPRL").is_err() && strip_casts(a).ty.size(&self.m) == 2 && strip_casts(a).ty.is_integer() && matches!(strip_casts(a).kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None) | ExprKind::Var(_));
+            if sb.ty.size(&self.m) == 2 && sb.ty.is_integer() && b.ty.size(&self.m) == 2 && sb.ty.q & Q_VOLATILE != 0 && !matches!(sb.kind, ExprKind::Member(_, _, _, Some(_))) && (!vol(a) || lfirst) && !has_call(a) && !calls_helper(a) && const_of(a).is_none() && (!l0 || !lfirst || self.mem_operand(strip_casts(a)).is_some()) {
+                let r = if l0 { 0 } else { self.rt };
+                if lfirst {
+                    let direct = self.mem_operand(sb).filter(|m| !matches!(m, Mem::Rv(_) | Mem::AtA));
+                    if let Some(m) = direct {
+                        self.ev(a);
+                        let r = match m { Mem::Vp(pr, _) | Mem::Reg(pr, _) if pr as usize == r => r + 1, _ => r };
+                        self.use_reg(r);
+                        self.emit("MOVW", &format!("RW{}, {}", r, m.fmt()));
+                        let ins = match op { BinOp::Add => "ADDW", BinOp::Sub => "SUBW", BinOp::And => "ANDW", BinOp::Or => "ORW", _ => "XORW" };
+                        self.emit(ins, &format!("A, RW{}", r));
+                        return;
+                    }
+                }
+            }
+            if sb.ty.size(&self.m) == 2 && sb.ty.is_integer() && b.ty.size(&self.m) == 2 && sb.ty.q & Q_VOLATILE != 0 && !matches!(sb.kind, ExprKind::Member(_, _, _, Some(_))) && !vol(a) && !has_call(a) && !calls_helper(a) && const_of(a).is_none() && (!l0 || self.mem_operand(strip_casts(a)).is_some()) {
+                let r = if l0 { 0 } else { self.rt };
                 let direct = self.mem_operand(sb).filter(|m| !matches!(m, Mem::Rv(_) | Mem::AtA));
                 let via = if direct.is_none() { ptr_disp(sb).filter(|(pb, d)| !pb.ty.is_far_ptr(&self.m) && (-128..=127).contains(d) && matches!(sb.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None))).and_then(|(pb, d)| self.mem_operand(pb).filter(|m| !matches!(m, Mem::AtA)).map(|m| (m, d))) } else { None };
                 if direct.is_some() || via.is_some() {
@@ -19653,7 +19783,20 @@ impl<'a> Gen<'a> {
                                 self.emit("ADDL", "A, RL0");
                                 return;
                             }
-                            self.ev(b);
+                            // (a word added to a far pointer: widened, as
+                            // the long it is added as (NOFARPKW; `p->name`,
+                            // the offset's high word was whatever A held:
+                            // wrong code; gold probe z z1-z8))
+                            let word = b.ty.size(&self.m) == 2 && std::env::var("NOFARPKW").is_err();
+                            match const_of(b) {
+                                Some(k) if word => self.load_const(k, 4, false),
+                                _ => {
+                                    self.ev(b);
+                                    if word {
+                                        self.emit0(if b.ty.is_signed() { "EXTW" } else { "ZEXTW" });
+                                    }
+                                }
+                            }
                             self.emit(&format!("{}L", ins), &format!("A, {}", m.fmt()));
                             return;
                         }
