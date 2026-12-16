@@ -8105,7 +8105,7 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
-                let at0 = self.out.len();
+                let mut at0 = self.out.len();
                 let ifne0 = std::mem::take(&mut self.prev_ifne);
                 // (-O 3, late: a known-true if's closing line just before:
                 // put past the loop's setting, if it is entered at its body
@@ -8197,6 +8197,23 @@ impl<'a> Gen<'a> {
                 // (after an if without an else: the line twice (NOFORIFNE;
                 // gold probe fl m3, msg_idle))
                 let ifne = ifne0 && std::env::var("NOFORIFNE").is_err();
+                // (-O 3 late, an endless loop just past an if's test: an
+                // empty statement's line between them dropped (NOINFEMPTY;
+                // gold u73 es.c e1/e6, dl.c q1/q3))
+                if std::env::var("NOINFEMPTY").is_err() && self.in_late && init.is_none() && c.is_none() && {
+                    let mut it = self.out[..at0].iter().rev().filter(|l| !matches!(l, Line::Dbg(_)));
+                    matches!(it.next(), Some(Line::Label(_))) && matches!(it.next(), Some(Line::Br(o, ..)) if o != "BRA" && o != "JMP")
+                } {
+                    let mut i = at0;
+                    while i > 0 && matches!(self.out[i - 1], Line::Dbg(_)) {
+                        i -= 1;
+                        let empty = matches!(&self.out[i], Line::Dbg(d) if crate::opt::is_line(&self.out[i]) && crate::opt::EMPTY_LINES.with(|s| s.borrow().contains(d)));
+                        if empty {
+                            self.out.remove(i);
+                            at0 -= 1;
+                        }
+                    }
+                }
                 // (`while (1)` after an instruction: likewise (NOFORW1INS; ext DefaultIRQHandler))
                 let w1ins = self.w1_for && std::env::var("NOFORW1INS").is_err() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(..)));
                 if w1ins || ifne && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
@@ -10249,7 +10266,10 @@ impl<'a> Gen<'a> {
         }
         // (an empty body's closing line once more; so too a bare `;` body's
         // (NOEMPTYS; ext i2c_Func I2C_Stop))
-        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !(empty_w && o3_skip) && !aw_empty && !empty_step && (matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || std::env::var("NOEMPTYS").is_err() && matches!(body, Stmt::Empty(_))) {
+        // (-O 3 late, an endless loop: none after its jump back (NOINFNOLN;
+        // gold u73 il.c r1-r6, dl.c q1-q3, ext udp_demo.c udp_demo_init))
+        let inf_late = std::env::var("NOINFNOLN").is_err() && self.loops_late() && c.is_none();
+        if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !inf_late && !(empty_w && o3_skip) && !aw_empty && !empty_step && (matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || std::env::var("NOEMPTYS").is_err() && matches!(body, Stmt::Empty(_))) {
             self.line(x);
         }
         // the value the test loaded still in A for the body's first use
@@ -10267,7 +10287,10 @@ impl<'a> Gen<'a> {
                 if let Some(t) = first_ins(&self.out, top + 1) {
                     let keeps_a = matches!(self.out.get(t + 1), Some(Line::Ins(o, a)) if (o == "CMPW" || o == "CMP") && (a.starts_with("A, #") || std::env::var("NOKEEPAVW").is_err() && self.level() >= 1 && (a.starts_with("A, VW") || a.starts_with("A, RW")
                         // (or a global's word (NOKEEPAM; gold probe hn h6))
-                        || std::env::var("NOKEEPAM").is_err() && o == "CMPW" && (a.starts_with("A, _") && !a.contains('@') || a.starts_with("A, @RW3+") && std::env::var("NOKEEPAMF").is_err()))));
+                        || std::env::var("NOKEEPAM").is_err() && o == "CMPW" && (a.starts_with("A, _") && !a.contains('@') || a.starts_with("A, @RW3+") && std::env::var("NOKEEPAMF").is_err()))))
+                        // (a register word tested by its load alone (NOKEEPABR;
+                        // gold u74 ta.c a1-a4, l79t r5))
+                        || std::env::var("NOKEEPABR").is_err() && self.level() >= 1 && !self.loops_late() && matches!(&self.out[t], Line::Ins(o, a) if o == "MOVW" && (a.starts_with("A, RW") || a.starts_with("A, VW")) && a.len() == 6) && matches!(self.out.get(t + 1), Some(Line::Br(o, p, _)) if (o == "BNE" || o == "BEQ") && p.is_empty());
                     let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))) && !(std::env::var("NOKEEPAGL").is_err() && (a.starts_with("A, @RL") || a.starts_with("A, @VL"))));
                     // (nor through a far pointer kept in a long register
                     // (NOKEEPAGL; gold probe lblreto1 t3))
@@ -29077,6 +29100,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         }
         self.ev(r);
         self.bit_narrow = nb;
+        // (a word call's value into a byte register variable: extended, the
+        // register read whole later (NORVCALLX; wrong code before, master
+        // too: `char a; a = f(); g = a;` passed f's high byte on; gold u74
+        // zc.c c1-c6, zd.c d3, d5))
+        if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NORVCALLX").is_err() && matches!(&r.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) >= 2 && x.ty.is_integer() && matches!(strip_casts(x).kind, ExprKind::Call(..)) && strip_casts(x).ty.size(&self.m) >= 2) {
+            self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
+        }
         self.store_mem(m, ty);
     }
 

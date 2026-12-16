@@ -889,6 +889,28 @@ at every level.
   a test the comparison of two constants was then left unfolded (corpus
   tuner.c tuner_band_next, 140 functions' labels moved). Open: c5 (to a
   byte, `MOV _gb, #156`). Probe l79s.
+- -O 3, -O 4 and -K SPEED (the late loop levels; not -K SIZE): an endless
+  loop gets no closing `._LINE` after its jump back, and an empty
+  statement (`{};`, `;`) between an if's test and an endless loop right
+  after it loses its line (NOINFNOLN, NOINFEMPTY; gold u73 il.c r1-r6,
+  dl.c q1-q3, es.c e1-e6; ext udp_demo.c udp_demo_init, where
+  `RESET_SYSTEM()` is `while(1)`). After another statement the `;` keeps
+  its line (e3, e4). Open: r5, an endless loop inside another loop (both
+  its lines before its label, and `NEGW A` as the outer loop's test after
+  `MOVW RW0, A`), and r1's label numbering (the original uses one label
+  more). Probe l79t.
+- -O 1: a loop test that is a register word's load alone (`MOVW A, RW0 /
+  BNE`) leaves A holding the variable for the body's first use, like a
+  compare (NOKEEPABR; gold u74 ta.c a1-a4, tb.c b1-b8). Not at the late
+  levels: there b6's loop takes another shape and the original reloads.
+- WRONG CODE fixed (master too): a word call's value put into a byte
+  variable held in a register (`char a; a = f(); g = a;`) was stored
+  whole, `MOVW RW0, A` with no ZEXT, and the register is read whole
+  later, so g got f's high byte too and `while (a)` tested it (gold u74
+  zc.c c1-c6, zd.c d3, d5: the original extends, EXT for signed char)
+  (NORVCALLX). Open in zd.c: a parameter overwritten before any read is
+  not loaded at all by the original, which then needs no LINK (d1-d6 at
+  -O 1). Probe l79u.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
