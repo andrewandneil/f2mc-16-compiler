@@ -6068,6 +6068,32 @@ impl<'a> Gen<'a> {
             let byte_r = |l: &Line| matches!(l, Line::Ins(_, a) if a.split(|c: char| c == ',' || c == ' ').any(|t| matches!(t, "R0" | "R1")));
             let r0b = |a: usize| std::env::var("NOT4R0B").is_err() && body[..a].iter().rev().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE")) && !matches!(l, Line::Label(_) | Line::Br(..))).any(|l| byte_r(l));
             let r0s: Vec<bool> = spans.iter().map(|&(a, _)| r0b(a)).collect();
+            // (RW0 used outside only for the left's pointer, loaded just
+            // before a span that keeps the left from A, RW4..RW5 not used
+            // elsewhere: that pointer in RW4 too (NOT4PRE; gold probe u43
+            // sp2.c t1, t2, t9, sp.c s3, s7))
+            let outside = if outside && std::env::var("NOT4PRE").is_err() {
+                let ins_at = |i: usize| matches!(body[i], Line::Ins(..));
+                let outs: Vec<usize> = body.iter().enumerate().filter(|(i, l)| !spans.iter().any(|&(a, b)| a <= *i && *i <= b) && uses_rw0(l)).map(|(i, _)| i).collect();
+                let pre = |i: usize| spans.iter().any(|&(a, _)| a > i && (i + 1..a).all(ins_at) && matches!(body.get(a + 1), Some(Line::Ins(o, x)) if o == "MOVW" && x == "RW4, A"));
+                let first_load = |i: usize| { let mut k = i; while k > 0 && ins_at(k - 1) { k -= 1; } (k..=i).find(|&j| uses_rw0(&body[j])).map_or(false, |j| matches!(&body[j], Line::Ins(o, x) if o == "MOVW" && x.starts_with("RW0, ") && !x[5..].contains("RW0"))) };
+                let hi = |l: &Line| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if x.contains("RW4") || x.contains("RW5") || x.contains("RL2") || x.contains("R0") || x.contains("R1"));
+                let clean = !outs.is_empty() && outs.iter().all(|&i| pre(i) && first_load(i)) && !body.iter().enumerate().any(|(i, l)| !spans.iter().any(|&(a, b)| a <= i && i <= b) && hi(l));
+                if clean {
+                    for &i in &outs {
+                        if let Line::Ins(_, x) = &mut body[i] {
+                            *x = x.replace("RW0", "RW4");
+                        }
+                    }
+                    let any0 = body.iter().any(|l| uses_rw0(l));
+                    if let Some(f) = self.f.as_mut() { f.used[4] = true; if !any0 { f.used[0] = false; } }
+                    false
+                } else {
+                    outside
+                }
+            } else {
+                outside
+            };
             if (outside || r0s.iter().any(|x| *x)) && std::env::var("NOT4R0").is_err() {
                 for (si, &(a, b)) in spans.iter().enumerate() {
                     if !outside && !r0s[si] { continue; }
@@ -20825,17 +20851,40 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                if op != BinOp::Sub && sz <= 2 {
+                // (a word less a word, both through pointers: the same
+                // (NOSUBPP; gold probe u43 sp.c s1, s2, s5, s8, v7.c))
+                // (a word less a byte too: the byte first, the word its
+                // operand, negated (NOPPWB; gold probe u43 sp.c s6, sp2.c
+                // t3, t5, t7, all levels))
+                let wb = std::env::var("NOPPWB").is_err() && strip_casts(a).ty.size(&self.m) == 2 && strip_casts(b).ty.size(&self.m) == 1 && !strip_casts(a).ty.is_float();
+                // (-O 0, a byte less a byte: both loaded, SUBW A, NEGW A
+                // (NOSUBPPB; gold probe u43 sp.c s3, s7, sp2.c t2))
+                let bb0 = self.level() == 0 && std::env::var("NOSUBPPB").is_err() && strip_casts(a).ty.size(&self.m) == 1 && strip_casts(b).ty.size(&self.m) == 1;
+                let subpp = op == BinOp::Sub && std::env::var("NOSUBPP").is_err() && (strip_casts(a).ty.size(&self.m) == 2 && (strip_casts(b).ty.size(&self.m) == 2 || wb) || bb0);
+                // (-O 1 and up: two bytes through pointers go the general
+                // way, the left kept in a register (NOPPBYTE1; gold probe
+                // u43 sp2.c t1, t9))
+                let bytes1 = self.level() >= 1 && std::env::var("NOPPBYTE1").is_err() && strip_casts(a).ty.size(&self.m) == 1 && strip_casts(b).ty.size(&self.m) == 1;
+                if (op != BinOp::Sub || subpp) && sz <= 2 && !bytes1 {
                     if let Some((ma, mb)) = self.ptr_pair(a, b) {
                         // both through pointers: the pointers first
                         let (sa, sb) = (strip_casts(a), strip_casts(b));
                         if sa.ty.size(&self.m) == 2 && sb.ty.size(&self.m) == 2 {
                             self.load_mem(&ma, &sa.ty);
                             self.emit(&format!("{}W", ins), &format!("A, {}", mb.fmt()));
+                        } else if wb {
+                            self.load_mem(&mb, &sb.ty);
+                            self.emit(&format!("{}W", ins), &format!("A, {}", ma.fmt()));
+                            if op == BinOp::Sub {
+                                self.emit("NEGW", "A");
+                            }
                         } else {
                             self.load_mem(&mb, &sb.ty);
                             self.load_mem(&ma, &sa.ty);
                             self.emit(&format!("{}W", ins), "A");
+                            if op == BinOp::Sub {
+                                self.emit("NEGW", "A");
+                            }
                         }
                         return;
                     }

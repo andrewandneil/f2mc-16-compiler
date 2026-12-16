@@ -709,6 +709,16 @@ at every level.
   direct, not through A (NOPDRM). Gold u43 vm.c, vg.c, vr.c (learnt by
   compiling those probes); probe l78z: 39 lines differed at -O 1, -O 4
   and -K SIZE, 29 at -O 0; now 1 (zv7, older: the pointer loaded twice).
+- Two operands through pointers (gold u43 sp.c, sp2.c, v7.c, learnt by
+  compiling them at -O 0 and -O 1; probe l79a, 137 lines differed at -O
+  1 and up, 92 at -O 0, now none). A word less a word: the pointer
+  loaded once, as for + & | ^ (NOSUBPP; `p->s - p->m` had p loaded
+  twice). A word and a byte (`p->m + p->c`, `p->s - q->c`): the byte
+  read first, the word the memory operand, then NEGW A for - (NOPPWB).
+  At -O 0 a byte less a byte: both read, `SUBW A`, `NEGW A` (NOSUBPPB).
+  From -O 1 two bytes go the general way, the left read into A and kept
+  in RW4, the pointer loaded again into RW5 (NOPPBYTE1); the left's
+  pointer is then in RW4 too, not RW0 (NOT4PRE).
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
