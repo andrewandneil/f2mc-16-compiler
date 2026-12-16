@@ -1012,8 +1012,12 @@ at every level.
   (`return e == 5` is `MOVN A, #1`), not in a test (an if's, a loop's, a
   ?:'s, && ||), where `if (c & 0x80)` stays as written (NOLCWFOLD,
   NOLCWCMP; gold u86 wf.c f1-fa, l80d fd; corpus vol.c vol_audio_init).
-  Open: l80d f6 (`5 + a`: the parameter first, then `MOVN A, #5 / ADDW
-  A`), fb, fc, fe (constants in tests). Probe l80d.
+  On the left of `+ & | ^` with a value it goes to the right, loaded by
+  `MOVN A, #5 / ADDW A` after the value (not of `*` or `-`) (NOLCWSWAP;
+  gold u86 ko.c, probe l80e). Open: l80d fb, fc, fe (a test made constant
+  so: the original folds it, keeps the if's labels as an ordinary if's,
+  drops the test's line as an empty if's, corpus vol.c vol_audio_init).
+  Probes l80d, l80e.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

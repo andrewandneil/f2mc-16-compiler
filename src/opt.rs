@@ -654,6 +654,20 @@ fn local_const1(body: &mut Stmt) {
                     }
                 }
                 fold_s(s, std::env::var("NOLCWCMP").is_err());
+                // (on the left of + & | ^ with a value: to the right (not *)
+                // (NOLCWSWAP; gold u86 ko.c k1, k5, k6, k9))
+                if std::env::var("NOLCWSWAP").is_err() {
+                    stmt_exprs_mut(s, &mut |e| {
+                        walk_mut(e, &mut |x| {
+                            if let ExprKind::Bin(BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor, a, b) = &mut x.kind {
+                                if matches!(strip_casts(a).kind, ExprKind::Const(_)) && a.ty.size(&Default::default()) <= 2 && const_val(b).is_none() && x.ty.is_integer() && !x.ty.is_ptr() {
+                                    std::mem::swap(a, b);
+                                }
+                            }
+                            false
+                        })
+                    });
+                }
             }
             if !asym && c.ty.size(&Default::default()) == 4 && std::env::var("NOLCLSWAP").is_err() {
                 // (folded where it meets another constant or a cast (NOLCLFOLD;
