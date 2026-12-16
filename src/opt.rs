@@ -9922,6 +9922,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let ps = if pd < ps { ps - 1 } else { ps };
         order.insert(ps + 1, it);
     }
+    // (a kept test value of a step and an else store: before a
+    // parameter's copy (NOCTTEORD; gold u58 js.c j5))
+    if std::env::var("NOCTTEORD").is_err() {
+        let te = crate::loopa::CT_TE.with(|m| m.borrow().clone());
+        if let Some(pt) = order.iter().position(|(_, x)| te.contains(&Rc::as_ptr(x))) {
+            if let Some(pc) = order.iter().position(|(_, x)| &*x.borrow().name == ".cse" && x.borrow().ty.is_ptr()) {
+                if pc < pt {
+                    let it = order.remove(pt);
+                    order.insert(pc, it);
+                }
+            }
+        }
+    }
     // (a common value set inside a hoisted value's own set)
     let mut lhsub: std::collections::HashSet<VKey> = Default::default();
     each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
@@ -22227,6 +22240,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                         let tst = one(a).map_or(false, |e| matches!(&e.kind, ExprKind::IncDec(_, _, x) | ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), x, _) | ExprKind::Assign(None, x, _) if sx(strip_casts(x)) == tk));
                         if est && tst {
                             try_else_step(c, a, out, true);
+                            crate::loopa::CT_TE.with(|m| m.borrow_mut().extend(out[n..].iter().map(Rc::as_ptr)));
                         }
                     }
                 } else if std::env::var("NOCSEIFT").is_err() {

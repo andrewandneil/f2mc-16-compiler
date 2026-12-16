@@ -779,8 +779,9 @@ at every level.
 - `if (*p) (*p)--; else *p = k;` (through a pointer or member, a step in
   the then arm, the else storing the same word): the value kept from the
   test, the step made in A, the two stores one at the join (NOCSEIFTE;
-  gold u58 js.c j1, j4, j7-j9). Open: j5 (a member: the pointer kept in
-  RW5). Probe l79i.
+  gold u58 js.c j1, j4, j7-j9). Through a member of a parameter kept in
+  a register, the value is given its register first, RW4, the pointer
+  RW5 (NOCTTEORD; j5). Probe l79i: identical at every level.
 - Wrong code found (master too, 8cc89b3): `x & 0xFF` of a word in a
   register gave `MOV A, RWn`, no instruction (the assembler refuses it,
   E4535A). Now the word is read and `ZEXT` (gold u59 nz.c n3, rv.c r1).

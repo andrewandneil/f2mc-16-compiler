@@ -4086,6 +4086,7 @@ impl<'a> Gen<'a> {
                     crate::opt::RSUM_REGS.with(|m| m.borrow_mut().clear());
                 }
                 if !no_ct {
+                    crate::loopa::CT_TE.with(|m| m.borrow_mut().clear());
                     tmps.extend(crate::opt::cse_iftest(&mut b2));
                     tmps.extend(crate::opt::cse_ifplus(&mut b2));
                     tmps.extend(crate::opt::cse_ifpmem(&mut b2));
