@@ -719,6 +719,13 @@ at every level.
   From -O 1 two bytes go the general way, the left read into A and kept
   in RW4, the pointer loaded again into RW5 (NOPPBYTE1); the left's
   pointer is then in RW4 too, not RW0 (NOT4PRE).
+- A volatile read stored to a local read once, past a global's bit set
+  or cleared (`t = DATABUS; IOR = 1; return t;`, ext ethernet.c
+  inNE2000again): the read stays where it is and the value is kept in A
+  across the bit operations (SETB/CLRB leave A alone), no register, no
+  copy (NOFWDVOLB; before, it went through RW4; the read is not moved:
+  a plain read is moved after them instead). Gold u47 ia.c, probe l79b:
+  26 lines differed from -O 1 up, now none.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

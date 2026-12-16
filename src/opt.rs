@@ -6728,7 +6728,10 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             if let ExprKind::Var(x) = &l.kind {
                 // (a ?: value's own temporary: kept)
                 let cond_t = matches!(strip_casts(r).kind, ExprKind::Cond(..)) && &*x.borrow().name == ".lv" && std::env::var("NOCONDKEEP").is_err();
-                if in_a.contains(&vkey(x)) && !cond_t && !matches!(strip_casts(r).kind, ExprKind::Call(..)) && !ROW_KEEP.with(|m| m.borrow().contains(&vkey(x))) && std::env::var("KEEPA").is_err() {
+                // (a volatile read: left where it is, its value kept in A
+                // (NOFWDVOLB))
+                let rvol = std::env::var("NOFWDVOLB").is_err() && { let mut h = false; walk_expr(r, &mut |y| h |= y.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&y.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0)); h };
+                if in_a.contains(&vkey(x)) && !cond_t && !rvol && !matches!(strip_casts(r).kind, ExprKind::Call(..)) && !ROW_KEEP.with(|m| m.borrow().contains(&vkey(x))) && std::env::var("KEEPA").is_err() {
                     let k = vkey(x);
                     let mut v = (**r).clone();
                     if v.ty.size(&Default::default()) != l.ty.size(&Default::default()) || v.ty.is_signed() != l.ty.is_signed() {
@@ -7249,8 +7252,13 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                 // (past a global's one bit set or cleared: A untouched)
                                 // (a volatile one's too, the value read not
                                 // volatile (NOFWDBITV; gold probe ta t4))
-                                let bitv = std::env::var("NOFWDBITV").is_err() && std::env::var("NOFWDVOL").is_err() && !rvol;
-                                if std::env::var("NOFWDBIT").is_err() && !rvol {
+                                // (a volatile read kept in A past a bit set
+                                // or cleared, the read left in place (NOFWDVOLB;
+                                // ext ethernet.c inNE2000again, gold probe u47
+                                // ia.c a1-a3, a5, a7))
+                                let volb = rvol && std::env::var("NOFWDVOLB").is_err();
+                                let bitv = std::env::var("NOFWDBITV").is_err() && std::env::var("NOFWDVOL").is_err() && (!rvol || volb);
+                                if std::env::var("NOFWDBIT").is_err() && (!rvol || volb) {
                                     while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if !clash(l2) && matches!(const_val(r2), Some(0 | 1)) && matches!(&strip_casts(l2).kind, ExprKind::Member(b2, _, _, Some((_, 1))) if (l2.ty.q & Q_VOLATILE == 0 || bitv) && { let mut x = strip_casts(b2); while bitv { if let ExprKind::Member(y, _, _, None) = &x.kind { x = strip_casts(y); } else { break; } } matches!(&x.kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static)) }))) {
                                         j += 1;
                                     }
