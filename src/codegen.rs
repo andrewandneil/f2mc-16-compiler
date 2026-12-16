@@ -19255,6 +19255,15 @@ impl<'a> Gen<'a> {
                         }
                         if c > 0 && (c & (c - 1)) == 0 {
                             self.ev(a);
+                            // (by 0x10000: the halves swapped, as `<< 16`
+                            // (NOMUL16SW; gold u83 sh.c q2, q7, u82 lk.c h6))
+                            if c == 0x10000 && std::env::var("NOMUL16SW").is_err() {
+                                if !((self.level() == 0 || std::env::var("NOSHL16ZZO").is_err()) && std::env::var("NOSHL16ZZ").is_err() && matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXTW" && x.is_empty())) {
+                                    self.emit0("ZEXTW");
+                                }
+                                self.emit0("SWAPW");
+                                return;
+                            }
                             self.shift_n("LSLL", c.trailing_zeros());
                             return;
                         }
@@ -19737,7 +19746,7 @@ impl<'a> Gen<'a> {
                         if op == BinOp::Shl {
                             // (a value just widened by ZEXTW: once (NOSHL16ZZ;
                             // ext dhcpc.c, gold probe zw z1, z3))
-                            if !(self.level() == 0 && std::env::var("NOSHL16ZZ").is_err() && matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXTW" && x.is_empty())) {
+                            if !((self.level() == 0 || std::env::var("NOSHL16ZZO").is_err()) && std::env::var("NOSHL16ZZ").is_err() && matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXTW" && x.is_empty())) {
                                 self.emit0("ZEXTW");
                             }
                             self.emit0("SWAPW");
@@ -20390,7 +20399,8 @@ impl<'a> Gen<'a> {
                     }
                     // (a local array's address: the index first)
                     let frame_a = matches!(&strip_casts(a).kind, ExprKind::Addr(v) if matches!(self.mem_operand(v), Some(Mem::Frame(_))));
-                    if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && !light(self, b) && !frame_a {
+                    let rshift = matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And) && std::env::var("NOLOPFIRSTR").is_err() && self.shift_first(b, a);
+                    if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && !light(self, b) && !frame_a && !rshift {
                         // (a far pointer difference, the left in the frame,
                         // the right read through a far pointer: its address
                         // first, then the left less it (NOPDIFFADB; gold
@@ -20824,6 +20834,44 @@ impl<'a> Gen<'a> {
                             && { let mut st = false; crate::ast::walk_expr(a, &mut |x| st |= matches!(x.kind, ExprKind::IncDec(..) | ExprKind::Assign(..) | ExprKind::Cond(..))); !st }
                             && self.mem_operand(strip_casts(a)).is_none() && const_of(strip_casts(a)).is_none() && !a.ty.is_float() && a.ty.size(&m) == 4;
                         if masked && widened || callr {
+                            self.ev(a);
+                            self.use_reg(0);
+                            self.use_reg(1);
+                            self.emit("MOVL", "RL0, A");
+                            self.rt = 4;
+                            self.ev(b);
+                            self.rt = 0;
+                            self.emit(&format!("{}L", ins), "A, RL0");
+                            return;
+                        }
+                    }
+                    // (a long or widened value shifted or masked by a
+                    // constant, then a narrower value widened: the left first,
+                    // kept in RL0 (NOLOPFIRST1, -O 0 NOLOPFIRST0; gold u83
+                    // ord.c o1-o5, o8, ord2.c p1, p6-p8, probe l80a))
+                    // (less a narrower value widened: the left in RL0, the
+                    // right in RL2 (NOLOPFIRSTS; gold u83 ord2.c p5))
+                    if self.rt == 0 && op == BinOp::Sub && std::env::var("NOLOPFIRSTS").is_err() && self.shift_first(a, b) {
+                        self.ev(a);
+                        self.use_reg(0);
+                        self.use_reg(1);
+                        self.emit("MOVL", "RL0, A");
+                        self.rt = 4;
+                        self.ev(b);
+                        self.rt = 0;
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        self.emit("MOVL", "A, RL0");
+                        self.emit("SUBL", "A, RL2");
+                        return;
+                    }
+                    if self.rt == 0 && (self.level() >= 1 || std::env::var("NOLOPFIRST0").is_err()) && matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And) && std::env::var("NOLOPFIRST1").is_err() {
+                        // (and the other way round: the shifted value first
+                        // all the same (NOLOPFIRSTR; gold u83 l80a o7 at -O 0))
+                        let (l, r) = if self.shift_first(a, b) { (Some(a), b) } else if std::env::var("NOLOPFIRSTR").is_err() && self.shift_first(b, a) { (Some(b), a) } else { (None, b) };
+                        if let Some(a) = l {
+                            let b = r;
                             self.ev(a);
                             self.use_reg(0);
                             self.use_reg(1);
@@ -29196,6 +29244,26 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             return Some(Field { mem, bytes: ubytes, bo: bit, w, signed: e.ty.is_signed() });
         }
         None
+    }
+
+    /// A long or widened value in memory shifted or masked by a constant,
+    /// and a narrower value in memory widened (NOLOPFIRST1).
+    fn shift_first(&mut self, a: &Expr, b: &Expr) -> bool {
+        if std::env::var("NOLOPFIRST1").is_err() && (self.level() >= 1 || std::env::var("NOLOPFIRST0").is_err()) {
+            let m = self.m.clone();
+            let mut simple = |x: &Expr| !vacc(x) && self.mem_operand(x).is_some_and(|mm| matches!(mm, Mem::Frame(_) | Mem::Sym(..)));
+            let ExprKind::Bin(BinOp::Shl | BinOp::Shr | BinOp::And, x, k) = &strip_casts(a).kind else { return false };
+            if const_of(k).is_none() || x.ty.size(&m) != 4 || !x.ty.is_integer() {
+                return false;
+            }
+            let xs = match &x.kind {
+                ExprKind::Cast(y, _) if y.ty.size(&m) < 4 && y.ty.is_integer() => simple(strip_casts(y)),
+                _ => simple(x),
+            };
+            xs && matches!(&b.kind, ExprKind::Cast(y, _) if y.ty.size(&m) < 4 && y.ty.is_integer() && simple(strip_casts(y)))
+        } else {
+            false
+        }
     }
 
     fn shift_n(&mut self, ins: &str, n: u32) {

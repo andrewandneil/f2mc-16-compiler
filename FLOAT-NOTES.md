@@ -963,7 +963,18 @@ at every level.
   it goes to the right (`ADDL A, #5`; NOLCLSWAP, la.c g4). And a long's
   store is not kept for a constant carried past an if (the -O 1 rule for
   words; NOCROSSKL, sz.c t2, t3, t5). Open: lk.c h4, h6 (a long constant
-  shifted, multiplied), h7 at -O 4. Probe l79z.
+  shifted), h7 at -O 4. Probe l79z.
+- A long multiplied by 0x10000 is `ZEXTW / SWAPW`, as `<< 16` (NOMUL16SW;
+  gold u83 sh.c q2, q7, qa). A word widened and shifted by 16 is extended
+  once (`ZEXTW / SWAPW`, not `ZEXTW / ZEXTW / SWAPW`) at every level, not
+  only -O 0 (NOSHL16ZZO; zz.c z1, z3, z5, z6); a signed word keeps `EXTW /
+  ZEXTW`. A long or widened value in memory shifted or masked by a
+  constant, beside a narrower value in memory widened, is computed first
+  and kept in RL0, on either side of `+ | ^ &`, at every level (NOLOPFIRST1,
+  -O 0 NOLOPFIRST0, right side NOLOPFIRSTR; ord.c o1-o8, ord2.c p1, p6-p8);
+  as the left of a subtraction, the right then goes to RL2 (`MOVL A, RL0 /
+  SUBL A, RL2`; NOLOPFIRSTS, p5). An add or subtract on the left was
+  already right. Probe l80a.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
