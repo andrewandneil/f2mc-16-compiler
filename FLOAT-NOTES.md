@@ -923,9 +923,13 @@ at every level.
 - A written parameter whose entry value is used, stored once and read
   only once besides, is not promoted: it stays in its frame slot (`MOVW
   @RW3+6, A`), whether the store is in an if or not (NOPW1R; gold u77 cw.c
-  w1, w3, w7; read twice, w2, w4, w6, it is promoted). Open: w5, stored in
-  both arms of an if and read once, which the original makes a new
-  register variable with no entry load.
+  w1, w3, w7; read twice, w2, w4, w6, it is promoted). Stored in both arms
+  of an if/else whose test does not read it, it counts as dead on entry
+  like a plain store (NOPDEADIF; w5: a new register variable, no entry
+  load). Open: p4 and u79 cp.c c1, where the original reads the global
+  again in place of the overwritten parameter (as it already does for a
+  local, c2); putting the parameter through the locals' pass did not do
+  it and made p5 and s4 worse (tried, dropped).
 - -O 4 and -K SPEED (not -O 3): an empty-bodied while whose test reads
   nothing volatile, no bit field, and calls and sets nothing is made as
   at -O 1, `L: test / Bcc L`, without the guarding copy of the test before
@@ -934,6 +938,13 @@ at every level.
   Open: in m4 and n5 (inside another loop) the original uses one label
   where the outer loop's top and the inner loop's meet; k5 at -O 3.
   Probe l79w.
+- With the library's functions known, a function defined as `strlen`
+  is given the library's type: it returns an unsigned int whatever it is
+  declared to return, so `return(-1)` is `MOVW A, #65535` and its symbol's
+  type is 6, not 3 (NOSTRLENRET; ext system.c strlen, `INT16 strlen(...)`;
+  gold u80 b1-b5: strcmp, abs, strspn and others unchanged). Known from
+  -K LIB (at -O 1 too), -K SPEED, and -O 4 unless -K SIZE is given; -O 4
+  -K NOLIB still has it. Probe l79x.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

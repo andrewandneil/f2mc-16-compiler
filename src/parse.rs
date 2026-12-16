@@ -27,6 +27,10 @@ pub struct Opts {
     /// -O 0: a signed int constant made a far pointer kept a conversion
     /// (NOFPKSIGN)
     pub o0_fpk: bool,
+    /// The library's functions known (-K LIB, -K SPEED, -O 4 without -K
+    /// SIZE; gold u80 b1): a function defined as `strlen` returns an
+    /// unsigned int (NOSTRLENRET)
+    pub lib: bool,
 }
 
 #[derive(Clone)]
@@ -1109,6 +1113,15 @@ impl<'a> Parser<'a> {
                 };
                 ty = Ty { kind: TyKind::Func(Rc::new(nf)), q: ty.q, tdef: None };
             }
+        }
+        // (a function defined as `strlen`: of the library's type, returning
+        // an unsigned int, whatever it is declared to return (NOSTRLENRET;
+        // ext system.c strlen: `return(-1)` is `MOVW A, #65535`, its symbol
+        // type 6; gold u80 b1-b5: no other library name does it))
+        if &*name == "strlen" && self.o.lib && std::env::var("NOSTRLENRET").is_err() && ty.func().map_or(false, |f| f.ret.is_integer() && f.ret.size(&Default::default()) == 2) {
+            let f = ty.func().unwrap();
+            let nf = FuncTy { ret: Ty::base(Base::UInt), params: f.params.clone(), proto: f.proto, variadic: f.variadic, interrupt: f.interrupt, far: f.far, nosavereg: f.nosavereg };
+            ty = Ty { kind: TyKind::Func(Rc::new(nf)), q: ty.q, tdef: None };
         }
         let v = self.declare_global(name, ty.clone(), storage, line, file);
         {

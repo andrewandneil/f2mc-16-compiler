@@ -14569,15 +14569,37 @@ pub(crate) fn param_dead_on_entry(body: &Stmt, k: VKey) -> bool {
     if gl {
         return false;
     }
+    dead_in(v, k) == Some(true)
+}
+
+/// In order through the statements: Some(true) when the variable is first
+/// met as a plain store not reading it (or an if/else, its test not reading
+/// it, whose arms both are), Some(false) when first met otherwise, None when
+/// not met.
+fn dead_in(v: &[Stmt], k: VKey) -> Option<bool> {
     let store = |x: &Stmt| matches!(x, Stmt::Expr(Expr { kind: ExprKind::Assign(None, l, r), .. }) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k) && !mentions(r, k));
-    v.iter().find(|x| store(x) || {
+    let met = |x: &Stmt| {
         let mut hit = false;
         each_expr(x, &mut |e| {
             hit |= mentions(e, k);
             crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k)));
         });
         hit
-    }).map_or(false, |x| store(x))
+    };
+    let arm = |x: &Stmt| match x {
+        Stmt::Block(w, ..) => dead_in(w, k),
+        s => dead_in(std::slice::from_ref(s), k),
+    };
+    for x in v {
+        if store(x) {
+            return Some(true);
+        }
+        if met(x) {
+            // (NOPDEADIF; gold u77 cw.c w5)
+            return Some(std::env::var("NOPDEADIF").is_err() && matches!(x, Stmt::If(c, a, Some(b), _) if !mentions(c, k) && arm(a) == Some(true) && arm(b) == Some(true)));
+        }
+    }
+    None
 }
 
 pub(crate) fn mentions(e: &Expr, k: VKey) -> bool {

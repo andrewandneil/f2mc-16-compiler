@@ -365,7 +365,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     };
     let files: Vec<String> = pre.files.iter().map(|f| f.name.clone()).collect();
     let fconst = cfg.kopts.iter().fold(false, |f, k| match k.to_ascii_uppercase().as_str() { "FCONST" => true, "DCONST" => false, _ => f });
-    let popts = parse::Opts { strict: cfg.strict, uchar: cfg.uchar, fconst, ubit: cfg.ubit, model: model.clone(), fold_const: cfg.level() >= 1 && std::env::var("NOCONSTG").is_err(), o0_memarr: cfg.level() == 0 && std::env::var("NOO0MEMARR").is_err(), o0_null: cfg.level() == 0 && std::env::var("NONULLCMP").is_err(), o0_fpk: cfg.level() == 0 && std::env::var("NOFPKSIGN").is_err() };
+    let popts = parse::Opts { strict: cfg.strict, uchar: cfg.uchar, fconst, ubit: cfg.ubit, model: model.clone(), fold_const: cfg.level() >= 1 && std::env::var("NOCONSTG").is_err(), o0_memarr: cfg.level() == 0 && std::env::var("NOO0MEMARR").is_err(), o0_null: cfg.level() == 0 && std::env::var("NONULLCMP").is_err(), o0_fpk: cfg.level() == 0 && std::env::var("NOFPKSIGN").is_err(), lib: cfg.kopts.iter().any(|k| k.eq_ignore_ascii_case("LIB") || k.eq_ignore_ascii_case("SPEED")) || cfg.opt_set && cfg.opt >= 4 && !cfg.kopts.iter().any(|k| k.eq_ignore_ascii_case("SIZE")) };
     let mut unit = parse::Parser::new(&pre.toks, popts, files.clone()).parse();
     if cfg.inf.is_some() {
         unit.tok_lines = pre.toks.iter().filter(|t| t.file == 0).map(|t| t.line).collect();
