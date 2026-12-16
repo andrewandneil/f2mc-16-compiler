@@ -9023,14 +9023,24 @@ impl<'a> Gen<'a> {
         // the others after its body's)
         let known_pass = self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOKNLAB").is_err() && !always && ginit.map_or(false, |i| (first_test_passes(i, c.unwrap()) || self.loops_late() && first_test_uns(i, c.unwrap())));
         // (an empty while: guarded too)
-        let empty_w = std::env::var("NOEMPTYWG").is_err() && self.loops_late() && !always && step.is_none() && stmt_empty(body)
+        // (its test reading nothing volatile, no bit field, calling and
+        // setting nothing: -O 4 and -K SPEED, not -O 3: not guarded, made
+        // as at -O 1 (NOEMPTYINV; gold
+        // u78 ex.c k1, k5, k7, k8, ew.c m1-m4; k2, k4, k6 volatile and k3 a
+        // bit field guarded))
+        let inv = std::env::var("NOEMPTYINV").is_err() && self.level() >= 4 && step.is_none() && stmt_empty(body) && c.map_or(false, |c| {
+            let mut bad = false;
+            crate::ast::walk_expr(c, &mut |x| bad |= x.ty.q & Q_VOLATILE != 0 || matches!(x.kind, ExprKind::Member(_, _, _, Some(_)) | ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) || x.ty.is_float());
+            !bad
+        });
+        let empty_w = std::env::var("NOEMPTYWG").is_err() && self.loops_late() && !always && step.is_none() && stmt_empty(body) && !inv
             || self.gnoinit(init, c, step)
             // (-O 3, a while in a do loop's body: guarded too (NODOWGUARD; gold probe o34/dw f5))
             || self.in_do_body && std::env::var("NODOWGUARD").is_err() && self.loops_late() && !always && step.is_none();
         // (a test stepping a variable: guarded too)
         // (a while nothing set before in its block (an arm's first
         // statement): guarded too (NOWFGUARD))
-        let w_first = std::env::var("NOWFGUARD").is_err() && self.loops_late() && !always && step.is_none() && init.is_none();
+        let w_first = std::env::var("NOWFGUARD").is_err() && self.loops_late() && !always && step.is_none() && init.is_none() && !inv;
         let se_test = std::env::var("NOSEGUARD").is_err() && self.loops_late() && !always && step.is_none() && { let mut x = false; crate::ast::walk_expr(c.unwrap(), &mut |e| x |= matches!(e.kind, ExprKind::IncDec(_, false, _))); x }
             || w_first
             // (a test calling a function: guarded too (NOCALLGUARD; gold

@@ -920,6 +920,20 @@ at every level.
   original puts the global, or `&g`, in for the copy), p7 (a long
   parameter: stored back to its slot), p8 (a second register copy).
   Probe l79v.
+- A written parameter whose entry value is used, stored once and read
+  only once besides, is not promoted: it stays in its frame slot (`MOVW
+  @RW3+6, A`), whether the store is in an if or not (NOPW1R; gold u77 cw.c
+  w1, w3, w7; read twice, w2, w4, w6, it is promoted). Open: w5, stored in
+  both arms of an if and read once, which the original makes a new
+  register variable with no entry load.
+- -O 4 and -K SPEED (not -O 3): an empty-bodied while whose test reads
+  nothing volatile, no bit field, and calls and sets nothing is made as
+  at -O 1, `L: test / Bcc L`, without the guarding copy of the test before
+  it (NOEMPTYINV; gold u78 ex.c k1, k5, k7, k8, ew.c m1-m4, ng.c n5;
+  volatile k2, k4, k6 and the bit field k3 keep the guard, as does -O 3).
+  Open: in m4 and n5 (inside another loop) the original uses one label
+  where the outer loop's top and the inner loop's meet; k5 at -O 3.
+  Probe l79w.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

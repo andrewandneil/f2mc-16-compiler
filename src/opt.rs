@@ -14558,6 +14558,28 @@ pub(crate) fn sure_first(e: &Expr, pred: &dyn Fn(&Expr) -> bool, pos: Option<boo
     }
 }
 
+/// The variable's first access in the function's own statements is a
+/// plain store not reading it (no goto or label in the function).
+pub(crate) fn param_dead_on_entry(body: &Stmt, k: VKey) -> bool {
+    let Stmt::Block(v, ..) = body else { return false };
+    let mut gl = false;
+    for x in v.iter() {
+        stmts_ref(x, &mut |y| gl |= matches!(y, Stmt::Goto(..) | Stmt::Label(..)));
+    }
+    if gl {
+        return false;
+    }
+    let store = |x: &Stmt| matches!(x, Stmt::Expr(Expr { kind: ExprKind::Assign(None, l, r), .. }) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k) && !mentions(r, k));
+    v.iter().find(|x| store(x) || {
+        let mut hit = false;
+        each_expr(x, &mut |e| {
+            hit |= mentions(e, k);
+            crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k)));
+        });
+        hit
+    }).map_or(false, |x| store(x))
+}
+
 pub(crate) fn mentions(e: &Expr, k: VKey) -> bool {
     let mut n = std::collections::HashMap::new();
     count_expr(e, &mut n);
@@ -18350,6 +18372,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let psz = p.borrow().ty.size(&Default::default());
         let mut written = false;
         let mut plain = 0;
+        let mut stores = 0usize;
         let mut casts: Vec<Ty> = vec![];
         let mut pre_n = 0;
         let mut b0 = body.clone();
@@ -18428,6 +18451,9 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
             walk_mut(e, &mut |x| {
                 if matches!(&x.kind, ExprKind::IncDec(_, true, l) if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == k)) {
                     pre_n += 1;
+                }
+                if matches!(&x.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == k)) {
+                    stores += 1;
                 }
                 match &x.kind {
                     ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k) => written = true,
@@ -18562,6 +18588,12 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         if written && !(casts.is_empty() && plain >= wmin || wcast) || !written && !(narrow || casts.is_empty() && plain >= 3 || mixed) {
             continue;
         }
+        // (written, its value on entry used, and read only once besides
+        // its stores: left in its frame slot (NOPW1R; gold u77 cw.c w1,
+        // w3, w7; w2, w4, w6 read twice, promoted))
+        if std::env::var("NOPW1R").is_err() && written && stores == 1 && casts.is_empty() && plain < stores + 2 && !param_dead_on_entry(body, k) {
+            continue;
+        }
         let narrow = narrow && !written;
         let ty = if narrow { casts[0].clone() } else { p.borrow().ty.clone() };
         let b = p.borrow();
@@ -18621,14 +18653,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 // new variable (NOPDEAD; gold u75 dp.c p1-p6, dq.c s3, s4,
                 // s6, s7; not s1, the store in an if))
                 let kt = vkey(&tv);
-                let dead = std::env::var("NOPDEAD").is_err() && written && {
-                    let mut gl = false;
-                    for x in v.iter() { stmts_ref(x, &mut |y| gl |= matches!(y, Stmt::Goto(..) | Stmt::Label(..))); }
-                    !gl
-                } && {
-                    let store = |x: &Stmt| matches!(x, Stmt::Expr(Expr { kind: ExprKind::Assign(None, l, r), .. }) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == kt) && !mentions(r, kt));
-                    v.iter().find(|x| store(x) || { let mut hit = false; each_expr(x, &mut |e| { hit |= mentions(e, kt); crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == kt))); }); hit }).map_or(false, |x| store(x))
-                };
+                let dead = std::env::var("NOPDEAD").is_err() && written && param_dead_on_entry(&*body, k);
                 if !dead {
                     v.insert(at, Stmt::Expr(set));
                 }
