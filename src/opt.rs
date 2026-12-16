@@ -7138,7 +7138,7 @@ fn const_place(e: &Expr) -> bool {
     }
 }
 
-fn stmt_first_leaf(s: &Stmt) -> Option<&Expr> {
+pub(crate) fn stmt_first_leaf(s: &Stmt) -> Option<&Expr> {
     match s {
         Stmt::Expr(e) | Stmt::Return(Some(e), _) | Stmt::If(e, ..) | Stmt::Switch(e, ..) => first_leaf(e),
         _ => None,
@@ -7459,6 +7459,13 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
             if let Some(b) = b {
                 forward(b, cands, n, in_a);
             }
+        }
+        // (a do loop's body ending in a store its test alone reads, first:
+        // the value kept in A for the test, no variable (NODWFWDA; ext
+        // i2c_Func.c ACK_Poll, gold u81 ap.c a1-a5))
+        Stmt::DoWhile(b, c, ..) if std::env::var("NODWFWDA").is_err() && crate::dwfwd::test_in_a(b, c, cands, n).is_some() => {
+            in_a.insert(crate::dwfwd::test_in_a(b, c, cands, n).unwrap());
+            forward(b, cands, n, in_a);
         }
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => forward(b, cands, n, in_a),
         _ => {}

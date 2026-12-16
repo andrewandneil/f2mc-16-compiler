@@ -12,6 +12,7 @@ mod ffactor;
 mod funroll;
 mod condsplit;
 mod deadloop;
+mod dwfwd;
 mod kmerge;
 mod lex;
 mod loopa;

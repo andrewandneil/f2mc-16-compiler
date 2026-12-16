@@ -945,6 +945,14 @@ at every level.
   gold u80 b1-b5: strcmp, abs, strspn and others unchanged). Known from
   -K LIB (at -O 1 too), -K SPEED, and -O 4 unless -K SIZE is given; -O 4
   -K NOLIB still has it. Probe l79x.
+- From -O 1 a do loop whose body ends in a store to a local that the
+  loop's test alone reads, as the first thing it evaluates, leaves the
+  value in A for the test: the local gets no register (`._SYMBOL
+  "result", V, 2, A, 0`), an earlier store to it goes, and a call's value
+  tested against 0 is tested with `NEGW A` (NODWFWDA, dwfwd.rs; ext
+  i2c_Func.c ACK_Poll, the MB90F591 copy now identical at -O 1; gold u81
+  ap.c a1-a6: not with a continue in the body). Also explains l79t r5's
+  `NEGW A`. Probe l79y.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
