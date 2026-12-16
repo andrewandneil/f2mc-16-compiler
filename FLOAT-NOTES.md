@@ -953,6 +953,17 @@ at every level.
   i2c_Func.c ACK_Poll, the MB90F591 copy now identical at -O 1; gold u81
   ap.c a1-a6: not with a continue in the body). Also explains l79t r5's
   `NEGW A`. Probe l79y.
+- From -O 1 a long local set once to a constant, as a word one already
+  was, has the constant put in its reads' place (`return e` with `e =
+  0UL` before a switch of empty cases is `MOVN A, #0 / ZEXTW`, the local
+  gone) (NOLCLONG; ext nsc_api.c NSCExecute; gold u82 sw.c s1-s5). Then
+  arithmetic with it on another constant, or a cast of it, is folded
+  (`e + 1` stored as `#74566`, `(int)e` as `MOVW _gi, #65535`; NOLCLFOLD,
+  lk.c h2, h5), comparisons not; on the left of a commutative operation
+  it goes to the right (`ADDL A, #5`; NOLCLSWAP, la.c g4). And a long's
+  store is not kept for a constant carried past an if (the -O 1 rule for
+  words; NOCROSSKL, sz.c t2, t3, t5). Open: lk.c h4, h6 (a long constant
+  shifted, multiplied), h7 at -O 4. Probe l79z.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

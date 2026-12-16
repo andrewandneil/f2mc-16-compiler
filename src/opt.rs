@@ -503,7 +503,7 @@ fn local_const(body: &mut Stmt) {
         let asym = std::env::var("NOLCADDR").is_err() && w.borrow().ty.is_ptr() && sym_addr0(r);
         let c = match const_val(strip_casts(r)) { Some(c) => c, None if asym => 0, None => continue };
         let b = w.borrow();
-        if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !(b.ty.is_integer() || asym) || b.ty.size(&Default::default()) > 2 || b.name.starts_with('.') {
+        if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !(b.ty.is_integer() || asym) || b.ty.size(&Default::default()) > 2 && !(std::env::var("NOLCLONG").is_err() && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 4) || b.name.starts_with('.') {
             continue;
         }
         if bad.contains(&k) {
@@ -588,6 +588,59 @@ fn local_const(body: &mut Stmt) {
                     false
                 })
             });
+            // (a long's constant put on the left of a commutative operation:
+            // to the right, as written there (NOLCLSWAP; gold u82 la.c g4,
+            // sz.c t3))
+            if !asym && c.ty.size(&Default::default()) == 4 && std::env::var("NOLCLSWAP").is_err() {
+                // (folded where it meets another constant or a cast (NOLCLFOLD;
+                // gold u82 lk.c h2, h5); comparisons left as they are)
+                if std::env::var("NOLCLFOLD").is_err() {
+                    stmt_exprs_mut(s, &mut |e| lc_fold_long(e));
+                }
+                stmt_exprs_mut(s, &mut |e| {
+                    walk_mut(e, &mut |x| {
+                        if let ExprKind::Bin(BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, a, b) = &mut x.kind {
+                            if a.ty.size(&Default::default()) == 4 && matches!(a.kind, ExprKind::Const(_)) && const_val(b).is_none() {
+                                std::mem::swap(a, b);
+                            }
+                        }
+                        false
+                    })
+                });
+            }
+        }
+    }
+}
+
+/// Arithmetic on a long constant and another constant, or a long
+/// constant converted: folded (local_const, NOLCLFOLD).
+fn lc_fold_long(e: &mut Expr) {
+    match &mut e.kind {
+        ExprKind::Cast(x, _) | ExprKind::Un(_, x) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => lc_fold_long(x),
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            lc_fold_long(a);
+            lc_fold_long(b);
+        }
+        ExprKind::Cond(c, a, b) => {
+            lc_fold_long(c);
+            lc_fold_long(a);
+            lc_fold_long(b);
+        }
+        ExprKind::Call(_, args) => args.iter_mut().for_each(lc_fold_long),
+        _ => {}
+    }
+    let long_k = |x: &Expr| matches!(x.kind, ExprKind::Const(_)) && x.ty.size(&Default::default()) == 4 && x.ty.is_integer();
+    let go = match &e.kind {
+        ExprKind::Cast(x, _) => long_k(x) && e.ty.is_integer(),
+        ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr, a, b) => (long_k(a) || long_k(b)) && matches!(a.kind, ExprKind::Const(_)) && matches!(b.kind, ExprKind::Const(_)),
+        _ => false,
+    };
+    if go {
+        let f = crate::parse::fold_expr(e.clone());
+        if matches!(f.kind, ExprKind::Const(_)) {
+            let line = e.line;
+            *e = f;
+            e.line = line;
         }
     }
 }
@@ -6913,8 +6966,10 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     // (-O 1: one read only through a constant carried past an if: the
     // store setting it kept)
     let cross: std::collections::HashMap<VKey, u32> = CROSS_K.with(|m| m.borrow().clone());
+    // (not a long's: dropped (NOCROSSKL; gold u82 sz.c t2, t3, t5, sw.c s3))
+    let long_k = |k: &VKey| std::env::var("NOCROSSKL").is_err() && locals.iter().any(|l| vkey(l) == *k && l.borrow().ty.size(&Default::default()) == 4);
     for k in cross.keys() {
-        if dead.contains(k) && !in_a.contains(k) {
+        if dead.contains(k) && !in_a.contains(k) && !long_k(k) {
             let mut had = false;
             each_expr(body, &mut |e| {
                 if let ExprKind::Assign(None, l, r) = &e.kind {
