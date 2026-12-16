@@ -22,6 +22,9 @@ symbols (`-watch NAME=ADDR`).
   (broad and stress cases; every exponent gap for add; near-tie products and
   quotients; the special-value matrix).
 - `gen_dcf.py`: FCMPL/FTESTL condition codes, entered with CCR 00H and 1FH.
+- `gen_hflags.py`: the carry every other helper leaves, entered with CCR 00H
+  and 1FH; `gen_hflags.py --check SEED...` compares ours with lib905m.lib
+  (the carry only: FCMP and FCMPL keep it on two zeros).
 - `fixed/`: hand-made drivers (single special matrix, conversions, zero
   exponents, add carries, FCMP/FTEST flags, two small programs).
 - `sp.py`, `dp.py`: the fitted models of the original's single and double

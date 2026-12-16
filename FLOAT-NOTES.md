@@ -196,6 +196,25 @@ slots some code uses. So `d = (b * c) + (double)gi` three times takes
 -8, then -16 twice: the first statement's right value took -16, and -16
 is the highest free slot from then on. Switches: NOSLOTHI, NOSLOTHID.
 
+A converted operand times (or plus) a negated double variable, `gff =
+gff * -b`, `gff += -b`, `gi = gff * -b`, also takes two slots and gives
+them back unused: the next statement's first slot is the higher of the
+two (-16 before -8), while a statement with one slot still gets -8 and
+the frame does not grow (LINK #0 for that statement alone). So the frame
+holds only the slots some code takes, closing up over the others
+(NOFNEGHID, NODTCOMPACT; probes l56 h3-h5, h7 and l57 k1-k12, found by
+cutting fuzz seed 905 f5 down at -K SIZE: `gff *= (-b)` before the
+return swapped its two slots).
+
+### A double read through a pointer, left of a worked-out right operand
+
+`x op y`, x an element, member or `*p`, y worked out: x is copied to a slot
+first only when the value is stored to a double (`gdd = pd[2] / (b + a)`).
+Returned, converted to a float or an integer, or tested, y is worked out
+first and x pushed from where it is (NOSNAPCTX; probe l59 c1-c8 at -O 0,
+the same at -O 1 and -K SPEED, l61 b1-b7; fuzz seed 973). A leaf a
+reordered chain put first is still copied first (l50 h1).
+
 ### A float at a fixed address before a ?:
 
 `x op y` (or `x op= y`) on floats, with x an array element or member at
@@ -247,6 +266,662 @@ reordering puts side by side are folded: `((x * 3.0) * y) * 5.0` is
 `(x * 15.0) * y`, `(3.0 / x) * 5.0` is `15.0 / x`, but `(x * 3.0) * 5.0` stays
 `(x * 5.0) * 3.0` (NOFRFOLD; probes l38, l39).
 
+A chain of one commutative op whose leaves are all plain variables (or
+constants, none of them in the first two places), of any shape, follows
+one recursive rule (NOFRTREE). Let h(leaf) = [leaf], h of a pair of
+leaves = the two in source order, h of a leaf and a chain = rev(h(chain))
+then the leaf, and h of two chains = rev(h(right)) then rev(h(left)). The
+terms are rev(h(e)), worked left to right, and the first two are then put
+in declaration order, latest declared first (`double a, b, c;`: `(a * b) *
+c` is `(c * a) * b`; with `double d, c, b, a;` it is `(a * c) * b`). This
+was found by running every tree of three to six distinct variables, and
+every naming of the three- and four-term shapes, through the original at
+-O 4 (probes l42 to l46, 195 functions); the rule matches all of them, and
+`(x * y) * (2.0 * (z * 3.0))` (l41 g5) as well. Locals set just before
+(l46 k9-k12) are not covered: the original keeps the last one made on the
+stack and uses it in place.
+
+The same rule takes `*` with `/`, and `+` with `-` (probes l51 and l52, 41
+shapes each, all matching at -O 4). Each leaf carries a sign: it divides
+(or is subtracted) when it sits under the right of a `/` (or `-`), the
+signs composed down the tree. When the order starts with n of these
+negative terms, n of two or more are first combined positively (their
+first pair in declaration order) and the first positive term is divided
+by (or has subtracted) the result; with n of one the first two terms are
+swapped, the positive one first; with none, the first two, if both are
+plain variables, go latest declared first. Two constants made adjacent are
+folded and a constant on the left moved right, as above; a chain of
+constants only is left alone. Switches: NOFRTREEDIV, NOFRTREESUB, NOFRTREEK
+(constants), FRTREEK0 (the old exclusion of constants in the first two
+places). The declaration-order key is also applied to the first pair of
+every other reordered chain (NOFRKEY; probe l50 h10).
+
+Worked-out double leaves in such a chain (an element, `*p`, a member, or
+a float or integer variable converted) follow the same rule: the plain
+terms are ordered alone, then the worked-out ones are applied last, last
+first (NOFRTREEH; probe l54, 62 functions of three and four terms with
+one or two of `p[1]`, `p[2]`, and l55, 70 with conversions; all match at
+-O 4 but l55 u7, a float product outside the rule). Two or more are made
+first, at the statement's start, each into a slot as for a double read
+twice (NOFRTREEHS), and read from there. They are made in this order: of
+a leaf and a chain, the chain's first, unless the leaf is a conversion on
+the left; of two leaves, a conversion first, else left to right. Found
+from the order of the slot stores in l54 and l55 (`(p[1] * (p[2] * c)) * d`
+makes p[2] first; `(pf[1] * (c * pf[2])) * d` makes pf[1] first; `(c *
+(p[1] * fa)) * d` makes fa first). Conversions are included by
+NOFRTREEHC. One worked-out copy times a chain of plain leaves is just
+swapped, the chain first (`p[1] * (p[2] * c)`), but a conversion there is
+still made first into a slot (l32_re e7). Fuzz seed 905 f5 at -K SIZE
+(`(pf[1] * (b * a)) * b`) now matches.
+
+The same holds with `/` and `-` and on floats (NOFRTREEHX; probe l58, 60
+functions, all matching at -O 4 but v23, v24, a register choice): the
+plain terms by the tree rule, signs and all, then each worked-out leaf
+with its sign. A double one that divides or is subtracted is copied first
+into a slot (NOFRTREEH1); two or more with `/` or `-` likewise, but not
+on the right of a compound assignment, which the original leaves alone
+(NOFRTREEHS2; probes s14_pend h5, l60 a1, a6). On floats an integer
+converted is made first and kept in RL0, the chain made with its
+temporary in RL3, then `MOVL RL3, A; MOVL A, RL0; MOVL RL2, A; MOVL A,
+RL3` (or `MOVL RL2, A; MOVL A, RL0` for `*` and `+`) (NOFCVTFIRST); an
+element through a pointer is read last as it stands. Fuzz seeds 879 (f1
+at -O 4) and 901 (f1 at -K SIZE) now run the same.
+
+An operation of the other family over plain objects, at any depth
+(`(gs.f - b)` in a chain of `/`, `(a + b) * (c * d)` in a chain of `-`),
+is a worked-out leaf too (NOFRTREEHB, NOFROPDEEP; probe l60 a2, fuzz seed
+958 f2 at -K SPEED; probe t8 below). What the original does with them,
+from probes l64 (60 functions), l65 (80 random chains) and t1-t8:
+
+- Only operations worked out, with fewer than three plain terms: the
+  chain is left as written (`c * ((a + b) * d)` is `(a + b) * d * c`;
+  `(c * (a + b)) * (d * (a - b))` as written) (NOFROPLEAF; l64 m1-m6,
+  m13, m23-m26, m31, m43, m46). With three or more plain terms it is
+  reordered as with a conversion (m57-m59).
+- Copied first into its slot like a conversion; in the copy each
+  commutative pair of plain variables is put latest-declared first (`a *
+  b` is made `b a`, `b * a` too) though the same pair alone is not
+  (NOFROPKEY; l64 m60, t4, t7, t8). An operation that takes a temporary
+  of its own takes it before its slot (NOFOPSLOT; t8).
+- Applied after the other worked-out leaves, in the order made
+  (NOFROPLAST; l60 a2, l64 m60, t8). The others: with `/`, or any of
+  them added, in the reverse of the order made; in a chain of `-` where
+  all are subtracted, in the order made (NOFRTREEHR, NOFRTREEHRA; l60 a2,
+  a6, l37_fold u4, l64 m45).
+
+l64 now matches entirely at -O 4; l65 has 29 of 80 differing at -O 4
+(42 before these rules; none made worse).
+
+Later, from l65 at -O 4 (20 of 80 differ now), each learnt by reading the
+original's output for the probe:
+- One double leaf that divides or is subtracted, copied first into a slot
+  (NOFRTREEH1): its commutative pairs of plain variables made
+  latest-declared first too, `(c + d)` pushed `d` then `c` (NOFROPKEY1;
+  q14).
+- A worked-out leaf times a chain, just swapped (the chain first): an
+  operation leaf, double, is copied first into its slot (`gd[1] * d`
+  before `(double)gi - c`) (NOFROPSWAPH; q1, q43).
+- `x / (0.0-product)`: the product's operands worked out (`(double)gi`
+  into a slot, never read), then x pushed and 0.0 pushed as a constant,
+  not the 0.0 copied to a slot first (NOFZRIGHT; q6, q35).
+- A double element read the same way more than once (`p[1]` thrice) is
+  copied once to a slot, so its pointer counts as read once when
+  deciding to keep a global pointer in a register (cse_gptrs, three
+  reads) (NOGPDBL; q29).
+- Slots made in order: a copy through a pointer before an operation
+  beside it (`p[1] - (b * b)`: p[1] first) (NOFRORDOPC; q75).
+- All the plain terms divide and the one worked-out leaf multiplies
+  (`((a - c) / d) / (c * d)`): the leaf copied first into a slot (its
+  pairs latest-declared first), divided by the divisors' product, its
+  first pair latest-declared first: `slot / ((d * c) * d)` (NOFRDIVALL;
+  q48; l77k v1, v2, v4).
+- An element read again inside an operation leaf (`(d - gd[1] / d) -
+  (gd[1] + c)`) counts as neither a worked-out leaf nor a plain term:
+  fewer than three plain terms, the chain left as written (NOFROPDUP; q11,
+  q61; l77k v5-v7). Read again only as another term of the chain, it is
+  reordered as before (q24).
+- Under a zero product, a plain global double is not copied to a slot
+  (`0.0 * d`, `(c - c) * d`); an element is (`gd[1] * 0.0`) (NOZMEMGV;
+  probe l77l, all levels).
+Probe l77k (18 variants written after these rules, to test them) matches
+at every level.
+- Wrong code in the existing compiler, master too, every level (fuzz
+  seed 1482 f1 at -O 4): a comparison's value tested, `if ((b >= b) *
+  1)`, `if ((a < b) * 1)` on ints too. The 0 or 1 is made with `MOVN`,
+  which sets no flags, and the `BEQ` after the join read the flags the
+  comparison left: on one path the opposite answer. The original tests
+  it with `NEGW A`; now so do we (NOBOOLT; probe l77o c1-c3, c6, c7, c9,
+  c11). `!(b < c)` of floats as a value is made with its branch inverted,
+  `BNC` (NOLNOTCMP; c8). Left: c6 at -O 0, where the original drops the
+  `+ 0` and we add it (`MOVN A, #0; ADDW A`, valid). Debug switch
+  DBGBRBT="BEQ L_23" prints a backtrace where that branch is made.
+- Float values shared over statements (src/fcse.rs, NOFCSE; learnt from
+  the original's output, probe l78e): at -O 1 and up a double value made
+  of locals, parameters and constants with negation, the four operations
+  or conversions, the same in two or more statements of a block with
+  none of its variables written between, is worked out once into a frame
+  double (`.fc`) set before the first: `gd[0] = -b; return -b;` sets
+  @RW3-8 to -b by the sign-byte copy and stores and returns it (c1, c2,
+  c7, c8, even with a store to another global between); `b * 2.0` twice
+  is one FMULL (c4). Not one reading a global (`-gx` twice: c5). Wrong
+  code before (fuzz seed 1579 f5 at -O 4): `gf[k & 3] = -b; return -b;`
+  returned -b by the original's direct form (sign byte, then a 7-byte
+  MOVSI from the parameter), but the caller passes the result's place
+  over the arguments, two bytes above b, so the copy ran over its own
+  source; the original, sharing -b, copies from its temporary. (Its
+  direct form has the same hazard whenever b is not shared: n2.) Floats
+  are open: the original holds a shared float in RL0 (c3, c6, and the
+  conversion `(float)-b` shared whole), our allocator has no float
+  temporary yet.
+  The sharing is done before -O 4 reorders chains (fcse::early, run in
+  opt::optimize): `gd = b * b; return a / (b * b) / a;` is `(a / a) /
+  gd` (probe l78g ea). When the first statement stores the value whole
+  in a double variable (a global, or a local whose address is not
+  taken), the later ones read that variable, provided nothing between
+  could change it: no call, no store through a pointer (stores to other
+  named objects are fine) (NOFCVAR; l78g e1, e2, e4, e7, e8); an element
+  or a member gets a temporary (e5, e6), as does a call between (e3).
+  When the variable is stored again first (`gd = b * b; gd = gd + 1.0;`)
+  that first store is dropped and the reads up to there read the
+  temporary (NOFCDEAD; e9 runs the same, but our store of the temporary
+  keeps the value on the stack where the original pops and pushes it:
+  open). The key is fcse's own: opt::sx leaves out a float constant's
+  value (and keys a conversion by size only), so `b * 3.0` and `b * 5.0`
+  were one key, wrong code in the first version (l70z z6); probe r30
+  (values differing only in a constant) runs the same at every level,
+  on master too. The temporary is a local of its own: laid over the
+  statement temporaries, as the other frame temporaries are (NOLCOVER),
+  a statement's slot was made over it before its last read (wrong code
+  in the first version: fuzz seeds 1596, 1609 at -O 4).
+- -O 4, a chain of `/` whose plain terms all divide, one worked-out term
+  the dividend, with constants among the divisors or worked-out divisors
+  too (NOFRDIVALL2; probe l78f, learnt from the original's output): all
+  the worked-out terms are made first into slots in source order; the
+  plain divisors' product (first pair latest declared first, a constant
+  moved right) times the worked-out divisors inside the right of a `/`;
+  the dividend divided by that; then divided by the worked-out divisors
+  on the chain's left spine: `(((double)fa / b) / b) / ((double)(fb * fc)
+  * 7.91)` is `fa' / (((b * b) * 7.91) * F)`, `(((double)fa / b) / c) /
+  gd[1]` is `(fa' / (c * b)) / gd[1]`. A float operation of plain
+  objects converted to double counts as a worked-out term (NOFRTREEHF).
+  Fuzz seed 1582 f4 (a different last bit) now runs the same.
+- A float store of a negated zero the folding made (probe l78h, learnt
+  from the original's output): `gf[2] = -(a - a)` and `-(x * 0.0f)` with
+  x worked out store +0.0, as doubles already did (NOFNEGZST,
+  NOFNEGZST2); inside an operation the negation is kept and made at run
+  time (`-(gx * 0.0f) + 1.0f`, nc: still open, our order of the FADD
+  operands and our folding of the sum differ). After an integer global's
+  constant is carried in, a float stored as x * (that 0 converted) is
+  +0.0 and x is not read, `(float)gdd` included (NOFZLATE, float.rs
+  zero_late; p1-p4; a written 0.0f keeps a worked-out x: nb). Fuzz seed
+  1681 f1 at -O 1 stored -0.0 where the original stores +0.0.
+- -O 4: a `?:` of doubles in a chain is a worked-out term (NOFRTREEHQ;
+  probe l78i f, g; fuzz seed 1694 f3 at -K SPEED, a different last bit):
+  `180.0 * ((gi ? b : 99.0) * (b * a))` is `((b * 180.0) * q) * a'`. The
+  values now agree; the original makes the `?:` first, then a' into a
+  slot, then the product, and ours makes the product first (open).
+- Where a shared value is set (probe l78j, gold probes u15-u18, learnt
+  from the original's output): not in a statement before its first
+  reader but where it is first read, stored and pushed back, as a
+  written `(t = E)` is: `POPW A; POPW AH; MOVL @RW3+-16, A; ...; PUSHW
+  AH; PUSHW A; MOVL A, @RW3+-16; PUSHW AH; PUSHW A` (NOFCINPLACE; j4);
+  set before the statement still when that statement reads it twice. A
+  run also passes over statements of expressions alone: a block, an
+  `if` on a constant other than 0 (NOFCPASS; j3, fuzz seed 1740 f3 at
+  -O 4, a different last bit). A chain holding a shared value is not
+  reordered at -O 4: `P * (G / (a' * 820.109))` is made in source order
+  (NOFRFCKEEP, freassoc walk; j3).
+- A double assignment used as a value, `b * (t = a * 3.0)`, the target a
+  variable (NODASSIGNV; u15 v1): -O 1 and up the value is pushed, stored
+  and pushed back (not the stack copy `MOVSI SPB, SPB` a statement's
+  store read by the next uses: w1, w2). We refused it before at every
+  level (`???	double value`), master too. -O 0 is still refused: there the
+  original stores to a statement temporary, copies that to t (MOVSI)
+  and pushes from the temporary (open). A float or double local assigned
+  within an expression is named `._SYMBOL "t", V, 12, A, 0`, not in RW0
+  (NOFEMBSYM, fcse::embedded; u18 z1-z5); its later dead stores are not
+  dropped as the original drops them (z2, z4: open).
+- A double stored to a member or through a pointer and read again
+  (dstore_fwd): the read need not be in the next statement; statements
+  between that neither read it, nor call, nor store where it could be
+  are passed over (NODSTFWDGAP; u17 y4), and the reading statement may
+  be the first of a block or of an `if` on a nonzero constant
+  (NODSTFWDIN; y1-y3). Before, `gs.d = b * a; if (1) { gu = gs.d; }`
+  stored gs.d directly and read it back.
+- Debug lines, open: a folded `if` on a float constant (`if (5.55)`),
+  when code comes before it, has its line given again just before the
+  function's closing line, as do the lines of statements before it whose
+  code was dropped (u19 m1, m3, m4, m6, n4, n7-nb, nd, ne; not m2, n5,
+  where the `if` is the first code; j3 in l78j). Not matched yet.
+- Wrong code fixed (fuzz seed 1813 f0 at -O 3): a `?:` of two double
+  copies (`gdd = c ? gd[(k + 1) & 3] : -((double)k / a)`) shares the
+  copy's tail `MOVSI DTB, DTB; POPW A; MOVW RW0, A`; the first arm's RW0
+  save and count were renamed RW7 by the finalisation (opt.rs, a block
+  copy's count kept in RW0 only when the copy and its restore were in a
+  straight line), so the shared MOVSI counted with k and ran over the
+  globals. The arm that branches to the tail is now kept as it is
+  (NOMOVSBRA).
+- Wrong code fixed (fuzz seed 1790 f3 at -K SIZE): `gd[(k + 2) & 3] +=
+  ((-b) - a)` holds the element's index in RW1 (ix_pin); the negated
+  copy of b went through RW1 and RW4 and lost it, the store going to
+  another element. With the index held the original copies through RW4
+  and RW5 (-O 0: RW0 and RW4) (NODNEGIX1; probe l78j j5).
+- Wrong code fixed (fuzz seed 1851 f4 at -O 4, from the in-place set
+  above): `float x2 = (k ? b : a);` read `(double)a` first in the `?:`'s
+  second arm, so the shared value was set there only and the later reads
+  read it unset when k was not 0. The original converts a in the arm by
+  itself and shares from the first statement that always reads it
+  (NOFCFIRSTA; probe l78k k7); the set is made in place only when that
+  read is not in a `?:` arm or the right of `&&`, `||` (NOFCINCOND).
+- Wrong code fixed (fuzz seed 1920 f4 at -O 1, -O 3; master runs it
+  right): `*pd = (k ? x0 : (b * b))` with k a register variable. pd's
+  address was loaded into RW0 before the test (pin_dcond), k was given
+  RW0 and the address RW1 by the finalisation, but the first arm's copy,
+  kept whole as a block copy that saves RW0 (opt.rs), still read the
+  destination as `MOVW A, RW0` and copied to address k. Within a copy's
+  span only RW0's save, count and restore now keep RW0; a read of the
+  address follows its rename (NOMOVSFIXR; probe l78k k8). The original
+  gives k RW1 when RW0 holds the address (k8: still differs, open).
+- Wrong value fixed (fuzz seed 1932 f4 at -O 3, master too): `for (j = 0;
+  j < 3; j++) { ps->d = (-b) * ((a / a) + (-b)); } gs.d = f2(...);
+  return -b;`. The original makes -b once and returns it from its slot;
+  we returned it by the direct form (sign byte, then a 7-byte MOVSI from
+  b), whose copy runs over its own source (the 1579 hazard). The unrolled
+  loop is a block of its own: fcse now takes a block of expressions alone
+  as part of the list around it, sharing into and across it, and puts it
+  back after (NOFCSPLICE; probe l78k k9). Two temporaries: the latest
+  made first, nearest the frame link (NOFCTREV, 1932); k9 has the
+  opposite order in the original (open).
+- -O 4 chains (learnt from the original's output, probes u21-u24, l78k
+  k1-k6; fuzz seeds 1907 f4 at -K SIZE and 1847 f2 at -O 4, a different
+  last bit, master too):
+  - a root left as written because one operand is negated: the other
+    operand is a chain of its own: `((a * b) * 11.2) * (-a)` is
+    `((11.2 * a) * b) * (-a)` (NOFRNEGSPLIT);
+  - `(double)(float)gul`, converted twice, is a plain object's conversion
+    for a worked-out term (NOFRSIMPLE2);
+  - a sum of conversions and operations (no `-`): the conversions made
+    into their slots first, then the operations, each in source order;
+    applied in the same split, conversions first (NOFROPLAST2; u24 v1-v8
+    but v7, where a plain term is subtracted and the original applies the
+    added conversions in the order made: open).
+- -O 4 division chains (fuzz seed 1939 f0, a different last bit; master
+  refuses the function; learnt from the original's output, gold u26
+  p1-p11, q2-q9, w1-w7; probe l78m):
+  - a worked-out divisor on the chain's left spine is multiplied into
+    the divisors' product when a product (the right of a `/` a chain)
+    follows it, or when a plain divisor comes before it and it is not
+    the last; otherwise it divides last, as before: `gc / gs.i / (b *
+    gx)` and `gc / b / gs.i / gx` are `gc / ((b * gx) * gs.i)`; `gc /
+    gs.i / b / gx` is `gc / (b * gx) / gs.i` (NOFRDIVSEQ);
+  - a root left as written whose left is a worked-out conversion or
+    operation and whose right is a chain with copies made first: the
+    left made first, then the right's copies (NOFRKEPTL, NOFRKEPTLOP;
+    `(double)a - ((gc / gs.i) / (1e-10 * b))`);
+  - a root left as written for a value shared over statements read on
+    its left: its right left as written too (NOFRFCRIGHT; `*pd = a;
+    gd[2] = (double)a - (...)`; with the read on the right, w3, p1, the
+    left chain is reordered).
+  - open: w1, the shared value's slot taken again for a copy after its
+    last read (-8 in the original; we take a new one).
+- -O 4 chains, two or more worked-out operations among the terms: applied
+  latest made first (they are made in source order), after the
+  conversions (NOFROPREV; gold u28 s1, s2, s8, s9, `((gd[1] * a) + a -
+  fa) - (a - (c * b))` adds c * b, then gd[1] * a; l65 q42, q58, where
+  `(c + b)` divides before `(c + d)` multiplies; probe l78n). The probes
+  behind "in the order made" (l60 a2, a6, l64 m60) each had one.
+- -O 4 and the -K levels, a common factor taken out (new file ffactor.rs,
+  before the chains are reordered): `x * y ± z * x` is `(y ± z) * x`
+  when both products are of two plain variables of the sum's type (double
+  or float, locals, parameters and globals alike) sharing exactly one; the
+  others in source order, the shared one last. Not with a constant
+  factor, a third factor or an object copied to a slot; -O 3 does not
+  (NOFFACTOR, NOFFACTOR4; gold u29 f1-f12, h1-h7; l65 q12; probe l78o).
+- -O 4, `*` and `/` chains: an operation term reading an object in
+  memory (`p[1] - c`, `gd[1] - c`, `*p - c`) is made into its slot before
+  the other operations, each group in the order it had; applied as
+  before (NOFRDIVMEM; gold u30 t1-t9, v1-v7; l65 q3; probe l78p). Open:
+  v7, `a / ((d - b) * b * (p[1] - c) * c)`, applies d - b first.
+- Loops unrolled whole, label numbers (gold u31 a-z3, learnt from the
+  original's output; l78b v02): the original numbers the loop's 2 labels,
+  the first copy's, 3 more, the rest of the function's, then each later
+  copy's at the function's end, 1 label before the first of them and 2
+  before each after, and 1 more at the very end for each loop (seen in
+  the next function's late numbers: u31 p1, q2-q22) (`if`s in five copies at 40, 47, 52, 57, 62 with the
+  function's own labels ending at 33; an `if` after the loop, z3, between
+  the first copy and the second). funroll marks the copies; codegen
+  numbers them as a partly unrolled loop's (NOFULLUNRLBL). Not float:
+  `if (ga[1]) h++; if (ga[1]) g++;` in the copies is one test in ours
+  (jump threading, master too), two in the original's (u31 w3).
+- Loop line markers with the header over several lines (gold u32 n-s,
+  learnt from the original's output; probe l78r). Not float; the suite's
+  loops all had their header on one line, where these lines are the same:
+  - the step's line is the closing parenthesis's, not the step's own
+    (NOFORCPLINE): `i++` on line 8 and `)` on 9 give 9 before the test;
+  - at -O 3 the line at a rotated loop's top, past its guard, is the
+    for's own line, not the step's (NOROTFORLN);
+  - a loop whose body is a loop with no braces gets the same as one whose
+    braced body ends in a loop: no step lines after its jump back and the
+    inner loop's end label its step's (NOOSBARE);
+  - a while unrolled whole: the while's line after the setting, the step
+    statement's line after each copy, and only the body's last line once
+    for each time round (NOFULLUNRWHL);
+  - the counter's final value, when read later, is set straight after the
+    last copy's line, with no line of its own, before the step lines
+    (NOFULLUNRFIN); line markers no longer stop constant propagation
+    (NOPROPMARK), so a `return i` after it still folds to the constant.
+  Open: -O 1 `for (..) while (..)` (the step lines kept); a loop around one
+  unrolled whole (its own labels and step lines); copies with an `if` in
+  them (the step lines spread over the copies' blocks); the original
+  unrolls `while (i < g) i++;` and an inner `for (j = 0; j < g; j++)` by 8
+  at -O 3 and -O 4, which we don't (also with a global bound or counter
+  and the accumulator split eight ways, gold u32 w.c a, e; ext
+  ip_checksum_buf and nine more at -O 3).
+- -O 3 `i = 0; for (; i < g; i++)`: guarded as `0 < g`, the statement
+  before taken as the setting, as a while's (NOFORPREV; gold u32 t.c b,
+  c). Only a constant setting of a variable the test reads: not mod
+  tuner_ast_add_pi's `levels[i] = lvl;`, nor a parameter's copy (ext
+  opentcp wait). A counter that is a global kept through its address
+  (`*.g`) is guarded too (NOGUGPTR; u32 u.c). Open: the original's
+  numbers for such a loop whose body reads the counter are one higher
+  after it (u32 v.c a-c), likely a weighed and refused unroll.
+- -O 4 and -K `*p = k ? ga : gb;` with p a local's or parameter's
+  pointer: the original compiles it as `if (k) *p = ga; else *p = gb;`,
+  p left in its frame slot, the store after the join (`MOVW A, p; MOVW
+  @AL, AH`; `p[1]`: RW4 loaded in each arm), the test and arms with the
+  statement's line, the store with the next; its labels numbered as the
+  conditional's, the spare last (condsplit.rs, NOCONDSPLIT; gold u33,
+  probe l78s). A byte keeps the conditional (its value in RW4 first:
+  l78s s7, open); `*p += k ? ga : gb` is not split (u33 a9, open).
+- -O 0, the same word store through a pointer variable: the pointer
+  spilled, then in each arm the value and the store through the slot,
+  no ?: temporary (`MOVW A, ga; MOVW A, @RW3-2; MOVW @AL, AH`; `p[1]`:
+  RW0 from the slot in each arm); the frame holds the pointer's slot
+  alone. A byte keeps the temporary (NOCSPTRW; gold probe l78s s1-s7).
+- `gt.m = k ? ga : gb;` (a member at a fixed address) is stored in each
+  arm from -O 1, as `ga2[3] = ...` already was, not through a register
+  temporary (NOCONDFIXM; gold probe f04_condst b3).
+- `ga2[k] = k ? ga : gb;` and `gf[k] = k ? y : x;` (k a parameter, the
+  index scaled): from -O 1 the scaled index first into RW0, the value
+  left in A, then `MOVW @RW0+_ga2, A` / `MOVL @RW0+_gf, A` after the
+  join, no temporary (NOCONDIXS, NOCONDIXF; gold probe f04_condst b6,
+  b7). A float ?: left in A has the line again at the join, as a word's
+  does, and the closing line is then not repeated after the store
+  (NOCONDLAFL; a5, b5, b7). Open: at -O 0 b6 and b7.
+- condsplit widened (-O 4, -K): a float as well as a word
+  (NOCONDSPLITF; f04_condst a5), through a global pointer not volatile
+  (NOCONDSPLITG), and a member through the pointer, not a bitfield
+  (NOCONDSPLITM): the pointer loaded in each arm, the store after the
+  join (gold u35 t.c t1-t6, m.c m1-m6; probe l78t). A bitfield (m4) is
+  not split by the original; ours differs there anyway (open). Only with
+  near data and the conditional as wide as the store: `p->e = (int)(b >=
+  0 ? b >> 1 : -(b >> 1))`, b long, compact model, keeps its conditional
+  (NOCSNEAR; bug case member-cond-shift-crash).
+- Fixed: condsplit's if-else takes back one label number (to number its
+  labels as the original numbers the conditional's), and placed its own
+  label of that number even though nothing branches to it. When the
+  number was already an enclosing if's or a loop's label, the output had
+  it twice and the assembler stopped (E4106A). Found by the user merging
+  into master: the library's `_strinit.c`, `f->bsize = f->bptr != NULL ?
+  BUFSIZ : 0;` in an if in a loop, SMALL and MEDIUM at -O 4, -K SIZE and
+  -K SPEED (L_27 twice at -K SIZE). The label is now left out when
+  nothing in the if branches to it (NOSPLITLAB). Medium `-K SIZE`
+  `_strinit` is then identical to the original's output (gold, own copy
+  of the library source). Probe l78w (w1, w2): -K SIZE identical; -O 4
+  differs only in label numbers (the unrolled w1 uses 12 fewer, and in
+  w2 the split if's else is one further on than the original's: open).
+  The gate now compiles and assembles every library source in all four
+  models at every level (`lib ASM FAIL`), which would have caught it.
+- An if-else written without braces as the then arm of an if with an
+  else: from -O 1 the original marks the inner if's line again at the
+  inner join, before the jump over the outer else (`._LINE 5` / `BRA
+  L_27`); with braces it does not, and nor for such an if as the else arm
+  (gold u38 a.c, b.c a1-a7, c.c c1-c7; probe l78x). The same for the if
+  made by condsplit (l78w w2, -K SIZE). NOUNBRIF. Open: an unbraced loop
+  as the then arm (c2, y2 in l78x) has more differences there; l78w w1 at
+  -O 4: the original unrolls the loop and keeps both conditionals
+  unsplit, with label numbers 1 higher.
+- Parameters kept in registers (-O 1 up, gold u38 e.c, h.c, m.c and u39
+  q.c, 152 generated `f->m = k; ...` functions, all now identical; probe
+  l78y). A parameter read three times or more counting reads through
+  narrowing casts is kept whole, as a word (NOPMIXC); one read only
+  through casts that are each a stored value is kept whole too, not
+  narrowed (NOPNARST). In a function without calls or loops a pointer
+  parameter's copy goes after an integer parameter's copy of the same
+  weight (NOPPAFTI): k RW4, f RW5. When the pointer is dereferenced at
+  offset 0 (`@RWn` needs RW0-RW3) the integer copy goes low as well
+  (NOPINLOW): k RW0, f RW1, both saved. Before: 12 of the 152 matched.
+  l78y ym8 (three parameters) and u38 h9.c (`return k` beside them) now
+  match as well, after NOPDRM and NOLEAFR4P below: l78y is identical at
+  -O 1, -O 3, -O 4 and -K SIZE.
+- A volatile word on the right of + - & | ^ whose left is a volatile
+  word too (`(d->write_index - d->read_index) & d->mask`, ext fifo.c
+  fifo_get_used_size; `ga - gb`; `gs.w - gs.r`): the left read into A
+  first, then the right into a register, the operation on the register
+  (NOVOLOPRL; before, the right was the memory operand). At -O 0 the
+  same and the plain-left case, from RW0, saved (NOVOLOPR0). With the
+  pointer kept in a register the read goes to the next one (`MOVW RW5,
+  @RW4+2`). In a leaf the parameter's copy kept in RW0 no longer stops
+  the RW0-to-RW4 move when it is the only variable kept; it moves with
+  the scratch, its `._SYMBOL` too (NOLEAFR4P). Beside another kept
+  variable it stays (ext ethernet.c outNE2000againbuf: `len` RW0, `buf`
+  RW1, as the original). A parameter copied in from its slot when the next
+  instruction loads a register through it and A is loaded after: copied
+  direct, not through A (NOPDRM). Gold u43 vm.c, vg.c, vr.c (learnt by
+  compiling those probes); probe l78z: 39 lines differed at -O 1, -O 4
+  and -K SIZE, 29 at -O 0; now 1 (zv7, older: the pointer loaded twice).
+- Two operands through pointers (gold u43 sp.c, sp2.c, v7.c, learnt by
+  compiling them at -O 0 and -O 1; probe l79a, 137 lines differed at -O
+  1 and up, 92 at -O 0, now none). A word less a word: the pointer
+  loaded once, as for + & | ^ (NOSUBPP; `p->s - p->m` had p loaded
+  twice). A word and a byte (`p->m + p->c`, `p->s - q->c`): the byte
+  read first, the word the memory operand, then NEGW A for - (NOPPWB).
+  At -O 0 a byte less a byte: both read, `SUBW A`, `NEGW A` (NOSUBPPB).
+  From -O 1 two bytes go the general way, the left read into A and kept
+  in RW4, the pointer loaded again into RW5 (NOPPBYTE1); the left's
+  pointer is then in RW4 too, not RW0 (NOT4PRE).
+- A volatile read stored to a local read once, past a global's bit set
+  or cleared (`t = DATABUS; IOR = 1; return t;`, ext ethernet.c
+  inNE2000again): the read stays where it is and the value is kept in A
+  across the bit operations (SETB/CLRB leave A alone), no register, no
+  copy (NOFWDVOLB; before, it went through RW4; the read is not moved:
+  a plain read is moved after them instead). Gold u47 ia.c, probe l79b:
+  26 lines differed from -O 1 up, now none.
+- A byte local kept in A (a volatile read held there, as above) and
+  ANDed with a constant: `ANDW A, #k`, as a word; a plain byte read put
+  straight into the test is ANDed as a byte (NOINAANDW; gold u49 an.c
+  n1-n6). In a leaf, a named value last read in an if's test is held to
+  the test's farther target (NOBRLIVE), but not against a variable each
+  of whose sets (no calls) goes straight to one join, where it is stored
+  once from A (NOBRJOINK; `ret` in RW4 beside `rst`, ext Main.c
+  get_resetsource, gold u49 rs.c). Probe l79c: 16 lines differed from -O
+  1 up, now none.
+- A while loop whose test reads a word through a member or a pointer
+  (`while (f->n) f->n--;`) and whose body first steps it: at -O 1 and -K
+  SIZE the test's value is kept in a register, as for an if's then arm,
+  and the body computes from it (NOCSEWT; gold u51 ct.c c1, c4, c5, c8,
+  c9, c12, learnt by compiling it at each level). From -O 3 (not -K
+  SIZE) the original turns the loop and steps it by DWBNZ, so not there.
+  A loop body entered only from the test's branch right after `MOVW RWn,
+  A`, nothing falling in: its first `MOVW A, RWn` goes when A is loaded
+  again next (NOLOOPA, src/loopa.rs; c6). A pointer stand-in read
+  through at no displacement is not sent to RW5 by the leaf loop rule
+  (NOPSTLD0; `@RW5` has no such form): l78x y2 now differs only by one
+  `._LINE` at -O 1. Probe l79d: 138 lines differed at -O 1 and -K SIZE,
+  now 47. Open: `*p` stepped (c3, c11, c10: the store through `@AL`), a
+  byte (c7), do-while (c13), and -O 3 up (the DWBNZ form).
+- A kept test value read through a pointer variable (in memory) at no
+  displacement (`if (*p) (*p)--;`, `if (f->no) f->no--;`, `while (*gp)
+  (*gp)--;`): the value goes in RW0 and the pointer is read into RW1,
+  `MOVW RW1, p` / `MOVW A, @RW1` / `MOVW RW0, A`, not through `@A`; the
+  leaf RW0-to-RW4 move is off for it (NOCTD0, NOCTD0R; gold u53 dp.c
+  d1-d6, all levels; also fixes ct.c c3, c11). The NOLOOPA reload drop
+  takes plain Bcc branches only (lib gets: after CWBNE the original
+  reloads). Probe l79e.
+- A parameter pointer's reads for keeping it in a register: `p->m++`,
+  `p->m--`, `(*p)--` count two, as `p->m op= k` already did (NOPRMWID;
+  gold u54 rm.c e1-e9; `f->f--; f->n = 1;` keeps f in RW4). Probe l79f:
+  35 lines differed from -O 1 up, now none; also l79d wc7. Near data
+  only: in compact and large a far parameter pointer is not kept for it
+  (bug case far-modl-rw0-rl0 get).
+- DBNZ/DWBNZ also on a counter through a register at a small
+  displacement, `do f->n--; while (f->n);` -> `DWBNZ @RW4+4, L` (NODBNZD;
+  gold u51 dw.c w1, w6, ct.c c13). Probe l79g.
+- Learnt from ext bootloader.c (bisected with my own copies, gold u41):
+  once a function containing an `__asm` statement has been compiled, the
+  original marks the lines of later empty-bodied loops differently (-O 1
+  and up: the empty statement gets no `._LINE`, and one label fewer is
+  used); `#pragma asm` at file level does not do it. Open: only 2 of the
+  25 misses in the two ext files that use `__asm` are this alone.
+- Wrong code found and fixed (master too): at -O 4 and -K a long call
+  result stored through an indexed far address (`h[i] = get0()`, h a
+  frame array of pointers, compact and large) put only the address's
+  low word in RW4 and stored with `MOVL @RW4, A`, so through DTB, not
+  the stack's bank. The "call first, then the address" path now takes
+  near addresses only (NOCALLFAR); far ones go the general way, `MOV
+  ADB, A` / `MOVL ADB:@RW7, A` as at -O 1 (bug case
+  far-member-call-store `_g`; the original drops the dead store there).
+- Wrong code found and fixed (master too): a leaf's if/else whose arms
+  each store through the same pointer (`if (k) p->n = ga; else p->n =
+  gb;`, -O 1 up) had the arms' RW4 spans (t4m..t4n) made RW0, two spans
+  being too many, while the store cross-jumped after the join kept RW4,
+  never loaded. Cross-jumping now wraps the merged copy in a span marked
+  as joining the ones it came from (`t4jN`), and the spans count as one:
+  RW4 kept, as the original does (NOXJT4; gold u35 w.c w1, w2; l78t).
+- -O 4, not -K SIZE: a `for` with an empty body whose counter, a local,
+  is read nowhere else is dropped whole, with no line marker and no
+  `._SYMBOL` for the counter: constant or parameter bounds, up or down,
+  any step, byte, word or long (deadloop.rs, NODEADLOOP; ext Slugebn.c
+  clok; gold u36 c.c, d.c; probe l78u). Only a loop known to end is
+  dropped. Also the while form `i = c; while (i < n) i++;` (NODEADWHL),
+  and a counter set again after the loop, in its block, before any read
+  (NODEADSET). With a loop dropped, no local declared in its block gets
+  a symbol, even one still used (NODEADSYMS; gold u36 j.c, k.c); the
+  line markers with no code just before the loop go (back to the
+  previous code), and a `for` right after it, unrolled whole, has no
+  line for its init (deadloop's DEAD_MARK and NEXT_FOR, NODEADLN,
+  NODEADNEXT; gold u36 m.c, n.c, j.c j2; probe l78v). Open: a global
+  counter (d3: unrolled, `gi = 5` kept); l78v j6 at -O 3 (the while
+  form, its loop kept: lines).
+- -O 3, a loop with an empty body unrolled whole: the init's line alone,
+  no copies, no step lines; each copy's labels still taken, and the one
+  more after the last too unless it runs once (NOFULLUNREMP,
+  NOFULLUNREMPB, NOFULLUNREMPT; gold u36 c.c c3-c5, e1.c-e5.c).
+- Open (l78t t1, t2, t5, m5 at -O 1 and -O 3): a word ?: stored through
+  a global pointer: the original reads the pointer into RW0 (RW4 with a
+  displacement) before the test, the value left in A. Ours makes the
+  `.lq` copy (NOCONDTMPP) but it is folded back into the global by
+  codegen when the value has no temporary (with NOCONDTMPPW set it
+  stays, in RW1); no switch finds the fold.
+- Fuzz seed 1906 f4 at -K SIZE (master too, a different last bit), open:
+  in an `if`'s else arm whose condition reads x1, a float local copy of a
+  kept in its slot, `-((x1 * -536.109f) / (881.523f / a))` is made by the
+  original as `-(x1 * ((-536.109f / 881.523f) * a))`, the constants
+  folded; every simpler shape tried (u25 w1-w8, z1-z5) is made as
+  written, as we do.
+- Seed 1872 (fuzz, -O 1; master too): `x1 += -(k ? gs.d : (double)gu);`
+  refused as `double temporary not planned`: the negated right operand
+  was spilled whole, a slot the planner did not have. The original makes
+  the ?: in its own temporary, pushes a, then the temporary with its sign
+  flipped (`SWAPW`, `XORW A, #32768`), at -O 0 and -O 1 (r46 m6 g, i, j;
+  NODNEGCQ; probe l78l n5-n7). The original fails on `x - (-(?:))`
+  itself (create_rn_inf, as `gd[k & 3] -= -b`).
+- Wrong code fixed (seed 1872 f5 at -O 0, newly reached once the file
+  compiled; float only, master is right): `ps->d = c ? (-a) : -232.175;`
+  with the pointer kept in its word at the frame's top stored the
+  constant arm through RW0, loaded only in the first arm. RW0 is loaded
+  from the word again after any label since its load (NOPINWLBL); the
+  original loads it at the start of each arm (r46 n2; probe l78l n2).
+- -O 0, a double ?: stored through the pointer word, an arm a double ?:
+  itself: the inner ?: made in the ?:'s temporary (the frame's top,
+  `LINK #10` with the word), then copied through the word by the block
+  copy, as a variable arm is (NODARMQ; r46 n1, n3, n4; probe l78l n1-n4).
+  -O 1 to -O 3, the pointer pinned in RW0: the same, the statement's line
+  again at the join (NODARMQ1, NODARML; l78l n1, n3, n4 at -O 1, -O 3).
+  Open: after `BEQ` on k, a nested `k > 1` reads k from A in the
+  original; we load it again. Master does the same for ints (u27 r1, r4:
+  also `LINK #2` for a nothing-used word); not float code, left alone.
+- The original fails on `gd[k & 3] -= -b;` (k an int parameter, every level):
+  `Internal Error at BE4@r_table.c@create_rn_inf()@443 /*The type is not
+  exist process.*/` (a probe line, dropped from l78j).
+- Loops unrolled whole (src/funroll.rs, NOFULLUNR; learnt from the
+  original's output, probes l78a, l78b, l78d): at -O 3 and up, not
+  -K SIZE, a `for` whose counter is an int, unsigned or long local, set
+  to a constant, tested against a constant with `<`, `<=`, `>` or `>=`
+  and stepped by a constant, running 1 to 5 times, is made one copy of
+  the body per time round, the counter a constant in each (`g += 0` no
+  code, `g += 1` INCW), its final value set after only if read later.
+  Calls, ifs and locals in the body are fine. Not unrolled: a char
+  counter, a body with a break, a body holding a loop (the inner loop
+  is unrolled; the outer one judged before). Its line marks: the init's
+  line, then each copy's lines and the body's last line, then the body's
+  last line and the step's line once per time round; a copy left empty
+  keeps its line. Run time SAME at -O 3, -O 4, -K SPEED and -K SIZE.
+  A body whose continues are `if (c) continue;` among its statements is
+  `if (!c) { the rest }` in each copy (NOFULLUNRCONT; v12, the original's
+  code shape), and `v = a; while (v < k) { ...; v++; }` is taken as the
+  for (NOFULLUNRWH; v18). In a loop holding another, the copies are not
+  spliced into the outer body, and at -O 3 they get no line marks: the
+  marks stop cse_block sharing `i * 2` over the copies, which the
+  original does at -O 3 but not at -O 4 (v03), so there only the -g
+  lines differ. At -O 4 adjacent constant steps across the copies merge
+  (kmerge), the merged one in the last one's place, the others leaving
+  their lines. Still open: label numbers in the copies (the original
+  skips some, v02, v12); the invariant parts of the body worked out once
+  at -O 3 (v05, l53 h10); which global's address is held at -O 4 (v05);
+  a count above 5 (a6: partial, with the sums split over registers).
+- Constant steps merged (src/kmerge.rs, NOKMERGE; probe l78c): at -O 4
+  and -K SIZE, adjacent `g += k1; g += k2` (or -=, or `|=` twice) on the
+  same plain variable, word or long, are one: `g += 1; g -= 3;` is
+  `MOVN A, #2; SUBW _g, A`. Not an array element (w6), not with a
+  statement between (w2) or a variable operand (w7). Together with the
+  unrolling: `for (i = 0; i < 4; i++) g += i;` is `MOVN A, #6; ADDW _g, A`.
+- -O 4 (and -K SIZE, -K SPEED), a call's value stored through a pointer
+  (gold probe c04_pcall, learnt from the original's output): `*pi = h(k)`
+  with pi a variable is the value, then `MOVW A, _pi` and `MOVW @AL, AH`,
+  not the call-first form through RW0 and RW4 (NOCFPLAIN); `pi[k] = h(k)`
+  keeps the value in RW0 and the address in RW1, the next register up,
+  not RW4 (NOCFNEXT), but only with no local in RW0 or RW1 (ext i2c
+  HighDensSequentialRead at -K SIZE: i in RW0, the value in RW1, the
+  address in RW4; the first form of this rule lost it in the ext gate). c04 q, r, s, v and s09 g4 now match; run time SAME.
+- Wrong code (our own; fuzz seed 1523 f0 at -O 1 and up): a constant
+  `if` whose dead arm holds a ?: needing a frame temporary. The plan gives
+  that temporary no room (size 0, fprop::dead_arm_temps, as the original
+  does), but the arm was never generated, so `temp_next` stayed on it and
+  each later ?: took the slot before its own: a double ?: at -12 and a
+  float ?: after it also at -12, over the double still to be read. Now
+  the constant-if path steps past the dead arm's size-0 entries where the
+  arm would be (NOLITDEADT; probe l77q q2 frame and run time; seen run
+  against the original in the emulator: SAME). Learnt from the original's
+  output: it still spends label numbers on the dead arm (q2's labels run
+  6 higher; LITDEADF reproduces them but also leaks the arm's frame and
+  registers), and it folds `x ? :` after a constant store to x in the
+  same block (q1, q3): both open.
+- Wrong code (our own, from NOFNEGRL3; fuzz seed 1482 f2 at -O 4, a loop
+  counter in RW0): `gu = (-(float)gc) * (float)gdd`, the float negated in
+  RL3 (`MOVL RL3, A; MOVW A, #32768; XORW RW7, A; ...; MOVL A, RL3`). The
+  finaliser took RW7's word for another value, found no pair for RL3,
+  and moved it to RL0 with RW0/RW1 saved about it, leaving the XORW on
+  RW7: the sign never flipped. Those lines are now kept as they are, as
+  RL2's were (NOFNEGFIX), and RW6/RW7 held to the read back (NOFNEGFIX3;
+  probe l77p). Only RL3's own four lines are kept: keeping every line to
+  the read back was wrong code too (fuzz seed 1580 f5 at -O 4,
+  `(-a) - (pf[1] * a)`: the product's RL2, renamed RL0 elsewhere, was
+  read as RL2 inside the kept lines).
+- Wrong result against the original (one bit of a double, fuzz seed 1467
+  f5 at -O 4, older than these rules): `(32.67 / x0) * (((float)gs.i *
+  (double)gl) * b)`. With a constant among the plain terms and all the
+  worked-out leaves multiplying, they are applied in the order made, not
+  reversed (NOFRTREEHRK; probe l77m h1, h13; one dividing: reversed as
+  before, l37_fold u9). A local double set from a worked-out value (`x0`)
+  is neither copied to a slot nor applied first: applied last, after the
+  operations (NOFRVARLEAF; probe l77n g1, g5, g6, own code in the
+  seed's shape). Debug switch DBGFR prints each chain before and after.
+Left in l65: q79 (the same conversion added then subtracted, one slot:
+the original applies them in source order), q12 (the original factors
+`a * c + d * a` as `(c + d) * a`), and the deeper orders of q3, q8, q19,
+q21, q25, q33, q42, q49, q56, q58, q64, q66, q72.
+
 Not done: reordering through a compound assignment (`gs.d /= C / T` is
 `gs.d * (T / C)`), and chains mixing worked-out leaves with a constant
 three deep (probe l37_fold u1, u3, u6, u9, l38 c9). These change results.
@@ -296,6 +971,42 @@ flips come before it (NOBNKHINT0; probe l33_bnk).
 - A LARGE runtime fuzz needs a startup that copies INIT_prog through
   DTRANS; ours copies the medium model's sections only.
 
+### Conversions folded at -O 1 and up (NOFCVT2)
+
+From -O 1 the original converts an exact pair once: `(float)(double)gl` is
+one LTOF, `(double)(float)gi` one ITOD, `(float)(double)fa` is fa itself.
+At -O 0 both conversions are made. Exact means a float made a double, or
+an integer of a word or less (or a long, going to a double) made a
+float or double (probes l48 c1-c9, run at each level).
+
+### A double argument copied while RW0 holds a pointer (NORW0CPY)
+
+From -O 1, an argument list in which a later double argument is copied
+from memory (not a local, not a constant) while RW0 is held for the call's
+earlier arguments: the copy is made through the block copy's own RW0 use,
+not by reading RW0 "again" (fuzz seed 814 at -O 1 and up, an internal
+error "RW1 written while it holds a pointer"; probe l49). At -O 0 the old
+path stays (it gave `MOVW RW8, A` there).
+
+### Conversions on the right worked out first (src/fhoist.rs)
+
+`L op R`, op one of `+ - & | ^` on words or longs, with R holding
+float-to-integer conversions (FTOI, DTOI, ...) and L worked out with no
+helper: the original makes R's conversions first, each into the next
+register (RW0, then RW1), then L, kept in the next register (RW1 past
+one conversion, RW4 past two; a long in RL2), then R reading the
+registers, then the operation. `(gi ^ k) | ((int)a ^ (int)b)` is FTOI,
+`MOVW RW0, A`, DTOI, `MOVW RW1, A`, then gi ^ k into RW4, then `MOVW A,
+RW0`, `XORW A, RW1`, `ORW A, RW4`. Found by running seven such shapes
+through the original at -O 0, -O 1 and -K SPEED (probe l53; fuzz seed
+967, where our left long in RL2 was overwritten by the second helper: an
+internal error). Switch: NOFCONVHOIST. Not with register variables
+(-O 1 and up in a function that has them): the original then mixes
+registers, frame temporaries and kept values (seed 967's f2 at -K SPEED),
+not matched; there a word left is kept in RW7 (then RW6) across the
+helpers, which keep both (NOFHRW7), so the code is right if not the
+same.
+
 ## Runtime helpers
 
 `asm/lib/rtlfp.asm` (entry stubs) and `asm/lib/rtlfpc.c` (arithmetic,
@@ -305,7 +1016,7 @@ the original's departures from IEEE 754, NaNs, conversions, condition
 codes, registers) are in `asm/NOTES.md`, each learnt by running
 lib905m.lib as a black box in an emulator. Differential result: the same
 drivers linked with ours and with lib905m.lib give identical output on all
-17 data sets (about 21,000 cases) and identical condition codes on 3,248
+18 data sets (about 21,000 cases) and identical condition codes on 3,248
 comparisons and tests. There is no FSUB or FSUBL in lib905m.lib, and none
 in ours.
 
@@ -316,6 +1027,17 @@ RW4 on the case run) except FTEST, which changes neither; none changes
 RW0-RW2, RW6 or RW7. So nothing may be held in RL2 across a float helper,
 and the compiler's register passes must count RW4/RW5 as taken at each
 such call (NOCALL45).
+
+The carry each helper leaves matters: FCMPL (and FCMP) with both operands
+zero leave Z set and C as it came, so a compare of two zeros after a
+helper takes that helper's carry (fuzz seed 965 at -K SPEED: FMUL, FTOD of
+0.0, then FCMPL; `>=` came out true with ours, false with the original's).
+The rules, learnt by calling each helper with CCR 00H and 1FH on entry
+and writing out PS (tools/rtlfp/gen_hflags.py, six random operand sets;
+sweeps over every exponent for FTOI and FTOL; probes at FDIV's underflow
+edge), are in asm/NOTES.md. They now hold for every case run (4,428 calls)
+but FTOI and FTOL of a float of 2^33 or more (an overflow, undefined in
+C), whose carry follows no rule found.
 
 ## 3. Bugs of the original (matched or avoided)
 
@@ -468,6 +1190,46 @@ All learnt by running the original on the probes named.
 
 ## -O 1 differences found outside floats (not fixed here)
 
+- `k - x` with x a char or int and k a constant 0 or 1 (also `!5 - gc`,
+  `!(-88.0646f) - gc`): the original makes `MOVN A, #k; MOV A, _gc; SUBW
+  A`, or `MOVW A, _gi; NEGW A` for an int; ours `MOV A, _gc; MOVN A, #0;
+  SUBW A; NEGW A` and `MOVN A, #0; SUBW A, _gi` (probe l74n n1-n5, all
+  levels; fuzz seed 1026 f0). Correct, a different form.
+- An `if (0)` arm (or `if (1)`'s else) takes the labels it would take if
+  generated: 2 for an if, 3 for an if-else or ?:, 2 for && or ||, 5 for a
+  while; ours none, so later labels run low (probe l74w, ints alone too:
+  `if (0) { gi = gi ? 1 : 2; }` gives L_30, ours L_27). Master's LITDEAD
+  and LITDEADF fix the plain cases, but which labels come ahead of the
+  live arm depends on its shape (an else holding an if: 1 ahead with the
+  dead arm first, 3 with it last).
+- A ?: stored through a pointer variable, `ps->x = gi ? a : b` (probes
+  l74g, l74h): the original reads the pointer once, before the test. For
+  a long or float (h1, h2): -O 0 keeps it in a word at -2 (`LINK #2`) and
+  in each arm loads RW0 from it and stores; -O 1 loads RW4 first and
+  stores once at the join (ours the same); -O 4 loads RW4 in each arm. An
+  int (h3), -O 1: `MOVW RW0, _ps` first, the store `MOVW @RW0, A` at the
+  join, and an arm whose value is the test's `gi` takes it from A; ours
+  goes through RW4 and `MOVW @AL, AH`. A double: see the float rules above. With -g, -O 1 (h1,
+  h2): the join's `._LINE` before the store; ours after.
+- With -g, an `if` under a test known false: one `._LINE` more than the
+  original after the else arm (probe l74o o1-o5, ints alone too), and an
+  int local read only in the dead arm keeps its symbol (l74n n8).
+
+- Master (after the merge of 5aadb28): `*pl = *pl * g` with long `*pl`
+  at -O 0 no longer reloads RW0 from `_pl` after `CALLP MULL`, as the
+  original does (probe i01_cmpd f2). The emulator gives the same result
+  (MULL leaves RW0), so it is a byte difference, not wrong code.
+
+- An `if` whose arms hold only dead stores to an int local is not
+  dropped: ours makes its test and branch (probe l71r r3: `int x0 = b * 3;
+  if (k) x0 = b;` at -O 1 and -O 4; the original makes nothing of it).
+- A global's store overwritten after a loop with no call in it: dropped by
+  the original inside the loop (probe l71t t1: `while (k--) if (gi) gj =
+  2; gj = 3;` leaves an empty loop); ours keeps it.
+- -O 4: loops that do nothing are deleted by the original (probes l73y,
+  l73y2: `while (k--) ;` leaves one `DECW @RW3+6`); ours
+  keeps them.
+
 Found with the probes t05_leaf, t06_loop, i05_lv, i06_lv, i07_wdec (in
 master too):
 - A constant-bound `for` loop at -O 1: one `._LINE` fewer than the original
@@ -511,6 +1273,342 @@ a reduced probe (named):
   (NOZCOMPQ; fuzz seed 440, where ours gave -0.0).
 - At -O 1, a ?:'s value reaching `MOVL RL0, A` at a join is stored there
   too (NOLCSEJOIN0).
+- Optimized, a float ?: of floats stored through an address goes as a
+  long one does (master's NOCONDLA): each arm's value left in A, no frame
+  temporary (NOCONDLAF; probe l74h h1 at -O 1). At -O 0 and -O 4 the
+  original differs from ours for both, see the master differences.
+- A double ?: stored through a plain near pointer variable (`ps->d = gi ?
+  b : gd[1]`) has no ?: temporary at -O 1 and up. At -O 1 to -O 3 (not
+  the -K levels) the pointer goes to RW0 before the test, each arm storing
+  through it (`MOVW A, RW0; MOVN A, #6; ADDW A` for a copy's address, RW0
+  saved about its MOVSI); a read of the same lvalue in an arm loads the
+  pointer afresh into RW1. At -O 4 and the -K levels it is read in each
+  arm (NODCONDPIN, NODCPINX; probes l74g g1-g6, g8, l74h h4, h5; fuzz seed
+  1028 f4). Not matched: an indexed target, `gd[gi] = ...` (g7, h6: the
+  index scaled into RW0 first, then `MOVEA A, @RW0+_gd`). At -O 0 the
+  pointer is kept in a word at -2 (`LINK #2`, `MOVW A, _ps; MOVW
+  @RW3+-2, A` before the test), each arm addressing through it (`MOVW A,
+  @RW3+-2; MOVN A, #6; ADDW A`) with no RW0 save (NODCONDPIN0; the
+  same probes).
+- -O 0, a float ?: of floats stored through a plain near pointer
+  variable: as a double's, the pointer kept in a word at -2, each arm then
+  stored as `*p = v` with p a local at -2 (value or pointer first as
+  there; RW1 for a read of the same lvalue) (NOFCONDPIN; probes l74i
+  i1-i4, l74h h1; f04_condst a5, b5).
+- -O 1 to -O 3, the same with an arm calling a helper: the pointer still
+  first, in RW0, kept over the arms (`ps` read through RW1), not the
+  value first as for a plain helper value (NOFCONDADDR; probe l74i i3).
+- Optimized, a function making no call: RW1 goes to RW5 along with RW0 to
+  RW4 when it is used as RW0 may be (NOLEAFR5; probe l74i i4 at -O 1:
+  `MOVW RW5, _ps; MOVL A, @RW5+2`).
+- `(c ? x : y) + b` (or `*`), a double ?: on the left and b worked out (a
+  conversion, an operation): the ?: made into its temporary first, then b
+  pushed, then the temporary; ours made b first (NODCONDLF; probe l74j
+  j1-j3, j7, all levels; fuzz seed 1025 f5; fixes l34 t4).
+- -O 1 and up: an operation made constant by `x - x` folding to 0.0 is
+  folded as a written constant one: `(b - b) / (-119.0)` on doubles is
+  +0.0, as the original folds `0.0 / (-119.0)` (its sign wrong, matched);
+  on floats `(a - a) / -2.0f` is -0.0 (NOXMXFOLD; probe l74z t1, y6; fuzz
+  seed 1056 f0, whose run printed -0.0 against the original's +0.0).
+- -O 1 and up: a word integer made a float or a double and then a byte
+  (`gc = (float)k`, `guc = (double)k`) is the integer narrowed, no
+  ITOF/FTOI: exact as the wider round trips are (NOFRTRIPN; probe l74r
+  r1, r2, r5, r6; fuzz seed 1056 f2).
+- An unsigned byte made from a float or a double and widened to a long
+  (`return (unsigned char)b;` in a long function) goes as an int widened:
+  `DTOI; ZEXT; EXTW`, not ZEXTW, at every level (NOFUCHL; probe l74r r7,
+  r9, r10; fuzz seed 1064 f1).
+- -O 4 and the -K levels: a float made by a call (its value, or converted
+  from it) stored through a global pointer: the call first, then the
+  pointer in RW0 (`ps->f = f2(...)`; -O 1 to 3 load the pointer first)
+  (NOFCALLVAL; probe l74c c1, c2, c5; fuzz seed 1065 f3; suite l47 t1-t4,
+  l49 t1, o27_parg p1 fixed at -O 4 and both -K levels).
+- -O 1 and up: a variable just stored and then converted by a helper
+  (ITOD, UITOD, ITOF, UITOF, LTOD, ULTOD, LTOF, ULTOF) is read again from
+  memory before the call (word, long or byte, at a symbol), not taken
+  from A as for integer use (NORLCONV; probe l74e2; fuzz seed 1043 f0).
+- -O 1 and up: a float local made a copy of another float (or of a
+  constant) is carried into its reads as a double's copy is (dcopy_prop),
+  its store and frame room gone: `float x1 = a; gf = x1;` stores `a`
+  directly, `LINK #0` (NOSCOPY; probe l74w2, l74x v1-v6; fuzz seed 1049
+  f0). A copy's range runs on past another local's declaration that
+  neither reads it nor changes its source, and into a `return`, for
+  doubles too (NOCOPYDR; l74x x1-x5). Still different: a copy read by
+  another local's declaration (`float z = y;`, x6).
+- -O 1 and up: a float local never read as written, stored a value made
+  by one call (converted, or with pure arithmetic round it): the call
+  alone, as a statement, the conversion and arithmetic and the store gone
+  (`x0 = fl();` into a float is `CALLP _fl`, no LTOF) (NOFDSECALL; probe
+  l74z2 z1, z2, z5, z7, z8; fuzz seed 1101 f2). In `-g` such a local is
+  named `R, "RW0"` when the value was the call's own, unconverted (gold
+  probe l71v v4, v6, l70z z4), `A, 0` otherwise. A local that vanishes
+  (see vanishing) may have such a store outside an `if`'s arm: it is kept
+  as its call (NOFVANCALL; l74z2 z6).
+- -O 1 and up: copies are carried partially: a local stored a copy and
+  stored again otherwise has the copy's reads up to its next change (or
+  its source's) read from the source; the copy's store is dropped when
+  that change is a plain store not reading the local, or a return ends
+  the reach, and kept otherwise (a store in an `if` after it) (NOPARTCOPY;
+  probe l74p p1-p5, l74z2 z4).
+- Wrong code fixed (found by run-time fuzz, seed 1153 at -O 1, there
+  since the first zero-product rule): a negated zero product,
+  `-((double)k * (b - b))` or `-(a * 0.0f)`, is +0.0 in the original, its
+  operand worked out as for x * 0.0 (the same code as without the minus);
+  we negated the zero and stored -0.0. Negated twice, `-(-(b * 0.0))`, the
+  original negates at run time (the sign byte flipped in a frame copy),
+  -0.0; we now give -0.0 too, by another sequence (NOZMULNG; probe l74m;
+  nn6 still differs in form).
+- -O 1 to 3: a double just popped and pushed again is not copied back
+  with MOVSI (the d_keep snapshot) while RW0 holds a store's address: we
+  refused `*pd = f0(-129.052f, a, (int)(b - a));` with an internal error
+  (`MOVW RW0, #8 overwrites a held register`; pre-existing; fuzz seed 1152
+  f4). Now pushed again (NOSNAPRW0; probe l74g2 g1). g1 still differs in
+  form: we copy `(double)a` to a second temporary for `b - a`, the
+  original reads its one temporary for both.
+- -O 1 and up: a global stored and stored again before anything could
+  read it loses its first store (opt's global_dse) in more cases: a float
+  or double global too (NOGDSEFG; probe l74d d5); the second store's own
+  value converted from a float no read of it (`gc = 5; gc = gf[3];`, its
+  FTOI no call), though float arithmetic there still is (`d = (b * c) +
+  (double)gi;` three times keeps every store, gold probe l26_slots)
+  (NOGDSEFOWN; l74d d2-d4; fuzz seed 1129 f1); and an element of a global
+  array read at its symbol plus an index reads that array only, not every
+  global (`gc = 5; gc = gia[3];` and `gia[gi]` drop the first store, `*pi`
+  keeps it) (NOGDSEARR; l74e3 e1-e3). The last is integer code too.
+- Wrong code fixed (found by run-time fuzz, seed 1175 at -O 4: the
+  program hung; there since 3adab9a): two ways the double temporary
+  planner and the code generation parted. (1) The test of a double ?:
+  made into its temporary was generated as a store to a double (SNAPOK),
+  so an element left of a converted right was copied first (MOVSI), which
+  the planner had not planned; the original reads it in place, so now do
+  we (NOSNAPQT; probe l74q y1, which we refused before as an unplanned
+  temporary). (2) The planner planned an `if` arm under a constant test,
+  which the code generation leaves out (NOLITIF); its slots raised the
+  ones later code chose, and one planned slot was given no place: offset
+  0, `@RW3+0`, over the saved frame link. The planner now plans the live
+  arm only (NODTLIT; l74q w2). A temporary with no place is now refused
+  as an internal error, never emitted (NODSLOT0).
+- -O 1 and up: a float stored then converted by a helper (FTOI, FTOUI,
+  FTOL, FTOUL, FTOD) is read again first, frame slot or symbol
+  (NORLFCONV; probe l74r2 q1-q4, q7; fuzz seed 1107 f0). Learnt from the
+  original's output on these probes.
+- A conversion round trip through float from an int of any signedness
+  is dropped: `(unsigned)(float)gi` is `MOVW A, _gi`, `(unsigned
+  long)(float)gi` that and EXTW (NOFRTRIPS; l74r2 t1-t8; seed 1177 f4).
+- A never-read float local stored from a call, read before: a converted
+  value keeps only the call too (the call's own value is still stored)
+  (NOFDSECALLR; l74r2 r1-r4; seed 1193 f1).
+- A float stored through a pointer whose value reads through the same
+  pointer, made with no float helper (a copy, a negation): the pointer
+  loaded once and shared, at every level (NOFLVSH; l74r2 v1, v2, v4;
+  seed 1158 f3). A value made by a float helper: the pointer read again
+  after it, also for an integer store (`ps->l = (long)ps->f;` at -O 0,
+  v7). Checked at run time that FTOL, FTOI and FMUL leave RW0 alone (our
+  earlier form gave the same results), so that one was a difference in
+  form, not wrong code.
+- A test of a byte made from a float: the helper, ZEXT, then NEGW A
+  before the branch, at every level (NOFBYTET; probe l74m2 n1-n4, n8,
+  m1-m4; fuzz seed 1202 f3). ZEXT sets Z by itself (F2MC-16LX
+  programming manual, ZEXT: "N R, Z *"), so the earlier form was right,
+  only different.
+- -O 1 and up: a float or double global set to a constant, then read in
+  the same block, is read as the constant, as an integer one is (master's
+  gconst_prop takes no floats) (NOFGCP; l74m2 c1-c13; seed 1129 f0).
+  Past an if with no call, no store through a pointer and no label, the
+  constant is still known; its test reads it too. A conversion of it, or
+  arithmetic on constants only, is folded (`(int)gdd` is `MOVN A, #2`,
+  `gdd * 2.0` is 5.0), but a comparison is not (`gdd > 1.0` still calls
+  FCMPL). c12 (`gff = 2.5f; if (k) gff = 1.0f; gf = gff;` at -O 4) was
+  different before and still is.
+- -O 4 and the -K levels: the right side of `x *= L * R` on a double
+  (or `x = x * P`, `x = P * x` written out) is ordered otherwise than a
+  plain store's (NOFRCMPD, NOFRCMPDX; probe l75b; fuzz seed 1237 f1,
+  where the order changed the last bit of a result). R a pair of plain
+  leaves: R first, then L's second term with its op, then `*` L's first
+  (`x *= (b / gx) * (a / 3.0)` is `((a / 3.0) / gx) * b`); `L / (r1 /
+  r2)`: as `L * (r2 / r1)`; R a single leaf, L a pair: as written. Not
+  done: `/=` (b14: the original makes it `x *= 1/P`, inverting each
+  term), a worked-out L (b15: x itself joins the chain).
+  Converted leaves (a conversion, a call, an element; probe l75h h1-h10,
+  l75b b9): taken out and applied last, L's before R's, each with its
+  sign, and made first into slots in source order; R's numerator taken
+  out, its divisor waits: the next term divides by it (`l2 / r2`) or, a
+  quotient, joins it (`l1 / (r2 * l2)`): `x *= (b / gx) * ((double)a /
+  3.0)` is `(b / (gx * 3.0)) * (double)a`. (Probes l74b and l74h were
+  overwritten by these by mistake in ba798be and are restored.)
+- Refusal fixed (fuzz seed 1250 f1 at -O 4, "double temporary not
+  planned"): the planner took a double ?: on the right only when it had
+  no worked-out arm, the code generation whatever its arms; now both
+  (NOPQFH).
+- A double ?: on each side of an operation: each into its own temporary,
+  the left first, both pushed from there, no copy of the left (at every
+  level; NODCONDBOTH, NODCONDBOTH0 for -O 0's front slot; probe l76p
+  p5, p6, q1-q6; gold d17_seed4 h4, l37_fold u12, o29_lbl g0 now
+  match). Checked at run time at -O 0, -O 1 and -O 4.
+- -O 0 to -O 3: a double stored through a pointer variable whose value
+  holds a double ?: anywhere, not only at its top: the pointer loaded
+  first and held, as for a ?: value (NODCONDPINA; l76p p3-p6).
+  Not done: an array element's index made first at -O 0 and -O 1
+  (p7), and `gi` known in A after its test in the other arm (q1).
+  Wrong code found by fuzz seed 1294 (-O 1) in this change before it was
+  pushed: `-x`, x worked out, put in a slot and its sign flipped there
+  through RW0 (NODSPILLNEG) while RW0 held the pinned pointer. The
+  same fault was already in the pushed builds for a ?: value
+  (`*pd = gi ? (-(double)gu * a) : b;` at -O 1 to -O 3, probe l76w w1).
+  The original flips the sign through RW1 while RW0 is pinned, and so
+  now do we, in both sign flips (d_spill, d_snap); at -O 0 the pin's
+  word reloads RW0, so RW0 is used there as before. Checked at run time
+  at -O 0, -O 1 and -O 4.
+- Wrong code in the existing compiler, master too, ints, -O 1 and up
+  (found by running ext can.c's shape once it assembled):
+  `if (gq[n].count == 0) return; gq[n].st++; gq[n].count--;` on an
+  array of 6-byte structures read the row's scaled index before setting
+  it (`MOVW A, RW4; MOVN A, #4; ADDW A; MOVW RW0, A`, then `RW4 = n * 6`):
+  the scaled index's common temporary was set after the row member's
+  (`.cse = .cse + 4`) made from it, the rule placing a new common value's
+  setting after those already there passing one that reads it. It stops
+  there now (NOCSEORDR; probe l77h m1-m3). Exposed since master's
+  a67388e (a long's weight), which gave that temporary a register.
+  Checked at run time at -O 1 and -O 4.
+- Wrong code in the existing compiler, master too: the same row index
+  kept in RW4 over a call (`r = snd(31)`), which keeps neither RW4 nor
+  RW5. A value live through a call (live after it, not set by it) is
+  never given RW4/RW5 now (NOX45CALL; probe l77h k1, k2). Not one only
+  passed to it: the original keeps such an argument in RW4 (corpus
+  adc.c adc_dimmer `y`, kernel.c). Checked at run time at -O 1 and -O 4.
+- Wrong code in the existing compiler, master too, -O 1 and up (found
+  by scanning the ext outputs for RW4/RW5 set, a call, then read): in a
+  statement `.csb = pn * 14, *(&a + .csb).cob = *pw` the store's address
+  `&a + RW4` (high_index's HISTMP, an `@RW4+sym` store made legal through
+  RW7) was made at the statement's start, ahead of `.csb`'s setting,
+  so from the RW4 left over from before a call. Now made after the
+  index's last setting in the statement, when A is dead there, as the
+  original does (`MOVW RW4, A` ... `MOVW A, #_a; ADDW A, RW5; MOVW RW7,
+  A`), and not at all otherwise (NOHISTW; probe l77i, own code in the
+  shape of ext sync.c proceedSYNC). Checked at run time at -O 1, -O 4,
+  -K SPEED (the old build's result differs). NOCSEORDI (insert_first's
+  setting kept after a common value's it reads) is there for the same
+  shape but changes nothing seen.
+- Ints, -O 1 and up: `tq[n].st++` with the row's byte offset a kept
+  common value is stepped in place, `INCW @RW1+LI_1`, as the original
+  does, not copied to RW4 and done through A (NOCSEINC; probe l77h k1,
+  k2). Still different: with no call between, the original keeps the
+  value the test read (`MOVW RW1, A` after `MOVW A, DTB:@RW2+_gq`) and
+  stores `RW1 - 1` for the `--` (l77h m1-m3, k3).
+- Invalid instructions in the existing compiler, master too, found by
+  scanning the ext outputs (the original never makes them):
+  `MOV A, @RW4+128` (a member at 128 or more, `gm.dt[box].b[i]`, ext
+  canOpenDriver.c; RW4-RW7 take a byte's displacement): the displacement
+  added before the register's setting from A (NODISP8; opt.rs
+  disp8_legal; probe l77f; past a loop's label too, when no path reads
+  the register before it is set again (NODISP8F; probe l77j, own code in
+  the shape of ext canOpenDriver.c's receive loop; the original assembler,
+  run on a test of our own, rejects `MOV A, @RW5+128` with E4541A "Value
+  out of range", and takes `@RW1+128`; our assembler clone takes both,
+  so the run-time check cannot see it); `MOVW A, @RW4+LI_2` (a static array's local
+  label, ext can.c): high_index now takes LI_ labels too (NOHILI), and a
+  store with no register to be had goes `MOVW A, #sym; ADDW A, RWn;
+  MOVW @AL, AH` (NOHIALAH; probe l77g). Checked at run time at -O 0,
+  -O 1, -O 4 and -K SPEED.
+- Refusal fixed (-O 3 and up): `gdd[i] *= b * gx` in a loop the
+  original unrolls ("double temporary not planned"). The copies' code
+  takes the first copy's snapshot slot, then for every later copy the
+  slot the first copy's right operand held hidden (the original: -8,
+  then -16, LINK #16); the slot planner walked the body once. It walks
+  an unrolled body twice now (NOPUNR; probe l77d h1). The function then
+  falls to the retry without unrolling (its temporaries find no
+  register, as before for others), so h1 is right but not the
+  original's; h2-h4 differ in the unrolled loop's own registers (the
+  array's address kept in RW1, a count in RW2), as int loops do on
+  master (l77e u1, u2). Checked at run time at -O 1, -O 4, -K SPEED.
+- Wrong code (invalid instruction) in the existing compiler, master too,
+  ints: `gl[i] += b` (long) in a loop of 8 at -O 3 and up gave `MOVEA
+  RW1, @RW4+_gl`: the pass making `@RWn+sym` (n >= 4) through A stopped
+  its look for A's next setting at the next MOVEA (`MOVEA RW4,
+  @RW4+_gl`, itself made through A). It passes a MOVEA into a word
+  register now (NOHIMOVEA; probe l77e u2). Checked at run time at -O 1,
+  -O 4 and -K SPEED.
+- `a[i] op= r` on an element of a float array named by a symbol, the
+  index worked out: the same at every level (seen from the original's
+  output, probes l76y, l76z): the scaled index into RW0, `MOVEA RW1,
+  @RW0+_a` for the read (before a plain right; after a right calling a
+  helper, which waits in RL2 across it: `MOVL RL2, A; MOVEA ...; MOVL A,
+  RL2`), the right into RL2 (negated there for `-=`, then FADD), `MOVL
+  A, @RW1`, the helper, then `MOVL RL2, A; MOVEA RW0, @RW0+_a; MOVL A,
+  RL2; MOVL @RW0, A` (and `MOVL A, RL2` for its value). Now the same
+  (NOFIXPIN; float.rs f_ix_compound). Checked at run time at -O 0, -O 1,
+  -O 4 and -K SPEED.
+- The same on a member of a row of an array of structures (`gs[k &
+  3].b *= b`): at -O 1 and up the member's offset added to the index
+  (`MOVN A, #4; ADDW A`) and the rest as above. At -O 0 (an offset of 0
+  too) the array's address in RW0 first (`MOVW RW0, #_gs`), the index in
+  RW1, and each address their sum: `MOVW A, RW0; ADDW A, RW1; MOVW RW7,
+  A` for the read (`@RW7+4`), into RW0 for the store (`@RW0+4`) (NOFIXMEM;
+  probes l76z z6, l77c q1-q4). Checked at run time at -O 0, -O 1, -O 4
+  and -K SPEED.
+- With register variables, neither held index (double or float) is
+  used: the index's register is renamed past RW3 there, where the
+  original makes the address through A (`MOVW A, #_gdd; ADDW A, RW7`;
+  probe l77b). Before this check, `ix_pin` gave `MOVEA RW7, @RW7+_gdd`,
+  an instruction that does not exist (@RWn+disp16 is RW0-RW3 only), in
+  the snapshot pushed as 189b4b4: the pass that makes such an address
+  through A did not count `POPW A; POPW AH` as setting A. It does now
+  (NOHIPOP), and the held index is off with register variables.
+- Wrong code (invalid instruction) in the existing compiler, master too:
+  a float stored to a member of a row of an array of structures in a
+  loop, the row kept over a helper's call (`gs[i].b = 2.5f + i;`, probe
+  l77a m1, -O 1 and up): `MOVL @RW7+_gs+4, A`, rejected by the linker
+  (E4329L, the symbol past an 8-bit displacement). The pass making
+  `@RWn+sym` (n >= 4) through A took MOV and MOVW stores only; MOVL now
+  too (NOHIMOVL). Checked at run time at -O 1, -O 4 and -K SPEED.
+- `a[i] op= r` on an element of a double array named by a symbol, the
+  index worked out (`gdd[k & 3] *= b`): at every level the original makes
+  the scaled index once, into RW0 (RW1 when the right is copied first by
+  MOVSI, which takes RW0), and forms the element's address from it each
+  time it is needed: `MOVEA RWn, @RW0+_gdd` for the read (the next free
+  register), the MOVSI source (RW4 at -O 1 and up, RW0 at -O 0) and
+  `MOVEA RW0, @RWx+_gdd` again for the store. Seen from its output
+  (wc26 x.c); we did the whole index again for the store. Now the same
+  (NODIXPIN; float.rs ix_pin, ix_pinned, ix_held; hooks in d_mem,
+  reg_address, copy_o1 and struct_copy_in; probe l76x x1-x4, x6, also
+  l75b b10, b11, o02_mulz z1, z3, o09_s83f f3, o30_plan t3). Checked at
+  run time at -O 0, -O 1, -O 4 and -K SPEED. Not done: a float array
+  (x5).
+- Refusal fixed (fuzz seed 1321 f1, all levels, "MOVL RL2, A overwrites
+  a pending RW4/RW5"): a float negated while RL2 holds a pending operand
+  (`(float)gdd * ((-a) / (float)gd2)`). The original flips the sign in
+  RL3 then (RW7), and with RL2 pending reads it and puts it back
+  (`MOVL A, RL2; MOVL RL2, A`) before `MOVL A, RL3`; so do we (NOFNEGRL3;
+  probe l76v v3).
+- A negated float left worked out by a helper, the right too: the left
+  kept in RL0 as it is, and negated only when used, after the right is in
+  RL2 (same RL2 pair) (NOFNEGLATE; l76v v1, v2, v6). Checked at run time
+  at -O 0, -O 1 and -O 4. Not done: `(-a) / gff` inside another
+  operation (v4: the original makes -a first, in RL3).
+- A written cast of a float or double to its own type is no cast at all:
+  `(float)ps->f + a` loads `_ps` into RW0 before reading a, as `ps->f + a`
+  does, at every level (NOFIDCAST; probe l74b b2; fuzz seed 1028 f2).
+- -O 4 and the -K levels: `X op (double)k`, X worked out and the
+  conversion copied to a slot at the statement's start, takes a second
+  slot beside the copy's, so the next statement's temporary goes to -16
+  (`gs.f = (b * b) / (double)k; gl = -(double)gl;` gives LINK #16) (NOHELDHID;
+  probes l74e e1, e2, l74a a1-a5; fuzz seed 1028 f2; fixes l37_fold u9).
+
+Fresh seeds after the rules above (December 2026): -O 4 1048-1071: 23 of
+24 the same at run time, 1056 then fixed (see the x - x fold); -O 1
+1072-1083: 12 of 12.
+
+Master differences (int code, not wrong) seen with l74c c3 and its
+follow-up: an int call value stored through `ps->i` loads the pointer
+first into RW0 at -O 0 and -O 1 in the original (we store with
+`MOVW A, _ps; MOVW @AL, AH`); at -O 4 `*pi = g2(3)` and `st[gk].i =
+g2(3)` differ too.
+
+More master differences (int code, not wrong; probes l74d d1, d6, d7,
+l74e3 e1, wc22 k.c): `gc = gi;` (int into a char global) loads the int
+with MOVW in the original, MOV (a byte) in ours, in a small file at every
+level (narrow_loads?); `gc = k; gc = gi;` with k a parameter keeps the
+first store in the original at -O 4, ours drops it.
 
 Fuzz results with this round's compiler (runtime output compared, our
 compiler against the original, both linked with lib905m.lib):
@@ -603,7 +1701,196 @@ The original makes no output for O1 seed 278 (GERR); and at -O 1 its
 buffer for a returned double can overlap the arguments (seed 125, not
 modelled).
 
+### A float's negated zero converted (wrong value before)
+
+`(double)-(a - a)`, a a float: the original folds `a - a` to a float zero
+but does not fold the negation or the conversion: `MOVN A, #0; ZEXTW;
+MOVL RL0, A; MOVW A, #32768; XORW RW1, A; MOVL A, RL0; CALLP FTOD`, so the
+value is -0.0. Ours took the whole as the double constant 0.0 (constants
+never hold -0.0), so `41.0 / -(a - a)` gave +inf for -inf, and `gdd =
+-(a - a)` stored +0.0, at -O 1 and up (at -O 0 the fold is not made).
+Now such a conversion is not a constant (NOFNEGZCV; probe l63 n1-n6 at
+-O 0, -O 1, -K SPEED; fuzz seed 973 f0 at -K SPEED).
+
+### Hidden slots of an element read in place (all levels)
+
+`((d * c) - gd[1]) - (a * b)`: the left operand is spilled to -16, the
+right to -8, though -8 is free; with `- a` for `- gd[1]` to -8 (probes
+l66j j1-j13, l66k k3, k8 at -O 0, -O 1, -K SPEED). The same for any of
+`+ - * /`, for an element, member or `*p` on the right read in place,
+and for one on the left of a commutative operation whose right is worked
+out first (j9, j10); not when the other operand is a plain variable or a
+constant, nor for an object the statement copied first (o14_dcse e7). A
+right operand hoisted into a slot does the same when the left is not a
+plain variable (`(gd[1] - (d * c)) - (gd[1] + d)`, l66h h1, h3, h9; `(a
+- (d * c))`: not, h7, k13). Modelled as for a negated variable after a
+conversion (NOFNEGHID): two slots taken and given back, so that the next
+slot taken, the result's, is the higher of them (NOLVHID). Fixes l65 q5,
+q23, q37 at -O 0.
+
+### When a statement copy is made (-O 1 and up)
+
+A double object read twice in a statement is copied to a slot first
+(DCSE). The original makes the copy at the object's first read: at the
+statement's start when nothing is worked out before it (`(gd[1] - d) -
+(gd[1] + c)`, `(d - gd[1]) - ...`, `(d - (c * gd[1])) - gd[1]`: probes
+l67c c2, c3, c11), but after a left operand worked out before it, which
+is spilled first (`((d * c) - gd[1]) - (gd[1] + d)`: d * c to -8, gd[1]
+copied to -16, then -8 and -16 read; c1, c4-c8, c10, c12), and after a
+right operand of `-` or `/` worked out first (`(gd[1] - (d * c)) -
+...`: l66h h1, h2, h5, h6, h11) (NODCSELAZY, NODCSELAZYB). Not for the
+worked-out leaves a -O 4 chain copies (those at the start, h3, h7), nor
+for conversions. Not known: a commutative operation whose right operand
+is worked out first.
+
+A call at the statement's root (`return g(gd[1] - (d * c), gd[1] + d)`,
+`gv(gd[1], gd[2], gd[1])`) has its arguments' objects copied the same
+way, no call, assignment or `++` inside them (NODCSECALL; probes l66h
+h8, l69f f1-f12, all twelve differing before). The arguments are made
+left to right; an object first read after an argument worked out is
+copied after it (after the held arguments when it is read in one pushed
+at once: `gv(a * b, gd[1], gd[1])`, f7) (NODCSELAZYARG). A held argument
+that is such a copy is pushed from it in its turn, not copied again
+(NODCSEARG; f3, f5, f10).
+
+### A negated value worked out, spilled (all levels)
+
+`-(a * b) - (c * d)`: the product goes to its slot and its sign is
+flipped there (`MOVEA RW0, @RW3+-8; MOV A, #128; XOR @RW0+7, A`), at -O
+0, -O 1 and -K SPEED alike; ours pushed it negated and popped it back
+(NODSPILLNEG; probe l68n n1-n12, l66h h12, l34 t8). `(c * d) - -(a *
+b)` stops the original (section 3).
+
+### Constants carried along the code (src/fprop.rs, -O 1 and up)
+
+Learnt from the original's output on our probes (wc8 e, p, z; l70e,
+l70p, l70z; l71v, l71r, l71q, l71t; l72a-m) and fuzz seed 1021, and
+checked in the emulator there.
+
+- A float or double local's known constant is read in its place in `if`
+  and `switch` arms, in loops that do not set it, and after an `if`
+  whose arms do not set it (e1-e3, e10-e14). A local set in either arm
+  is not known after the `if`, even to the same constant (e7-e9); one set
+  anywhere in a loop is not known in it (e5). At a case label: what was
+  known on entering the switch. Parameters are not carried. A goto or a
+  label anywhere: nothing is carried (NOFPROP).
+- At -O 4 the constants are carried before the chains are put in order
+  (freassoc), so `x0 = 53.0; if (k) gd[2] += (x0 * gs.d) * b;` becomes
+  `(b * 53.0) * gs.d` with gs.d copied, as the original's (seed 1021 f3,
+  a 1-ulp difference before; NOFPROPEARLY).
+- A constant store whose next store in the same list comes before any
+  read: dropped (e6), unless an `if` or a loop lies between (l72e e3 at
+  -O 1; NOFDEADCF).
+- Below -O 3 a local whose reads were carried keeps its slot and its
+  constant store though nothing reads it now (z3 at -O 1 and -O 2); from
+  -O 3 and -K SIZE up it goes (NOFPIN).
+- Dead stores (src/fprop.rs dse): a pure store to a float or double
+  local that nothing reads before the next store or the end goes, again
+  until none is left (z3, z7, z9, z10; NOFDSE). A value with a call stays
+  (z4). In a loop or a switch, a local read anywhere in it is live all
+  through it. Locals never read as written go first (early), then the
+  others (late); the difference shows in the `if`s they leave empty
+  (below).
+- -O 4 only: a local read only by pure stores to itself (`x = x * b` in a
+  loop) loses every store (z5; NOFSELF). The original also deletes the
+  loop itself (`while (k--) ;` leaves one `DECW` of k, `while (k > 0)
+  k--;` nothing; probes l73y, l73y2): an integer optimisation, not done.
+- A local vanishes, with no symbol and no line for its declaration
+  (NOFVANISH; v1-v3, v8, v10, q1-q4, q6, q7, q10, r1, r5, z8), when it is
+  never read (`x += e` counts as a store), every store is pure, none is
+  in a loop or a switch, one at least is in an `if`'s arm, and each such
+  `if` has a pure test and nothing but stores to it. Its `if`s are gone
+  with their lines; a store outside them keeps its line (v3). A call
+  setting it (v4), a test with a side effect (v5), a call in the arm (v6),
+  other code in the `if` (r4, r6) or a loop (v9, r2) keep it. Its labels
+  are still taken: two for an `if`, three for an `if`/`else`.
+- An `if` left with no code by dropped stores goes too (NOFDEADIF), its
+  labels taken, its line kept and its test made when it has a side
+  effect (v4, v5); a then arm's dropped stores lose their lines. When the
+  stores went late (their local was read as written) and the `if` was
+  in an else arm in braces, the outer `if` is made as one with no else,
+  jumping to its first label, the else's label still taken (l72f-i, m
+  f1; seed 1021 f3; NOFELSEGONE); an early one (l72a-c, j) or an `else
+  if` (m f2) leaves the else as it was. At -O 1 the original also keeps
+  `BRA L_24; L_23: L_24:` there (m f1, l72g, l72i at -O 1): not matched.
+- A dropped store that was a loop's whole body: its line made once (the
+  mark used to leak into `._LINE` as 0x40000000 + line; r2).
+- What a carried constant makes constant is folded, inside out, as the
+  original does: `(int)x0` (`MOV A, #24`), `x0 * 2.0`, `(float)x0`, `x0 >
+  3.0`, and `x0 + 1.0 + b` as `b + 25.65` (the folded constant put on the
+  right of + and *, as a written one) (probe l74k k1-k10; fuzz seed 1029
+  f5; NOFREFOLD). Both carriers do it: dcopy_prop's straight-line copies
+  and fprop's.
+- A local read only under a test known false (`if (0)`, `if (!21.99)`)
+  counts as never read: its stores go and it vanishes, symbol and
+  declaration line too (probe l74n n6, n7; fuzz seed 1032 f2; NOFDEADARM,
+  NOFVANDEAD).
+- -O 1 and up: a ?: (or other value needing a frame temporary) under a
+  test known false takes no frame room, though it keeps its label number
+  (probe l74w w1-w4; fuzz seed 1032 f2 `LINK #0`; NOFDEADTMP).
+- -O 3 and up: a float or double local's constant store before an `if`
+  whose then arm sets it is sunk into an else, as an integer's is
+  (opt::sink_to_else; wc8 e7, e8, l70p p6, l72e e3, l72g; NOFSINK).
+- Not matched: the lines and register of a loop whose body was a dead
+  `if` (v9, t2, t3: the original ends it on the next token's line and
+  puts k in RW0); l72e e1 at -O 3 and up.
+
 ## Wrong code in master, found on the way
+
+### A long spill's read-back between a test and its branch (NOLSPILLPS)
+
+`lspill_apply` (src/opt.rs) gives a long temporary a pair that register
+variables hold, saving their words in the frame and reading them back
+after the run. With no read in straight code after it, the read-back went
+just after the run, which may be the instruction setting the flags for a
+conditional branch: `ORL A, RL0`, `MOVW RW1, @RW3-42`, `MOVW RW0, @RW3-44`,
+`BEQ`. MOVW sets N and Z, so the branch tested RW0. Now a read-back put
+right before a conditional branch is wrapped in `PUSHW PS` / `POPW PS`.
+Seen through floats (fuzz seed 967 at -K SPEED, once its internal error
+was fixed); the integer cases tried do not reach it.
+
+### A register variable in RW0 under a scratch RL0 (NOFHOLDFR)
+
+Code generation writes register variables as VWn and leaves scratch
+registers to `finalize_regs` (src/opt.rs), which moves each variable to a
+word the code does not use. When the code uses every word, nothing moves:
+in fuzz seed 941 f0 at -K SPEED (`int k` read often, so kept in a
+register) a float product `(gs.f - a) * ((float)guc * (float)k)` held its
+left in RL0 and the inner product's in RL3, so k went to RW0 under them,
+and `(float)k` read the float's low word; the long test before it,
+`gs.i | (k + gl)`, held its left in RL0 over k too. The original keeps
+such a float's left in a frame temporary when a variable has RW0 or RW1
+and the right operand holds a value of its own (in RL3), else in RL3
+(probe o10_hold h2). Ours now does the same (planned in cond_temps,
+float.rs fhold_plan); with RL0 free, the long's hold moves off RW0 as
+before. The general case, a variable with no free word left, is still
+not detected by `finalize_regs`.
+
+Found by the float fuzzer at -O 4 (seeds 800-829), all three in integer
+or shared code:
+- A narrowing cast tested for zero, `if ((unsigned int)x)` with x a long
+  (at every level): the long was loaded with MOVL and the branch taken on
+  its flags, so all 32 bits were tested. The original adds `NEGW A` (and
+  `ZEXT` before it for a byte), testing the low word (probe l48).
+  NONARROWT. This miscompiled our own runtime: in rtlfp_fmul, `if
+  ((u16)ll) m |= 1;` set the sticky bit whenever ll was not zero, so a
+  product exactly halfway between two floats whose low 16 bits were zero
+  rounded up: 17012.0f * 17012.0f gave 0x4D8A0025, lib905m.lib 0x4D8A0024
+  (seed 829; run: `rtlfpc.c` compiled by the original links and gives the
+  library's answer, ours did not). `rtlfpc.asm` is regenerated, and the
+  data set fixed/s_multie.c added (it fails with the old runtime).
+- A loop whose body ends in an if that made no code (`for (j = 0; j < 2;
+  j++) { if (b) { } }`) at -O 3 and up: the late pass's step join renamed
+  the body's own top label, which the jump back still used, so the
+  assembly named a label that was never defined (seed 805, link error).
+  The step join now leaves the top label alone (NOSJTOP). The original
+  removes the empty loop altogether; that is not matched.
+- `ps->f = f0(1.0f, ps->d, (int)(float)guc)` (seed 814; also an integer
+  member as the target): an internal error, "RW0 live across a struct
+  copy". The double argument is copied to its slot by MOVSI (counting in
+  RW0) while a later argument is worked out; the store's pointer was in
+  RW0. Like the original, the pointer now goes in RW1 (NOHELDCOPY; probe
+  l47, matches at -O 0 and -O 1).
 
 Far data (-model LARGE or COMPACT), all three in integer code too, found
 with our own probes compiled by the original (l02_madr, l03_padd,

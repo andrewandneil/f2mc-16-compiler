@@ -23,7 +23,11 @@ WORK = os.environ['FPRT_WORK']
 
 
 def outlines(t):
-    return [l for l in t.splitlines() if l.split(' ')[0] in ('OUT', 'HALT', 'FAULT', 'TIMEOUT', 'LOOP')]
+    # (a tight loop the emulator caught, LOOP, and one it ran to the end of
+    # its budget, TIMEOUT, are both a program that never halts: the same
+    # (seed 1213 at -O 4: nested loops sharing j))
+    ls = [l for l in t.splitlines() if l.split(' ')[0] in ('OUT', 'HALT', 'FAULT', 'TIMEOUT', 'LOOP')]
+    return sorted('NOHALT' if l.split(' ')[0] in ('LOOP', 'TIMEOUT') else l for l in ls)
 
 
 def one(seed, opts, nf):

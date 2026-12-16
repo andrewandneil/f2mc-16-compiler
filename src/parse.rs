@@ -1377,8 +1377,12 @@ impl<'a> Parser<'a> {
                     self.expect(";");
                     let b = if self.is(";") { None } else { let c = self.expr(); Some(self.to_cond(c)) };
                     self.expect(";");
-                    let cl = self.line();
+                    let cl0 = self.line();
                     let c = if self.is(")") { None } else { Some(self.expr()) };
+                    // (the step's line: the closing parenthesis's, as the
+                    // original marks it (NOFORCPLINE; gold u32 r.c a, the
+                    // step and `)` on lines of their own))
+                    let cl = if std::env::var("NOFORCPLINE").is_err() { self.line() } else { cl0 };
                     self.expect(")");
                     let s = self.stmt();
                     // (a body an if without an else: the next token read for one, its
@@ -2001,6 +2005,9 @@ impl<'a> Parser<'a> {
                     // conversion (NOFPKSIGN; gold probe fp g1, g5))
                     if self.o.o0_fpk && matches!(e.kind, ExprKind::Const(k) if k > 255 && k <= 32767) && e.ty.is_integer() && e.ty.is_signed() && e.ty.size(&self.o.model) == 2 && ty.is_ptr() && ty.is_far_ptr(&self.o.model) {
                         return self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
+                    }
+                    if crate::codegen::fid_cast(&ty, &e, &self.o.model) {
+                        return e;
                     }
                     let c = self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
                     return fold_expr(c);
