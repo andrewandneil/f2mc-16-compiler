@@ -1041,11 +1041,28 @@ at every level.
   the pointer loaded, then the left, the member the operand (NOPMRIGHT;
   u87 gh.c d2, e1, e2: a named local in RW4 so too). Learnt for plain
   globals: not kept (d1); a global struct's member is kept (d6), and a
-  global pointer's (d7), both open; an else arm (d5), a store between
-  (d9), a parameter compared (d8) open; with -g the original drops the
-  dead last store to `w` in c1 and describes `w` as in the frame. ext
-  fifo.c fifo_push_*: the test there an inlined value function
-  (fifo_is_full), which this does not see into: open. Probe l80g.
+  global pointer's (d7) too (NOPMIFG, and NOPMRIGHTG for the pointer),
+  and into an else arm when the then arm leaves (NOPMIFE; d5). Open: a
+  parameter compared (d8: the member in RW1, the parameter in RW5, A
+  kept over the branch), `*p` itself (zz.c z2: kept in RW0, saved
+  registers); with -g the original drops the dead last store to `w` in
+  c1 and describes `w` as in the frame. ext fifo.c fifo_push_*: the test
+  there an inlined value function (fifo_is_full), which this does not
+  see into: open. Probes l80g, l80h.
+- From -O 1 too, an if with an else whose then arm is a bare return: not
+  a tail return (its jump to the exit, the exit's label numbered before
+  the if's end), as at -O 0 (NOO1THRET; gold u87 ie.c y1, y5, zz.c z1:
+  the exit's label one lower, a label more taken). Open (old, -O 0 -g):
+  an else-if chain's last bare return given a `BRA` to the exit the
+  original does not write (l80h y5). Probe l80h.
+- Label counts of a loop tested by two (&& or ||), -O 3 and up, learnt
+  from my own probes (gold u87 gv.c, gw.c, gx.c; ext uart.c getch, found
+  when NOO1THRET moved putch's numbers): when the second test is a
+  one-bit field's, the first pass counts the loop like any other (a label
+  fewer, NOCHAINBIT) and the late pass takes no label more ahead of the
+  top (NOLATEAND skipped); with a plain second test, the late bottom
+  copy's spare is not numbered (NOLATEANDB). Open: `||` loops of bit
+  tests still differ in code (gx r5, r6). Probe l80i.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

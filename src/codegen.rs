@@ -7798,7 +7798,8 @@ impl<'a> Gen<'a> {
                 }
                 // (-O 0, with an else: a bare return as the then arm not a
                 // tail one: its jump to the exit, then the skip (NOO0THRET; probe xe o1))
-                let th_tail = !(b.is_some() && self.level() == 0 && std::env::var("NOO0THRET").is_err());
+                // (so too optimized (NOO1THRET; gold u87 ie.c y1, y5, zz.c z1))
+                let th_tail = !(b.is_some() && (self.level() == 0 && std::env::var("NOO0THRET").is_err() || self.level() >= 1 && std::env::var("NOO1THRET").is_err()));
                 self.stmt_t(a, tail && th_tail && matches!(**a, Stmt::Return(..)));
                 if then_aft {
                     self.label_n += 1;
@@ -9165,8 +9166,10 @@ impl<'a> Gen<'a> {
                 // (NOLATEAND; gold probes lp a2, a4-a6, sc s1-s4))
                 // (two tests only: three or more owe more, not yet followed)
                 // (a while's: not a for's (mod af))
-                if self.loops_late() && std::env::var("NOLATEAND").is_err() && step.is_none() && matches!(&strip_casts(c.unwrap()).kind, ExprKind::Bin(BinOp::LAnd, l, _) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))) {
+                if self.loops_late() && std::env::var("NOLATEAND").is_err() && step.is_none() && matches!(&strip_casts(c.unwrap()).kind, ExprKind::Bin(BinOp::LAnd, l, _) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))) && !chain_bit2(c.unwrap()) {
                     self.label_n += 1;
+                    // (and the bottom test's spare none (NOLATEANDB))
+                    LATEAND_ROOT.with(|r| r.set((strip_casts(c.unwrap()) as *const Expr as usize, 0)));
                 }
                 let b = self.new_label();
                 if self.kn1pre(body) {
@@ -11418,6 +11421,8 @@ impl<'a> Gen<'a> {
                     }
                 } else if std::env::var("NOORXLATE").is_err() && self.in_late && two && ctx_ok || and2 {
                     if std::env::var("DBGORX").is_ok() && !and2 { eprintln!("ORX none line {} ctx={:?}", unsafe { &*root }.line, self.orx_ctx); }
+                    self.owner[k].0.clear();
+                } else if late_and_skip(root) {
                     self.owner[k].0.clear();
                 } else {
                     self.owner[k].0 = self.new_label();
@@ -19041,13 +19046,14 @@ impl<'a> Gen<'a> {
             let sb = strip_casts(b);
             let base = match &sb.kind {
                 ExprKind::Member(x, _, _, None) if sb.ty.q & (Q_VOLATILE | Q_IO) == 0 => match &x.kind {
-                    ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if !v.borrow().global) => Some((**p).clone()),
+                    // (a global pointer too (NOPMRIGHTG; gold u87 gd.c d7))
+                    ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if !v.borrow().global || std::env::var("NOPMRIGHTG").is_err() && !v.borrow().ty.is_far_ptr(&Default::default())) => Some((**p).clone()),
                     _ => None,
                 },
                 _ => None,
             };
             if let (Some(ma @ Mem::Rv(_)), Some(p)) = (self.mem_operand(strip_casts(a)), base) {
-                if matches!(self.mem_operand(strip_casts(&p)), Some(Mem::Frame(..))) {
+                if matches!(self.mem_operand(strip_casts(&p)), Some(Mem::Frame(..))) || std::env::var("NOPMRIGHTG").is_err() && matches!(self.mem_operand(strip_casts(&p)), Some(Mem::Sym(..))) {
                     let mb = self.read_operand(sb);
                     self.emit("MOVW", &format!("A, {}", ma.fmt()));
                     self.emit("ADDW", &format!("A, {}", mb.fmt()));
@@ -36480,7 +36486,9 @@ fn count_loops(s: &Stmt) -> u32 {
 /// (secmp: a while whose test compares a variable it steps not counted)
 fn count_loops_x(s: &Stmt, secmp: bool) -> u32 {
     match s {
-        Stmt::While(c, b, ..) | Stmt::For(_, Some(c), _, b, ..) if std::env::var("CHAINCOUNT").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => count_loops_x(b, secmp),
+        // (a test of two: its second a bit's, no spare taken: counted
+        // (NOCHAINBIT; gold u87 gx.c r4, r5, gw.c))
+        Stmt::While(c, b, ..) | Stmt::For(_, Some(c), _, b, ..) if std::env::var("CHAINCOUNT").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && !chain_bit2(c) => count_loops_x(b, secmp),
         // (a test comparing a variable it steps: no label fewer (NOSECMP))
         Stmt::While(c, b, ..) if secmp && std::env::var("NOSECMP").is_err() && matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, x, _) if matches!(strip_casts(x).kind, ExprKind::IncDec(_, false, _))) => count_loops_x(b, secmp),
         Stmt::While(c, b, ..) if std::env::var("SECOUNT").is_ok() && { let mut x = false; crate::ast::walk_expr(c, &mut |e| x |= matches!(e.kind, ExprKind::IncDec(..) | ExprKind::Assign(..))); x } => count_loops_x(b, secmp),
@@ -38042,4 +38050,50 @@ fn fbyte_test(e: &Expr) -> Option<(BinOp, Expr)> {
         ExprKind::Cast(y, _) if x.ty.size(&Default::default()) == 1 && x.ty.is_integer() && y.ty.is_float() => Some((o, x.clone())),
         _ => None,
     }
+}
+
+thread_local! {
+    /// (-O 3, late: a loop's && test whose first label was counted
+    /// already: its root)
+    static LATEAND_ROOT: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// the bottom copy of a late && loop test: no spare label (NOLATEANDB;
+/// gold u87 gv.c: the next late loop's labels one less)
+fn late_and_skip(root: *const Expr) -> bool {
+    if std::env::var("NOLATEANDB").is_ok() {
+        return false;
+    }
+    let p = strip_casts(unsafe { &*root }) as *const Expr as usize;
+    LATEAND_ROOT.with(|r| {
+        let (q, n) = r.get();
+        if q != p || q == 0 {
+            return false;
+        }
+        // (the guard's copy a temporary: the root's own the bottom's)
+        let _ = n;
+        r.set((0, 0));
+        true
+    })
+}
+
+/// A test of two (&& or ||, neither a chain) whose second is a one-bit
+/// field's test (NOCHAINBIT).
+fn chain_bit2(c: &Expr) -> bool {
+    if std::env::var("NOCHAINBIT").is_ok() {
+        return false;
+    }
+    let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) = &strip_casts(c).kind else { return false };
+    if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) {
+        return false;
+    }
+    let mut x = strip_casts(r);
+    loop {
+        match &x.kind {
+            ExprKind::Un(UnOp::LNot, a) => x = strip_casts(a),
+            ExprKind::Bin(BinOp::Eq | BinOp::Ne, a, k) if const_of(strip_casts(k)).is_some() => x = strip_casts(a),
+            _ => break,
+        }
+    }
+    matches!(&x.kind, ExprKind::Member(_, _, _, Some((_, 1))))
 }

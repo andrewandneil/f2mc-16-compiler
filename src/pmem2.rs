@@ -150,6 +150,34 @@ pub fn cse_pmem2(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// key, or for if_exit a global struct's word member, or a global
+/// pointer's (NOPMIFG; gold u87 gd.c d6, d7).
+fn gkey(x: &Expr) -> Option<(VKey, String)> {
+    if let Some(k) = key(x) {
+        return Some(k);
+    }
+    if std::env::var("NOPMIFG").is_ok() {
+        return None;
+    }
+    let ExprKind::Member(b, _, _, None) = &x.kind else { return None };
+    if x.ty.size(&Default::default()) != 2 || !x.ty.is_integer() || x.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+        return None;
+    }
+    let v = match &b.kind {
+        ExprKind::Var(v) => v,
+        ExprKind::Deref(p) => match &p.kind {
+            ExprKind::Var(v) if v.borrow().ty.is_ptr() && !v.borrow().ty.is_far_ptr(&Default::default()) => v,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let vb = v.borrow();
+    if !vb.global || vb.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+        return None;
+    }
+    Some((vkey(v), sx(x)))
+}
+
 /// An arm that never falls through: a return, or a block ending in one.
 fn exits(s: &Stmt) -> bool {
     match s {
@@ -173,60 +201,77 @@ fn if_exit(v: &mut Vec<Stmt>, whole: &Stmt, out: &mut Vec<VarRef>) {
     let calm = |e: &Expr| { let mut ok = true; walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..))); ok };
     let mut i = 0;
     while i < v.len() {
-        let ok = matches!(&v[i], Stmt::If(c, a, None, _) if calm(c) && exits(a));
+        // (with an else: the else arm's statements (NOPMIFE; gold u87 gd.c
+        // d5))
+        let ok = matches!(&v[i], Stmt::If(c, a, b, _) if calm(c) && exits(a) && (b.is_none() || std::env::var("NOPMIFE").is_err()));
         if !ok {
             i += 1;
             continue;
         }
-        let mut end = i + 1;
-        while end < v.len() && quiet(&v[end]) {
-            end += 1;
+        if let Stmt::If(c, _, Some(b), _) = &mut v[i] {
+            let mut run: Vec<Stmt> = match &**b { Stmt::Block(vb, ..) => vb.clone(), s => vec![s.clone()] };
+            apply_exit(c, &mut run, whole, out);
+            match &mut **b {
+                Stmt::Block(vb, ..) => *vb = run,
+                s => *s = run.pop().unwrap(),
+            }
+            i += 1;
+            continue;
         }
-        // (the tail a store reading it in its address too, all before the
-        // store (gold u87 ff.c g2))
-        let calm = |e: &Expr| { let mut ok = true; walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); ok };
-        let tail = |s: &Stmt| tail_ok(s) || std::env::var("NOPMIFT").is_err() && matches!(s, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(None, l, r) if calm(l) && calm(r)));
-        let last = if end < v.len() && tail(&v[end]) { end + 1 } else { end };
-        let Stmt::If(c, ..) = &v[i] else { unreachable!() };
-        let mut keys: Vec<((VKey, String), Expr)> = vec![];
-        walk_expr(c, &mut |x| if let Some(k) = key(x) { if !keys.iter().any(|y| y.0 == k) { keys.push((k, x.clone())); } });
-        for (k, m) in keys {
-            if writes_param(whole, k.0) {
-                continue;
-            }
-            let has = |s: &Stmt| { let mut h = false; crate::opt::each_expr(s, &mut |e| walk_expr(e, &mut |x| h |= key(x).as_ref() == Some(&k))); h };
-            if !(i + 1..last).any(|j| has(&v[j])) {
-                continue;
-            }
-            let mut tv = atemp(&m.ty.unqual());
-            if let ExprKind::Var(x) = &tv.kind {
-                x.borrow_mut().name = ".pm".into();
-            }
-            tv.line = m.line;
-            let mut done = false;
-            let mut f = |e: &mut Expr| walk_mut(e, &mut |x| {
-                if key(x).as_ref() == Some(&k) {
-                    let l = x.line;
-                    let ty = x.ty.unqual();
-                    *x = if done { tv.clone() } else { done = true; Expr { kind: ExprKind::Assign(None, Box::new(tv.clone()), Box::new(x.clone())), ty, line: l } };
-                    x.line = l;
-                    return true;
-                }
-                false
-            });
-            if let Stmt::If(c, ..) = &mut v[i] {
-                f(c);
-            }
-            for j in i + 1..last {
-                stmt_exprs_mut(&mut v[j], &mut f);
-            }
-            if let ExprKind::Var(x) = &tv.kind {
-                out.push(x.clone());
-            }
-            PMIF.with(|c| c.set(true));
-        }
-        i = last.max(i + 1);
+        let (head, rest) = v.split_at_mut(i + 1);
+        let Stmt::If(c, ..) = &mut head[i] else { unreachable!() };
+        let n = apply_exit(c, rest, whole, out);
+        i += 1 + n;
     }
+}
+
+/// if_exit's work for one test and the run after it; the run's length.
+fn apply_exit(c: &mut Expr, run: &mut [Stmt], whole: &Stmt, out: &mut Vec<VarRef>) -> usize {
+    let mut end = 0;
+    while end < run.len() && quiet(&run[end]) {
+        end += 1;
+    }
+    // (the tail a store reading it in its address too, all before the
+    // store (gold u87 ff.c g2))
+    let calm = |e: &Expr| { let mut ok = true; walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); ok };
+    let tail = |s: &Stmt| tail_ok(s) || std::env::var("NOPMIFT").is_err() && matches!(s, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(None, l, r) if calm(l) && calm(r)));
+    let last = if end < run.len() && tail(&run[end]) { end + 1 } else { end };
+    let mut keys: Vec<((VKey, String), Expr)> = vec![];
+    walk_expr(c, &mut |x| if let Some(k) = gkey(x) { if !keys.iter().any(|y| y.0 == k) { keys.push((k, x.clone())); } });
+    for (k, m) in keys {
+        if writes_param(whole, k.0) {
+            continue;
+        }
+        let has = |s: &Stmt| { let mut h = false; crate::opt::each_expr(s, &mut |e| walk_expr(e, &mut |x| h |= gkey(x).as_ref() == Some(&k))); h };
+        if !run[..last].iter().any(has) {
+            continue;
+        }
+        let mut tv = atemp(&m.ty.unqual());
+        if let ExprKind::Var(x) = &tv.kind {
+            x.borrow_mut().name = ".pm".into();
+        }
+        tv.line = m.line;
+        let mut done = false;
+        let mut f = |e: &mut Expr| walk_mut(e, &mut |x| {
+            if gkey(x).as_ref() == Some(&k) {
+                let l = x.line;
+                let ty = x.ty.unqual();
+                *x = if done { tv.clone() } else { done = true; Expr { kind: ExprKind::Assign(None, Box::new(tv.clone()), Box::new(x.clone())), ty, line: l } };
+                x.line = l;
+                return true;
+            }
+            false
+        });
+        f(c);
+        for s in run[..last].iter_mut() {
+            stmt_exprs_mut(s, &mut f);
+        }
+        if let ExprKind::Var(x) = &tv.kind {
+            out.push(x.clone());
+        }
+        PMIF.with(|c| c.set(true));
+    }
+    last
 }
 
 /// Whether every read of `k` in `e` is a row scaling, `k * c` or `k << c`
