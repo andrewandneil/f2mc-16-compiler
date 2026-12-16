@@ -975,6 +975,26 @@ at every level.
   as the left of a subtraction, the right then goes to RL2 (`MOVL A, RL0 /
   SUBL A, RL2`; NOLOPFIRSTS, p5). An add or subtract on the left was
   already right. Probe l80a.
+- With -g from -O 1, an `if` or `switch` that does nothing takes the debug
+  lines given since the last instruction with it: the symbols of locals
+  declared there, the lines of their initializers and the `if`'s own line
+  (a switch's lines up to it; its breaks' lines stay). At the function's
+  start or just after a branch they are dropped; after an instruction
+  they move to the block's end, before the next label or after the next
+  branch, or before the function's closing line; just after a label
+  something jumps to they stay (ext lifegrd.c proceedNMTerror; a label
+  of ours nothing jumps to, as an if arm's, is passed over) (NOEMPTYHEAD,
+  src/emptyhead.rs; gold u84 ve.c,
+  vm.c, vw.c, vk.c; corpus tuner.c tuner_pi_search_check, an empty if
+  starting an arm; ext nsc_api.c NSCExecute). A store the original drops
+  only later (not a constant local_const takes) counts as an instruction
+  (NOEHBAR; vk.c k1, k4 at -O 4: the symbol stays, only the if's line
+  moves). Black-box reading: the original seems to drop the empty
+  statement before its late dead-store pass. A plain nested block's own
+  locals set once to a constant are put in place as the function's are
+  (NOLCNEST; vm.c m4 at -O 1). Open: `switch (a) {}` with no cases (vw.c
+  n3, and its -O 0 test), ve.c w5 (`e = a` copied into the return past an
+  empty if), w6 (`return e + f` of two constants not folded).
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

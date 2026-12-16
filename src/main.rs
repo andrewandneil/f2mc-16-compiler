@@ -13,6 +13,7 @@ mod funroll;
 mod condsplit;
 mod deadloop;
 mod dwfwd;
+mod emptyhead;
 mod kmerge;
 mod lex;
 mod loopa;

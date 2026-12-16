@@ -232,6 +232,8 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOCVT").is_err() && (OPT_LEVEL.with(|l| l.get()) < 3 || std::env::var("NOCVTKS").is_err() && KSIZE_ON.with(|c| c.get()) || std::env::var("NOCVT4").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3) {
         cond_value_temps(&mut body);
     }
+    LC_DONE.with(|m| m.borrow_mut().clear());
+    LC_LINES.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLCONST").is_err() {
         local_const(&mut body);
     }
@@ -464,7 +466,42 @@ fn global_dse(body: &mut Stmt) {
 
 /// A local set once, to a constant, by a statement of the function's own
 /// block, read only after it: the constant read instead.
+thread_local! {
+    /// The locals local_const put constants in place of (emptyhead).
+    pub(crate) static LC_DONE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// The lines of the stores it took the constants from.
+    static LC_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    static LC_NEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A local local_const handled.
+pub(crate) fn lc_done(v: &VarRef) -> bool {
+    LC_DONE.with(|m| m.borrow().contains(&vkey(v)))
+}
+
+/// A line of a store local_const took a constant from.
+pub(crate) fn lc_line(l: u32) -> bool {
+    LC_LINES.with(|m| m.borrow().contains(&l))
+}
+
 fn local_const(body: &mut Stmt) {
+    local_const1(body);
+    // (a plain block's own locals too (NOLCNEST; gold u84 vm.c m4))
+    if std::env::var("NOLCNEST").is_err() {
+        let Stmt::Block(v, ..) = body else { return };
+        for s in v.iter_mut() {
+            if let Stmt::Block(w, e, st) = s {
+                if *st != 0 && *st != u32::MAX && *e != u32::MAX && w.iter().any(|x| matches!(x, Stmt::Decl(..))) {
+                    let was = LC_NEST.with(|c| c.replace(true));
+                    local_const(s);
+                    LC_NEST.with(|c| c.set(was));
+                }
+            }
+        }
+    }
+}
+
+fn local_const1(body: &mut Stmt) {
     let Stmt::Block(v, ..) = body else { return };
     // every write of each local, and where its first read is
     let mut writes: std::collections::HashMap<VKey, usize> = Default::default();
@@ -509,6 +546,9 @@ fn local_const(body: &mut Stmt) {
         if bad.contains(&k) {
             continue;
         }
+        if LC_NEST.with(|c| c.get()) && !v.iter().any(|x| matches!(x, Stmt::Decl(d, _) if vkey(d) == k)) {
+            continue;
+        }
         // (an address: up to the next statement writing the pointer
         // (NOLCADDRW; gold probe cb d4, d5))
         let ty = l.ty.clone();
@@ -541,6 +581,8 @@ fn local_const(body: &mut Stmt) {
         if early {
             continue;
         }
+        LC_DONE.with(|m| m.borrow_mut().insert(k));
+        LC_LINES.with(|m| m.borrow_mut().insert(e.line));
         todo.push((k, Expr { kind: ExprKind::Const(c), ty, line: 0 }, i, v.len()));
     }
     for (k, c, i, end) in todo {

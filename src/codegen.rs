@@ -5134,6 +5134,7 @@ impl<'a> Gen<'a> {
         CLOSE_TAIL.with(|c| c.set(false));
         self.ret_same = self.level() >= 1 && std::env::var("NORETSAME").is_err() && ret_same_local(&f.body);
         self.fn_last = match &f.body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(std::ptr::null(), |x| x as *const Stmt), x => x as *const Stmt };
+        crate::emptyhead::start(self.out.len());
         self.stmt_t(&f.body, true);
         if std::env::var("DBGIE").is_ok() { for l in self.out.iter().rev().take(6) { eprintln!("TAIL {:?}", l); } }
         // (ELBRKNOL: an else of a bare break: its test sent to the break's label)
@@ -6481,6 +6482,7 @@ impl<'a> Gen<'a> {
             }
             r
         };
+        crate::emptyhead::place(&mut body);
         self.out.extend(body);
         if !dup {
             self.line(f.close_line);
@@ -6886,6 +6888,9 @@ impl<'a> Gen<'a> {
                 }
                 let sink = self.pre_loop_sinks(v);
                 let mut stmt_starts: Vec<usize> = Vec::new();
+                // (an if or switch doing nothing: the debug lines before it
+                // dropped or moved (NOEMPTYHEAD))
+                let eh = crate::emptyhead::on(self.level(), self.dbg_on, self.cfg.inf.is_some());
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.prev_ifne = k > 0 && matches!(&v[k - 1], Stmt::If(_, _, None, _));
@@ -6904,6 +6909,18 @@ impl<'a> Gen<'a> {
                         }
                     }
                     self.stmt_t(s, k + 1 == v.len());
+                    // (a statement may take back lines before its own start)
+                    let eh_at = stmt_starts[k].min(self.out.len());
+                    if eh && crate::emptyhead::late_store(s) && crate::emptyhead::no_code(&self.out[eh_at..]) {
+                        crate::emptyhead::bar(&self.out);
+                    }
+                    if eh && (matches!(s, Stmt::If(..) | Stmt::Switch(..)) || crate::emptyhead::empty_switch(s)) && crate::emptyhead::no_code(&self.out[eh_at..]) {
+                        let to = if matches!(s, Stmt::If(..)) { self.out.len() } else { eh_at };
+                        crate::emptyhead::after_empty(&mut self.out, eh_at, to);
+                        for x in stmt_starts.iter_mut() {
+                            *x = (*x).min(self.out.len());
+                        }
+                    }
                 }
                 if *st != 0 {
                     self.inf_sync(*e);
@@ -7087,6 +7104,9 @@ impl<'a> Gen<'a> {
                 }
                 let sink = self.pre_loop_sinks(v);
                 let mut stmt_starts: Vec<usize> = Vec::new();
+                // (an if or switch doing nothing: the debug lines before it
+                // dropped or moved (NOEMPTYHEAD))
+                let eh = crate::emptyhead::on(self.level(), self.dbg_on, self.cfg.inf.is_some());
                 for (k, s) in v.iter().enumerate() {
                     self.prev_stmt = if k > 0 { if let Stmt::Expr(e) = &v[k - 1] { Some(e.clone()) } else { None } } else { None };
                     self.prev_ifne = k > 0 && matches!(&v[k - 1], Stmt::If(_, _, None, _));
@@ -7113,6 +7133,18 @@ impl<'a> Gen<'a> {
                     }
                     self.stmt(s);
                     self.next_leaves = false;
+                    // (a statement may take back lines before its own start)
+                    let eh_at = stmt_starts[k].min(self.out.len());
+                    if eh && crate::emptyhead::late_store(s) && crate::emptyhead::no_code(&self.out[eh_at..]) {
+                        crate::emptyhead::bar(&self.out);
+                    }
+                    if eh && (matches!(s, Stmt::If(..) | Stmt::Switch(..)) || crate::emptyhead::empty_switch(s)) && crate::emptyhead::no_code(&self.out[eh_at..]) {
+                        let to = if matches!(s, Stmt::If(..)) { self.out.len() } else { eh_at };
+                        crate::emptyhead::after_empty(&mut self.out, eh_at, to);
+                        for x in stmt_starts.iter_mut() {
+                            *x = (*x).min(self.out.len());
+                        }
+                    }
                 }
                 if *st != 0 {
                     self.inf_sync(*e);
