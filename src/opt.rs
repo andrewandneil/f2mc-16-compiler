@@ -234,6 +234,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     }
     LC_DONE.with(|m| m.borrow_mut().clear());
     LC_LINES.with(|m| m.borrow_mut().clear());
+    LC_CONDS.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLCONST").is_err() {
         local_const(&mut body);
     }
@@ -471,6 +472,8 @@ thread_local! {
     pub(crate) static LC_DONE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// The lines of the stores it took the constants from.
     static LC_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// The lines of statements with a ?: it folded (emptyhead).
+    static LC_CONDS: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     static LC_NEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -482,6 +485,11 @@ pub(crate) fn lc_done(v: &VarRef) -> bool {
 /// A line of a store local_const took a constant from.
 pub(crate) fn lc_line(l: u32) -> bool {
     LC_LINES.with(|m| m.borrow().contains(&l))
+}
+
+/// A line of a statement with a ?: local_const folded.
+pub(crate) fn lc_cond(l: u32) -> bool {
+    LC_CONDS.with(|m| m.borrow().contains(&l))
 }
 
 fn local_const(body: &mut Stmt) {
@@ -737,12 +745,28 @@ fn lc_fold_word(e: &mut Expr, cmp: bool) {
             lc_fold_word(b, cmp);
         }
         ExprKind::Cond(c, a, b) => {
-            lc_fold_word(c, false);
+            lc_fold_word(c, cmp);
             lc_fold_word(a, cmp);
             lc_fold_word(b, cmp);
         }
         ExprKind::Call(_, args) => args.iter_mut().for_each(|x| lc_fold_word(x, cmp)),
         _ => {}
+    }
+    // (a value's ?: with its test folded: the live arm (NOLCWCOND; gold u86
+    // l80d fe))
+    if cmp && std::env::var("NOLCWCOND").is_err() {
+        if let ExprKind::Cond(c, a, b) = &e.kind {
+            if let ExprKind::Const(v) = strip_casts(c).kind {
+                let pick = if v != 0 { (**a).clone() } else { (**b).clone() };
+                if matches!(strip_casts(&pick).kind, ExprKind::Const(_)) {
+                    let line = e.line;
+                    let ty = e.ty.clone();
+                    *e = crate::parse::fold_expr(Expr { kind: ExprKind::Cast(Box::new(pick), false), ty, line });
+                    e.line = line;
+                    LC_CONDS.with(|m| m.borrow_mut().insert(line));
+                }
+            }
+        }
     }
     let k = |x: &Expr| matches!(strip_casts(x).kind, ExprKind::Const(_)) && x.ty.is_integer() && !x.ty.is_ptr() && x.ty.size(&Default::default()) <= 2;
     let ops = match &e.kind {

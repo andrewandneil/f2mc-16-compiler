@@ -1017,7 +1017,14 @@ at every level.
   gold u86 ko.c, probe l80e). Open: l80d fb, fc, fe (a test made constant
   so: the original folds it, keeps the if's labels as an ordinary if's,
   drops the test's line as an empty if's, corpus vol.c vol_audio_init).
-  Probes l80d, l80e.
+  A value's ?: whose test that folds is the live arm when that is a
+  constant (`return e > 3 ? e + 1 : 0` is `MOVN A, #6`; NOLCWCOND), and
+  the debug lines before its statement go as before an empty if
+  (NOEHCOND; u86 l80d fe, probe l80f). Open there: the original's lines
+  around the value (`._LINE 5 / MOVN A, #6 / ._LINE 5`: ours prints the
+  ?: temporary's line and the return's both before it), and an
+  assignment's ?: with a non-constant live arm (l80f fg). Probes l80d,
+  l80e, l80f.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

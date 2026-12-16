@@ -6908,6 +6908,16 @@ impl<'a> Gen<'a> {
                             continue;
                         }
                     }
+                    // (a statement whose ?: local_const folded: the debug
+                    // lines before it as before an empty if (gold u86 l80d fe))
+                    if eh && std::env::var("NOEHCOND").is_err() && matches!(s, Stmt::Return(Some(e), _) | Stmt::Expr(e) if crate::opt::lc_cond(e.line)) {
+                        let n = self.out.len();
+                        crate::emptyhead::after_empty(&mut self.out, n, n);
+                        let m = self.out.len();
+                        if let Some(x) = stmt_starts.last_mut() {
+                            *x = (*x).min(m);
+                        }
+                    }
                     self.stmt_t(s, k + 1 == v.len());
                     // (a statement may take back lines before its own start)
                     let eh_at = stmt_starts[k].min(self.out.len());
@@ -7129,6 +7139,16 @@ impl<'a> Gen<'a> {
                             self.line(e.line);
                             self.pre_sink.push(e.clone());
                             continue;
+                        }
+                    }
+                    // (a statement whose ?: local_const folded: the debug
+                    // lines before it as before an empty if (gold u86 l80d fe))
+                    if eh && std::env::var("NOEHCOND").is_err() && matches!(s, Stmt::Return(Some(e), _) | Stmt::Expr(e) if crate::opt::lc_cond(e.line)) {
+                        let n = self.out.len();
+                        crate::emptyhead::after_empty(&mut self.out, n, n);
+                        let m = self.out.len();
+                        if let Some(x) = stmt_starts.last_mut() {
+                            *x = (*x).min(m);
                         }
                     }
                     self.stmt(s);
