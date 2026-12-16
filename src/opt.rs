@@ -10000,6 +10000,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let ps = if pd < ps { ps - 1 } else { ps };
         order.insert(ps + 1, it);
     }
+    // (a long parameter's stand-in: first, RL0 before the word locals
+    // (NOLPSFIRST; gold u64 lp.c p1, p2, ext dma.c DMA_change_BAP))
+    if std::env::var("NOLPSFIRST").is_err() {
+        if let Some(p) = order.iter().position(|(_, x)| { let b = x.borrow(); b.name.starts_with(".cse") && b.ty.size(&Default::default()) == 4 && b.ty.is_integer() && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))) }) {
+            if p > 0 && order[..p].iter().all(|(_, x)| x.borrow().ty.size(&Default::default()) <= 2) {
+                let it = order.remove(p);
+                order.insert(0, it);
+            }
+        }
+    }
     // (a kept test value of a step and an else store: before a
     // parameter's copy (NOCTTEORD; gold u58 js.c j5))
     if std::env::var("NOCTTEORD").is_err() {
@@ -18363,6 +18373,13 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                                 if matches!(&strip_casts(q).kind, ExprKind::Var(v) if vkey(v) == k) && l.ty.q & Q_VOLATILE == 0 {
                                     rmw += 1;
                                 }
+                            }
+                        }
+                        // (`*p op= k` too, near data (NOPRMWD; ext
+                        // i2c_Func.c bit_in))
+                        if let ExprKind::Deref(q) = &l.kind {
+                            if std::env::var("NOPRMWD").is_err() && psz == 2 && !crate::loopa::FAR_DATA.with(|c| c.get()) && matches!(&strip_casts(q).kind, ExprKind::Var(v) if vkey(v) == k) && l.ty.q & Q_VOLATILE == 0 {
+                                rmw += 1;
                             }
                         }
                     }

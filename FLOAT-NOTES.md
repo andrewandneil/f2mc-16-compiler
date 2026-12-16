@@ -826,6 +826,15 @@ at every level.
   beside a long local (l3: the original puts the long in RL3, open). Open:
   m2 (the pointer not kept), m3/m4 (declarations with initialisers).
   Probe l79m.
+- A long parameter kept in a register (read three times) beside a word
+  local: the long is given RL0 first, the local after it (RW2) (NOLPSFIRST;
+  gold u64 lp.c p1, p2, ext dma.c DMA_change_BAP). Only for a parameter
+  never written: `Dat = Dat << 4` keeps the old order (ext util.c PrHexD,
+  learnt from the ext gate's LOST list). Probe l79n.
+- `*p op= k` on a pointer parameter (near data, not volatile) counts as a
+  read-modify-write for keeping p in a register, as `p->m op= k` did:
+  two such and the pointer goes to RW0 (NOPRMWD; gold u65 rd.c r1, r3,
+  r4, ext i2c_Func.c bit_in). Probe l79o.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
