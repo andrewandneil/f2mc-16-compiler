@@ -9306,6 +9306,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let nlw = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v)) };
         if ppl(a.1) && nlw(b.1) { return std::cmp::Ordering::Greater; }
         if ppl(b.1) && nlw(a.1) { return std::cmp::Ordering::Less; }
+        // (and after an integer parameter's copy of the same weight
+        // (NOPPAFTI; gold u39 q.c, 152 functions `f->m = k; ...`))
+        let pin = |v: &VarRef| { let b = v.borrow(); PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v)) };
+        let samew = w.get(&vkey(a.1)) == w.get(&vkey(b.1));
+        if std::env::var("NOPPAFTI").is_err() && samew {
+            if ppl(a.1) && pin(b.1) { return std::cmp::Ordering::Greater; }
+            if ppl(b.1) && pin(a.1) { return std::cmp::Ordering::Less; }
+        }
         // (and after a named long local, the long given RL0 (NOPPLASTL;
         // gold probe lp m5, ext Timer.c getTime32))
         let ppll = |v: &VarRef| std::env::var("NOPPLASTL").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && v.borrow().ty.is_ptr() && v.borrow().ty.size(&Default::default()) == 2;
@@ -10187,6 +10195,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (NOCTWLOW; gold probe rx y2-y4))
         let ctwl = std::env::var("NOCTWLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)));
         let regs: &[u8] = if ctwl { &[0, 1, 2, 6, 7] } else { regs };
+        // (an integer parameter's copy beside a pointer parameter's copy
+        // held low for `@RWn` (deref at 0): low as well, ahead of it
+        // (NOPINLOW; gold u39 q.c, `f->no = k`, 104 functions))
+        let pinl = std::env::var("NOPINLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && PSTAND.with(|m| m.borrow().contains(&k)) && { let b = v.borrow(); !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 }
+            && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)) && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && x.borrow().ty.is_ptr());
+        let regs: &[u8] = if pinl { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOLOGTMPP0").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && &*v.borrow().name == ".lv" && live.iter().any(|x| &*x.borrow().name == ".lq" && deref0.contains(&vkey(x))) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if lhhi && regs == &[4, 5, 2, 1, 0, 6, 7] && !v.borrow().name.starts_with('.') && {
             let sp = |k: VKey| (fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)), fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)));
@@ -18195,7 +18209,15 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         if unrw {
             casts.clear();
         }
-        let narrow = plain == 0 && casts.len() >= 3 && casts.iter().all(|t| t.size(&Default::default()) == casts[0].size(&Default::default()) && t.is_signed() == casts[0].is_signed());
+        // (each narrowing read the value stored: kept whole instead
+        // (NOPNARST; gold u39 q.c q23, q41, q96, q110, q151))
+        let all_st = std::env::var("NOPNARST").is_err() && !written && {
+            let mut st = 0usize;
+            stmts_ref(&b0, &mut |y| if let Stmt::Expr(e) = y { if let ExprKind::Assign(None, _, r) = &e.kind { if matches!(&r.kind, ExprKind::Cast(x, _) if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k)) { st += 1; } } });
+            st == casts.len()
+        };
+        let narrow = plain == 0 && casts.len() >= 3 && casts.iter().all(|t| t.size(&Default::default()) == casts[0].size(&Default::default()) && t.is_signed() == casts[0].is_signed()) && !all_st;
+        let (plain, casts) = if all_st && !casts.is_empty() { (plain + casts.len(), Vec::new()) } else { (plain, casts) };
         let wmin = std::env::var("PWMIN").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1);
         // (written, and read through a narrowing cast too: kept whole
         // (NOPWCAST; gold probe ob o1-o3, w1-w5, ext bootloader.c
@@ -18206,7 +18228,11 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         // OstatokDiv10 at -O 4))
         let wcast = written && !casts.is_empty() && casts.len() <= plain && std::env::var("NOPWCAST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1
             && !(OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && { let mut lp = false; stmts_ref(body, &mut |y| lp |= matches!(y, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..))); lp });
-        if written && !(casts.is_empty() && plain >= wmin || wcast) || !written && !(narrow || casts.is_empty() && plain >= 3) {
+        // (read plainly and through narrowing casts, three times or more
+        // in all: kept whole (NOPMIXC; gold u38 m.c m1-m3, m5, m8, h.c h2,
+        // h3, h7))
+        let mixed = std::env::var("NOPMIXC").is_err() && !written && plain >= 1 && !casts.is_empty() && plain + casts.len() >= 3;
+        if written && !(casts.is_empty() && plain >= wmin || wcast) || !written && !(narrow || casts.is_empty() && plain >= 3 || mixed) {
             continue;
         }
         let narrow = narrow && !written;

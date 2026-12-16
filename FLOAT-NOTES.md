@@ -681,6 +681,18 @@ at every level.
   as the then arm (c2, y2 in l78x) has more differences there; l78w w1 at
   -O 4: the original unrolls the loop and keeps both conditionals
   unsplit, with label numbers 1 higher.
+- Parameters kept in registers (-O 1 up, gold u38 e.c, h.c, m.c and u39
+  q.c, 152 generated `f->m = k; ...` functions, all now identical; probe
+  l78y). A parameter read three times or more counting reads through
+  narrowing casts is kept whole, as a word (NOPMIXC); one read only
+  through casts that are each a stored value is kept whole too, not
+  narrowed (NOPNARST). In a function without calls or loops a pointer
+  parameter's copy goes after an integer parameter's copy of the same
+  weight (NOPPAFTI): k RW4, f RW5. When the pointer is dereferenced at
+  offset 0 (`@RWn` needs RW0-RW3) the integer copy goes low as well
+  (NOPINLOW): k RW0, f RW1, both saved. Before: 12 of the 152 matched.
+  Open: three parameters (l78y ym8); `return k` beside them (u38 h.c h9:
+  the leaf RW0-to-RW4 pass, NOLEAFR4V, is the nearest switch).
 - Wrong code found and fixed (master too): at -O 4 and -K a long call
   result stored through an indexed far address (`h[i] = get0()`, h a
   frame array of pointers, compact and large) put only the address's
