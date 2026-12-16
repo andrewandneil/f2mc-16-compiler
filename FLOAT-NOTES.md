@@ -1006,6 +1006,14 @@ at every level.
   Open: pc.c d1, d7 (the parameter written after the copy: the copy takes
   the parameter's slot, the parameter a register), d6 and d8 at -O 4.
   Probe l80c.
+- From -O 1 a word local set once to a constant (local_const): where it
+  meets another constant in arithmetic the result is folded (`g = e + 1`
+  with `e = 5` is `MOVN A, #6`), and a comparison too where it is a value
+  (`return e == 5` is `MOVN A, #1`), not in a test (an if's, a loop's, a
+  ?:'s, && ||), where `if (c & 0x80)` stays as written (NOLCWFOLD,
+  NOLCWCMP; gold u86 wf.c f1-fa, l80d fd; corpus vol.c vol_audio_init).
+  Open: l80d f6 (`5 + a`: the parameter first, then `MOVN A, #5 / ADDW
+  A`), fb, fc, fe (constants in tests). Probe l80d.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

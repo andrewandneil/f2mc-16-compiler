@@ -633,6 +633,28 @@ fn local_const1(body: &mut Stmt) {
             // (a long's constant put on the left of a commutative operation:
             // to the right, as written there (NOLCLSWAP; gold u82 la.c g4,
             // sz.c t3))
+            // (a word's too, with another constant (NOLCWFOLD; gold u84 ve.c w6))
+            if !asym && c.ty.size(&Default::default()) <= 2 && std::env::var("NOLCWFOLD").is_err() {
+                // (a comparison too where it is a value, not a test
+                // (NOLCWCMP; u86 wf.c f8; an if's test left, corpus tuner.c
+                // tuner_band_next))
+                // (nothing in a test: corpus vol.c vol_audio_init)
+                fn fold_s(s: &mut Stmt, cmp: bool) {
+                    match s {
+                        Stmt::Return(Some(e), _) | Stmt::Expr(e) => lc_fold_word(e, cmp),
+                        Stmt::Block(v, ..) => v.iter_mut().for_each(|x| fold_s(x, cmp)),
+                        Stmt::If(_, a, b, _) => {
+                            fold_s(a, cmp);
+                            if let Some(b) = b {
+                                fold_s(b, cmp);
+                            }
+                        }
+                        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => fold_s(b, cmp),
+                        _ => {}
+                    }
+                }
+                fold_s(s, std::env::var("NOLCWCMP").is_err());
+            }
             if !asym && c.ty.size(&Default::default()) == 4 && std::env::var("NOLCLSWAP").is_err() {
                 // (folded where it meets another constant or a cast (NOLCLFOLD;
                 // gold u82 lk.c h2, h5); comparisons left as they are)
@@ -683,6 +705,50 @@ fn lc_fold_long(e: &mut Expr) {
             let line = e.line;
             *e = f;
             e.line = line;
+        }
+    }
+}
+
+/// Arithmetic on two word constants: folded (local_const, NOLCWFOLD); a
+/// comparison only with `cmp`, where it is a value.
+fn lc_fold_word(e: &mut Expr, cmp: bool) {
+    match &mut e.kind {
+        ExprKind::Cast(x, _) | ExprKind::Un(_, x) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => lc_fold_word(x, cmp),
+        ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) => {
+            lc_fold_word(a, false);
+            lc_fold_word(b, false);
+        }
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            lc_fold_word(a, cmp);
+            lc_fold_word(b, cmp);
+        }
+        ExprKind::Cond(c, a, b) => {
+            lc_fold_word(c, false);
+            lc_fold_word(a, cmp);
+            lc_fold_word(b, cmp);
+        }
+        ExprKind::Call(_, args) => args.iter_mut().for_each(|x| lc_fold_word(x, cmp)),
+        _ => {}
+    }
+    let k = |x: &Expr| matches!(strip_casts(x).kind, ExprKind::Const(_)) && x.ty.is_integer() && !x.ty.is_ptr() && x.ty.size(&Default::default()) <= 2;
+    let ops = match &e.kind {
+        ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, ..) => true,
+        ExprKind::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) => cmp,
+        _ => false,
+    };
+    if let ExprKind::Bin(_, a, b) = &e.kind {
+        if ops && k(a) && k(b) && e.ty.is_integer() && e.ty.size(&Default::default()) <= 2 {
+            let mut f = e.clone();
+            if let ExprKind::Bin(_, a, b) = &mut f.kind {
+                **a = crate::parse::fold_expr((**a).clone());
+                **b = crate::parse::fold_expr((**b).clone());
+            }
+            let f = crate::parse::fold_expr(f);
+            if matches!(f.kind, ExprKind::Const(_)) {
+                let line = e.line;
+                *e = f;
+                e.line = line;
+            }
         }
     }
 }
