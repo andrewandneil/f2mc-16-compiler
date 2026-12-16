@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **15 December 2026**, at commit `17801d2`.
+Snapshot taken on **16 December 2026**, at commit `9fee095`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -64,11 +64,11 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 83/171 | 846/846 (100%) |
-| `-O 1` | 54/171 | 466/780 (60%) |
-| `-O 3` | 58/171 | 412/780 (53%) |
-| `-O 4` | 53/170 | 394/764 (52%) |
-| `-K SIZE` | 56/171 | 452/780 (58%) |
-| `-K SPEED` | 54/170 | 394/764 (52%) |
+| `-O 1` | 54/171 | 469/780 (60%) |
+| `-O 3` | 58/171 | 410/780 (53%) |
+| `-O 4` | 53/170 | 398/764 (52%) |
+| `-K SIZE` | 56/171 | 457/780 (59%) |
+| `-K SPEED` | 54/170 | 398/764 (52%) |
 
 Every file compiles at every level, so there are no compile failures. The
 function totals differ between levels because the optimiser inlines and
@@ -107,6 +107,22 @@ locals are kept in registers.
 There are 86 small probe files, each checked against the original's output
 for one or more memory models. 85 are exact. The one that differs (`leaf4`) is
 a known case kept as a marker.
+
+## Whole programs
+
+Matching the original says nothing about code it was never compared on, so
+whole programs are also built with this project's tools alone (compiler,
+assembler, linker, converter and runtime library), run in an emulator, and
+their output compared with a gcc build of the same source. The programs are
+mostly generated ones. Each is built in all four memory models at `-O 0`,
+`-O 1`, `-O 3`, `-O 4`, `-K SIZE` and `-K SPEED`. All 6744 builds in the gate
+are right, with the library built by the compiler under test. None of this
+has been run on real hardware.
+
+The compiler also checks each function's code against itself before writing
+it out. If giving registers or loading data banks has changed what the code
+does, the function is made again more simply: correct, but larger, and not
+identical to the original's.
 
 ## Wrong-code checks
 
