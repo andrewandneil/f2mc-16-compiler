@@ -13,6 +13,7 @@ mod condsplit;
 mod deadloop;
 mod kmerge;
 mod lex;
+mod loopa;
 mod opt;
 mod parse;
 mod pp;

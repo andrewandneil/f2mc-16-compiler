@@ -5284,6 +5284,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     ptrace(20, &body);
     let body = self_copy(body);
     let body = drop_unused_labels(body);
+    let body = if OPT_LEVEL.with(|l| l.get()) >= 1 { crate::loopa::drop_head_reload(body) } else { body };
     if std::env::var("NOBLK128").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 { block_line_128(body) } else { body }
 }
 
@@ -10200,7 +10201,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let pstl = std::env::var("NOPSTLEAF").is_err() && !fl.nodes.iter().any(|n| n.call) && live.len() == 2 && live.iter().any(|x| PSTAND.with(|m| m.borrow().contains(&vkey(x))) && x.borrow().ty.is_ptr() && !across_call.contains(&vkey(x)) && (std::env::var("NOPSTLRO").is_ok() || PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))))) && fl.nodes.iter().any(|n| n.depth >= 1);
         let regs: &[u8] = if mulleaf.contains(&k) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if swrv { &[1, 2, 6, 7] } else { regs };
-        let regs: &[u8] = if pstl { if PSTAND.with(|m| m.borrow().contains(&k)) { &[5, 4, 2, 1, 0, 6, 7] } else if !v.borrow().name.starts_with('.') { &[1, 0, 2, 6, 7] } else { regs } } else { regs };
+        // (not one read through at no displacement: `@RWn` is RW0-RW3's
+        // (NOPSTLD0; gold probe l78x y2, `f->no = k`))
+        let regs: &[u8] = if pstl && !(std::env::var("NOPSTLD0").is_err() && deref0.contains(&k)) { if PSTAND.with(|m| m.borrow().contains(&k)) { &[5, 4, 2, 1, 0, 6, 7] } else if !v.borrow().name.starts_with('.') { &[1, 0, 2, 6, 7] } else { regs } } else { regs };
         // (a switch's value held for its first compares: RW4/RW5 before RW2)
         // (a local array's kept address held over no more than two nodes:
         // RW7 before RW6)
@@ -10215,6 +10218,21 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (NOCTWLOW; gold probe rx y2-y4))
         let ctwl = std::env::var("NOCTWLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)));
         let regs: &[u8] = if ctwl { &[0, 1, 2, 6, 7] } else { regs };
+        // (a kept test value read through a pointer variable at no
+        // displacement: low, the pointer read into the next (NOCTD0; gold
+        // probe u53 dp.c d1-d6))
+        let ctd0 = std::env::var("NOCTD0").is_err() && &*v.borrow().name == ".ct" && {
+            let mut hit = false;
+            each_expr(body, &mut |e| walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
+                if matches!(&strip_casts(l).kind, ExprKind::Var(t) if vkey(t) == k) && strip_casts(r).ty.size(&Default::default()) == 2 {
+                    if let Some((pb, 0)) = crate::codegen::ptr_disp(strip_casts(r)) {
+                        hit |= matches!(&strip_casts(pb).kind, ExprKind::Var(p) if { let b = p.borrow(); b.ty.is_ptr() && (b.param || b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && !live.iter().any(|y| vkey(y) == vkey(p)) });
+                    }
+                }
+            }));
+            hit
+        };
+        let regs: &[u8] = if ctd0 { &[0, 1, 2, 6, 7] } else { regs };
         // (an integer parameter's copy beside a pointer parameter's copy
         // held low for `@RWn` (deref at 0): low as well, ahead of it
         // (NOPINLOW; gold u39 q.c, `f->no = k`, 104 functions))
@@ -22129,6 +22147,24 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::For(_, _, st, b, ..) => {
                 if let Some(st) = st {
                     try_for_step(st, b, out);
+                }
+                go(b, out)
+            }
+            // (a while's test read by its body's first statement, a step
+            // of a word reached through a member or a pointer: kept from
+            // the test as an if's then arm does (NOCSEWT; gold probe u51
+            // ct.c c1, c4, c5, c8, c9, c12, l78x y2))
+            // (-O 1 and -K SIZE: from -O 3 the loop is turned and stepped
+            // by DWBNZ instead)
+            Stmt::While(c, b, ..) if std::env::var("NOCSEWT").is_err() && !(OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get())) => {
+                let first = match &**b {
+                    Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
+                    s => Some(s),
+                };
+                if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..) | ExprKind::IncDec(..))) {
+                    let n = out.len();
+                    try_else_step(c, b, out, true);
+                    let _ = n;
                 }
                 go(b, out)
             }

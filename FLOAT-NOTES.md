@@ -691,8 +691,9 @@ at every level.
   weight (NOPPAFTI): k RW4, f RW5. When the pointer is dereferenced at
   offset 0 (`@RWn` needs RW0-RW3) the integer copy goes low as well
   (NOPINLOW): k RW0, f RW1, both saved. Before: 12 of the 152 matched.
-  Open: three parameters (l78y ym8); `return k` beside them (u38 h.c h9:
-  the leaf RW0-to-RW4 pass, NOLEAFR4V, is the nearest switch).
+  l78y ym8 (three parameters) and u38 h9.c (`return k` beside them) now
+  match as well, after NOPDRM and NOLEAFR4P below: l78y is identical at
+  -O 1, -O 3, -O 4 and -K SIZE.
 - A volatile word on the right of + - & | ^ whose left is a volatile
   word too (`(d->write_index - d->read_index) & d->mask`, ext fifo.c
   fifo_get_used_size; `ga - gb`; `gs.w - gs.r`): the left read into A
@@ -735,6 +736,28 @@ at every level.
   once from A (NOBRJOINK; `ret` in RW4 beside `rst`, ext Main.c
   get_resetsource, gold u49 rs.c). Probe l79c: 16 lines differed from -O
   1 up, now none.
+- A while loop whose test reads a word through a member or a pointer
+  (`while (f->n) f->n--;`) and whose body first steps it: at -O 1 and -K
+  SIZE the test's value is kept in a register, as for an if's then arm,
+  and the body computes from it (NOCSEWT; gold u51 ct.c c1, c4, c5, c8,
+  c9, c12, learnt by compiling it at each level). From -O 3 (not -K
+  SIZE) the original turns the loop and steps it by DWBNZ, so not there.
+  A loop body entered only from the test's branch right after `MOVW RWn,
+  A`, nothing falling in: its first `MOVW A, RWn` goes when A is loaded
+  again next (NOLOOPA, src/loopa.rs; c6). A pointer stand-in read
+  through at no displacement is not sent to RW5 by the leaf loop rule
+  (NOPSTLD0; `@RW5` has no such form): l78x y2 now differs only by one
+  `._LINE` at -O 1. Probe l79d: 138 lines differed at -O 1 and -K SIZE,
+  now 47. Open: `*p` stepped (c3, c11, c10: the store through `@AL`), a
+  byte (c7), do-while (c13), and -O 3 up (the DWBNZ form).
+- A kept test value read through a pointer variable (in memory) at no
+  displacement (`if (*p) (*p)--;`, `if (f->no) f->no--;`, `while (*gp)
+  (*gp)--;`): the value goes in RW0 and the pointer is read into RW1,
+  `MOVW RW1, p` / `MOVW A, @RW1` / `MOVW RW0, A`, not through `@A`; the
+  leaf RW0-to-RW4 move is off for it (NOCTD0, NOCTD0R; gold u53 dp.c
+  d1-d6, all levels; also fixes ct.c c3, c11). The NOLOOPA reload drop
+  takes plain Bcc branches only (lib gets: after CWBNE the original
+  reloads). Probe l79e.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1

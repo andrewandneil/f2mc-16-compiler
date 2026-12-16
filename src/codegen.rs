@@ -6203,7 +6203,8 @@ impl<'a> Gen<'a> {
         // (the only variable kept: beside another, as NE2000's `buf` in
         // RW1, it stays (ext ethernet.c outNE2000againbuf))
         let pst = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOLEAFR4P").is_err() && self.reg_vars.len() == 1 && self.promoted.iter().any(|x| x.0 == *k);
-        if self.level() >= 1 && std::env::var("NOLEAFR4").is_err() && (std::env::var("NOLEAFR4V").is_ok() || !self.reg_vars.iter().any(|(k, &r)| r == 0 && !(ctok && unsafe { &*(**k).borrow().name == ".ct" }) && !pst(k))) {
+        let ctd0 = crate::loopa::CTD0_HIT.with(|c| c.replace(false));
+        if self.level() >= 1 && !ctd0 && std::env::var("NOLEAFR4").is_err() && (std::env::var("NOLEAFR4V").is_ok() || !self.reg_vars.iter().any(|(k, &r)| r == 0 && !(ctok && unsafe { &*(**k).borrow().name == ".ct" }) && !pst(k))) {
             let rv01 = self.reg_vars.values().any(|&r| r <= 1);
             if let Some(f) = self.f.as_mut() {
                 let u0 = f.used;
@@ -22184,6 +22185,34 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a kept test value held low, read through a pointer in memory
+        // at no displacement: the pointer into the next register, read
+        // through it (NOCTD0R; gold probe u53 dp.c d1-d6))
+        if op.is_none() && self.level() >= 1 && std::env::var("NOCTD0R").is_err() && !self.m.far_data {
+            if let ExprKind::Var(tv) = &strip_casts(l).kind {
+                if &*tv.borrow().name == ".ct" && l.ty.size(&self.m) == 2 {
+                    if let Some(Mem::Rv(rr)) = self.mem_operand(strip_casts(l)) {
+                        let sr = strip_casts(r);
+                        if rr <= 1 && sr.ty.size(&self.m) == 2 && sr.ty.q & Q_VOLATILE == 0 {
+                            if let Some((pb, 0)) = ptr_disp(sr) {
+                                if !pb.ty.is_far_ptr(&self.m) && pb.ty.size(&self.m) == 2 {
+                                    if let Some(pm) = self.mem_operand(strip_casts(pb)).filter(|m| matches!(m, Mem::Frame(_) | Mem::Sym(_, _, Space::Near))) {
+                                        let t = rr + 1;
+                                        self.use_reg(t as usize);
+                                        self.use_reg(rr as usize);
+                                        self.emit("MOVW", &format!("RW{}, {}", t, pm.fmt()));
+                                        self.emit("MOVW", &format!("A, @RW{}", t));
+                                        self.emit("MOVW", &format!("{}, A", Mem::Rv(rr).fmt()));
+                                        crate::loopa::CTD0_HIT.with(|c| c.set(true));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (the value a plain assignment narrows: NOLANDW's case)
         LANDWST.with(|c| c.set(match (&op, &r.kind) { (None, ExprKind::Cast(x, _)) => &**x as *const Expr, _ => std::ptr::null() }));
         if op.is_none() && !want && self.fcond_store(l, r) {
