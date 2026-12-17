@@ -2430,3 +2430,34 @@ gains.
   variable's register with no line marker after it lost to the next bank load
   (`NORETVAR`); `n = *q++` with q in the frame, read through RL0 when the
   pointer had been given RL2 (`NORL0TMPRD`). Both found by loopgen programs.
+- -O 1 and up, volatile words (src/volord.rs, `NOVOLORDER`; probes vo1, vo2):
+  every volatile word an expression reads is read first, in the order written,
+  each into a register, the first left in A when the expression starts from it.
+  A volatile word compared with a computed value is tested the other way round
+  in a branch (`NOVOLCMP`, `NOVOLCMPL`); a volatile byte less another keeps the
+  first in a register (`NOVOLSUBB`). Open: bytes in longer expressions.
+- -O 1 and up, a constant less a byte: the constant first, the byte over it; an
+  element's address takes a register for the constant (`NOKSUBB`; probe sk1).
+- -O 1 and up, a computed shift count takes a register of its own before RW4
+  (`NOSHCB`; probe sh2), a long's goes to RW4 through A (`NOMDLMEM`).
+- -O 1, a loop whose body is one if left by a jump: three markers after the
+  step (`NONBDUP`; probe lr1).
+- -O 1 and up, byte locals in registers: `h = y op h` (`NORVOP1R`: was
+  `ADD RW0, A`, which does not assemble), `*= /= %=` extended back
+  (`NORVMUL`), the operand still in A (`NORVOPA`, `NORVOPK`).
+- -O 1 and up, kept values: a step on a copy of a parameter (`NOPARCOMP`), a
+  call through a pointer kept in a register (`NOFPREG`), `t[i++] = v`
+  (`NOPOSTTMP`), an index at its last use (`NODEADIXANY`), a load at an index
+  in RW4/RW5 (`NOIX45LD`), a local loaded through another and kept over a call
+  (`NODEREFIG`), A dead past one-operand instructions and register copies
+  (`NOPDUNARY`, `NOPDRR1`). Probes z4-z9.
+- Wrong code fixed, every level: `ti[i++] = r` after a statement reading
+  volatile words could load i straight into RW0 and then add to an A that did
+  not hold it. The mark "the last line is a volatile load" was a position in
+  the output, and a trial taken back left that position to another line. The
+  mark now holds the line's text and ends with the statement. Found by
+  volgen.py (random programs of volatile words and byte locals) v27 and v61.
+- Open, -O 0 (volgen functions against the original, probes vgw27, vgw61):
+  volatile words in an expression with a pointer or a computed side are all
+  read first; `t[i++] = f()` makes the address after the call; `(r & 255) +
+  (1 << n)` does the shift first.

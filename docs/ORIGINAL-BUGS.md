@@ -116,6 +116,20 @@ probes, or the library's emulator runs.
   original's chosen pointer-to-integer mapping, not a bug; we follow it
   (NONEARLONG). Gold probe pl (l1-l7) at -O 0 and -O 1.
 
+### 12. `h++` on an `unsigned char` in a register does not wrap (-O 1 and up)
+
+```c
+int f(unsigned char a) { unsigned char h; h = a; if (g) h++; return h * 2; }
+```
+
+- **Original:** the local is kept in a word register and stepped with
+  `INCW RW4`, with nothing to cut it back to a byte. With `h` at 255 the
+  register becomes 256, so `h * 2` is 512.
+- **Right:** 0. Clear the high byte after the step (`MOVW A, RW4; ZEXT`)
+  wherever the whole word is read later.
+- **Found:** volgen programs 79, 98 and 122, 2026-12-17. Gold probe wb1 a2-a4
+  and a8 shows the original's code; ours is the same.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.
