@@ -2457,7 +2457,58 @@ gains.
   the output, and a trial taken back left that position to another line. The
   mark now holds the line's text and ends with the statement. Found by
   volgen.py (random programs of volatile words and byte locals) v27 and v61.
-- Open, -O 0 (volgen functions against the original, probes vgw27, vgw61):
-  volatile words in an expression with a pointer or a computed side are all
-  read first; `t[i++] = f()` makes the address after the call; `(r & 255) +
-  (1 << n)` does the shift first.
+- Wrong code fixed, every level: `a[i] = (x = f())` and `a[i] = a[j] = f()`
+  called f twice in SMALL and MEDIUM, as the inner value could not be read
+  back simply. The index and the value are now kept and the value stored twice
+  (`NOCHAINKEEP`). `h = g = v` and `if ((g = v) == 3)` read the volatile word v
+  twice; now once (`NOVOLASN`). callgen.py makes random programs of these.
+- -O 0, `*p = x = f()` loads p first (`NOPTRCHAIN`); `x & 255` of a word is a
+  byte operand beside a computed side (`NOAND255B`).
+- A byte table's element given a call's value: the index first, the call, then
+  the address (`NOBYTECALL`, -O 0; probes o0a-o0c). At -O 1 to 3 the address
+  comes after the call, unless the index is in a register (`NOBYTECALL1`).
+- -O 1 and up, a step or store inside an expression whose local is not read
+  afterwards: only the value is made, `g = ++i` as `g = i + 1` (`NODEADSTEP`;
+  probe ds1, all but a2, a5 and c7).
+- More wrong code found by callgen.py and one-statement programs (mkone.py),
+  all fixed, each with its opt-out:
+  - `y = 2; if ((y = f()) < 9) ...; return y;` kept using 2 at -O 1 and up: a
+    condition's own stores now end what was known (`NOCONDKILL`).
+  - `g = *p = v` stored the pointer for g (`NOPTRNOTA`, `NOPTRWANT`): the
+    value of a store through a pointer is not what is left in A.
+  - Longer chains: the register last loaded, not the next free one
+    (`NOCHAINREG`); a copy split across RL2 and RW4 (`NOSPLITOV`); a long
+    to a computed address worked out value first (`NOLVALFIRST`); three-deep
+    chains at -O 0 MEDIUM took RW3, the frame pointer (`NORT3`).
+  - `g = *q = c ? a : b`: each arm stores, then the target is read
+    (`NOCONDWANT`); in `ti[i] = x = c ? f() : i` the index goes first, else
+    the value took its register (`NOCHAINCOND`).
+  - After `ADDW RWk, A` A is not the value (`NOREGONLY`).
+  - LARGE, `p->l = f()` with an int f: extended again (`NOFARLCAST1`).
+  - No byte operation takes AH: `*b -= f();` did not assemble in LARGE. The
+    word form is used (in `emit`, `emit0` and the `@RL` path).
+  - A byte target's value from a wider one: cut (chain_keep, `NOCHAINCUT`:
+    `ti[i] = tb[j] = r` stored all of r).
+  - A byte local set from a word in memory and left in A for the next
+    statement lost its cut: `UC y; y = r; return y + 7;` returned r + 7
+    (`NONARPROP2`, `NOFWDNAR`; probes nc1, nc2, now as the original). So did
+    `h = y = w` for a dead y (`NODEADNAR`; probe nc3).
+  - `signed char`: `--y`, `++y` as a value were byte steps, which zero-extend,
+    so `while (--y >= 0)` never ended. Now a word step and EXT, as the
+    original, every level (`NOSBSTEP`; probe nc4, exact).
+  - LARGE, `*q = (tl[j] ^= f() + g())`: the calls took the element's address
+    register and bank. Such a statement is now made again with its temporaries
+    in the frame (`NOADBPAST`).
+  - -O 3, a loop tested before it is entered: what it keeps is not read after
+    it, as the loop may not run (`NOSKIPKEEP`; `for (; k < n; k++) f(r * 5);
+    h = r * 5;` used an unset register; probes lh1, lh2, as the original).
+  - A chain into `sym[i + k]` at -O 1: the offset added first, as the
+    original; `MOVEA RW4, @RW4+_ti` does not assemble (`NOCHAINDISP`).
+  - LARGE -O 1, a local set in a stored value shared the register of the
+    pointer stored through (`NOSIBINT2`; callgen c249).
+  Results: callgen 1600/1600 and 1608/1608 (two seed sets), one-statement
+  programs 320/320, all program sets as before.
+- Open, -O 0 (probes vgw27, vgw61, o0a-o0c, ch2): volatile words in an
+  expression with a pointer or a computed side are all read first; `(r & 255)
+  + (1 << n)` does the shift first; a `?:` as the value of a byte element or of
+  a chain; `r / 10 % 10` unsigned; `t[i + 1] = r % 10 + 1`.

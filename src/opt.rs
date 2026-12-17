@@ -1904,6 +1904,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
     // (NOLHAFT's after-loop reads, for one block)
     fn lhaft(v: &mut Vec<Stmt>) {
         for i in 0..v.len() {
+            if may_skip(&v[i]) { continue; }
             let Stmt::For(Some(init), ..) = &v[i] else { continue };
             let mut hits: Vec<((VKey, i64), Expr, bool)> = vec![];
             // (-O 1: a global's too, the loop calling nothing (NOLHAFTG))
@@ -2417,7 +2418,9 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 });
                 let Some((w, vk, cast)) = hit else { continue };
                 let mut used = false;
+                let skip = may_skip(&v[i]);
                 for j in i + 1..v.len() {
+                    if skip { break; }
                     if has_label_stmt(&v[j]) || stmt_clobbers_any(&v[j], vk) { break; }
                     stmt_exprs_mut(&mut v[j], &mut |e| walk_mut(e, &mut |x| {
                         if matches!(x.kind, ExprKind::Cast(..)) && x.ty.size(&Default::default()) == cast.ty.size(&Default::default()) && x.ty.is_integer() && matches!(&strip_casts(x).kind, ExprKind::Var(y) if vkey(y) == vk) && strip_casts(x).ty.size(&Default::default()) <= 2 {
@@ -6503,6 +6506,12 @@ fn simple(e: &Expr, cands: &std::collections::HashSet<VKey>) -> Option<(Vec<VKey
             if std::env::var("NONARPROP").is_err() && e.ty.size(&Default::default()) < x.ty.size(&Default::default()) && matches!(&strip_casts(x).kind, ExprKind::Var(v) if cands.contains(&vkey(v))) {
                 return None;
             }
+            // (nor anything else in memory: the cast is the store's and was
+            // lost with it: `y = r; return y + 7;`, y a byte, r an int
+            // parameter (NONARPROP2; wrong code, gold probes nc1, nc2))
+            if std::env::var("NONARPROP2").is_err() && e.ty.size(&Default::default()) < x.ty.size(&Default::default()) && matches!(strip_casts(x).kind, ExprKind::Var(_)) {
+                return None;
+            }
             simple(x, cands)
         }
         ExprKind::Var(v) => {
@@ -6766,6 +6775,23 @@ fn subst_lv(e: &mut Expr, av: &Avail) {
 }
 
 /// The values known after `e` runs.
+/// A condition's own stores: what was known of those locals is not any more
+/// (`y = 2; if ((y = f()) < 9) ..; return y;` read 2 (NOCONDKILL; wrong code)).
+fn kill_written(e: &Expr, av: &mut Avail) {
+    if std::env::var("NOCONDKILL").is_ok() {
+        return;
+    }
+    let mut vars = vec![];
+    let mut mem = false;
+    writes(e, &mut vars, &mut mem);
+    if mem {
+        av.kill_mem();
+    }
+    for v in vars {
+        av.kill_var(v);
+    }
+}
+
 fn update(e: &Expr, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
     let mut vars = vec![];
     let mut mem = false;
@@ -6944,6 +6970,7 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
         }
         Stmt::If(c, a, b, _) => {
             subst(c, av);
+            kill_written(c, av);
             let before = av.crossed.clone();
             // (a local's constant value, the local set in neither arm:
             // known after the statement too)
@@ -6987,6 +7014,7 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
         }
         Stmt::Switch(e, b, _) => {
             subst(e, av);
+            kill_written(e, av);
             // (a local's constant, the local set nowhere in the switch:
             // known in it and after it)
             let keep: Vec<(VKey, Expr, Vec<VKey>, bool)> = if std::env::var("NOSWKEEPK").is_err() {
@@ -7488,6 +7516,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         for k in drop { in_a.remove(&k); }
     }
     // (any other value: put in its place)
+    let mut nar_keep: std::collections::HashSet<VKey> = Default::default();
     let mut subst: std::collections::HashMap<VKey, Expr> = Default::default();
     stmt_exprs_mut(body, &mut |e| {
         if let ExprKind::Assign(None, l, r) = &e.kind {
@@ -7497,6 +7526,25 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                 // (a volatile read: left where it is, its value kept in A
                 // (NOFWDVOLB))
                 let rvol = std::env::var("NOFWDVOLB").is_err() && { let mut h = false; walk_expr(r, &mut |y| h |= y.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&y.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0)); h };
+                // (a word or long in memory narrowed: the same, else the cast, the
+                // store's own, was lost (NOFWDNAR; wrong code, gold probe nc2))
+                let narrow = std::env::var("NOFWDNAR").is_err() && in_a.contains(&vkey(x)) && {
+                    let c = strip_casts(r);
+                    let d: crate::ast::Model = Default::default();
+                    l.ty.is_integer() && c.ty.is_integer() && l.ty.size(&d) < c.ty.size(&d) && (rvol && matches!(c.kind, ExprKind::Bin(..) | ExprKind::Un(..)) || matches!(c.kind, ExprKind::Var(_) | ExprKind::Deref(_) | ExprKind::Member(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)))
+                };
+                let nk = vkey(x);
+                let rvol = rvol || narrow;
+                if narrow {
+                    nar_keep.insert(nk);
+                    // (its byte alone read)
+                    if l.ty.size(&Default::default()) == 1 && strip_casts(r).ty.size(&Default::default()) == 2 && !side_effects(r) {
+                        let (ty, line, c) = (l.ty.clone(), r.line, strip_casts(r).clone());
+                        let b = Expr { kind: ExprKind::Cast(Box::new(c), false), ty, line };
+                        if let ExprKind::Assign(_, _, r) = &mut e.kind { **r = b; }
+                        return;
+                    }
+                }
                 if in_a.contains(&vkey(x)) && !cond_t && !rvol && !matches!(strip_casts(r).kind, ExprKind::Call(..)) && !ROW_KEEP.with(|m| m.borrow().contains(&vkey(x))) && std::env::var("KEEPA").is_err() {
                     let k = vkey(x);
                     let mut v = (**r).clone();
@@ -7629,6 +7677,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     }
     let mut d2 = dead.clone();
     ROW_KEEP.with(|m| for k in m.borrow().iter() { d2.remove(k); });
+    for k in &nar_keep { d2.remove(k); }
     drop_dead(body, &d2);
     // (a dead local set inside an expression: its value used as it is)
     if std::env::var("NODEADIN").is_err() {
@@ -7639,7 +7688,13 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                         if d2.contains(&vkey(v)) {
                             let (ty, line) = (l.ty.clone(), x.line);
                             let r = (**r).clone();
-                            *x = Expr { kind: ExprKind::Cast(Box::new(r), true), ty, line };
+                            // (`h = y = w`, y a byte: cut all the same
+                            // (NODEADNAR; wrong code))
+                            let d: crate::ast::Model = Default::default();
+                            let c = strip_casts(&r);
+                            let cut = std::env::var("NODEADNAR").is_err() && ty.is_integer() && c.ty.is_integer() && ty.size(&d) == 1 && c.ty.size(&d) > 1 && const_val(c).is_none();
+                            let r = if cut { c.clone() } else { r };
+                            *x = Expr { kind: ExprKind::Cast(Box::new(r), !cut), ty, line };
                         }
                     }
                 }
@@ -7831,11 +7886,11 @@ fn pair_defs(s: &Stmt, pairs: &mut std::collections::HashMap<VKey, usize>, defs:
             }).collect();
             for k in 0..flat.len() {
                 if let Stmt::Expr(e) = &flat[k] {
-                    if let ExprKind::Assign(None, l, _) = &e.kind {
+                    if let ExprKind::Assign(None, l, r) = &e.kind {
                         if let ExprKind::Var(x) = &l.kind {
                             let key = vkey(x);
                             *defs.entry(key).or_default() += 1;
-                            if k + 1 < flat.len() {
+                            if k + 1 < flat.len() && !stored_through(r) {
                                 if let Some(u) = stmt_first_leaf(&flat[k + 1]) {
                                     if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) {
                                         let mut m = std::collections::HashMap::new();
@@ -7865,6 +7920,15 @@ fn pair_defs(s: &Stmt, pairs: &mut std::collections::HashMap<VKey, usize>, defs:
             each_assign_var(e, defs);
         }
         _ => {}
+    }
+}
+
+/// The value of a store through a pointer, as in `x = *q = v;`: the store
+/// leaves the address in A, not the value (NOPTRNOTA; wrong code).
+fn stored_through(r: &Expr) -> bool {
+    std::env::var("NOPTRNOTA").is_err() && match &strip_casts(r).kind {
+        ExprKind::Assign(_, l, r2) => !matches!(strip_casts(l).kind, ExprKind::Var(_)) || stored_through(r2),
+        _ => false,
     }
 }
 
@@ -8114,7 +8178,7 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                             } else if row_once && n.get(&key).copied() != Some(1) {
                                                 ROW_ONCE.with(|m| m.borrow_mut().insert(key));
                                             }
-                                            in_a.insert(key);
+                                            if !stored_through(r) { in_a.insert(key); }
                                         }
                                     }
                                 }
@@ -9363,7 +9427,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // m79: `w[1] - (t = p->u)`, `p->c > (t = q->v)`))
         if let (Some(e), false) = (n.expr, std::env::var("NOSIBINT").is_ok()) {
             let e: &Expr = unsafe { &*e };
-            let defs = |x: &Expr| { let mut v: Vec<VKey> = vec![]; crate::ast::walk_expr(x, &mut |y| if let ExprKind::Assign(_, l, _) = &y.kind { if let ExprKind::Var(t) = &strip_casts(l).kind { if matches!(&*t.borrow().name, ".ct" | ".pm") { v.push(vkey(t)); } } }); v };
+            // (any local set in a stored value, apart from what the address
+            // reads (NOSIBINT2; wrong code: `*b = tb[(.cse = (long)i)]` gave
+            // .cse b's register, LARGE -O 1; callgen c249))
+            let wide2 = std::env::var("NOSIBINT2").is_err();
+            let wide = std::cell::Cell::new(false);
+                        let defs = |x: &Expr| { let mut v: Vec<VKey> = vec![]; crate::ast::walk_expr(x, &mut |y| if let ExprKind::Assign(_, l, _) = &y.kind { if let ExprKind::Var(t) = &strip_casts(l).kind { if matches!(&*t.borrow().name, ".ct" | ".pm") || wide.get() { v.push(vkey(t)); } } }); v };
             let reads = |x: &Expr| { let mut v: Vec<VKey> = vec![]; crate::ast::walk_expr(x, &mut |y| if let ExprKind::Var(t) = &y.kind { v.push(vkey(t)); }); v };
             crate::ast::walk_expr(e, &mut |x| {
                 let (a, b) = match &x.kind {
@@ -9371,7 +9440,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     ExprKind::Assign(_, a, b) if !matches!(strip_casts(a).kind, ExprKind::Var(_)) => (a, b),
                     _ => return,
                 };
+                let store = matches!(x.kind, ExprKind::Assign(..));
                 for (p, q) in [(a, b), (b, a)] {
+                    wide.set(wide2 && store && std::ptr::eq(p, b));
                     for d in defs(p) {
                         for o in reads(q) {
                             if o != d {
@@ -11828,7 +11899,10 @@ pub fn split_copy(body: &mut Vec<Line>) {
         let has = |l: &Line, r: Reg| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == r));
         let Some(j) = (i + 1..body.len()).find(|&k| has(&body[k], v) || matches!(&body[k], Line::Label(_) | Line::Br(..))) else { i += 1; continue };
         let ok = matches!(&body[j], Line::Ins(_, a) if !reg_tokens(a).iter().any(|t| t.2 == w) && !a.starts_with(&vs))
-            && !body[i + 1..j].iter().any(|l| has(l, w))
+            // (nor through a long register or a byte of it: RL2 is RW4:RW5
+            // (NOSPLITOV; wrong code))
+            && !body[i + 1..j].iter().any(|l| has(l, w) || std::env::var("NOSPLITOV").is_err()
+                && matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(_) | Reg::B(_)) && matches!(w, Reg::W(n) if words(t.2).contains(&n)))))
             && !body[j + 1..].iter().any(|l| has(l, v));
         if ok {
             let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(k, l)| if let Line::Label(n) = l { Some((n.as_str(), k)) } else { None }).collect();
@@ -19068,6 +19142,30 @@ fn count_var(s: &Stmt, k: VKey) -> usize {
     n
 }
 
+/// (-O 3) A loop tested before it is entered, what it keeps set after that
+/// test: nothing it keeps is there after the loop (NOSKIPKEEP; wrong code:
+/// `for (; k < n; k++) f(r * 5); h = r * 5;`, the loop not run; gold probes
+/// lh1, lh2).
+fn may_skip(s: &Stmt) -> bool {
+    let Stmt::For(Some(i), Some(c), ..) = s else { return false };
+    std::env::var("NOSKIPKEEP").is_err() && OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|k| k.get()) && !crate::codegen::first_test_passes(i, c)
+}
+
+/// (the loop first reading `k` in what it keeps)
+fn skip_reads(s: &Stmt, k: VKey) -> bool {
+    match s {
+        Stmt::Block(v, ..) => v.iter().find(|x| { let mut h = false; each_expr(x, &mut |e| h |= mentions(e, k)); h }).map_or(false, |x| skip_reads(x, k)),
+        Stmt::For(Some(i), ..) if may_skip(s) => {
+            let mut h = false;
+            crate::ast::walk_expr(i, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
+                h |= matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with(".l")) && mentions(r, k);
+            });
+            h
+        }
+        _ => false,
+    }
+}
+
 /// As insert_first, an if's or a switch's test also taking the set.
 fn insert_first_cond(s: &mut Stmt, tv: &VarRef, set: &Expr) -> bool {
     let k = vkey(tv);
@@ -19098,6 +19196,9 @@ fn insert_first_cond(s: &mut Stmt, tv: &VarRef, set: &Expr) -> bool {
                 let mut hit = false;
                 each_expr(&v[i], &mut |e| hit |= mentions(e, k));
                 if hit {
+                    if skip_reads(&v[i], k) && v[i + 1..].iter().any(|x| { let mut h = false; each_expr(x, &mut |e| h |= mentions(e, k)); h }) {
+                        return false;
+                    }
                     return !entry_after(v, i) && insert_first_cond(&mut v[i], tv, set);
                 }
             }
@@ -21665,6 +21766,116 @@ fn untested_values(body: &Stmt) -> Vec<i64> {
         _ => 0,
     }).collect()
 }
+
+/// A step of, or store to, a plain local inside an expression, the local not
+/// read after it: only its value is made (`tb[i++] = r;` at the end is
+/// `tb[i] = r;`, `g = ++i` is `g = i + 1`) (NODEADSTEP; gold probe ds1).
+pub fn dead_steps(body: &mut Stmt) {
+    if std::env::var("NODEADSTEP").is_ok() || OPT_LEVEL.with(|l| l.get()) < 1 {
+        return;
+    }
+    let mut dead: std::collections::HashSet<*const Expr> = Default::default();
+    {
+        let mut any = false;
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| any |= matches!(x.kind, ExprKind::IncDec(..) | ExprKind::Assign(..))));
+        if !any {
+            return;
+        }
+        // (a statement's own step or store: not a value)
+        let mut tops: std::collections::HashSet<*const Expr> = Default::default();
+        fn own(s: &Stmt, t: &mut std::collections::HashSet<*const Expr>) {
+            match s {
+                Stmt::Expr(e) => { t.insert(e as *const Expr); }
+                Stmt::Block(v, ..) => v.iter().for_each(|x| own(x, t)),
+                Stmt::If(_, a, b, _) => { own(a, t); if let Some(b) = b { own(b, t); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => own(b, t),
+                Stmt::For(i, _, st, b, ..) => {
+                    for e in [i, st].into_iter().flatten() { t.insert(e as *const Expr); }
+                    own(b, t);
+                }
+                _ => {}
+            }
+        }
+        own(body, &mut tops);
+        let fl = flow(body);
+        for (k, n) in fl.nodes.iter().enumerate() {
+            let Some(e) = n.expr else { continue };
+            let e = unsafe { &*e };
+            crate::ast::walk_expr(e, &mut |x| {
+                if std::ptr::eq(x, e) && tops.contains(&(e as *const Expr)) {
+                    return;
+                }
+                let (l, post) = match &x.kind {
+                    ExprKind::IncDec(_, pre, l) => (l, !*pre),
+                    ExprKind::Assign(_, l, _) => (l, false),
+                    _ => return,
+                };
+                let ExprKind::Var(v) = &l.kind else { return };
+                let b = v.borrow();
+                if b.global || b.addr_taken || !matches!(b.storage, Storage::Auto | Storage::Register) || (b.ty.q | l.ty.q) & (Q_VOLATILE | Q_IO) != 0 || !(b.ty.is_integer() || post && b.ty.is_ptr()) || fl.live_out[k].contains(&vkey(v)) {
+                    return;
+                }
+                let mut c = 0;
+                crate::ast::walk_expr(e, &mut |y| if matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) { c += 1; });
+                if c == 1 {
+                    dead.insert(x as *const Expr);
+                }
+            });
+        }
+    }
+    if dead.is_empty() {
+        return;
+    }
+    fn fix(e: &mut Expr, dead: &std::collections::HashSet<*const Expr>) {
+        let here = dead.contains(&(e as *const Expr));
+        // (children first: their addresses are still the ones noted)
+        match &mut e.kind {
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { fix(a, dead); fix(b, dead); }
+            ExprKind::Cond(a, b, c) => { fix(a, dead); fix(b, dead); fix(c, dead); }
+            ExprKind::Un(_, a) | ExprKind::IncDec(_, _, a) | ExprKind::Cast(a, _) | ExprKind::Deref(a) | ExprKind::Addr(a) | ExprKind::Member(a, ..) => fix(a, dead),
+            ExprKind::Call(f, v, ..) => { fix(f, dead); for x in v { fix(x, dead); } }
+            _ => {}
+        }
+        if !here {
+            return;
+        }
+        let line = e.line;
+        let ty = e.ty.clone();
+        let cast = |x: Expr| Expr { line, ty: ty.clone(), kind: ExprKind::Cast(Box::new(x), true) };
+        let new = match &e.kind {
+            ExprKind::IncDec(inc, pre, l) => {
+                if *pre {
+                    let t = l.ty.unqual();
+                    let k = Expr { line, ty: t.clone(), kind: ExprKind::Const(1) };
+                    let op = if *inc { BinOp::Add } else { BinOp::Sub };
+                    if t.is_signed() && t.size(&Default::default()) == 1 {
+                        // (a signed byte: in words, then cut)
+                        let w = Ty::int();
+                        let a = Expr { line, ty: w.clone(), kind: ExprKind::Cast(l.clone(), true) };
+                        let k = Expr { line, ty: w.clone(), kind: ExprKind::Const(1) };
+                        let b = Expr { line, ty: w, kind: ExprKind::Bin(op, Box::new(a), Box::new(k)) };
+                        Expr { line, ty: t, kind: ExprKind::Cast(Box::new(b), false) }
+                    } else {
+                        Expr { line, ty: t, kind: ExprKind::Bin(op, l.clone(), Box::new(k)) }
+                    }
+                } else {
+                    (**l).clone()
+                }
+            }
+            // (`h = y = w`, y a byte: cut all the same (NODEADNAR; wrong
+            // code, gold probe nc3 a1-a4))
+            ExprKind::Assign(None, _, r) if std::env::var("NODEADNAR").is_err() && ty.is_integer() && ty.size(&Default::default()) == 1 && strip_casts(r).ty.is_integer() && strip_casts(r).ty.size(&Default::default()) > 1 && const_val(strip_casts(r)).is_none() => {
+                Expr { line, ty: ty.unqual(), kind: ExprKind::Cast(Box::new(strip_casts(r).clone()), false) }
+            }
+            ExprKind::Assign(None, _, r) => if r.ty.size(&Default::default()) == ty.size(&Default::default()) && r.ty.is_signed() == ty.is_signed() { (**r).clone() } else { cast((**r).clone()) },
+            ExprKind::Assign(Some(op), l, r) if l.ty.size(&Default::default()) == 2 && r.ty.size(&Default::default()) == 2 && r.ty.is_integer() => Expr { line, ty: ty.unqual(), kind: ExprKind::Bin(*op, l.clone(), r.clone()) },
+            _ => return,
+        };
+        *e = new;
+    }
+    stmt_exprs_mut(body, &mut |e| fix(e, &dead));
+}
+
 
 /// A variable stepped after its use as an index (`t[i++] = v`): its old value
 /// in a temporary of its own (`~pi`), the step next, the statement with the
