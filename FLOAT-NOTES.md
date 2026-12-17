@@ -2403,6 +2403,14 @@ gains.
   past a test with a line marker inside it (src/gsink.rs).
 - Not our wrong code: memgen 178 LARGE -O 3 and 139 LARGE are too big for
   their memory. The linker now says so (E4364L, W1306L, W1308L).
+- -O 1, closing lines of nested loops (probes y2a, y2b, every outer/inner
+  pair): a body ending in a while or a switch is entered at the test without
+  markers, as one ending in a for (`NOENTMWH`); a switch ending a stepped
+  loop breaks to the step itself (`NOSWSTEP`); a while or `for (;;)` ending
+  in a for has no closing line of its own (`NOENDLOOPFR`), and a do ending a
+  while gives its closing line once (`NODOWLWH`). Open: `for (;;)` ending in
+  a do, switch or a while left by a break; a for ending in a while left by a
+  break.
 - Open from -O 1 (probe x5j): `a + b > 3 || a + b < 5` keeps the sum in a
   register.
 - Wrong code fixed, COMPACT and LARGE: a call's result put straight into a

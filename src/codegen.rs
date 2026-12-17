@@ -9154,6 +9154,11 @@ impl<'a> Gen<'a> {
                 if let Some(l) = lbrk {
                     self.switch_ends.insert(l.clone());
                     self.label(&l);
+                    // (the last of a loop with a step: its breaks to the step
+                    // itself, as an inner loop's (NOSWSTEP; gold probe y2b))
+                    if self.level() >= 1 && !self.loops_late() && std::env::var("NOSWSTEP").is_err() {
+                        self.end_brk = Some((s as *const Stmt, l));
+                    }
                 }
                 if let Some(bl) = brk {
                     if std::env::var("DBGCL").is_ok() {
@@ -10640,13 +10645,17 @@ impl<'a> Gen<'a> {
                             for x in self.out.iter_mut() {
                                 match x {
                                     Line::Label(t) | Line::Br(_, _, t) if *t == bl => *t = n.clone(),
+                                    Line::Ins(o, a) if o == ".DATA.H" && *a == bl => *a = n.clone(),
                                     _ => {}
                                 }
+                            }
+                            if self.switch_ends.contains(&bl) {
+                                self.switch_ends.insert(n.clone());
                             }
                             outstep = true;
                             // (the inner loop's break line: dropped)
                             if std::env::var("NOOSBL").is_err() {
-                                while matches!(self.out.last(), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+                                while matches!(self.out.last(), Some(Line::Dbg(d)) if d.trim_start_matches('\u{8}').starts_with("._LINE")) {
                                     self.out.pop();
                                 }
                             }
@@ -10692,6 +10701,14 @@ impl<'a> Gen<'a> {
             }
             self.label(&lcont);
         }
+        // (a while whose body ends in a do: the do's closing line once
+        // (NODOWLWH; gold probe y2b))
+        if self.level() >= 1 && !self.loops_late() && step.is_none() && c.is_some() && std::env::var("NODOWLWH").is_err() {
+            let e = self.out.iter().rposition(|l| !matches!(l, Line::Dbg(_) | Line::Label(_))).map_or(0, |k| k + 1);
+            if let Some(k) = (e..self.out.len()).find(|&k| matches!(&self.out[k], Line::Dbg(d) if d.starts_with("\u{0}dowl"))) {
+                self.out.remove(k);
+            }
+        }
         // (a body ending in a return: its closing line kept (NOAWCRET; timer_start))
         if aw_cont && cont_used && !(std::env::var("NOAWCRET").is_err() && !stmt_falls(body)) {
             // (its continue's target the top: the test's line there too)
@@ -10699,7 +10716,7 @@ impl<'a> Gen<'a> {
                 let i = i + at_body.saturating_sub(4);
                 self.out.insert(i, Line::Dbg(format!("._LINE\t0, {}", cline)));
             }
-        } else if !(std::env::var("NOENDLOOPLN").is_err() && self.level() >= 1 && !self.loops_late() && step.is_none() && c.is_some() && {
+        } else if !(std::env::var("NOENDLOOPLN").is_err() && self.level() >= 1 && !self.loops_late() && step.is_none() && (c.is_some() || std::env::var("NOENDLOOPFR").is_err()) && {
             // (a while whose body ends in a while loop: no closing
             // line before its test (NOENDLOOPLN; gold probes m08ln c3-c5,
             // m09ln c1-c4, c8))
@@ -10708,7 +10725,8 @@ impl<'a> Gen<'a> {
                 let Some(x) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) else { break };
                 e = x;
             }
-            matches!(e, Stmt::While(..))
+            // (or in a for; so too in `for (;;)` (NOENDLOOPFR; gold probe y2b))
+            matches!(e, Stmt::While(..)) || matches!(e, Stmt::For(_, Some(_), ..)) && std::env::var("NOENDLOOPFR").is_err()
         }) {
             self.line(bend);
         }
@@ -35713,6 +35731,8 @@ fn ends_open_if(s: &Stmt) -> bool {
         Stmt::If(_, _, Some(b), _) if std::env::var("NOIFELSEOPEN").is_err() => !jumps(b),
         // (a body ending in a for loop: entered at the test without markers; NOENTMFOR)
         Stmt::For(..) if std::env::var("NOENTMFOR").is_err() => true,
+        // (or in a while, or a switch (NOENTMWH; gold probe y2a a4, b3))
+        Stmt::While(..) | Stmt::Switch(..) if std::env::var("NOENTMWH").is_err() => true,
         _ => false,
     }
 }
