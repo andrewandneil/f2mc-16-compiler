@@ -14,6 +14,7 @@ mod condsplit;
 mod deadloop;
 mod dwfwd;
 mod emptyhead;
+mod gsink;
 mod kmerge;
 mod lex;
 mod loopa;

@@ -2380,7 +2380,23 @@ gains.
   `(x + 1) > y`, `~x`; not a plain comparison of variables) takes a label more
   at every level, and the test's line again from -O 1 (`NOARITHOP`; probes
   x5f-x5k). An unsigned value `< 0` takes the line only.
-- Open at -O 3 (probe x5a): the entry test of `n < k || q` with n's start
-  value put on the right (`k > 0`), and the test ahead of `n = 0` where it does
-  not read n. Open from -O 1 (probe x5j): `a + b > 3 || a + b < 5` keeps the sum
-  in a register.
+- Wrong code fixed: at -O 3 the copied entry test of a loop made its start
+  value again where that value does something: `for (n = in(); n; n--)` called
+  in() twice, `n = k++` stepped k twice, a volatile was read twice. The test
+  now reads the variable (`NOGUEFF`; probe y1c, loopgen programs).
+- -O 3, a `for` whose test does not read the variable it sets has a copied
+  entry test too (`NOFORGUARD`; probe y1a). A constant start value is set past
+  that test when the loop, not entered, leaves it unread (`NOGSINK`,
+  src/gsink.rs; probe y1d).
+- The copied entry test: inside `&&` and `||` a constant goes on the right and
+  a decided comparison is dropped (`NOGFOLD`); an `||` one of whose tests the
+  start value passes is known to pass (`NOFTPOR`; probe y1a).
+- Open, -O 3: labels of two-part loop tests (probe y1c: ours one more in each
+  pass where the second part takes no label of its own), and the loop's closing
+  lines, which the original puts before a second part with a line of its own.
+- Open from -O 1 (probe x5j): `a + b > 3 || a + b < 5` keeps the sum in a
+  register.
+- Wrong code fixed, COMPACT and LARGE: a call's result put straight into a
+  variable's register with no line marker after it lost to the next bank load
+  (`NORETVAR`); `n = *q++` with q in the frame, read through RL0 when the
+  pointer had been given RL2 (`NORL0TMPRD`). Both found by loopgen programs.

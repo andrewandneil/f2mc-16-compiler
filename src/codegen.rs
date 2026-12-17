@@ -5541,6 +5541,7 @@ impl<'a> Gen<'a> {
             }
         }
         let mut body: Vec<Line> = self.out.drain(body_start..).collect();
+        crate::gsink::run(&mut body);
         // (O1: the far table read through RL0)
         let mut fb_done = false;
         if let (Some(fsym), true) = (self.far_base.take(), self.level() >= 1) {
@@ -5791,7 +5792,19 @@ impl<'a> Gen<'a> {
                     if !matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL0, A") { continue; }
                     for j in i + 1..body.len() {
                         match &body[j] {
-                            Line::Ins(o, a) if o == "ADDL" && a == "A, RL0" => { rl0_tmp.push((i, j)); break; }
+                            Line::Ins(o, a) if o == "ADDL" && a == "A, RL0" => {
+                                // (read again after the add, `n = *q++`: not
+                                // its own (wrong code before: the pointer in
+                                // RL2, read through RL0; NORL0TMPRD; loopgen
+                                // 122))
+                                let again = std::env::var("NORL0TMPRD").is_err() && body[j + 1..].iter().take_while(|l| !matches!(l, Line::Label(_) | Line::Br(..))).find_map(|l| match l {
+                                    Line::Ins(o, a) if a.contains("RL0") || a.contains("RW0") || a.contains("RW1") => Some(!(o.starts_with("MOV") && a.starts_with("RL0, ") && !a[5..].contains("RL0"))),
+                                    Line::Ins(o, _) if o.starts_with("CALL") => Some(false),
+                                    _ => None,
+                                }).unwrap_or(false);
+                                if !again { rl0_tmp.push((i, j)); }
+                                break;
+                            }
                             Line::Ins(o, a) if a.contains("RL0") || a.contains("RW0") || a.contains("RW1") || o.starts_with("CALL") && a.starts_with('_') => break,
                             Line::Ins(..) | Line::Dbg(_) => {}
                             _ => break,
@@ -9543,6 +9556,9 @@ impl<'a> Gen<'a> {
             // (a test calling a function: guarded too (NOCALLGUARD; gold
             // probe md m1, ext global.c msDelay))
             || std::env::var("NOCALLGUARD").is_err() && self.loops_late() && !always && step.is_none() && has_call(c.unwrap());
+        // (a for's test not reading the variable it sets: guarded too, the
+        // test as it is (NOFORGUARD; gold probe y1a))
+        let se_test = se_test || std::env::var("NOFORGUARD").is_err() && self.loops_late() && std::env::var("NOO3LOOP").is_err() && !always && step.is_some() && ginit.map_or(false, |i| init_not_read(i, c.unwrap()));
         let guarded = known_pass || empty_w || se_test || self.loops_late() && std::env::var("NOO3LOOP").is_err() && std::env::var("NOO3GUARD").is_err() && std::env::var("NOGLAB").is_err() && !always
             && !ginit.map_or(false, |i| (first_test_passes(i, c.unwrap()) || self.loops_late() && first_test_uns(i, c.unwrap())))
             && ginit.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
@@ -9760,6 +9776,15 @@ impl<'a> Gen<'a> {
                     } => None,
                     // (a volatile variable: read again (NOVOLFTP; ext vectors.c))
                     ExprKind::Var(v) if v.borrow().ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLFTP").is_err() => Some(c.unwrap().clone()),
+                    // (a starting value that does something, a call, a step, a
+                    // volatile read: the variable read, not the value made
+                    // again (wrong code before: `for (n = in(); n; n--)`
+                    // called in() twice; NOGUEFF; gold probe y1c f8))
+                    ExprKind::Var(_) if std::env::var("NOGUEFF").is_err() && {
+                        let mut w = false;
+                        crate::ast::walk_expr(r, &mut |x| w |= matches!(x.kind, ExprKind::Call(..) | ExprKind::IncDec(..) | ExprKind::Assign(..)) || x.ty.q & Q_VOLATILE != 0 && !matches!(x.kind, ExprKind::Const(_)));
+                        w
+                    } => Some(c.unwrap().clone()),
                     // (a starting value that reads the variable itself, `n =
                     // n + 1`, `x = -x`: the test as it is, the variable read
                     // after the init (wrong code before: the value
@@ -9877,6 +9902,12 @@ impl<'a> Gen<'a> {
                                 };
                                 g = Expr { kind: ExprKind::Bin(f, b.clone(), a.clone()), ty: g.ty.clone(), line: g.line };
                             }
+                        }
+                        // (inside an && or || too, and a test decided by the
+                        // starting value dropped there (NOGFOLD; gold probes
+                        // x5a a3, y1a b6-b9, c1))
+                        if std::env::var("NOGFOLD").is_err() {
+                            guard_fold(&mut g, true);
                         }
                         // (an && chain led by a test the starting value
                         // passes: that test dropped)
@@ -10098,6 +10129,19 @@ impl<'a> Gen<'a> {
         let guard = if std::env::var("NOGLHSUB").is_err() && (lh_moved.is_some() || !self.pending_lh.is_empty() || self.lh_after_guard(init, c, step)) { guard.map(lh_sub) } else { guard };
         // (GANDKL: numbered with the loop's last labels)
         let gk_owe = if guard.is_some() && std::env::var("NOGANDKL").is_err() { std::mem::take(&mut self.gandk_owe) } else { 0 };
+        // (its variable set to a constant, the test not reading it: set past
+        // the test, if the loop not entered leaves it unread (gsink))
+        let set_past: Option<u32> = if guard.is_some() && o3_skip && std::env::var("NOGSINK").is_err() {
+            ginit.filter(|i| init_not_read(i, c.unwrap())).and_then(|i| match &strip_casts(i).kind {
+                ExprKind::Assign(None, l, r) if const_of(strip_casts(r)).is_some() => match &strip_casts(l).kind {
+                    ExprKind::Var(v) if v.borrow().ty.size(&self.m) <= 2 => self.reg_vars.get(&Rc::as_ptr(v)).map(|n| *n as u32),
+                    _ => None,
+                },
+                _ => None,
+            })
+        } else {
+            None
+        };
         if let Some(g) = &guard {
             for _ in 0..std::mem::take(&mut self.gandk_owe) {
                 let _ = self.new_label();
@@ -10141,6 +10185,9 @@ impl<'a> Gen<'a> {
             }
             for e in std::mem::take(&mut self.pre_sink) {
                 self.effect(&e);
+            }
+            if let Some(n) = set_past {
+                self.out.push(crate::gsink::mark(n));
             }
             if let Some(v) = lh_moved {
                 self.out.extend(v);
@@ -13425,6 +13472,13 @@ impl<'a> Gen<'a> {
                         if !far {
                             start = out.len();
                         }
+                    }
+                    // (far data: a call's result put straight into a variable's
+                    // register, no line between: the bank from here on (wrong
+                    // code before: loaded over the result, `for (n = in(); gi;
+                    // n--)`; NORETVAR; loopgen 250))
+                    if far && !call && ret_a && std::env::var("NORETVAR").is_err() && (op == "MOVW" && args.starts_with("VW") || op == "MOVL" && args.starts_with("VL")) && args[3..].strip_prefix(", A") == Some("") {
+                        (start, saved, keep_a, ret_a) = (out.len(), out.len(), false, false);
                     }
                     if args.contains("ADB:") {
                         first_sink = None;
@@ -36492,6 +36546,13 @@ fn branch_op(op: BinOp, uns: bool) -> &'static str {
 /// (-O 3: `i = 0` and `i <= x`, x an unsigned value: the first test known
 /// to pass (NOFTPUNS; sio_parse))
 fn first_test_uns(init: &Expr, c: &Expr) -> bool {
+    // (an || with a test it passes, the others doing nothing (NOFTPOR; gold
+    // probe y1a c2))
+    if let ExprKind::Bin(BinOp::LOr, a, b) = &strip_casts(c).kind {
+        let mut idle = true;
+        crate::ast::walk_expr(c, &mut |x| idle &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) && x.ty.q & Q_VOLATILE == 0);
+        return idle && std::env::var("NOFTPOR").is_err() && [a, b].iter().any(|x| first_test_passes(init, x) || first_test_uns(init, x));
+    }
     if std::env::var("NOFTPUNS").is_ok() {
         return false;
     }
@@ -36504,6 +36565,65 @@ fn first_test_uns(init: &Expr, c: &Expr) -> bool {
     }
     let x = strip_casts(b);
     matches!(x.kind, ExprKind::Var(_)) && x.ty.is_integer() && !x.ty.is_signed()
+}
+
+/// A plain variable's set whose variable the test doesn't read.
+fn init_not_read(i: &Expr, c: &Expr) -> bool {
+    let ExprKind::Assign(None, l, _) = &strip_casts(i).kind else { return false };
+    let ExprKind::Var(v) = &strip_casts(l).kind else { return false };
+    // (one of ours, a hoisted address: no set of the loop's (af af_store_freq))
+    let mut hit = v.borrow().name.starts_with('.');
+    crate::ast::walk_expr(c, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)));
+    !hit
+}
+
+/// The copied entry test of a loop: inside && and ||, a constant put on the
+/// right of a comparison and a decided comparison dropped. Some(value) when
+/// all of it is decided. The whole test and the lead of a top && are left to
+/// their own rules.
+fn guard_fold(e: &mut Expr, top: bool) -> Option<bool> {
+    let (ty, line) = (e.ty.clone(), e.line);
+    match &mut e.kind {
+        ExprKind::Bin(op @ (BinOp::LAnd | BinOp::LOr), a, b) => {
+            let and = *op == BinOp::LAnd;
+            let (l, r) = (guard_fold(a, false), guard_fold(b, false));
+            let keep = match (l, r) {
+                _ if top && and && l == Some(true) => return None,
+                (Some(x), _) if x != and => return Some(x),
+                (Some(_), Some(y)) => return Some(y),
+                (Some(_), None) => (**b).clone(),
+                (None, Some(y)) if y == and => (**a).clone(),
+                _ => return None,
+            };
+            *e = keep;
+            None
+        }
+        ExprKind::Bin(op, a, b) if !top && is_cmp(*op) => {
+            match (const_of(strip_casts(a)), const_of(strip_casts(b))) {
+                (Some(x), Some(y)) if a.ty.is_signed() && b.ty.is_signed() => Some(match op {
+                    BinOp::Lt => x < y,
+                    BinOp::Le => x <= y,
+                    BinOp::Gt => x > y,
+                    BinOp::Ge => x >= y,
+                    BinOp::Eq => x == y,
+                    _ => x != y,
+                }),
+                (Some(_), None) => {
+                    let f = match op {
+                        BinOp::Lt => BinOp::Gt,
+                        BinOp::Le => BinOp::Ge,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::Ge => BinOp::Le,
+                        o => *o,
+                    };
+                    *e = Expr { kind: ExprKind::Bin(f, b.clone(), a.clone()), ty, line };
+                    None
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn first_test_passes(init: &Expr, c: &Expr) -> bool {
