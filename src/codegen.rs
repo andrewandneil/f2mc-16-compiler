@@ -10301,7 +10301,9 @@ impl<'a> Gen<'a> {
             fn last(s: &Stmt) -> Option<&Stmt> {
                 match s { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).and_then(last), s => Some(s) }
             }
-            matches!(last(body), Some(Stmt::If(_, a, None, _)) if !stmt_exits(a) && !stmt_has_cont(a) && matches!(last(a), Some(Stmt::If(..))))
+            matches!(last(body), Some(Stmt::If(_, a, None, _)) if !stmt_exits(a) && !stmt_has_cont(a) && (matches!(last(a), Some(Stmt::If(..)))
+                // (or holding a loop or a switch (NOLAZYLOOP; gold probe y2c f2-f8))
+                || std::env::var("NOLAZYLOOP").is_err() && stmt_loop_sw(a)))
         };
         let pre = if step.is_some() && !o3_few && !ret_if && !and_leave && !nest_last && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFC").is_err() && stmt_has_cont(a0)) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))))) { Some(self.new_label()) } else { None };
         // (otherwise taken just before the body's first if without an
@@ -10349,10 +10351,11 @@ impl<'a> Gen<'a> {
         self.push_loop(pre);
         // (the body's last statement, for an if's numbering)
         // (or any, in a loop without a test (NOTAALW; gold probe lblret v9))
+        // (nor one without a step either (NOAWBF; gold probes y2c, y2d))
         // (not a while loop's: no step (NOLTWHILE; gold probe at3, at4 c1, c4;
         // ext add_timer))
-        if step.is_some() || always || std::env::var("NOLTWHILE").is_ok() {
-        *self.ta_last.last_mut().unwrap() = Some(if always && std::env::var("NOTAALW").is_err() { std::ptr::null() } else { match body {
+        if step.is_some() || always && std::env::var("NOAWBF").is_ok() || std::env::var("NOLTWHILE").is_ok() {
+        *self.ta_last.last_mut().unwrap() = Some(if always && (step.is_some() || std::env::var("NOAWBF").is_ok()) && std::env::var("NOTAALW").is_err() { std::ptr::null() } else { match body {
             Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(body as *const Stmt, |x| x as *const Stmt),
             _ => body as *const Stmt,
         } });
@@ -10389,6 +10392,8 @@ impl<'a> Gen<'a> {
             (more || std::env::var("NOBRKALONE").is_ok()) && matches!(first, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(v, ..) if v.len() == 1 && matches!(v[0], Stmt::Break(..))))
         };
         // (-O 3, late, a break leaving for the loop's own end: none named mid-if)
+        // (not in a loop without a test (NOAWBF; gold probes y2c, y2d))
+        let brk_first = brk_first && !(always && !self.in_late && std::env::var("NOAWBF").is_err());
         let brk_first = brk_first && !(std::env::var("NOLBRKMID").is_err() && self.in_late && guard_names.is_some());
         self.brk_mid = brk_first;
         // (the next if left by a break too: the label after that if's two)
@@ -10654,10 +10659,17 @@ impl<'a> Gen<'a> {
                             }
                             outstep = true;
                             // (the inner loop's break line: dropped)
+                            let mut brl: Option<String> = None;
                             if std::env::var("NOOSBL").is_err() {
                                 while matches!(self.out.last(), Some(Line::Dbg(d)) if d.trim_start_matches('\u{8}').starts_with("._LINE")) {
-                                    self.out.pop();
+                                    let l = self.out.pop();
+                                    if let (Some(Line::Dbg(d)), true) = (l, self.level() >= 1 && !self.loops_late() && !self.switch_ends.contains(&bl) && std::env::var("NOBRKLN").is_err()) {
+                                        brl = Some(format!("\u{0}brl{}", d.trim_start_matches('\u{8}')));
+                                    }
                                 }
+                            }
+                            if let Some(d) = brl {
+                                self.out.push(Line::Dbg(d));
                             }
                         }
                     }
@@ -10701,9 +10713,50 @@ impl<'a> Gen<'a> {
             }
             self.label(&lcont);
         }
+        // (`for (;;)` ending in a loop or switch left by a break: that
+        // break's line dropped, a switch's put after the jump back when its
+        // last arm breaks (NOINFBRKLN; gold probe y2b))
+        let mut inf_brk: Option<Line> = None;
+        if self.level() >= 1 && !self.loops_late() && step.is_none() && !cont_used && std::env::var("NOINFBRKLN").is_err()
+            && c.map_or(true, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0))
+        {
+            if let Some((p, bl)) = self.end_brk.take() {
+                let last = match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), x => Some(x) };
+                if last.map_or(false, |x| std::ptr::eq(x, p)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(t)) if *t == bl) {
+                    let mut got = None;
+                    while matches!(self.out.last(), Some(Line::Dbg(d)) if d.trim_start_matches('\u{8}').starts_with("._LINE")) {
+                        got = self.out.pop();
+                    }
+                    if let Some(Stmt::Switch(_, b, _)) = last {
+                        let arm = match &**b { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), x => Some(x) };
+                        if let Some(Stmt::Break(_)) = arm {
+                            let _ = got;
+                            // (the jump to the label it comes before: gone)
+                            let mut labs: Vec<Line> = vec![];
+                            while matches!(self.out.last(), Some(Line::Label(_))) {
+                                labs.extend(self.out.pop());
+                            }
+                            while matches!(self.out.last(), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+                                self.out.pop();
+                            }
+                            if matches!(self.out.last(), Some(Line::Br(o, _, t)) if o == "BRA" && *t == bl) {
+                                self.out.pop();
+                                while matches!(self.out.last(), Some(Line::Dbg(d)) if d.starts_with("._LINE")) {
+                                    inf_brk = self.out.pop();
+                                }
+                            }
+                            self.out.extend(labs.into_iter().rev());
+                        }
+                    } else if let Some(Line::Dbg(d)) = got {
+                        self.out.push(Line::Dbg(format!("\u{0}brl{}", d.trim_start_matches('\u{8}'))));
+                    }
+                }
+            }
+        }
         // (a while whose body ends in a do: the do's closing line once
         // (NODOWLWH; gold probe y2b))
-        if self.level() >= 1 && !self.loops_late() && step.is_none() && c.is_some() && std::env::var("NODOWLWH").is_err() {
+        // (so too any loop's (NODOWLANY; gold probes y2b, y2c f4))
+        if self.level() >= 1 && !self.loops_late() && (step.is_none() && c.is_some() || std::env::var("NODOWLANY").is_err()) && std::env::var("NODOWLWH").is_err() {
             let e = self.out.iter().rposition(|l| !matches!(l, Line::Dbg(_) | Line::Label(_))).map_or(0, |k| k + 1);
             if let Some(k) = (e..self.out.len()).find(|&k| matches!(&self.out[k], Line::Dbg(d) if d.starts_with("\u{0}dowl"))) {
                 self.out.remove(k);
@@ -10726,7 +10779,7 @@ impl<'a> Gen<'a> {
                 e = x;
             }
             // (or in a for; so too in `for (;;)` (NOENDLOOPFR; gold probe y2b))
-            matches!(e, Stmt::While(..)) || matches!(e, Stmt::For(_, Some(_), ..)) && std::env::var("NOENDLOOPFR").is_err()
+            matches!(e, Stmt::DoWhile(..)) && c.is_none() || matches!(e, Stmt::While(..)) || matches!(e, Stmt::For(_, Some(_), ..)) && std::env::var("NOENDLOOPFR").is_err()
         }) {
             self.line(bend);
         }
@@ -10767,6 +10820,26 @@ impl<'a> Gen<'a> {
         // closing line before the step, not after it (NONBIFLN; gold
         // probes m20a f1, f4, f7, f9, m20f f1, f8))
         let nb_if = std::env::var("NONBIFLN").is_err() && self.level() >= 1 && !cont_used && matches!(body, Stmt::If(_, _, None, _)) && !ends_open_if(body);
+        // (left by a continue too: an endless loop's closing lines after the
+        // jump back, when the body ends in a statement or `if (c) break;`
+        // (NOINFCONT); no lines of its own after a loop (NOCONTLOOP; gold
+        // probe y2e))
+        let b_last = match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+        let o1ish = self.level() >= 1 && !self.loops_late();
+        let inf_tail = o1ish && cont_used && !aw_cont && step.is_none() && std::env::var("NOINFCONT").is_err()
+            && c.map_or(true, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0))
+            && match b_last {
+                Some(Stmt::Expr(_)) => true,
+                Some(Stmt::If(_, a, None, _)) => matches!(&**a, Stmt::Break(_)) || matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Break(_))),
+                _ => false,
+            };
+        let cont_loop = o1ish && cont_used && !aw_cont && std::env::var("NOCONTLOOP").is_err() && matches!(b_last, Some(Stmt::While(..)) | Some(Stmt::For(_, Some(_), ..)));
+        if cont_loop && step.is_some() && matches!(self.out.last(), Some(Line::Dbg(d)) if *d == format!("._LINE\t0, {}", bend)) {
+            self.out.pop();
+        }
+        // (`for (;; n++)`: the markers after the step go after the jump back
+        // (NOINFSTEP; gold probes y2d f13, lblret v9))
+        let mut inf_step = false;
         let mut ct_late: Option<Line> = None;
         let x = if let Some(ln) = cont_tail {
             self.line(cline);
@@ -10782,7 +10855,13 @@ impl<'a> Gen<'a> {
             cline
         } else if cont_used {
             if !aw_cont {
-                self.line(cline);
+                if inf_tail {
+                    if matches!(self.out.last(), Some(Line::Dbg(_))) {
+                        self.out.pop();
+                    }
+                } else if !cont_loop {
+                    self.line(cline);
+                }
                 self.label(&lcont);
             }
             if let Some(st) = step {
@@ -10825,7 +10904,8 @@ impl<'a> Gen<'a> {
                 self.out.extend(moved);
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
-                if !o3_skip && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(outstep && std::env::var("NOOSNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first && !(std::env::var("NOSKOPIF").is_err() && !self.loops_late() && ends_open_if(body)) || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
+                inf_step = c.is_none() && self.level() >= 1 && !self.loops_late() && std::env::var("NOINFSTEP").is_err();
+                if !o3_skip && !inf_step && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(outstep && std::env::var("NOOSNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first && !(std::env::var("NOSKOPIF").is_err() && !self.loops_late() && ends_open_if(body)) || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
                     if !nb_if {
                         self.line(bend);
                     }
@@ -10957,10 +11037,27 @@ impl<'a> Gen<'a> {
         let mid = std::env::var("NOFORMIDLN").is_err() && !self.loops_late() && me_stmt.map_or(false, |p| p != self.fn_last);
         // (-O 1: nor when the body ends in a plain statement (NOFORXLN;
         // gold probe fe a3, ie m5))
-        let x_last = std::env::var("NOFORXLN").is_err() && !self.loops_late() && forever && brk.is_none() && !cont_used
-            && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::Expr(_)));
+        let x_last = std::env::var("NOFORXLN").is_err() && !self.loops_late() && forever && (brk.is_none() || std::env::var("NOFORXBRK").is_err()) && !cont_used
+            // (one left by a break too, and one ending in a do (NOFORXBRK;
+            // gold probes y2b-y2d))
+            && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::Expr(_)) | Some(Stmt::DoWhile(..)))
+            || !self.loops_late() && forever && step.is_none() && !cont_used && std::env::var("NOFORXBRK").is_err() && {
+                // (or in a bare `if (c) break;`)
+                let e = match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) };
+                matches!(e, Some(Stmt::If(_, a, None, _)) if matches!(&**a, Stmt::Break(_)) || matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Break(_))))
+            };
         if (!(forever && std::env::var("NOFORNOLN").is_err()) || ret_only || mid || x_last) && !aw_empty {
             self.line(x);
+        }
+        if inf_step {
+            self.line(cline);
+        }
+        if inf_tail {
+            self.line(bend);
+            self.line(cline);
+        }
+        if let Some(l) = inf_brk {
+            self.out.push(l);
         }
         // (an empty body's closing line once more; so too a bare `;` body's
         // (NOEMPTYS; ext i2c_Func I2C_Stop))
@@ -35733,6 +35830,16 @@ fn ends_open_if(s: &Stmt) -> bool {
         Stmt::For(..) if std::env::var("NOENTMFOR").is_err() => true,
         // (or in a while, or a switch (NOENTMWH; gold probe y2a a4, b3))
         Stmt::While(..) | Stmt::Switch(..) if std::env::var("NOENTMWH").is_err() => true,
+        _ => false,
+    }
+}
+
+/// A loop or a switch anywhere in `s`.
+fn stmt_loop_sw(s: &Stmt) -> bool {
+    match s {
+        Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => true,
+        Stmt::Block(v, ..) => v.iter().any(stmt_loop_sw),
+        Stmt::If(_, a, b, _) => stmt_loop_sw(a) || b.as_ref().map_or(false, |b| stmt_loop_sw(b)),
         _ => false,
     }
 }

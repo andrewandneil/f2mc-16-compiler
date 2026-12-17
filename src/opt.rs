@@ -3869,6 +3869,32 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                     while j < body.len() && matches!(&body[j], Line::Dbg(d) if d != "\u{0}dead") {
                         j += 1;
                     }
+                    // (to a jump back, the jump's own target after that: sent
+                    // on to the top instead, `for (;;) { ... if (c) break; }`,
+                    // the line after the jump back kept (NOINVTOP; gold
+                    // probes y2c, y2d))
+                    if std::env::var("NOINVTOP").is_err() && matches!(body.get(j), Some(Line::Label(n)) if n == l1) {
+                        let code = |p: usize| (p..body.len()).find(|&q| !matches!(&body[q], Line::Dbg(_)));
+                        // (past the continues' label too)
+                        let past = |p: usize| (p..body.len()).find(|&q| !matches!(&body[q], Line::Dbg(_) | Line::Label(_)));
+                        let top = past(j + 1).and_then(|q| match &body[q] {
+                            Line::Br(b, a, t) if b == "BRA" && a.is_empty() && body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == t)) => Some((q, t.clone())),
+                            _ => None,
+                        });
+                        let labs: Vec<String> = top.iter().flat_map(|(q, _)| body[j..*q].iter().filter_map(|l| if let Line::Label(n) = l { Some(n.clone()) } else { None })).collect();
+                        if let Some((q, t)) = top.filter(|(q, _)| code(q + 1).is_some_and(|r| matches!(&body[r], Line::Label(n) if n == l2))) {
+                            out.push(body[i].clone());
+                            out.extend(body[i + 1..k].iter().cloned());
+                            let mut rest = body[q + 1..].to_vec();
+                            for x in out.iter_mut().chain(rest.iter_mut()) {
+                                if let Line::Br(_, _, u) = x {
+                                    if labs.contains(u) { *u = t.clone(); }
+                                }
+                            }
+                            out.extend(invert_over(rest));
+                            return out;
+                        }
+                    }
                     if matches!(body.get(j), Some(Line::Label(n)) if n == l1) {
                         // (a load's truth, the last of a chain whose operand before
                         // goes to the same place)
@@ -3914,10 +3940,21 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         }
                         let at = body.iter().position(|l| matches!(l, Line::Label(n) if n == l2));
                         let next = at.and_then(|p| body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_))));
+                        // (the break line an outer loop's step dropped: as if
+                        // still there (NOBRKLN; gold probe y2b f7))
+                        let brl = match next { Some(Line::Dbg(d)) => d.strip_prefix("\u{0}brl").map(|d| Line::Dbg(d.to_string())), _ => None };
+                        let next = if brl.is_some() { brl.as_ref() } else { next };
                         // (a jump back, a loop's continue: its line kept)
                         let back = std::env::var("NOINVBACK").is_err() && at.map_or(false, |p| p < i
                             // (or to a jump back, as a continue's label is)
-                            || std::env::var("NOINVBACKT").is_err() && matches!(body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_) | Line::Dbg(_))), Some(Line::Br(b, _, t)) if b == "BRA" && body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == t))));
+                            // (only when the code before that label doesn't run
+                            // on into it (NOINVBACKF; gold probe y2e c1, c4-c7))
+                            || std::env::var("NOINVBACKT").is_err() && (std::env::var("NOINVBACKF").is_ok() || match body[..p].iter().rev().find(|l| !matches!(l, Line::Dbg(_) | Line::Label(_))) {
+                                // (no label of its own between, an if's end)
+                                Some(Line::Br(b, ..)) => b == "BRA" && !body[..p].iter().rev().take_while(|l| matches!(l, Line::Dbg(_) | Line::Label(_))).any(|l| matches!(l, Line::Label(n) if body.iter().any(|x| matches!(x, Line::Br(_, _, u) if u == n)))),
+                                Some(Line::Ins(o, _)) => matches!(o.as_str(), "RET" | "RETP" | "RETI" | "JMP" | "JMPP"),
+                                _ => false,
+                            }) && matches!(body[p + 1..].iter().find(|l| !matches!(l, Line::Label(_) | Line::Dbg(_))), Some(Line::Br(b, _, t)) if b == "BRA" && body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == t))));
                         let cur = out.iter().rev().find(|l| is_line(l)).cloned();
                         let kept = std::env::var("NOINVKEPT").is_err() && body[j + 1..].iter().take_while(|l| matches!(l, Line::Dbg(_))).any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}keep"))
                             // (and the code from it going on to a jump back)
@@ -6258,7 +6295,9 @@ fn loop_exit_jump(mut body: Vec<Line>) -> Vec<Line> {
                         // (or the jump the entry of the next loop, at its
                         // test, its body right after the jump (NOLXNEXT; rtl
                         // strncat))
-                        let next_loop = std::env::var("NOLXNEXT").is_err() && entered && pos.get(l2).map_or(false, |&q| q > k && {
+                        // (entered or not (NOLXNEXT2; gold probe y2b, an if
+                        // holding a while, last in a `for (;;)`))
+                        let next_loop = std::env::var("NOLXNEXT").is_err() && (entered || std::env::var("NOLXNEXT2").is_err()) && pos.get(l2).map_or(false, |&q| q > k && {
                             let mut m = k + 1;
                             while m < body.len() && matches!(body[m], Line::Dbg(_)) { m += 1; }
                             matches!(body.get(m), Some(Line::Label(top)) if body[q..].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == top)))

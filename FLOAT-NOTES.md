@@ -2408,9 +2408,22 @@ gains.
   markers, as one ending in a for (`NOENTMWH`); a switch ending a stepped
   loop breaks to the step itself (`NOSWSTEP`); a while or `for (;;)` ending
   in a for has no closing line of its own (`NOENDLOOPFR`), and a do ending a
-  while gives its closing line once (`NODOWLWH`). Open: `for (;;)` ending in
-  a do, switch or a while left by a break; a for ending in a while left by a
-  break.
+  while gives its closing line once (`NODOWLWH`, any loop `NODOWLANY`); a
+  break's line dropped with an outer loop's step still counts for the branch
+  out (`NOBRKLN`).
+- -O 1, loops without a test, `for (;;)` and `while (1)` (probes y2b-y2e): a
+  break's label is numbered after the if's own two (`NOAWBF`); a last `if (c)
+  break;` branches back to the top (`NOINVTOP`); the closing lines go after
+  the jump back when the body ends in a statement, a do or such an if
+  (`NOFORXBRK`, with a continue `NOINFCONT`, with a step `NOINFSTEP`); the
+  line of a break ending a last switch goes there too (`NOINFBRKLN`); an if
+  holding a while keeps its branch to the top (`NOLXNEXT2`).
+- -O 1, a stepped loop ending in an if that holds a loop or a switch: the
+  step's label after both (`NOLAZYLOOP`). A continue's line goes when the code
+  before the loop's end runs on into it (`NOINVBACKF`), and no closing line
+  after a last inner loop (`NOCONTLOOP`).
+  Open: a last `case x: return;`; `if (m) continue; if (g) break;` ending a
+  `while (g)` or a stepped loop.
 - Open from -O 1 (probe x5j): `a + b > 3 || a + b < 5` keeps the sum in a
   register.
 - Wrong code fixed, COMPACT and LARGE: a call's result put straight into a
