@@ -2376,3 +2376,11 @@ gains.
   the old value, the outer ?: and the inner ones below it (`NOCSPIN`,
   `NOCSPSUB`, `NOCSPNEAR`; probes x4a, x4b). Open: `*=`, a byte member, and
   `*p -=` through a plain pointer.
+- An operand past the first of `&&` or `||` that works something out (`x & 2`,
+  `(x + 1) > y`, `~x`; not a plain comparison of variables) takes a label more
+  at every level, and the test's line again from -O 1 (`NOARITHOP`; probes
+  x5f-x5k). An unsigned value `< 0` takes the line only.
+- Open at -O 3 (probe x5a): the entry test of `n < k || q` with n's start
+  value put on the right (`k > 0`), and the test ahead of `n = 0` where it does
+  not read n. Open from -O 1 (probe x5j): `a + b > 3 || a + b < 5` keeps the sum
+  in a register.

@@ -11865,7 +11865,7 @@ impl<'a> Gen<'a> {
             }
             // (a global tested against zero: no (NORZTG; gold probe bo))
             let gzt = std::env::var("NORZTG").is_err() && self.level() >= 1 && matches!(&strip_casts(lead).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, y, z) if const_of(z) == Some(0) && matches!(strip_casts(y).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(y)), Some(Mem::Sym(..))));
-            inc || vol_var || (self.byte_op(lead) || mem_ref(lead)) && !gzt || bit && !all_bits && nops >= 3 && top_right && !call_first && std::env::var("BITL").is_ok() || bf3 || var_last
+            inc || vol_var || (self.byte_op(lead) || mem_ref(lead) || arith_op(lead)) && !gzt || bit && !all_bits && nops >= 3 && top_right && !call_first && std::env::var("BITL").is_ok() || bf3 || var_last
         };
         // (after a bit test's branch: the line again)
         let after_bb = std::env::var("NORLBB2").is_err() && matches!(strip_casts(b).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o == "BBS" || o == "BBC")
@@ -12249,7 +12249,10 @@ impl<'a> Gen<'a> {
                 crate::ast::walk_expr(lead, &mut |x| if matches!(&x.kind, ExprKind::Bin(BinOp::Sub, a, b) if a.ty.is_ptr() && b.ty.is_ptr()) && std::env::var("NOLBLXPD").is_err() { hit = true; });
                 hit
             };
-            let byte_op = (self.byte_op(lead) || mem_ref(lead) || lblx) && !ztest;
+            // (an unsigned value below zero, never so: its line again, no
+            // label (ext sbrk; gold probe x5k))
+            let below0 = matches!(&strip_casts(lead).kind, ExprKind::Bin(BinOp::Lt, a, b) if const_of(b) == Some(0) && a.ty.is_integer() && !a.ty.is_signed());
+            let byte_op = (self.byte_op(lead) || mem_ref(lead) || lblx || arith_op(lead) && !below0) && !ztest;
             // (-O 3, late: an && over an || holding a chain, the second
             // operand a byte's: its spare numbered first (ORDX))
             let ordx = byte_op && self.in_late && std::env::var("NOORDX").is_err() && matches!(e.kind, ExprKind::Bin(BinOp::LAnd, ..)) && {
@@ -37367,6 +37370,22 @@ fn render(lines: &[Line]) -> String {
         }
     }
     s
+}
+
+/// A test that works something out, itself or on a side of its comparison:
+/// `x & 2`, `(x + 1) > y`, `~x` (NOARITHOP; gold probes x5f, x5g, x5h): as
+/// an operand past the first of && or ||, a label and its line again.
+fn arith_op(e: &Expr) -> bool {
+    if std::env::var("NOARITHOP").is_ok() {
+        return false;
+    }
+    match &strip_casts(e).kind {
+        ExprKind::Bin(op, a, b) if is_cmp(*op) => arith_op(a) || arith_op(b),
+        ExprKind::Bin(op, ..) => !matches!(op, BinOp::LAnd | BinOp::LOr),
+        ExprKind::Un(UnOp::LNot, a) => arith_op(a),
+        ExprKind::Un(UnOp::Neg | UnOp::Not, _) => true,
+        _ => false,
+    }
 }
 
 /// A non-bitfield memory reference (member, element, dereference) in `e`.
