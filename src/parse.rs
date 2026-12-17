@@ -1628,6 +1628,16 @@ impl<'a> Parser<'a> {
                 r.ty = ty;
                 return r;
             }
+            // (or between anything: no branch, no label (NOCONDFOLD2; gold
+            // probes w3a a2, w4a c4, c5, w4b))
+            if let (ExprKind::Const(k), true) = (&c.kind, std::env::var("NOCONDFOLD2").is_err()) {
+                let mut r = if *k != 0 { a } else { b };
+                if ty.is_ptr() && !r.ty.is_ptr() {
+                    r = self.convert(r, &ty);
+                }
+                r.ty = ty;
+                return r;
+            }
             let e = self.mk(ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), ty, line);
             return crate::codegen::fold_float(&e).unwrap_or(e);
         }

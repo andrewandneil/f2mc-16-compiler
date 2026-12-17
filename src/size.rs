@@ -259,5 +259,16 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
         } else {
             None
         }
+    }).or_else(|| {
+        // (A and a memory operand: one form for the whole family, some of it
+        // not measured (NOSZFAM; memgen m12, m16: `ORW A, _g` taken for two
+        // bytes, a short branch over it out of range))
+        let rep: &[&str] = match op {
+            "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "CMPW" => &["CMPW", "ADDW", "SUBW", "ANDW", "ORW"],
+            "ADDL" | "SUBL" | "ANDL" | "ORL" | "XORL" | "CMPL" => &["CMPL", "ADDL", "SUBL", "ANDL", "ORL"],
+            _ => return None,
+        };
+        if std::env::var("NOSZFAM").is_ok() || !args.starts_with("A, ") || args.starts_with("A, #") { return None; }
+        rep.iter().filter(|r| **r != op).find_map(|r| sibling(&shape(r, args)).or_else(|| ["DTB:@", "ADB:@", "SPB:@", "PCB:@"].iter().find(|b| args.contains(**b)).and_then(|b| sibling(&shape(r, &args.replace(*b, "@"))).map(|n| n + 1))))
     })
 }

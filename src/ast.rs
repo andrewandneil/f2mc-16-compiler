@@ -318,7 +318,7 @@ pub enum Storage {
     Typedef,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Var {
     pub name: Rc<str>,
     pub ty: Ty,

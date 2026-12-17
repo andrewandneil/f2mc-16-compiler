@@ -4779,7 +4779,12 @@ thread_local! {
 
 /// The labels same_logic_cond dropped the branches to, removed.
 pub(super) fn drop_labels(body: &mut Vec<Line>) {
-    let d = DROP_LABELS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    let mut d = DROP_LABELS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    // (one another branch still jumps to: kept (NODROPUSED; memgen m13:
+    // `if (a && a) return x;`))
+    if std::env::var("NODROPUSED").is_err() {
+        d.retain(|t| !body.iter().any(|l| matches!(l, Line::Br(_, _, x) if x == t) || matches!(l, Line::Ins(o, a) if o == ".DATA.H" && a == t)));
+    }
     if !d.is_empty() {
         body.retain(|l| !matches!(l, Line::Label(t) if d.contains(t)));
     }

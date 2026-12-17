@@ -18,6 +18,9 @@ mod kmerge;
 mod lex;
 mod loopa;
 mod pmem2;
+mod avail;
+mod simple;
+mod inlbody;
 mod opt;
 mod parse;
 mod pp;
@@ -426,8 +429,20 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         let plain = failed(&asm);
         if !plain.is_empty() && cfg.level() > 0 && std::env::var("NOPLAINRETRY").is_err() {
             hold.extend(plain.iter().cloned());
+            codegen::retry_fns(hold.clone(), plain.clone());
+            asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        }
+        // (nor that: one operation a statement, each value in the frame
+        // (NOSIMPLE; memgen m10: `g += f(p->a[i & 3])` and the like with
+        // far data))
+        let left = failed(&asm);
+        if !left.is_empty() && std::env::var("NOSIMPLE").is_err() {
+            hold.extend(left.iter().cloned());
+            let plain = plain.union(&left).cloned().collect();
+            simple::FNS.with(|f| *f.borrow_mut() = left);
             codegen::retry_fns(hold, plain);
             asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+            simple::FNS.with(|f| f.borrow_mut().clear());
         }
     }
     // a construct the code generator does not handle: refuse rather than

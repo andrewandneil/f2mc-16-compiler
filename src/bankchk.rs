@@ -309,6 +309,12 @@ impl St {
                 self.fx.push(h(("push", v)));
                 self.stack.push(v);
             }
+            // (arguments taken off)
+            "ADDSP" if self.alloc > 0 && args.starts_with('#') => {
+                let n = args[1..].parse::<i32>().unwrap_or(0).max(0) as usize / 2;
+                let l = self.stack.len();
+                self.stack.truncate(l.saturating_sub(n));
+            }
             "POPW" if args == "A" || args == "AH" => {
                 self.n += 1;
                 let v = self.stack.pop().unwrap_or(h(("pop", self.n)));
@@ -881,6 +887,25 @@ fn frame_off(a: &str) -> Option<i32> {
 /// does what `before` does along the paths from the entry (the shortest to
 /// each block, each way out of it and a few blocks on). Where it does not.
 pub fn alloc(before: &[Line], after: &[Line], ret: u32) -> Option<String> {
+    // (a jump or label put in as its text (NOALLOCRAW; probe libq1o1 a1))
+    let plain = |v: &[Line]| -> Vec<Line> {
+        v.iter()
+            .map(|l| match l {
+                Line::Raw(t) if std::env::var("NOALLOCRAW").is_err() => {
+                    let t = t.trim_end();
+                    if let Some(x) = t.strip_prefix("\tBRA\t") {
+                        Line::Br("BRA".into(), String::new(), x.to_string())
+                    } else if let Some(x) = t.strip_suffix(':').filter(|x| x.starts_with("L_")) {
+                        Line::Label(x.to_string())
+                    } else {
+                        l.clone()
+                    }
+                }
+                _ => l.clone(),
+            })
+            .collect()
+    };
+    let (before, after) = (&plain(before)[..], &plain(after)[..]);
     let key = |_: &str| String::new();
     let starts = |v: &[Line]| {
         let mut b = vec![0];
@@ -893,7 +918,7 @@ pub fn alloc(before: &[Line], after: &[Line], ret: u32) -> Option<String> {
     };
     let (ba, bb) = (starts(before), starts(after));
     if ba.len() != bb.len() {
-        return None;
+        { if std::env::var("DBGAQ").is_ok() { eprintln!("ALLOCCHK gives up 1"); } return None; }
     }
     let ends = |v: &[Line], b: &[usize], k: usize| b.get(k + 1).map_or(v.len(), |e| e - 1);
     let mut at: HashMap<&str, usize> = HashMap::new();
@@ -905,7 +930,7 @@ pub fn alloc(before: &[Line], after: &[Line], ret: u32) -> Option<String> {
             }
             (Some(Line::Br(_, _, x)), Some(Line::Br(_, _, y))) if x == y => {}
             (None, None) => {}
-            _ => return None,
+            _ => { if std::env::var("DBGAQ").is_ok() { eprintln!("ALLOCCHK gives up 2"); } return None; },
         }
     }
     let next = |k: usize| -> Vec<usize> {
@@ -940,9 +965,57 @@ pub fn alloc(before: &[Line], after: &[Line], ret: u32) -> Option<String> {
         y.fx.clear();
         run(x, before, ba[k], ret, &key);
         run(y, after, bb[k], ret, &key);
+        // (the value returned, at the body's end (NOALLOCRET; memgen m52))
+        if k + 1 == ba.len() && ret > 0 && std::env::var("NOALLOCRET").is_err() {
+            for s in [&mut *x, &mut *y] {
+                let v = if ret == 4 { s.long(s.al, s.ah) } else { s.al };
+                s.fx.push(v);
+            }
+        }
         // (0: not known in the code before)
         x.fx.len() == y.fx.len() && x.fx.iter().zip(&y.fx).all(|(a, b)| a == b || *a == 0)
     };
+    // (over every path: the states met at a block joined, until none
+    // changes (NOALLOCFIX: along the first paths alone; memgen m52: a local's
+    // register taken in a loop, read after it))
+    if std::env::var("NOALLOCFIX").is_err() {
+        let mut inn: Vec<Option<(St, St)>> = vec![None; ba.len()];
+        inn[0] = Some((x, y));
+        let mut q = std::collections::VecDeque::from([0usize]);
+        let mut n = 0;
+        while let Some(k) = q.pop_front() {
+            n += 1;
+            if n > 60 * ba.len() + 200 {
+                { if std::env::var("DBGAQ").is_ok() { eprintln!("ALLOCCHK gives up 3"); } return None; }
+            }
+            let (mut x, mut y) = inn[k].clone().unwrap();
+            if !step(&mut x, &mut y, k) {
+                return Some(format!("block {}: {}", k, differ(&x, &y, before, after)));
+            }
+            for t in next(k) {
+                let ch = match &inn[t] {
+                    None => {
+                        inn[t] = Some((x.clone(), y.clone()));
+                        true
+                    }
+                    Some((a, b)) => match join(t, (a, b), (&x, &y)) {
+                        None => { if std::env::var("DBGAQ").is_ok() { eprintln!("ALLOCCHK gives up 4"); } return None; },
+                        Some((a2, b2)) => {
+                            let ch = !(a2.equal(a) && b2.equal(b));
+                            if ch {
+                                inn[t] = Some((a2, b2));
+                            }
+                            ch
+                        }
+                    },
+                };
+                if ch && !q.contains(&t) {
+                    q.push_back(t);
+                }
+            }
+        }
+        { if std::env::var("DBGAQ").is_ok() { eprintln!("ALLOCCHK gives up 5"); } return None; }
+    }
     let mut seen = vec![false; ba.len()];
     seen[0] = true;
     let mut q = std::collections::VecDeque::from([(0usize, x, y)]);
@@ -972,6 +1045,86 @@ pub fn alloc(before: &[Line], after: &[Line], ret: u32) -> Option<String> {
         }
     }
     None
+}
+
+/// Each place of a state that holds a value.
+fn places(s: &St) -> std::collections::BTreeMap<String, u64> {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("al".to_string(), s.al);
+    m.insert("ah".to_string(), s.ah);
+    m.insert("flags".to_string(), if s.flags.0 == 250 { s.flags.1 } else { h(s.flags) });
+    for (r, v) in &s.regs {
+        m.insert(format!("r{}", r), if byte_reg(r).is_some() { *v } else { s.reg0(r) });
+    }
+    for (i, v) in s.stack.iter().enumerate() {
+        m.insert(format!("s{}", i), *v);
+    }
+    for (i, v) in &s.fmem {
+        m.insert(format!("f{}", i), *v);
+    }
+    m
+}
+
+/// Two pairs of states met at block k as one: a place that holds the same
+/// value both ways keeps it; the others are given one name for each pair of
+/// values, so places equal both ways stay equal. A register of the code
+/// before that is not set on one way may hold anything there.
+fn join(k: usize, a: (&St, &St), b: (&St, &St)) -> Option<(St, St)> {
+    if a.0.stack.len() != b.0.stack.len() || a.1.stack.len() != b.1.stack.len() || a.0.pstk != b.0.pstk || a.1.pstk != b.1.pstk {
+        return None;
+    }
+    let mut name: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut wild: std::collections::HashSet<u64> = Default::default();
+    let mut one = |x: &St, y: &St, first: bool| -> St {
+        let mut s = x.clone();
+        let (px, py) = (places(x), places(y));
+        let names: std::collections::BTreeSet<&String> = px.keys().chain(py.keys()).collect();
+        for p in names {
+            // (a byte set apart on one way: its word's byte on the other)
+            let get = |m: &std::collections::BTreeMap<String, u64>, s: &St| m.get(p).copied().unwrap_or_else(|| match p.strip_prefix('r') { Some(r) => s.reg(r), None => 7 });
+            let (u, v) = (get(&px, x), get(&py, y));
+            let un = |v: u64| v == 0 || v == 7;
+            let n = if u == v {
+                u
+            } else if first && p.starts_with('r') && (un(u) || un(v)) {
+                let w = if un(u) { v } else { u };
+                wild.insert(w);
+                w
+            } else if let Some(n) = name.get(&(u, v)) {
+                *n
+            } else if !first && (wild.contains(&v) || wild.contains(&u)) {
+                if wild.contains(&v) { v } else { u }
+            } else {
+                let n = h(("phi", k, first, p));
+                name.insert((u, v), n);
+                n
+            };
+            match (p.as_str(), p.as_bytes()[0]) {
+                ("al", _) => s.al = n,
+                ("ah", _) => s.ah = n,
+                ("flags", _) => if u != v { s.flags = (250, n, 0) },
+                (_, b'r') => { s.regs.insert(p[1..].to_string(), n); }
+                (_, b's') => s.stack[p[1..].parse::<usize>().unwrap()] = n,
+                _ => { s.fmem.insert(p[1..].parse().unwrap(), n); }
+            }
+        }
+        s.longs.extend(y.longs.iter().map(|(a, b)| (*a, *b)));
+        s.sub.extend(y.sub.iter().map(|(a, b)| (*a, *b)));
+        if x.n != y.n || x.ver != y.ver {
+            s.n = 1_000_000 + 10_000 * k as u32;
+            s.ver.clear();
+        }
+        s
+    };
+    let x = one(a.0, b.0, true);
+    let y = one(a.1, b.1, false);
+    Some((x, y))
+}
+
+impl St {
+    fn equal(&self, o: &St) -> bool {
+        places(self) == places(o) && self.n == o.n && self.ver == o.ver
+    }
 }
 
 /// The first lines whose effects differ.

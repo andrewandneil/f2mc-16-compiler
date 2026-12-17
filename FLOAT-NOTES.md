@@ -2337,3 +2337,35 @@ value as a local's (d3, d7: `i = 4; b(i); b(i);` passes 4 twice, no store
 left; d5: `i = gi` read again as gi). Letting local_const take parameters
 gets the reads but leaves the store and its register; no ext function
 gains.
+
+## A word op= a long; a ?: stored through a pointer; kept reads (gold probes w3a-w7a, m21-m24)
+
+- `x op= L`, x a byte or word and L a long, is `x = (T)((long)x op L)`, x's
+  address made once (`src/oplong.rs`, `NONARROWL`). An operand in memory or a
+  constant is the instruction's own; a computed one goes into RL2 (RL3 when
+  RW4 holds the address). The helpers (MULL, DIVL, MODL) take the element in
+  RL3 and the address is made again after. In far data only `/` and `%` go
+  this way; the others use the low words, which is right but not the
+  original's form.
+- `p->m = c ? x : y` at -O 0: the pointer is always put aside. A ?: of exactly
+  the target's type is stored in each arm through it; of another type it goes
+  through its own temporary and is stored once (`cond_in_arms`, `NOCSPTY`).
+- A ?: whose test is a constant is its chosen arm: no branch, no label number
+  (`NOCONDFOLD2`).
+- A left side spilled about a ?: has its slot planned whether used or not;
+  `temps_sync` passes over an unused one (`NOTEMPSYNC`).
+- A word read through memory is kept for later reads over dominated paths
+  (`src/avail.rs`, `NOAVAIL`) until a call, a store to memory, or a change to
+  a variable of its address. A non-static volatile object in the file stops
+  this for reads through pointers when a function also names an ordinary
+  static-storage object (`NOPTRVOL`).
+- The registers given are checked against the code before by a fixed point
+  over every path (`bankchk::alloc`, `NOALLOCFIX`); a function that fails is
+  made again more simply, at the last by `src/simple.rs`.
+- At -O 3 a loop's entry test passed by a jump (`a || b`) goes to a label of
+  its own, ahead of what is set past the test, then the loop's top
+  (`NOGLAND`; probe x1a). Still open there: a plain `a || b` loop is entered
+  at its test by ours, at a copy of it by the original, and the constant
+  compare leading `n < 3 && p || q` is not dropped by ours.
+- RW4 to RW7 take no symbol as displacement. The original keeps such an index
+  in the frame (probe x2a); ours makes the function again (`NOLEGSYM2`).

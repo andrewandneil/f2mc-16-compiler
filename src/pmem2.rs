@@ -111,6 +111,16 @@ pub fn cse_pmem2(body: &mut Stmt) -> Vec<VarRef> {
             }
             let has = |s: &Stmt| { let mut h = false; crate::opt::each_expr(s, &mut |e| walk_expr(e, &mut |x| h |= key(x).as_ref() == Some(&k))); h };
             let Some(first) = (i..last).find(|&j| has(&v[j])) else { continue };
+            // (a first read not always made, in an arm of a ?: or after && or
+            // ||: none set there for the others (NOPMSURE; memgen m13:
+            // `c ? p->v : p->v`))
+            if std::env::var("NOPMSURE").is_err() {
+                let mut sure = true;
+                crate::opt::each_expr(&v[first], &mut |e| sure &= crate::opt::sure_first(e, &|y| key(y).as_ref() == Some(&k), None) != Some(false));
+                if !sure {
+                    continue;
+                }
+            }
             let mut tv = atemp(&m.ty.unqual());
             if let ExprKind::Var(x) = &tv.kind {
                 x.borrow_mut().name = ".pm".into();
