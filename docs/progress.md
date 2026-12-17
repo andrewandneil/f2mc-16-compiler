@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **16 December 2026**, at commit `9fee095`.
+Snapshot taken on **17 December 2026**, at commit `dd79fe5`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -63,12 +63,16 @@ README). It is compiled only, never run, and none of it is included here.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 83/171 | 846/846 (100%) |
-| `-O 1` | 54/171 | 469/780 (60%) |
-| `-O 3` | 58/171 | 410/780 (53%) |
-| `-O 4` | 53/170 | 398/764 (52%) |
-| `-K SIZE` | 56/171 | 457/780 (59%) |
-| `-K SPEED` | 54/170 | 398/764 (52%) |
+| `-O 0` | 159/171 | 846/846 (100%) |
+| `-O 1` | 90/171 | 488/780 (63%) |
+| `-O 3` | 89/171 | 431/780 (55%) |
+| `-O 4` | 89/170 | 419/764 (55%) |
+| `-K SIZE` | 90/171 | 480/780 (62%) |
+| `-K SPEED` | 89/170 | 419/764 (55%) |
+
+The file column ignores only the `._FILE` line, which holds the source's
+path. Earlier snapshots counted files another way, so that column can't be
+compared with them; the function column can.
 
 Every file compiles at every level, so there are no compile failures. The
 function totals differ between levels because the optimiser inlines and

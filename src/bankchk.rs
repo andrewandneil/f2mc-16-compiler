@@ -42,6 +42,8 @@ struct St {
     /// frame words the code after has and the one before has not: spills
     spill: std::rc::Rc<std::collections::HashSet<i32>>,
     fmem: HashMap<i32, u64>,
+    /// the flags PUSHW PS kept (NOCHKPS)
+    pstk: Vec<(u8, u64, u64)>,
 }
 
 const NO_BANK: u64 = 1;
@@ -66,6 +68,7 @@ impl St {
             alloc: 0,
             spill: Default::default(),
             fmem: HashMap::new(),
+            pstk: Vec::new(),
         }
     }
     fn same(&self, o: &St) -> bool {
@@ -314,6 +317,15 @@ impl St {
                     self.al = v;
                 } else {
                     self.ah = v;
+                }
+            }
+            // (the flags kept about a register reloaded before a branch
+            // (opt.rs): no effect of their own (NOCHKPS; probe l53 h10
+            // at -K SIZE))
+            "PUSHW" if args == "PS" && std::env::var("NOCHKPS").is_err() => self.pstk.push(self.flags),
+            "POPW" if args == "PS" && std::env::var("NOCHKPS").is_err() => {
+                if let Some(f) = self.pstk.pop() {
+                    self.flags = f;
                 }
             }
             "PUSHW" | "POPW" | "LINK" | "UNLINK" | "ADDSP" | "NOP" => self.fx.push(h((op, args))),

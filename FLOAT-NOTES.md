@@ -767,6 +767,306 @@ at every level.
 - DBNZ/DWBNZ also on a counter through a register at a small
   displacement, `do f->n--; while (f->n);` -> `DWBNZ @RW4+4, L` (NODBNZD;
   gold u51 dw.c w1, w6, ct.c c13). Probe l79g.
+- A test on a word member (through a pointer or of a global) whose arm,
+  or a while's body, first stores elsewhere a value made from it
+  (`if (f->n) f->no = f->n - 1;`, `gx = f->n + 1`, `f->n * 2`): the
+  value kept from the test (RW4) and read there, as for a step (NOCSEIFRD;
+  gold u56 om.c a1-a8, b1-b3, b5; ct.c c10). Then the parameter is read
+  twice, not three times, and stays in the frame. Probe l79h: -O 1 163 ->
+  11, -K SIZE 154 -> 0, -O 4 106 -> 6. Open: rb4 (`while (gs.n) gs.no =
+  gs.n - 1;`, the original computes gs.n - 1 once before the loop), rb3
+  at -O 3+ (the pointer loaded once before the loop).
+- `if (*p) (*p)--; else *p = k;` (through a pointer or member, a step in
+  the then arm, the else storing the same word): the value kept from the
+  test, the step made in A, the two stores one at the join (NOCSEIFTE;
+  gold u58 js.c j1, j4, j7-j9). Through a member of a parameter kept in
+  a register, the value is given its register first, RW4, the pointer
+  RW5 (NOCTTEORD; j5). Probe l79i: identical at every level.
+- Wrong code found (master too, 8cc89b3): `x & 0xFF` of a word in a
+  register gave `MOV A, RWn`, no instruction (the assembler refuses it,
+  E4535A). Now the word is read and `ZEXT` (gold u59 nz.c n3, rv.c r1).
+  Exposed by NOCSEIFRD in lib fgetc (`n = stream->rs & 0xFF`). Probe l79j
+  (open: n1, n2, r2 reusing A, r3).
+- Master's register check (bankchk alloc) counted `PUSHW PS`/`POPW PS`,
+  kept about a reload before a branch, as effects, and the flags as lost:
+  it refused correct code and the function was made again with its locals
+  in the frame (l53 h10 at -K SIZE). The flags are kept and restored in
+  the check (NOCHKPS).
+- From master's merge (its own binary does the same): ext sdo.c at -O 3,
+  labels from resetSDOline numbered 4 lower than the original's (getSDO*
+  lost on label names only); an `L_66998` label in that file.
+- `#pragma inline` (gold u61 il.c, ext fifo.c fifo_get_free_size):
+  - an inlined value on the right of + - & | ^: made first, kept in the
+    next register, then the left, `OPW A, RWn` (no NEGW) (NOINLRFIRST);
+  - the inlined parameter's copy in RW0 is no bar to the leaf move to
+    RW4/RW5, as a parameter's stand-in (NOLEAFR4I);
+  - from -O 3 and with -K, a caller's own plain parameter as the argument
+    is read in place: the caller's other reads share its register
+    (NOINLPDIR; `d->sz - qu(d)` reads d->sz through the same RW4). At
+    -O 1 the original keeps a copy apart (k1, k2, k5 open).
+  - inline_pragma now runs with the level set (it was 0 there).
+  - the value kept for NOINLRFIRST is stored inside the inlined line, before
+    the caller's `._LINE` again.
+  - an inline candidate calling another inline function: inlined in turn
+    also when the arguments went in directly (the repeat counted only
+    copies made) (NOINLREPS; ext fifo.c fifo_push_*'s fifo_is_full).
+  - an inlined value tested (`if (isf(d))`, `!isf(d)`, `?:`): the value made
+    whole, a word narrowed to the byte returned read whole and ZEXT, then
+    `NEGW A` for the flags (NOINLTEST; gold u61 nt.c t1-t5). Probe l79l.
+  Probe l79k.
+- A word member of a pointer parameter (never written) read twice or
+  more in a run of plain statements storing only locals and calling
+  nothing (the statement after the run too when its reads come first):
+  read once into a temporary `.pm` (pmem2.rs, NOPMEM2; gold u62 mc.c m1,
+  m5, ext fifo.c fifo_pull_uint8/16_nocheck). Set in place at the first
+  read (`(t = d->m) >> 1`: MOVW A, @RW1+8 / MOVW RW4, A), or before the
+  statement when that read is a right operand (`i & d->m`: MOVW RW4,
+  @RW1+8 first). A named local set before it, beside a kept pointer, goes
+  low (RW0), the temporary and later values in RW4/RW5 (NOPMLOW). Not
+  beside a long local (l3: the original puts the long in RL3, open). Open:
+  m2 (the pointer not kept), m3/m4 (declarations with initialisers).
+  Probe l79m.
+- A long parameter kept in a register (read three times) beside a word
+  local: the long is given RL0 first, the local after it (RW2) (NOLPSFIRST;
+  gold u64 lp.c p1, p2, ext dma.c DMA_change_BAP). Only for a parameter
+  never written: `Dat = Dat << 4` keeps the old order (ext util.c PrHexD,
+  learnt from the ext gate's LOST list). Probe l79n.
+- `*p op= k` on a pointer parameter (near data, not volatile) counts as a
+  read-modify-write for keeping p in a register, as `p->m op= k` did:
+  two such and the pointer goes to RW0 (NOPRMWD; gold u65 rd.c r1, r3,
+  r4, ext i2c_Func.c bit_in). Probe l79o.
+- A parameter's stand-in read in a loop only as a table row
+  (`T[b][i]`: `b * 64`), live across a call: not placed before a named
+  local as NOPXNP does; the loop counter takes RW0, the parameter RW1
+  (NOPXROW; gold u66 nv.c v6, ns.c n2, ext nmtMaster.c
+  masterReadNodeState). Open: -O 4 n1 (the original never keeps the
+  row offsets `b * 64` there and keeps b; at -O 1/-O 3 it keeps them and
+  leaves b in the frame, as ours; dropping the offsets first on a miss
+  (tried) made ext sdo.c SDOmGR much worse). Open: -O 1 n1/v4/v6 (a hoisted row
+  offset and the counter in the other order), v5 (an unrolled loop: the
+  original keeps the row offsets in RW5/RW4, the parameter in RW2).
+  Probe l79p.
+- WRONG CODE fixed (master too): a byte variable held in a register
+  returned as a byte of the other sign (`signed char f() { unsigned char
+  i; ... return i; }`) was returned without EXT. The original's callers
+  use the whole word (gold u68 cx.c: `if (r9(3) < 0)` is CMPW on A after
+  the call, `return r9(3)` as int is the word unchanged), so i = 200 came
+  back as +200. Now extended as the function's type (EXT, or ZEXT the
+  other way) (NORETRV; gold u68 rz.c z1, z2, z4, ry.c, ext tcp.c
+  tcp_mapsocket). Probe l79q. Open there: y1 prints `MOVX A, #156` where
+  the original has `#-100` (the same value), z4/y2 registers.
+- From -O 1 an index with a constant added, `tab[i + c]`, is compiled as
+  `*(&tab[i] + c)` (gold u69: mk.c k1-k6 and mj.c j1-j8 give the same code
+  in pairs): the scaled constant taken out of the index. With an array
+  symbol, `(tab + i * k) + c * k`: it goes into the symbol (`ADDW A,
+  #_tab+200`), a displacement (`@RW1+200`) or a MOVEA (`@RW0+_tab+200`).
+  With a pointer in a variable, `p + (i * k + c * k)` (`LSLW A / MOVN A, #4
+  / ADDW A / ADDW A, @RW3+8`), and `&p[i] + c` is put in that order too
+  (pmem2.rs index_plus: NOIXPLUS, NOIXPLUSP). Only for an element read or
+  written, not an address taken as a value, `&tab[i + 1]`, which matched
+  already (NOIXPLUSA; corpus af.c rds_decoder_init, learnt from the corpus
+  gate); not with far data or a far array (corpus audio.c
+  audio_set_fader); not when the same `(i + c) * k` appears twice in the
+  function: the original keeps `i * 2 + 14` whole for both (NOIXPLUS2;
+  corpus lcd.c lcd_send_seg_a). Unrolled (-O 3 up), `p + k1 + k2` is read
+  as p displaced by both (NOSYMNEST; probes l78b v21, l78d m2, which the
+  first version lost). Not at -O 0 (k1 there adds 1, then shifts). Byte
+  arrays already matched. Long-standing (master too).
+- A leaf's one temporary read at a displacement past -128..127 (only
+  RW0-RW3 take a 16-bit one) is not moved to RW5 by NOLEAF1V: the counter
+  stays in RW0 and the address in RW1, `MOVW @RW1+200, A` (NOLEAF1VD16;
+  gold u69 md.c d1, d6; d5 at +120 still RW4/RW5).
+- A negative constant put into a signed byte: into a register variable
+  printed signed, `MOVX A, #-100`; into memory unsigned, `MOVX A, #255`,
+  however it was written (`p->n = -1` too) (NOMOVXNEG; gold u69 mx.c m1,
+  m3, u71 ff.c f2, f6 with -model LARGE; the first version, by the sign
+  as written, lost corpus af.c rds_ps_collect in LARGE). Open in l79r:
+  m5, j8/u3 (a second MOVEA reuses the dead index register), the
+  unrolled word loops d3/d4/u2.
+- A byte local set once to a constant and stored widened to a word, `i =
+  -5; gx = i`: the word's constant, `MOVW _gx, #65531`, as `gx = -5`
+  (NOLCWIDE; gold u70 ci.c e9, cp.c c2). Only on a store's right side: in
+  a test the comparison of two constants was then left unfolded (corpus
+  tuner.c tuner_band_next, 140 functions' labels moved). Open: c5 (to a
+  byte, `MOV _gb, #156`). Probe l79s.
+- -O 3, -O 4 and -K SPEED (the late loop levels; not -K SIZE): an endless
+  loop gets no closing `._LINE` after its jump back, and an empty
+  statement (`{};`, `;`) between an if's test and an endless loop right
+  after it loses its line (NOINFNOLN, NOINFEMPTY; gold u73 il.c r1-r6,
+  dl.c q1-q3, es.c e1-e6; ext udp_demo.c udp_demo_init, where
+  `RESET_SYSTEM()` is `while(1)`). After another statement the `;` keeps
+  its line (e3, e4). Open: r5, an endless loop inside another loop (both
+  its lines before its label, and `NEGW A` as the outer loop's test after
+  `MOVW RW0, A`), and r1's label numbering (the original uses one label
+  more). Probe l79t.
+- -O 1: a loop test that is a register word's load alone (`MOVW A, RW0 /
+  BNE`) leaves A holding the variable for the body's first use, like a
+  compare (NOKEEPABR; gold u74 ta.c a1-a4, tb.c b1-b8). Not at the late
+  levels: there b6's loop takes another shape and the original reloads.
+  Only where nothing later in the test changes A (NOKEEPSAFE): `p && n <
+  12` puts n there, and the body used n as the pointer (wrong code on this
+  branch from 8170149, public float 5a9b1cb included, until this; found by
+  the whole-program gate; probe ka.c k1-k6).
+- WRONG CODE fixed (master too): a word call's value put into a byte
+  variable held in a register (`char a; a = f(); g = a;`) was stored
+  whole, `MOVW RW0, A` with no ZEXT, and the register is read whole
+  later, so g got f's high byte too and `while (a)` tested it (gold u74
+  zc.c c1-c6, zd.c d3, d5: the original extends, EXT for signed char)
+  (NORVCALLX). Open in zd.c: a parameter overwritten before any read is
+  not loaded at all by the original, which then needs no LINK (d1-d6 at
+  -O 1). Probe l79u.
+- From -O 1 a parameter whose first access, in the body itself, is a
+  plain store not reading it (`a = f(1);`, after other statements too) is
+  not loaded on entry: its register is a new variable, and with nothing
+  else in the frame there is no LINK (NOPDEAD; gold u75 dp.c p1-p3, p5,
+  p6, dq.c s3, s4, s6, s7). Not when the store is in an if: s1 keeps the
+  parameter in its frame slot, unpromoted (open). Open too: p4 and s8 (the
+  original puts the global, or `&g`, in for the copy), p7 (a long
+  parameter: stored back to its slot), p8 (a second register copy).
+  Probe l79v.
+- A written parameter whose entry value is used, stored once and read
+  only once besides, is not promoted: it stays in its frame slot (`MOVW
+  @RW3+6, A`), whether the store is in an if or not (NOPW1R; gold u77 cw.c
+  w1, w3, w7; read twice, w2, w4, w6, it is promoted). Stored in both arms
+  of an if/else whose test does not read it, it counts as dead on entry
+  like a plain store (NOPDEADIF; w5: a new register variable, no entry
+  load). Open: p4 and u79 cp.c c1, where the original reads the global
+  again in place of the overwritten parameter (as it already does for a
+  local, c2); putting the parameter through the locals' pass did not do
+  it and made p5 and s4 worse (tried, dropped).
+- -O 4 and -K SPEED (not -O 3): an empty-bodied while whose test reads
+  nothing volatile, no bit field, and calls and sets nothing is made as
+  at -O 1, `L: test / Bcc L`, without the guarding copy of the test before
+  it (NOEMPTYINV; gold u78 ex.c k1, k5, k7, k8, ew.c m1-m4, ng.c n5;
+  volatile k2, k4, k6 and the bit field k3 keep the guard, as does -O 3).
+  Open: in m4 and n5 (inside another loop) the original uses one label
+  where the outer loop's top and the inner loop's meet; k5 at -O 3.
+  Probe l79w.
+- With the library's functions known, a function defined as `strlen`
+  is given the library's type: it returns an unsigned int whatever it is
+  declared to return, so `return(-1)` is `MOVW A, #65535` and its symbol's
+  type is 6, not 3 (NOSTRLENRET; ext system.c strlen, `INT16 strlen(...)`;
+  gold u80 b1-b5: strcmp, abs, strspn and others unchanged). Known from
+  -K LIB (at -O 1 too), -K SPEED, and -O 4 unless -K SIZE is given; -O 4
+  -K NOLIB still has it. Probe l79x.
+- From -O 1 a do loop whose body ends in a store to a local that the
+  loop's test alone reads, as the first thing it evaluates, leaves the
+  value in A for the test: the local gets no register (`._SYMBOL
+  "result", V, 2, A, 0`), an earlier store to it goes, and a call's value
+  tested against 0 is tested with `NEGW A` (NODWFWDA, dwfwd.rs; ext
+  i2c_Func.c ACK_Poll, the MB90F591 copy now identical at -O 1; gold u81
+  ap.c a1-a6: not with a continue in the body). Also explains l79t r5's
+  `NEGW A`. Probe l79y.
+- From -O 1 a long local set once to a constant, as a word one already
+  was, has the constant put in its reads' place (`return e` with `e =
+  0UL` before a switch of empty cases is `MOVN A, #0 / ZEXTW`, the local
+  gone) (NOLCLONG; ext nsc_api.c NSCExecute; gold u82 sw.c s1-s5). Then
+  arithmetic with it on another constant, or a cast of it, is folded
+  (`e + 1` stored as `#74566`, `(int)e` as `MOVW _gi, #65535`; NOLCLFOLD,
+  lk.c h2, h5), comparisons not; on the left of a commutative operation
+  it goes to the right (`ADDL A, #5`; NOLCLSWAP, la.c g4). And a long's
+  store is not kept for a constant carried past an if (the -O 1 rule for
+  words; NOCROSSKL, sz.c t2, t3, t5). Open: lk.c h4, h6 (a long constant
+  shifted), h7 at -O 4. Probe l79z.
+- A long multiplied by 0x10000 is `ZEXTW / SWAPW`, as `<< 16` (NOMUL16SW;
+  gold u83 sh.c q2, q7, qa). A word widened and shifted by 16 is extended
+  once (`ZEXTW / SWAPW`, not `ZEXTW / ZEXTW / SWAPW`) at every level, not
+  only -O 0 (NOSHL16ZZO; zz.c z1, z3, z5, z6); a signed word keeps `EXTW /
+  ZEXTW`. A long or widened value in memory shifted or masked by a
+  constant, beside a narrower value in memory widened, is computed first
+  and kept in RL0, on either side of `+ | ^ &`, at every level (NOLOPFIRST1,
+  -O 0 NOLOPFIRST0, right side NOLOPFIRSTR; ord.c o1-o8, ord2.c p1, p6-p8);
+  as the left of a subtraction, the right then goes to RL2 (`MOVL A, RL0 /
+  SUBL A, RL2`; NOLOPFIRSTS, p5). An add or subtract on the left was
+  already right. Probe l80a.
+- With -g from -O 1, an `if` or `switch` that does nothing takes the debug
+  lines given since the last instruction with it: the symbols of locals
+  declared there, the lines of their initializers and the `if`'s own line
+  (a switch's lines up to it; its breaks' lines stay). At the function's
+  start or just after a branch they are dropped; after an instruction
+  they move to the block's end, before the next label or after the next
+  branch, or before the function's closing line; just after a label
+  something jumps to they stay (ext lifegrd.c proceedNMTerror; a label
+  of ours nothing jumps to, as an if arm's, is passed over) (NOEMPTYHEAD,
+  src/emptyhead.rs; gold u84 ve.c,
+  vm.c, vw.c, vk.c; corpus tuner.c tuner_pi_search_check, an empty if
+  starting an arm; ext nsc_api.c NSCExecute). A store the original drops
+  only later (not a constant local_const takes) counts as an instruction
+  (NOEHBAR; vk.c k1, k4 at -O 4: the symbol stays, only the if's line
+  moves). Black-box reading: the original seems to drop the empty
+  statement before its late dead-store pass. A plain nested block's own
+  locals set once to a constant are put in place as the function's are
+  (NOLCNEST; vm.c m4 at -O 1). Open: `switch (a) {}` with no cases (vw.c
+  n3, and its -O 0 test), ve.c w5 (`e = a` copied into the return past an
+  empty if), w6 (`return e + f` of two constants not folded).
+- From -O 1 a parameter (address not taken, a word or less) copied into a
+  local is put in the local's reads' place as a local's would be, past
+  stores to memory and calls (NOPARAMCP; gold u85 cp.c c4, pc.c d2-d5,
+  d9). An if doing nothing (pure test, empty arms) is passed over by that
+  propagation, every known value kept (NOEMPTYIFAV; cp.c c1, c5 and
+  l80b w5); at -O 1 a constant is still counted as carried past it, its
+  store kept as past any if (vk.c k1, k4). A parameter copied into a
+  temporary of ours (a ?:'s) is left (probes l78s, l78t, f04_condst b2).
+  Open: pc.c d1, d7 (the parameter written after the copy: the copy takes
+  the parameter's slot, the parameter a register), d6 and d8 at -O 4.
+  Probe l80c.
+- From -O 1 a word local set once to a constant (local_const): where it
+  meets another constant in arithmetic the result is folded (`g = e + 1`
+  with `e = 5` is `MOVN A, #6`), and a comparison too where it is a value
+  (`return e == 5` is `MOVN A, #1`), not in a test (an if's, a loop's, a
+  ?:'s, && ||), where `if (c & 0x80)` stays as written (NOLCWFOLD,
+  NOLCWCMP; gold u86 wf.c f1-fa, l80d fd; corpus vol.c vol_audio_init).
+  On the left of `+ & | ^` with a value it goes to the right, loaded by
+  `MOVN A, #5 / ADDW A` after the value (not of `*` or `-`) (NOLCWSWAP;
+  gold u86 ko.c, probe l80e). Open: l80d fb, fc, fe (a test made constant
+  so: the original folds it, keeps the if's labels as an ordinary if's,
+  drops the test's line as an empty if's, corpus vol.c vol_audio_init).
+  A value's ?: whose test that folds is the live arm when that is a
+  constant (`return e > 3 ? e + 1 : 0` is `MOVN A, #6`; NOLCWCOND), and
+  the debug lines before its statement go as before an empty if
+  (NOEHCOND; u86 l80d fe, probe l80f). Open there: the original's lines
+  around the value (`._LINE 5 / MOVN A, #6 / ._LINE 5`: ours prints the
+  ?: temporary's line and the return's both before it), and an
+  assignment's ?: with a non-constant live arm (l80f fg). Probes l80d,
+  l80e, l80f.
+- From -O 1, `if (test) return ...;` (no else, nothing called or stored
+  in the test, no && || ?: in it) whose test reads a pointer parameter's
+  word member `p->m`, the same member read again in the plain statements
+  after it (and a tail store, its address included): the member set into
+  a temporary in the test, the later reads made from it (NOPMEMIF; gold
+  u87 gc.c c1, c3, gd.c d2, d3, ff.c g2). Its register: RW4 with the
+  pointer reloaded into RW5 when it is the only local (NOPMIF5); beside
+  other locals a saved one, the scratch for the test's own temporary
+  RW4 and not a local's register before it is set (NOUBPMIF), the
+  local/pointer swap of NOPPLSWAP not made (NOPPLPMIF). Set as an
+  operation's right operand: the left first, then `MOVW RW2, @RW0+8`
+  straight into the register (NOPMSET). A register word on the left of
+  `+` with a member through a pointer held in the frame on the right:
+  the pointer loaded, then the left, the member the operand (NOPMRIGHT;
+  u87 gh.c d2, e1, e2: a named local in RW4 so too). Learnt for plain
+  globals: not kept (d1); a global struct's member is kept (d6), and a
+  global pointer's (d7) too (NOPMIFG, and NOPMRIGHTG for the pointer),
+  and into an else arm when the then arm leaves (NOPMIFE; d5). Open: a
+  parameter compared (d8: the member in RW1, the parameter in RW5, A
+  kept over the branch), `*p` itself (zz.c z2: kept in RW0, saved
+  registers); with -g the original drops the dead last store to `w` in
+  c1 and describes `w` as in the frame. ext fifo.c fifo_push_*: the test
+  there an inlined value function (fifo_is_full), which this does not
+  see into: open. Probes l80g, l80h.
+- From -O 1 too, an if with an else whose then arm is a bare return: not
+  a tail return (its jump to the exit, the exit's label numbered before
+  the if's end), as at -O 0 (NOO1THRET; gold u87 ie.c y1, y5, zz.c z1:
+  the exit's label one lower, a label more taken). Open (old, -O 0 -g):
+  an else-if chain's last bare return given a `BRA` to the exit the
+  original does not write (l80h y5). Probe l80h.
+- Label counts of a loop tested by two (&& or ||), -O 3 and up, learnt
+  from my own probes (gold u87 gv.c, gw.c, gx.c; ext uart.c getch, found
+  when NOO1THRET moved putch's numbers): when the second test is a
+  one-bit field's, the first pass counts the loop like any other (a label
+  fewer, NOCHAINBIT) and the late pass takes no label more ahead of the
+  top (NOLATEAND skipped); with a plain second test, the late bottom
+  copy's spare is not numbered (NOLATEANDB). Open: `||` loops of bit
+  tests still differ in code (gx r5, r6). Probe l80i.
 - Learnt from ext bootloader.c (bisected with my own copies, gold u41):
   once a function containing an `__asm` statement has been compiled, the
   original marks the lines of later empty-bodied loops differently (-O 1
@@ -1980,3 +2280,26 @@ Each is fixed on this branch with the switch named; master still has it:
 - The stale `cond_other` label after a float test (NOFCOTHER).
 - At -O 1 master does not fold `x || 1` on integers (a missed
   optimisation only); NOFKDECIDE.
+
+## A test on a constant, known false (2026-12-17)
+
+`if (0) ...`, `if (3 == 0) ...` from -O 1 with -g; probes m02eh to m06eh
+(mrc-float-kit). `src/emptyhead.rs` and the `NOLITIF` branch in
+`codegen.rs`.
+
+- Labels: the arm left out takes all the labels it would have taken
+  (NOLITGEN, NOLITGENB with an else, NOLITGENE a dead else): it is given
+  and taken back. One label only in the late pass of -O 3 (NOLITLATE).
+- Just after a label also fallen into, the two ends are one label with the
+  later number (NOLITJOIN); an exit label that only such an arm asked for
+  goes to the body's last label (NOEHEXIT).
+- The line: moved to just before the next label or after the next branch;
+  dropped just after a label fallen into, after a branch, at the function's
+  start (register parameters' copies not counted, NOEHPAR), straight after
+  another one, or when it would land after a jump with a label next
+  (NOEHBRA). With no label or branch to come and no exit label it stays in
+  place.
+- Not matched: at -O 3, a label or so per function where such an `if`
+  stands before or in a loop (m03eh rdw, m04eh q6); a dead `while` with a
+  live else-if (m06eh q8); a dead `break` or `continue` repeats its line
+  after the loop (m04eh q9, m05eh r6).

@@ -61,3 +61,9 @@ thread_local! {
     /// The model's data pointers are far (compact, large): set per function.
     pub static FAR_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+thread_local! {
+    /// The kept test values of a step and an else store (NOCSEIFTE): given
+    /// registers before a parameter's copy (NOCTTEORD).
+    pub static CT_TE: std::cell::RefCell<Vec<*const std::cell::RefCell<crate::ast::Var>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
