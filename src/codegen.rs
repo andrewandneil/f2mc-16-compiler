@@ -8540,6 +8540,9 @@ impl<'a> Gen<'a> {
             }
             Stmt::While(c, body, line, cline, bend) if self.level() >= 1 => {
                 self.line(*line);
+                // (-O 3: the line of its top its own, not its test's last
+                // (NOWHTOPLN; gold probe y1e a7))
+                let while_line = if self.loops_late() && std::env::var("NOWHTOPLN").is_err() { Some(*line) } else { None };
                 // (optimized, not late: the variable tested set by the statement
                 // before the last, the last not touching it: its value
                 // known; only the variables set before it counted; NOWPREV2;
@@ -8578,17 +8581,20 @@ impl<'a> Gen<'a> {
                     self.loop_defs = d;
                     self.init_at = Some(at);
                     self.this_loop = Some(s as *const Stmt);
+                    self.rot_for_line = while_line;
                     self.rotated_loop(Some(&p), Some(c), None, body, *cline, *bend);
                 } else if early {
                     let (p2, d2) = prev_stmt2.clone().unwrap();
                     self.loop_defs = d2;
                     self.init_at = Some(self.expr_at_prev);
                     self.this_loop = Some(s as *const Stmt);
+                    self.rot_for_line = while_line;
                     self.rotated_loop(Some(&p2), Some(c), None, body, *cline, *bend);
                 } else {
                 self.loop_defs = block_defs.clone();
                 self.init_at = prev_stmt.as_ref().map(|_| self.expr_at);
                 self.this_loop = Some(s as *const Stmt);
+                self.rot_for_line = while_line;
                 self.rotated_loop(prev_stmt.as_ref(), Some(c), None, body, *cline, *bend);
                 }
             }
@@ -9545,7 +9551,10 @@ impl<'a> Gen<'a> {
         let other_init = std::env::var("NOWFGINIT").is_err() && !always && init.map_or(false, |i| {
             matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
                 let mut hit = false;
-                crate::ast::walk_expr(c.unwrap(), &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || matches!(x.kind, ExprKind::Deref(..)));
+                crate::ast::walk_expr(c.unwrap(), &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w))
+                    // (a read through a pointer: guarded all the same, but for
+                    // a global's kept address (NOWFDEREF; gold probe y1e))
+                    || matches!(&x.kind, ExprKind::Deref(p) if std::env::var("NOWFDEREF").is_ok() || matches!(&strip_casts(p).kind, ExprKind::Var(g) if &*g.borrow().name == ".g")));
                 !hit
             }))
         });
@@ -9598,7 +9607,12 @@ impl<'a> Gen<'a> {
                     },
                     _ => None,
                 };
-                if let (true, Some(v)) = (two, cv) {
+                // (or whose second takes no label of its own, whatever it
+                // tests (NOFIRSTPL; gold probe y1c))
+                let plain = std::env::var("NOFIRSTPL").is_err() && self.chain2_spare(c.unwrap()) == Some(false) && !chain_bit2(c.unwrap());
+                if plain {
+                    self.cnt_save += 1;
+                } else if let (true, Some(v)) = (two, cv) {
                     let mut set = false;
                     let mut chk = |x: &Expr| match &x.kind {
                         ExprKind::IncDec(_, _, y) | ExprKind::Assign(_, y, _) => set |= matches!(&strip_casts(y).kind, ExprKind::Var(w) if Rc::ptr_eq(&v, w)),
@@ -9614,17 +9628,30 @@ impl<'a> Gen<'a> {
         }
         let out_start = self.out.len();
         let mut guard_a: Option<u32> = None;
+        let mut late_or = false;
         let [_ltrue, lend, ltop, lbody] = match self.loop_pre.pop_front() {
             Some(l) => l,
             None if guarded => {
                 self.guard_ph += 2;
+                // (-O 3, late: an || of two whose second takes a label of its
+                // own: that label here, and again at the bottom (NOLATEOR;
+                // gold probe y1c))
+                let sp2 = if std::env::var("NOLATEOR").is_err() { self.chain2_spare(c.unwrap()) } else { None };
+                // (its first decided by the start value: the copy no chain
+                // (af af_merge_heard))
+                let sp2 = sp2.filter(|_| !matches!((&strip_casts(c.unwrap()).kind, ginit), (ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _), Some(i)) if first_test_passes(i, l)));
+                if self.loops_late() && sp2 == Some(true) && matches!(strip_casts(c.unwrap()).kind, ExprKind::Bin(BinOp::LOr, ..)) {
+                    self.label_n += 1;
+                    late_or = true;
+                    LATEOR_ROOT.with(|r| r.set(strip_casts(c.unwrap()) as *const Expr as usize));
+                }
                 let a = self.new_label();
                 guard_a = a[2..].parse().ok();
                 // (-O 3, late: a test joined by && a label more first
                 // (NOLATEAND; gold probes lp a2, a4-a6, sc s1-s4))
                 // (two tests only: three or more owe more, not yet followed)
                 // (a while's: not a for's (mod af))
-                if self.loops_late() && std::env::var("NOLATEAND").is_err() && step.is_none() && matches!(&strip_casts(c.unwrap()).kind, ExprKind::Bin(BinOp::LAnd, l, _) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))) && !chain_bit2(c.unwrap()) {
+                if self.loops_late() && std::env::var("NOLATEAND").is_err() && (step.is_none() || sp2 == Some(true)) && sp2 != Some(false) && matches!(&strip_casts(c.unwrap()).kind, ExprKind::Bin(BinOp::LAnd, l, _) if !matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))) && !chain_bit2(c.unwrap()) {
                     self.label_n += 1;
                     // (and the bottom test's spare none (NOLATEANDB))
                     LATEAND_ROOT.with(|r| r.set((strip_casts(c.unwrap()) as *const Expr as usize, 0)));
@@ -10156,7 +10183,20 @@ impl<'a> Gen<'a> {
                 self.out.push(Line::Dbg("\u{0}volrd".into()));
             }
             let at_g = self.out.len();
+            // (the landing the loop's first label, its top the second
+            // (NOGLANDA; gold probe y1c))
+            let land = if guard_a.is_some() && lbody != lend && std::env::var("NOGLANDA").is_err() && std::env::var("NOGLAND").is_err() { Some(_ltrue.clone()) } else { None };
+            if let Some(n) = land {
+                self.cond_with(g, false, &lend, &n);
+                if self.out[at_g..].iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == n)) {
+                    self.label(&n);
+                    if crate::opt::LXSW.with(|m| m.borrow().contains(&lbody)) {
+                        crate::opt::LXSW.with(|m| m.borrow_mut().insert(n.clone()));
+                    }
+                }
+            } else {
             self.cond_with(g, false, &lend, &lbody);
+            }
             // (a test passed by a jump, `a || b`: to a label ahead of what is
             // set past the test, not to the loop's top (NOGLAND; wrong code
             // before: the hoisted values not set; gold probe x1a))
@@ -10818,6 +10858,7 @@ impl<'a> Gen<'a> {
             None => (ltop, lend),
         };
         self.label(&ltop);
+        let at_bot = self.out.len();
         // (a while entered at its body: its closing line twice
         // at the test, though the test's label goes; NOWSKIPDUP)
         // (so too a for loop's with an empty body (NOFSKIPDUP; ext Slugebn.c clok))
@@ -10986,6 +11027,25 @@ impl<'a> Gen<'a> {
         if (!o3_few || w_first && std::env::var("NOWFBRK").is_err() && has_break(body)) && !aw_nf && !(awr && aw_late) {
             let _ = self.new_label();
         }
+        // (-O 3, a for's two closing lines: after the line of the bottom
+        // test's first operand that has one (NOCLOSEMV; gold probes y1c, y1e))
+        if self.loops_late() && step.is_some() && std::env::var("NOCLOSEMV").is_err() {
+            let is_br = |l: &Line| matches!(l, Line::Br(..));
+            let b = at_bot.min(self.out.len());
+            let seg = &self.out[b..];
+            if let (Some(f), Some(e)) = (seg.iter().position(is_br), seg.iter().rposition(is_br)) {
+                let re = (f..e).find(|&i| crate::opt::is_line(&seg[i]));
+                let tail: Vec<usize> = (e + 1..seg.len()).filter(|&i| crate::opt::is_line(&seg[i])).collect();
+                if let (Some(r), 3) = (re, tail.len()) {
+                    let y = self.out.remove(b + tail[2]);
+                    let x = self.out.remove(b + tail[1]);
+                    // (ahead of the label that line is at)
+                    let at = if matches!(self.out[b + r - 1], Line::Label(_)) { b + r - 1 } else { b + r + 1 };
+                    self.out.insert(at, x);
+                    self.out.insert(at + 1, y);
+                }
+            }
+        }
         self.label(&lend);
         self.end_brk = None;
         if let Some(l) = lbrk {
@@ -11015,7 +11075,7 @@ impl<'a> Gen<'a> {
         // before the exit's, a known-true lead's dropped one just after the
         // guard's first; with an empty body the step's label the top's
         // (NOGLREN; gold probe ela))
-        if self.loops_late() && step.is_some() && std::env::var("NOGLREN").is_err() {
+        if self.loops_late() && (step.is_some() || late_or) && std::env::var("NOGLREN").is_err() {
             let mut map: std::collections::HashMap<String, String> = Default::default();
             if let (Some((_, pe)), Some(c), Some(a)) = (&guard_names, chain_c, guard_a) {
                 let _ = pe;
@@ -12041,6 +12101,9 @@ impl<'a> Gen<'a> {
                     if matches!(self.f.as_ref().unwrap().breaks.last(), Some(None)) {
                         *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
                     }
+                } else if two && LATEOR_ROOT.with(|r| r.get()) == strip_casts(unsafe { &*root }) as *const Expr as usize {
+                    LATEOR_ROOT.with(|r| r.set(0));
+                    self.owner[k].0 = self.new_label();
                 } else if std::env::var("NOORXLATE").is_err() && self.in_late && two && ctx_ok || and2 {
                     if std::env::var("DBGORX").is_ok() && !and2 { eprintln!("ORX none line {} ctx={:?}", unsafe { &*root }.line, self.orx_ctx); }
                     self.owner[k].0.clear();
@@ -12051,6 +12114,18 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+    }
+
+    /// A test of two joined by && or ||, neither a chain: whether its second
+    /// takes a label of its own (as `reserve` gives it one).
+    fn chain2_spare(&self, c: &Expr) -> Option<bool> {
+        let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) = &strip_casts(c).kind else { return None };
+        if [l, r].iter().any(|x| matches!(strip_casts(x).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))) {
+            return None;
+        }
+        let bit = { let mut x = strip_casts(r); while let ExprKind::Un(UnOp::LNot, y) = &x.kind { x = strip_casts(y); } matches!(x.kind, ExprKind::Member(_, _, _, Some((_, 1)))) };
+        let vol = matches!(&strip_casts(r).kind, ExprKind::Var(v) if v.borrow().ty.q & Q_VOLATILE != 0);
+        Some(!bit && (self.byte_op(r) || mem_ref(r) || arith_op(r) || vol))
     }
 
     /// An operation applied to a (promoted) byte value.
@@ -39360,6 +39435,7 @@ fn fbyte_test(e: &Expr) -> Option<(BinOp, Expr)> {
 thread_local! {
     /// (-O 3, late: a loop's && test whose first label was counted
     /// already: its root)
+    static LATEOR_ROOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LATEAND_ROOT: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 

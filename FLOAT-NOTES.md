@@ -2391,9 +2391,18 @@ gains.
 - The copied entry test: inside `&&` and `||` a constant goes on the right and
   a decided comparison is dropped (`NOGFOLD`); an `||` one of whose tests the
   start value passes is known to pass (`NOFTPOR`; probe y1a).
-- Open, -O 3: labels of two-part loop tests (probe y1c: ours one more in each
-  pass where the second part takes no label of its own), and the loop's closing
-  lines, which the original puts before a second part with a line of its own.
+- -O 3, loop tests of two parts (probe y1c, all 108 forms): in the first pass
+  a label fewer when the second part takes none of its own (`NOFIRSTPL`); in
+  the late pass an `||`'s landing is the loop's first label (`NOGLANDA`) and
+  the second part's own label is counted at both copies (`NOLATEOR`). Open: a
+  volatile second part, one label too many at the end.
+- -O 3, the two closing lines of a `for` go after the line of the bottom
+  test's first operand that has one (`NOCLOSEMV`), a `while`'s top has the
+  `while`'s own line (`NOWHTOPLN`), and a `while` testing through a pointer is
+  guarded too (`NOWFDEREF`; probe y1e). The constant start value is not set
+  past a test with a line marker inside it (src/gsink.rs).
+- Not our wrong code: memgen 178 LARGE -O 3 and 139 LARGE are too big for
+  their memory. The linker now says so (E4364L, W1306L, W1308L).
 - Open from -O 1 (probe x5j): `a + b > 3 || a + b < 5` keeps the sum in a
   register.
 - Wrong code fixed, COMPACT and LARGE: a call's result put straight into a

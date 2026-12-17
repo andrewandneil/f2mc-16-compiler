@@ -115,6 +115,13 @@ pub fn run(b: &mut Vec<Line>) {
         if !a_free(&b[e + 1..m]) {
             continue;
         }
+        // (not past a test of more than one line: one between its operands
+        // (gold probe y1e a1, a4))
+        let first = (e + 1..m).find(|&i| !matches!(b[i], Line::Dbg(_))).unwrap_or(m);
+        let last = code(b, m).unwrap_or(first);
+        if (first..last).any(|i| crate::opt::is_line(&b[i])) {
+            continue;
+        }
         let labels: HashMap<&str, usize> = b.iter().enumerate().filter_map(|(i, l)| if let Line::Label(t) = l { Some((t.as_str(), i)) } else { None }).collect();
         // (a label inside reached only from inside; every way out leaves the
         // value unread)

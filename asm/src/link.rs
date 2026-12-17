@@ -110,8 +110,7 @@ fn align_up(a: u32, al: u32) -> u32 {
 pub fn link(objs: &[Object], opt: &Options) -> Linked {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    // located sections: a name given twice (W1307L, once a name), then each
-    // pair that overlaps, by start address, ties in object order (W1308L)
+    // located sections: a name given twice (W1307L, once a name)
     // (vector probes twofiles, reset8, defvect2: FLNK907S's messages)
     {
         let mut loc: Vec<(u32, u32, &str)> = Vec::new();
@@ -135,16 +134,6 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
         }
         for n in dup {
             warnings.push(format!("*** W1307L: Duplicate section name exist ({})", n));
-        }
-        loc.sort_by_key(|x| x.0);
-        for i in 0..loc.len() {
-            for j in i + 1..loc.len() {
-                let (a, sa, na) = loc[i];
-                let (b, sb, nb) = loc[j];
-                if sa > 0 && sb > 0 && b < a + sa && a < b + sb {
-                    warnings.push(format!("*** W1308L: Overlap located section ({}, {})", na, nb));
-                }
-            }
         }
     }
 
@@ -247,6 +236,32 @@ pub fn link(objs: &[Object], opt: &Options) -> Linked {
             let mut c = comb[k].clone();
             cursor = place(&mut c, cursor, &mut piece_addr);
             comb[k] = c;
+        }
+    }
+    // a section over the end of its 64 KB bank (E4364L) or of memory
+    // (W1306L); then each pair that overlaps, located or placed, by start
+    // address, ties in object order (W1308L). One wholly past the end:
+    // FLNK907S says nothing
+    for c in &comb {
+        let (a, end) = (c.addr.unwrap_or(0) as u64, c.addr.unwrap_or(0) as u64 + c.size as u64);
+        if c.size > 0 && a <= 0xFF_FFFF && (a & 0xFFFF) + c.size as u64 > 0x1_0000 {
+            errors.push(format!("*** E4364L: Exceeded maximum bank address ({})", c.name));
+            if end > 0x100_0000 {
+                warnings.push(format!("*** W1306L: Exceeded maximum address ({})", c.name));
+            }
+        }
+    }
+    {
+        let mut by_addr: Vec<(u32, u32, &str)> = comb.iter().filter(|c| c.size > 0).map(|c| {
+            // (what runs over the bank's end not counted (link probe 3))
+            let a = c.addr.unwrap_or(0);
+            (a, c.size.min(0x1_0000 - (a & 0xFFFF)), c.name.as_str())
+        }).collect();
+        by_addr.sort_by_key(|x| x.0);
+        for (i, &(a, sa, na)) in by_addr.iter().enumerate() {
+            for &(_, _, nb) in by_addr[i + 1..].iter().take_while(|x| x.0 < a + sa) {
+                warnings.push(format!("*** W1308L: Overlap located section ({}, {})", na, nb));
+            }
         }
     }
     // section starts by name, for section names used as terms
