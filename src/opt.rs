@@ -4668,6 +4668,11 @@ fn cross_jump_x(mut body: Vec<Line>, only_bra: bool) -> Vec<Line> {
             if preds.len() < 2 {
                 continue;
             }
+            // (a loop's top: not at -O 3 (NOXJTOP3; gold probe m08ln e2, e4))
+            let ltop = preds.iter().any(|&p| p > i);
+            if ltop && OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOXJTOP3").is_err() {
+                continue;
+            }
             // each one's instructions back from its end
             let tail = |end: usize| -> Vec<usize> {
                 let mut v = vec![];
@@ -4760,7 +4765,10 @@ fn cross_jump_x(mut body: Vec<Line>, only_bra: bool) -> Vec<Line> {
             }
             // after the label's first line marker
             let mut at = i + 1;
-            if matches!(body.get(at), Some(Line::Dbg(d)) if d.contains("._LINE")) {
+            if ltop && std::env::var("NOXJTOPLN").is_err() {
+                // (a loop's top: ahead of its line (NOXJTOPLN; gold probe
+                // m08ln e2, e4))
+            } else if matches!(body.get(at), Some(Line::Dbg(d)) if d.contains("._LINE")) {
                 at += 1;
             } else if body[at..].iter().all(|l| matches!(l, Line::Dbg(_))) {
                 // (at the function's end: after the closing line, put out later)
@@ -14837,6 +14845,12 @@ fn dead_in(v: &[Stmt], k: VKey) -> Option<bool> {
     for x in v {
         if store(x) {
             return Some(true);
+        }
+        // (a for loop's init the store (NOPDEADFOR; gold probe m10pa d1))
+        if let Stmt::For(Some(Expr { kind: ExprKind::Assign(None, l, r), .. }), ..) = x {
+            if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k) && !mentions(r, k) && std::env::var("NOPDEADFOR").is_err() {
+                return Some(true);
+            }
         }
         if met(x) {
             // (NOPDEADIF; gold u77 cw.c w5)

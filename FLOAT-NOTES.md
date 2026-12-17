@@ -2303,3 +2303,37 @@ Each is fixed on this branch with the switch named; master still has it:
   stands before or in a loop (m03eh rdw, m04eh q6); a dead `while` with a
   live else-if (m06eh q8); a dead `break` or `continue` repeats its line
   after the loop (m04eh q9, m05eh r6).
+
+## Loops round a loop unrolled whole (2026-12-17)
+
+Probe m07un, exact at -O 3, -O 4 and -K SPEED. A loop holding one that was
+unrolled whole is not itself unrolled (NOUNRNEST). The copies' lines are
+given at -O 3 as at -O 4 (NOINLNMARK), and when the inner loop ends the
+body the outer loop's closing pair of lines is left out (NOUNRLASTW).
+
+## Loop lines and tops (2026-12-17)
+
+Probes m08ln (exact at -O 1) and m09ln.
+
+- -O 1: `while (1)` has no closing line after its jump back where `for (;;)`
+  has none (NOW1NOLN).
+- -O 1: a while whose body ends in a while loop gives no closing line before
+  its test (NOENDLOOPLN). Open: one ending in a do loop, whose own last line
+  goes instead (m09ln c6); a for with a step, its pair of lines (c5).
+- Code shared by a loop's top and the way into it (cross_jump): put ahead
+  of the top's line at -O 1 (NOXJTOPLN), not shared at all at -O 3
+  (NOXJTOP3).
+- -O 3: a while after a set of something its test doesn't read is guarded
+  (NOWFGINIT).
+- Counting: a function's parameter symbols are printed just before it, so
+  one whose registers differ spoils the one before it too. 27 of the 284
+  ext functions differing at -O 1 are only that.
+
+## Parameters written in the function (2026-12-17)
+
+Probe m10pa. A parameter first met as a for loop's init is not loaded on
+entry (NOPDEADFOR, d1). Open: from -O 1 the original follows a parameter's
+value as a local's (d3, d7: `i = 4; b(i); b(i);` passes 4 twice, no store
+left; d5: `i = gi` read again as gi). Letting local_const take parameters
+gets the reads but leaves the store and its register; no ext function
+gains.

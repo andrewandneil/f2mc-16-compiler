@@ -9137,7 +9137,17 @@ impl<'a> Gen<'a> {
         // (a test stepping a variable: guarded too)
         // (a while nothing set before in its block (an arm's first
         // statement): guarded too (NOWFGUARD))
-        let w_first = std::env::var("NOWFGUARD").is_err() && self.loops_late() && !always && step.is_none() && init.is_none() && !inv;
+        // (or a set of something its test doesn't read (NOWFGINIT; gold
+        // probe m09ln c2, c3 at -O 3))
+        let other_init = std::env::var("NOWFGINIT").is_err() && !always && init.map_or(false, |i| {
+            matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
+                let mut hit = false;
+                crate::ast::walk_expr(c.unwrap(), &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || matches!(x.kind, ExprKind::Deref(..)));
+                !hit
+            }))
+        });
+        if std::env::var("DBGWF").is_ok() { eprintln!("WF init={} other={} step={}", init.is_some(), other_init, step.is_some()); }
+        let w_first = std::env::var("NOWFGUARD").is_err() && self.loops_late() && !always && step.is_none() && (init.is_none() || other_init) && !inv;
         let se_test = std::env::var("NOSEGUARD").is_err() && self.loops_late() && !always && step.is_none() && { let mut x = false; crate::ast::walk_expr(c.unwrap(), &mut |e| x |= matches!(e.kind, ExprKind::IncDec(_, false, _))); x }
             || w_first
             // (a test calling a function: guarded too (NOCALLGUARD; gold
@@ -9956,7 +9966,7 @@ impl<'a> Gen<'a> {
         // (-O 3, numbered again late: a counted loop the original unrolls:
         // the labels of its other copies)
         if std::env::var("NOUNRF").is_err() && self.in_late {
-            if let Some(f) = unroll_factor(init, c, step).filter(|_| count_loops(body) == 0 && !(std::env::var("NOUNRBRK").is_err() && all_breaks(body) > 0)
+            if let Some(f) = unroll_factor(init, c, step).filter(|_| count_loops(body) == 0 && !(std::env::var("NOUNRNEST").is_err() && crate::funroll::holds_unrolled(body)) && !(std::env::var("NOUNRBRK").is_err() && all_breaks(body) > 0)
                 // (nor one left by a return (NOUNRRET; gold probe so h1, ext
                 // font.c font_getChar))
                 && !(std::env::var("NOUNRRET").is_err() && stmt_has_return(body))) {
@@ -10154,7 +10164,17 @@ impl<'a> Gen<'a> {
                 let i = i + at_body.saturating_sub(4);
                 self.out.insert(i, Line::Dbg(format!("._LINE\t0, {}", cline)));
             }
-        } else {
+        } else if !(std::env::var("NOENDLOOPLN").is_err() && self.level() >= 1 && !self.loops_late() && step.is_none() && c.is_some() && {
+            // (a while whose body ends in a while loop: no closing
+            // line before its test (NOENDLOOPLN; gold probes m08ln c3-c5,
+            // m09ln c1-c4, c8))
+            let mut e = body;
+            while let Stmt::Block(v, ..) = e {
+                let Some(x) = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))) else { break };
+                e = x;
+            }
+            matches!(e, Stmt::While(..))
+        }) {
             self.line(bend);
         }
         // (optimized: the step reached only by one continue, the code
@@ -10338,7 +10358,9 @@ impl<'a> Gen<'a> {
         }
         // (the body's last if joined right before the step: no markers; NOO3SJ)
         // (nor when the body ends in a loop made unrolled (NOUNRLAST))
-        let unr_last = std::env::var("NOUNRLAST").is_err() && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::For(i, ..)) if unr_of(i.as_ref()).is_some());
+        let unr_last = std::env::var("NOUNRLAST").is_err() && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::For(i, ..)) if unr_of(i.as_ref()).is_some())
+            // (or unrolled whole (NOUNRLASTW; gold probe m07un))
+            || std::env::var("NOUNRLASTW").is_err() && crate::funroll::ends_unrolled(body);
         // (-O 1 and up: a for with a step and an empty body: no markers, no
         // closing line again (NOEMPTYST; gold probe ela))
         let empty_step = std::env::var("NOEMPTYST").is_err() && step.is_some() && stmt_empty(body);
@@ -10352,7 +10374,9 @@ impl<'a> Gen<'a> {
         // (no test at all: nothing after the jump back)
         // (unless the body falls through to the jump back and is left only
         // by a return: its closing line after it too (NOFORRETLN; msg_idle))
-        let ret_only = std::env::var("NOFORRETLN").is_err() && !self.loops_late() && c.is_none() && stmt_falls(body) && brk.is_none() && !cont_used && {
+        // (`while (1)` too (NOW1NOLN; gold probe m08ln c7-e5))
+        let forever = c.is_none() || std::env::var("NOW1NOLN").is_err() && !self.loops_late() && c.map_or(false, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0));
+        let ret_only = std::env::var("NOFORRETLN").is_err() && !self.loops_late() && forever && stmt_falls(body) && brk.is_none() && !cont_used && {
             fn ret(s: &Stmt) -> bool {
                 match s {
                     Stmt::Return(..) => true,
@@ -10368,9 +10392,9 @@ impl<'a> Gen<'a> {
         let mid = std::env::var("NOFORMIDLN").is_err() && !self.loops_late() && me_stmt.map_or(false, |p| p != self.fn_last);
         // (-O 1: nor when the body ends in a plain statement (NOFORXLN;
         // gold probe fe a3, ie m5))
-        let x_last = std::env::var("NOFORXLN").is_err() && !self.loops_late() && c.is_none() && brk.is_none() && !cont_used
+        let x_last = std::env::var("NOFORXLN").is_err() && !self.loops_late() && forever && brk.is_none() && !cont_used
             && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::Expr(_)));
-        if (!(c.is_none() && std::env::var("NOFORNOLN").is_err()) || ret_only || mid || x_last) && !aw_empty {
+        if (!(forever && std::env::var("NOFORNOLN").is_err()) || ret_only || mid || x_last) && !aw_empty {
             self.line(x);
         }
         // (an empty body's closing line once more; so too a bare `;` body's
@@ -37670,6 +37694,9 @@ fn unroll_prep(s: &mut Stmt, out: &mut Vec<VarRef>) {
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => unroll_prep(b, out),
         Stmt::For(init, c, step, body, ..) => {
             unroll_prep(body, out);
+            if std::env::var("NOUNRNEST").is_err() && crate::funroll::holds_unrolled(body) {
+                return;
+            }
             // (`for (v = 0; v < n; v++)`, n a variable: counted down from
             // n as the original's while (NOUNRFV))
             if std::env::var("NOUNRFV").is_err() {

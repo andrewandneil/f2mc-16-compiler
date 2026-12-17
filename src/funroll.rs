@@ -23,6 +23,26 @@ pub const UNR_LATE1: u32 = u32::MAX - 146;
 pub const UNR_LATE2: u32 = u32::MAX - 147;
 pub const UNR_LATE_END: u32 = u32::MAX - 148;
 
+/// A loop's body holding a loop unrolled whole: the loop itself is not
+/// unrolled (NOUNRNEST; gold probe m07un a1-a6).
+pub fn holds_unrolled(s: &Stmt) -> bool {
+    match s {
+        Stmt::Empty(l) => *l == UNR_SKIP2,
+        Stmt::Block(v, ..) => v.iter().any(holds_unrolled),
+        Stmt::If(_, a, b, _) => holds_unrolled(a) || b.as_ref().map_or(false, |b| holds_unrolled(b)),
+        Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => holds_unrolled(b),
+        _ => false,
+    }
+}
+
+/// A body whose last statement is a loop unrolled whole.
+pub fn ends_unrolled(s: &Stmt) -> bool {
+    match s {
+        Stmt::Block(v, ..) => v.iter().any(|x| matches!(x, Stmt::Empty(l) if *l == UNR_SKIP2)) || v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, ends_unrolled),
+        _ => false,
+    }
+}
+
 thread_local! {
     /// The for loops made from whiles: their (while, step, last) lines.
     static WHILE_FORS: std::cell::RefCell<Vec<(u32, u32, u32)>> = const { std::cell::RefCell::new(vec![]) };
@@ -405,11 +425,10 @@ fn go(s: &mut Stmt, whole: &Stmt, inl: bool) {
     // (the lines, as the original marks them: the init's; each copy's
     // own, then the body's last; then the body's last and the step's
     // once for each time round (probe l78d m1, m2 with -g))
-    // (in another loop at -O 3, none: the marks keep cse_block from
-    // sharing `i * 2` over the copies, which the original does at -O 3
-    // but not at -O 4 (probe l78b v03); its marks are the same at both,
-    // so at -O 3 only the -g lines differ: open)
-    let ln = std::env::var("NOFULLUNRLN").is_err() && (!inl || crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4);
+    // (in another loop at -O 3 too (NOINLNMARK; gold probe m07un); the
+    // marks keep cse_block from sharing `i * 2` over the copies, which the
+    // original does at -O 3 but not at -O 4: probe l78b v03, open)
+    let ln = std::env::var("NOFULLUNRLN").is_err() && (!inl || std::env::var("NOINLNMARK").is_err() || crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4);
     // (an empty body: the init's line alone (NOFULLUNREMP; gold u36 c.c c3,
     // c4 at -O 3))
     fn bare(s: &Stmt) -> bool {

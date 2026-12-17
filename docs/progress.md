@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **17 December 2026**, at commit `dd79fe5`.
+Snapshot taken on **17 December 2026**, at commit `6070127`.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -64,10 +64,10 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 159/171 | 846/846 (100%) |
-| `-O 1` | 90/171 | 488/780 (63%) |
+| `-O 1` | 92/171 | 492/780 (63%) |
 | `-O 3` | 89/171 | 431/780 (55%) |
 | `-O 4` | 89/170 | 419/764 (55%) |
-| `-K SIZE` | 90/171 | 480/780 (62%) |
+| `-K SIZE` | 92/171 | 484/780 (62%) |
 | `-K SPEED` | 89/170 | 419/764 (55%) |
 
 The file column ignores only the `._FILE` line, which holds the source's
