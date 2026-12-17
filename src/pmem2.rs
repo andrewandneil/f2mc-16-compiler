@@ -235,6 +235,19 @@ fn if_exit(v: &mut Vec<Stmt>, whole: &Stmt, out: &mut Vec<VarRef>) {
     }
 }
 
+/// An assignment to `k` or a step of it somewhere in `e`.
+fn expr_sets(e: &Expr, k: &(VKey, String)) -> bool {
+    let mut h = false;
+    walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { h |= gkey(strip(l)).as_ref() == Some(k) });
+    h
+}
+
+fn sets_key(s: &Stmt, k: &(VKey, String)) -> bool {
+    let mut h = false;
+    crate::opt::each_expr(s, &mut |e| h |= expr_sets(e, k));
+    h
+}
+
 /// if_exit's work for one test and the run after it; the run's length.
 fn apply_exit(c: &mut Expr, run: &mut [Stmt], whole: &Stmt, out: &mut Vec<VarRef>) -> usize {
     let mut end = 0;
@@ -253,7 +266,18 @@ fn apply_exit(c: &mut Expr, run: &mut [Stmt], whole: &Stmt, out: &mut Vec<VarRef
             continue;
         }
         let has = |s: &Stmt| { let mut h = false; crate::opt::each_expr(s, &mut |e| walk_expr(e, &mut |x| h |= gkey(x).as_ref() == Some(&k))); h };
-        if !run[..last].iter().any(has) {
+        // (read again before it is stored to, or by that store)
+        let read = if std::env::var("NOPMIFST").is_ok() {
+            run[..last].iter().any(has)
+        } else {
+            let n = run[..last].iter().position(|s| sets_key(s, &k)).unwrap_or(last);
+            run[..n].iter().any(has) || run[..last].get(n).is_some_and(|s| matches!(s, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(None, l, r) if gkey(l).as_ref() == Some(&k) && !expr_sets(r, &k) && {
+                let mut h = false;
+                walk_expr(r, &mut |x| h |= gkey(x).as_ref() == Some(&k));
+                h
+            })))
+        };
+        if !read {
             continue;
         }
         let mut tv = atemp(&m.ty.unqual());
@@ -274,6 +298,20 @@ fn apply_exit(c: &mut Expr, run: &mut [Stmt], whole: &Stmt, out: &mut Vec<VarRef
         });
         f(c);
         for s in run[..last].iter_mut() {
+            // (the member itself stored to: what is stored made from the kept
+            // value, the store to memory, and the last to use it (NOPMIFST;
+            // wrong code before: `if (s.v == 5) return 0; s.v = 1;` set the
+            // temporary alone; memgen m308, gold probe x3b))
+            if std::env::var("NOPMIFST").is_err() && sets_key(s, &k) {
+                if let Stmt::Expr(e) = s {
+                    if let ExprKind::Assign(None, l, r) = &mut e.kind {
+                        if gkey(l).as_ref() == Some(&k) && !expr_sets(r, &k) {
+                            f(r);
+                        }
+                    }
+                }
+                break;
+            }
             stmt_exprs_mut(s, &mut f);
         }
         if let ExprKind::Var(x) = &tv.kind {

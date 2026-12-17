@@ -13866,6 +13866,11 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
         body.insert(i, l);
     }
     // (only the slots used: a pair whose words held nothing live adds none)
+    // (one used past one that is not: room up to it (NOLSPILLTOP; memgen
+    // m270: the second pair's slot below the frame, a saved register lost))
+    if std::env::var("NOLSPILLTOP").is_err() {
+        return 4 * slot_used.iter().rposition(|u| *u).map_or(0, |k| k as i32 + 1);
+    }
     4 * slot_used.iter().filter(|u| **u).count() as i32
 }
 

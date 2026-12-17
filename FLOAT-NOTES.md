@@ -2369,3 +2369,10 @@ gains.
   compare leading `n < 3 && p || q` is not dropped by ours.
 - RW4 to RW7 take no symbol as displacement. The original keeps such an index
   in the frame (probe x2a); ours makes the function again (`NOLEGSYM2`).
+- A struct's member kept in a register past `if (s.v == 5) return ...;` is
+  used by the next store to that member for its value only, and not after it
+  (`NOPMIFST`; probes x3a, x3b). Before, the store itself was lost.
+- `p->m op= c ? x : y` at -O 0: the frame holds, from the top, the pointer,
+  the old value, the outer ?: and the inner ones below it (`NOCSPIN`,
+  `NOCSPSUB`, `NOCSPNEAR`; probes x4a, x4b). Open: `*=`, a byte member, and
+  `*p -=` through a plain pointer.

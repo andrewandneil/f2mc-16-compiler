@@ -24710,9 +24710,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
         }
         if let (Some(bop), Some((p, d))) = (op, cond_spill_member(l).filter(|_| cond_spill_compound(l, r))) {
-            if matches!(bop, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) && !want && !self.f16 {
-                let vs = self.spill_slot_n(1);
-                let asl = self.spill_slot_n(2);
+            if (matches!(bop, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) || bop == BinOp::Sub && strip_casts(r).ty.size(&self.m) == 2 && std::env::var("NOCSPSUB").is_err()) && !want && !self.f16 {
+                // (past the ?:s' inside, the innermost's lowest (NOCSPIN;
+                // wrong code before: the old value lost in an inner one's
+                // slot; memgen m306, gold probe x4a))
+                let it = if std::env::var("NOCSPIN").is_err() { inner_temps(strip_casts(r)) } else { 0 };
+                let vs = self.spill_slot_n(1 + it);
+                let asl = self.spill_slot_n(2 + it);
                 let p = p.clone();
                 self.ev(&p);
                 self.store_mem(&asl, &p.ty);
@@ -24723,12 +24727,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.load_mem(&Mem::RegL(0, d), &ty);
                 self.store_mem(&vs, &Ty::int());
                 let c = strip_casts(r);
+                self.cond_swap = it;
                 let t = self.cond_to_temp(c);
+                self.cond_swap = 0;
                 self.f.as_mut().unwrap().temp_next += 2;
                 self.emit("MOVL", &format!("A, {}", asl.fmt()));
                 self.emit("MOVL", "RL0, A");
                 let ins = match bop {
                     BinOp::Add => "ADDW",
+                    BinOp::Sub => "SUBW",
                     BinOp::And => "ANDW",
                     BinOp::Or => "ORW",
                     _ => "XORW",
@@ -24739,12 +24746,18 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return;
             }
         }
-        if let (Some(bop), true) = (op, cond_spill_compound(l, r) && matches!(l.kind, ExprKind::Deref(_))) {
-            if matches!(bop, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) && sz >= 2 {
-                let ExprKind::Deref(p0) = &l.kind else { unreachable!() };
-                let (p, d) = split_disp(p0);
-                let vs = self.spill_slot_n(1);
-                let asl = self.spill_slot_n(2);
+        if let (Some(bop), true) = (op, cond_spill_compound(l, r) && (matches!(l.kind, ExprKind::Deref(_)) || cond_spill_near(l).is_some())) {
+            if (matches!(bop, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) || bop == BinOp::Sub && sz == 2 && strip_casts(r).ty.size(&self.m) == 2 && std::env::var("NOCSPSUB").is_err()) && sz >= 2 {
+                let (p, d) = match &l.kind {
+                    ExprKind::Deref(p0) => split_disp(p0),
+                    _ => cond_spill_near(l).unwrap(),
+                };
+                // (past the ?:s' inside, the innermost's lowest (NOCSPIN;
+                // wrong code before: the old value lost in an inner one's
+                // slot; memgen m306, gold probe x4a))
+                let it = if std::env::var("NOCSPIN").is_err() { inner_temps(strip_casts(r)) } else { 0 };
+                let vs = self.spill_slot_n(1 + it);
+                let asl = self.spill_slot_n(2 + it);
                 let farp = p.ty.is_far_ptr(&self.m);
                 if farp && self.f16 {
                     self.emit("???", "far ?: compound (F2MC-16F)");
@@ -24767,7 +24780,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.load_mem(&dm, &ty);
                 self.store_mem(&vs, &ty);
                 let c = strip_casts(r);
+                self.cond_swap = it;
                 let t = self.cond_to_temp(c);
+                self.cond_swap = 0;
                 self.f.as_mut().unwrap().temp_next += 2;
                 if farp {
                     if sz != 4 {
@@ -24782,6 +24797,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 }
                 let ins = match bop {
                     BinOp::Add => "ADD",
+                    BinOp::Sub => "SUB",
                     BinOp::And => "AND",
                     BinOp::Or => "OR",
                     _ => "XOR",
@@ -28222,6 +28238,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             };
                             let ins = format!("{}L", rmw_ins(if help.is_empty() { bop } else { BinOp::Add }, 2).trim_end_matches('W'));
                             let (tm, lab) = (self.taken_mask, self.label_n);
+                            let tn = self.f.as_ref().map_or(0, |f| f.temp_next);
                             self.out.truncate(n - 3);
                             for k in [0, 1, 4, 5] {
                                 self.use_reg(k);
@@ -28257,6 +28274,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 } else {
                                     self.out.truncate(at);
                                     self.label_n = lab;
+                                    // (a ?:'s temporary taken once (NOFRLTN; memgen m274))
+                                    if let (Some(f), true) = (self.f.as_mut(), std::env::var("NOFRLTN").is_err()) {
+                                        f.temp_next = tn;
+                                    }
                                 }
                             }
                             if !done {
@@ -35761,7 +35782,7 @@ fn cond_spill_compound(l: &Expr, r: &Expr) -> bool {
     !(l.ty.is_float() && float::pinw_case(l, r))
     && matches!(strip_casts(r).kind, ExprKind::Cond(..))
         && (matches!(&l.kind, ExprKind::Deref(p) if matches!(split_disp(p).0.kind, ExprKind::Var(_)) && split_disp(p).0.ty.is_ptr())
-            || cond_spill_member(l).is_some())
+            || cond_spill_member(l).is_some() || cond_spill_near(l).is_some())
 }
 
 /// far_cst's ?: : through a conversion of a long ?: to a word too
@@ -35824,6 +35845,22 @@ fn cond_spill_member(l: &Expr) -> Option<(&Expr, i32)> {
     let (b, d) = split_disp(p);
     let m = Model { far_data: true, ..Model::default() };
     if !matches!(b.kind, ExprKind::Var(_)) || !b.ty.is_far_ptr(&m) || !matches!(l.ty.size(&m), 1 | 2) || !l.ty.is_integer() {
+        return None;
+    }
+    Some((b, d + *off as i32))
+}
+
+/// (-O 0, near data: a word member through a pointer variable likewise
+/// (NOCSPNEAR; gold probe x4a))
+fn cond_spill_near(l: &Expr) -> Option<(&Expr, i32)> {
+    if FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) || crate::opt::OPT_LEVEL.with(|l| l.get()) != 0 || std::env::var("NOCSPNEAR").is_ok() {
+        return None;
+    }
+    let ExprKind::Member(x, _, off, None) = &l.kind else { return None };
+    let ExprKind::Deref(p) = &x.kind else { return None };
+    let (b, d) = split_disp(p);
+    let m = Model::default();
+    if !matches!(b.kind, ExprKind::Var(_)) || b.ty.is_far_ptr(&m) || !matches!(l.ty.size(&m), 2 | 4) || !l.ty.is_integer() {
         return None;
     }
     Some((b, d + *off as i32))
