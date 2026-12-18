@@ -2976,3 +2976,25 @@ through the copy as `OR @RW1+4, A`).
   after, against 2 and 2; for a compare loop, one fewer on each side. Our
   layout matches the original only for files without asm. Probe flavour
   O1B in fp.py adds `-T p,-B`, the ext runs' `//` comment option.
+- A struct returned, optimised: as at -O 0 (NORETSA), a computed source
+  address goes into RW0 first, then the caller's buffer address. A single
+  MOVEA from a register index goes into that register, dead after
+  (`MOVEA RW0, @RW0+_tab`; NORETSAO; gold probe gl100 r1-r9, ext sdo.c
+  getSDOerror, gl86 g1). Runtime test smg s18.
+  This also fixes wrong code in all earlier builds (MEDIUM, -O 1 and up).
+  The buffer's address was loaded into A first, and the source address
+  built after it. When that took two loads (`tab[i + j]`, or a 10-byte
+  stride's `MOVN A, #10 ; MOV A, @RW3+6`), the second push lost the buffer
+  address from AH, so MOVSI copied to a wrong place. Master fails s18 at
+  -O 1, -O 3 and -K SIZE.
+- A local's constant, or a copy of another plain local, forwarded into its
+  next op= or `j = j op x` (Add, Or, Xor, Mul) when only expression
+  statements come between: `j = 5; i = get(); j += i;` becomes `i = get();
+  j = i + 5;`. The store is dropped and its line kept. The local still
+  counts as across a call when one came between (NOKOPASS, NOKOPCOPY,
+  NOKOPPLAIN, NOKOPAC; gold probe gl101 k3, k5, k8). Not with a constant
+  right-hand side: corpus tuner.c `x = 0xE0; x |= 0x12;` keeps both.
+  Open: k2 and k7, where i is weighted 2 against the original's 3 because
+  its set merges into the next statement; and k1 (ext smtp_client.c
+  smtpc_sendbody), where the original forwards across an `if (..)
+  return;` but keeps the store. Runtime test smg s19.

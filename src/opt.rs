@@ -238,6 +238,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOLCONST").is_err() {
         local_const(&mut body);
     }
+    if std::env::var("NOKOPASS").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 {
+        const_opassign(&mut body);
+    }
     if std::env::var("NOSTOPMERGE").is_err() {
         store_op_merge(&mut body);
     }
@@ -529,6 +532,131 @@ pub(crate) fn lc_line(l: u32) -> bool {
 /// A line of a statement with a ?: local_const folded.
 pub(crate) fn lc_cond(l: u32) -> bool {
     LC_CONDS.with(|m| m.borrow().contains(&l))
+}
+
+/// `j = c; ...; j op= x` (nothing between reading or writing j): the
+/// op= made `j = x op c`, folded; the constant's store dropped when only
+/// expression statements come between (NOKOPASS; ext smtp_client.c
+/// smtpc_sendbody, gold probe gl101 k1-k8; kept across an if, k1).
+thread_local! {
+    /// Locals whose constant's store const_opassign dropped with a call
+    /// before the op= it went into: allocated as across that call.
+    pub static KOPAC: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+
+fn const_opassign(body: &mut Stmt) {
+    KOPAC.with(|m| m.borrow_mut().clear());
+    let Stmt::Block(v, ..) = body else { return };
+    // (a local, plain, unaliased)
+    fn plain_local(w: &VarRef) -> bool {
+        let b = w.borrow();
+        !(b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !b.ty.is_integer() || b.ty.is_ptr() || b.ty.size(&Default::default()) > 2 || b.name.starts_with('.'))
+    }
+    fn writes_k(e: &Expr, k: VKey) -> bool {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) = &y.kind { w |= matches!(&strip_casts(l).kind, ExprKind::Var(q) if vkey(q) == k) });
+        w
+    }
+    let mut i = 0;
+    while i < v.len() {
+        let hit = (|| {
+            let Stmt::Expr(e) = &v[i] else { return None };
+            let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+            let ExprKind::Var(w) = &l.kind else { return None };
+            if !plain_local(w) {
+                return None;
+            }
+            // (a constant, or a copy of another such local (NOKOPCOPY;
+            // gold probe gl101 k3))
+            let c = const_val(strip_casts(r));
+            let src = match (&c, &strip_casts(r).kind) {
+                (Some(_), _) => None,
+                (None, ExprKind::Var(q)) if std::env::var("NOKOPCOPY").is_err() && plain_local(q) && vkey(q) != vkey(w) && r.ty.size(&Default::default()) == l.ty.size(&Default::default()) && strip_casts(r).ty.size(&Default::default()) == l.ty.size(&Default::default()) => Some((**r).clone()),
+                _ => return None,
+            };
+            let k = vkey(w);
+            let qk = src.as_ref().map(|s| match &strip_casts(s).kind { ExprKind::Var(q) => vkey(q), _ => unreachable!() });
+            for m in i + 1..v.len() {
+                if has_label(&v[m]) || !matches!(v[m], Stmt::Expr(_) | Stmt::Empty(_)) {
+                    return None;
+                }
+                let Stmt::Expr(x) = &v[m] else { continue };
+                if let Some(q) = qk {
+                    if writes_k(x, q) && !mentions(x, k) {
+                        return None;
+                    }
+                }
+                if !mentions(x, k) {
+                    continue;
+                }
+                // (j op= x, or j = j op x, or j = x op j)
+                let (op, rhs) = match &x.kind {
+                    ExprKind::Assign(Some(op), l2, r2) if matches!(&l2.kind, ExprKind::Var(q) if vkey(q) == k) => (*op, (**r2).clone()),
+                    ExprKind::Assign(None, l2, r2) if matches!(&l2.kind, ExprKind::Var(q) if vkey(q) == k) && std::env::var("NOKOPPLAIN").is_err() => {
+                        let ExprKind::Bin(op, a, b) = &strip_casts(r2).kind else { return None };
+                        if !matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor | BinOp::Mul) || strip_casts(r2).ty.size(&Default::default()) != l2.ty.size(&Default::default()) {
+                            return None;
+                        }
+                        let isk = |y: &Expr| matches!(&strip_casts(y).kind, ExprKind::Var(q) if vkey(q) == k);
+                        if isk(a) { (*op, (**b).clone()) } else if isk(b) { (*op, (**a).clone()) } else { return None }
+                    }
+                    _ => return None,
+                };
+                // (not a constant operand: both kept, corpus tuner.c
+                // tuner_af_hold_start `x = 0xE0; x |= 0x12;`)
+                if mentions(&rhs, k) || const_val(strip_casts(&rhs)).is_some() || !matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor | BinOp::Mul) || op == BinOp::Mul && c == Some(0) {
+                    return None;
+                }
+                if let Some(q) = qk {
+                    if writes_k(&rhs, q) {
+                        return None;
+                    }
+                }
+                return Some((m, op, rhs, c, src));
+            }
+            None
+        })();
+        if let Some((m, op, rhs, c, src)) = hit {
+            let Stmt::Expr(x) = &mut v[m] else { unreachable!() };
+            let ExprKind::Assign(_, l2, _) = &x.kind else { unreachable!() };
+            let l2 = (**l2).clone();
+            let line = x.line;
+            let rty = rhs.ty.clone();
+            let val = match (c, src) {
+                (Some(c), _) if matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor) && c == 0 || op == BinOp::Mul && c == 1 => rhs,
+                (Some(c), _) => {
+                    let k = Expr { kind: ExprKind::Const(c), ty: rty.clone(), line };
+                    Expr { kind: ExprKind::Bin(op, Box::new(rhs), Box::new(k)), ty: rty, line }
+                }
+                (None, Some(q)) => {
+                    let q = if q.ty.size(&Default::default()) != rty.size(&Default::default()) || q.ty.is_signed() != rty.is_signed() { Expr { kind: ExprKind::Cast(Box::new(q.clone()), true), ty: rty.clone(), line } } else { q };
+                    Expr { kind: ExprKind::Bin(op, Box::new(rhs), Box::new(q)), ty: rty, line }
+                }
+                _ => unreachable!(),
+            };
+            let val = if val.ty.size(&Default::default()) != l2.ty.size(&Default::default()) || val.ty.is_signed() != l2.ty.is_signed() {
+                Expr { kind: ExprKind::Cast(Box::new(val), true), ty: l2.ty.clone(), line }
+            } else { val };
+            let ty = x.ty.clone();
+            let lk = if let ExprKind::Var(q) = &l2.kind { Some(vkey(q)) } else { None };
+            *x = Expr { kind: ExprKind::Assign(None, Box::new(l2), Box::new(val)), ty, line };
+            // (a call from the store to the op=, the op= itself included:
+            // the local still as across it (gold probe gl101 k2, k7))
+            let mut call = false;
+            for st in v[i..=m].iter() {
+                each_expr(st, &mut |e| crate::ast::walk_expr(e, &mut |y| call |= matches!(y.kind, ExprKind::Call(..))));
+            }
+            if let (true, Some(lk)) = (call && std::env::var("NOKOPAC").is_err(), lk) {
+                KOPAC.with(|m| m.borrow_mut().insert(lk));
+            }
+            // (the store gone, its line kept)
+            let ln = if let Stmt::Expr(e) = &v[i] { e.line } else { 0 };
+            v[i] = Stmt::Empty(0x4000_0000 | ln);
+            // (the new value may be a copy in turn: tried again from it)
+            continue;
+        }
+        i += 1;
+    }
 }
 
 fn local_const(body: &mut Stmt) {
@@ -10078,7 +10206,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
     }
     for (v, (a, b)) in &span {
-        if a < b && fl.nodes[*a + 1..*b].iter().any(|n| n.call) || fl.nodes[*a..=*b].iter().any(|n| n.call && n.uses.contains(v)) {
+        if a < b && fl.nodes[*a + 1..*b].iter().any(|n| n.call) || fl.nodes[*a..=*b].iter().any(|n| n.call && n.uses.contains(v)) || KOPAC.with(|m| m.borrow().contains(v)) {
             across_call.insert(*v);
         }
     }
@@ -11836,7 +11964,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let regs: &[u8] = if std::env::var("NOCSHORT").is_err() && (regs == &[0, 1, 2, 6, 7] || std::env::var("NOCSHORT45").is_err() && regs == &[0, 1, 2, 6, 7, 4, 5]) && !v.borrow().name.starts_with('.') && indexing.contains(&k) && !fl.nodes.iter().any(|n| n.call) && { let k = vkey(v); let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         // (a named local set in one node and read only by the next, a call's
         // argument, set other than by a call: RW4/RW5 first)
-        let regs: &[u8] = if std::env::var("NOSHORT1C").is_err() && !v.borrow().name.starts_with('.') && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 && fl.nodes[p[0]].defs.contains(&k) && !fl.nodes[p[0]].uses.contains(&k) && !fl.nodes[p[1]].defs.contains(&k) && fl.nodes[p[1]].call && !fl.nodes[p[0]].call
+        let regs: &[u8] = if std::env::var("NOSHORT1C").is_err() && !v.borrow().name.starts_with('.') && !KOPAC.with(|m| m.borrow().contains(&k)) && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); p.len() == 2 && p[1] == p[0] + 1 && fl.nodes[p[0]].defs.contains(&k) && !fl.nodes[p[0]].uses.contains(&k) && !fl.nodes[p[1]].defs.contains(&k) && fl.nodes[p[1]].call && !fl.nodes[p[0]].call
             // (not one the next reads only for a helper's call (NOSHORT1H; lcd_draw_sw_beep at -O 3))
             && !(std::env::var("NOSHORT1H").is_err() && fl.nodes[p[1]].expr.map_or(false, |e| { let mut c = false; crate::ast::walk_expr(unsafe { &*e }, &mut |y| c |= matches!(y.kind, ExprKind::Call(..))); !c })) } { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         // (in a function with calls, a named local whose extent holds none:

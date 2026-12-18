@@ -30520,11 +30520,33 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // (-O 0: a computed source address first, kept in RW0, then the
             // buffer's (NORETSA; gold probe sr r1, r2, r4, r6, r7; not r3,
             // r5, r8, one instruction; ext sdo.c getSDOerror))
-            if self.level() == 0 && matches!(e.kind, ExprKind::Var(_) | ExprKind::Deref(_) | ExprKind::Member(..)) && std::env::var("NORETSA").is_err() {
+            // (optimized too; and one MOVEA from a register, made into RW0
+            // (NORETSAO; gold probe gl100 r1-r9, ext sdo.c getSDOerror))
+            let sao = std::env::var("NORETSAO").is_err();
+            if (self.level() == 0 || sao) && matches!(e.kind, ExprKind::Var(_) | ExprKind::Deref(_) | ExprKind::Member(..)) && std::env::var("NORETSA").is_err() {
                 let n0 = self.out.len();
                 let tm = self.taken_mask;
                 self.address_of(e);
-                let k = self.out[n0..].iter().filter(|l| matches!(l, Line::Ins(..))).count();
+                let ins: Vec<usize> = (n0..self.out.len()).filter(|&i| matches!(self.out[i], Line::Ins(..))).collect();
+                let k = ins.len();
+                let mv = (self.level() >= 1 && sao && k == 1).then(|| match &self.out[ins[0]] {
+                    Line::Ins(o, a) if o == "MOVEA" && a.starts_with("A, @") && !a.starts_with("A, @RW3") && (a.starts_with("A, @RW") || a.starts_with("A, @VW")) => Some(a[3..].to_string()),
+                    _ => None,
+                }).flatten();
+                if let Some(m) = mv {
+                    // (into the base's own register, dead after)
+                    let r = m[1..].split(|c: char| c == '+' || c == '-').next().unwrap_or("RW0").to_string();
+                    self.out.truncate(ins[0]);
+                    self.use_reg(0);
+                    self.emit("MOVEA", &format!("{}, {}", r, m));
+                    self.emit("MOVW", "A, SP");
+                    self.emit("MOVW", "A, @A");
+                    self.emit("MOVW", &format!("A, {}", r));
+                    self.rw0_count();
+                    self.emit("MOVW", &format!("RW0, #{}", e.ty.size(&self.m)));
+                    self.emit("MOVSI", "SPB, DTB");
+                    return;
+                }
                 if k > 1 {
                     self.use_reg(0);
                     self.emit("MOVW", "RW0, A");
