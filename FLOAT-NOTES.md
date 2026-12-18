@@ -2849,3 +2849,27 @@ through the copy as `OR @RW1+4, A`).
   over, its plain settings (not a `p++`) once (NOPMULDEF; ext udp.c
   udp_close: `soc` set once and stored through once goes after the
   parameter's stand-in).
+- A parameter's stand-in and a named pointer local set from it at its
+  last read do not share a register (NOPSNAMED; ext tcp.c tcp_getstate).
+  Taken over every local, the rule lost 6 ext functions and 40 corpus
+  ones. Open: gl70 w1, a leaf's byte parameter stand-in put in RW4 where
+  the original uses RW0 next to the pointer in RW1.
+- -O 1 loop hoist: a word or byte member of a frame struct whose address
+  is only ever dereferenced in the function (never kept, passed on, nor
+  taken of a member) is a candidate, like a global struct's; a store to
+  any member of it, or through its address, in the loop stops it
+  (NOLHLMEM; ext pdo.c PDOmGR, gold probe gl62 m1). A first version
+  missed `p = &m.len` before the loop and made wrong code (runtime test
+  smg/s6.c n6).
+- The frame struct's address may also be taken after the loop, the loop
+  inside no other and the function without labels (NOLHLESC); and a store
+  through its address in the loop at a constant offset past the member
+  (an array after it indexed) does not stop the hoist (NOLHLPAST). Ext
+  pdo.c PDOmGR: the loop matches; runtime tests smg/s7.c, s8.c.
+- NOPSNAMED leaves out a pointer set from a call's value (the stand-in
+  read as an argument): there the original shares the register (mod
+  tuner_fm_preset_store, tuner_fm2_preset_tune).
+- -O 1 same-test threading: a zero test of a global that branches over a
+  jump just after it (`if (g) break;` last in a `while (g)`) is first made
+  the opposite branch to the jump's target, so it is not followed to the
+  loop's own test (NOSTOVER; gold probe y2e f38).

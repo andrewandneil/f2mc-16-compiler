@@ -1767,7 +1767,65 @@ fn lh_elem(e: &Expr) -> Option<(&Expr, i64)> {
     (0..98).contains(&k).then_some((b, k))
 }
 
+thread_local! {
+    /// (frame structs whose address is only ever dereferenced, nowhere
+    /// kept nor passed on (NOLHLMEM))
+    static LH_LOK: std::cell::RefCell<Vec<VKey>> = Default::default();
+    /// (those whose address is taken: the first line it is (NOLHLESC))
+    static LH_LESC: std::cell::RefCell<Vec<(VKey, u32)>> = Default::default();
+    /// (the loop being looked at: its last line, when inside no other)
+    static LH_LEND: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
+    static LH_DEPTH: std::cell::Cell<u32> = std::cell::Cell::new(0);
+    /// (the member looked at: its offset and size)
+    static LH_MOFF: std::cell::Cell<Option<(i64, i64)>> = std::cell::Cell::new(None);
+}
 fn loop_hoist(s: &mut Stmt) {
+    {
+        let root = |p: &Expr| -> Option<VKey> { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } match &q.kind { ExprKind::Addr(a) => match &strip_casts(a).kind { ExprKind::Var(w) => Some(vkey(w)), _ => None }, _ => None } };
+        let mut all: std::collections::HashMap<VKey, usize> = Default::default();
+        let mut rd: std::collections::HashMap<VKey, usize> = Default::default();
+        let mut esc: std::collections::HashSet<VKey> = Default::default();
+        let mut structs: Vec<VKey> = vec![];
+        let mut byl: std::collections::HashMap<(VKey, u32), usize> = Default::default();
+        let mut byr: std::collections::HashMap<(VKey, u32), usize> = Default::default();
+        each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Addr(a) => {
+                let mut y = strip_casts(a);
+                let mem = matches!(y.kind, ExprKind::Member(..));
+                while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); }
+                if let ExprKind::Var(w) = &y.kind {
+                    if mem { esc.insert(vkey(w)); } else { *all.entry(vkey(w)).or_insert(0) += 1; }
+                    *byl.entry((vkey(w), x.line)).or_insert(0) += 1;
+                    if mem { *byl.entry((vkey(w), x.line)).or_insert(0) += 1000; }
+                }
+            }
+            ExprKind::Deref(p) => if let Some(k) = root(p) { *rd.entry(k).or_insert(0) += 1; *byr.entry((k, x.line)).or_insert(0) += 1; },
+            ExprKind::Var(w) => { let b = w.borrow(); if !b.global && b.ty.is_struct() && !structs.contains(&vkey(w)) { structs.push(vkey(w)); } }
+            _ => {}
+        }));
+        let ok: Vec<VKey> = structs.into_iter().filter(|k| !esc.contains(k) && all.get(k).copied().unwrap_or(0) == rd.get(k).copied().unwrap_or(0)).collect();
+        // (the rest: where its address is first taken)
+        let mut lines: std::collections::HashMap<VKey, u32> = Default::default();
+        for ((k, l), n) in &byl {
+            if *n > byr.get(&(*k, *l)).copied().unwrap_or(0) {
+                let e = lines.entry(*k).or_insert(u32::MAX);
+                *e = (*e).min(*l);
+            }
+        }
+        fn any_label(s: &Stmt) -> bool {
+            match s {
+                Stmt::Label(..) => true,
+                Stmt::Block(v, ..) => v.iter().any(any_label),
+                Stmt::If(_, a, b, _) => any_label(a) || b.as_ref().map_or(false, |b| any_label(b)),
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => any_label(b),
+                _ => false,
+            }
+        }
+        let le: Vec<(VKey, u32)> = if any_label(s) { vec![] } else { lines.into_iter().filter(|(k, _)| !ok.contains(k)).collect() };
+        LH_LOK.with(|m| *m.borrow_mut() = ok);
+        LH_LESC.with(|m| *m.borrow_mut() = le);
+        LH_DEPTH.with(|c| c.set(0));
+    }
     // (-O 1: the after-loop reads made outermost block first (NOLHAFTTD))
     let td = OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOLHAFTTD").is_err();
     LH_TD.with(|c| c.set(td));
@@ -1812,6 +1870,14 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     if let ExprKind::Var(v) = &b.kind {
                         let vb = v.borrow();
                         if vb.global && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 {
+                            return Some((vkey(v), -2 - *off as i64));
+                        }
+                        // (-O 1: a frame struct's, its address never taken
+                        // (NOLHLMEM; ext pdo.c PDOmGR, gold probe gl62 m1))
+                        if !vb.global && vb.storage == Storage::Auto && !vb.param && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 && OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOLHLMEM").is_err() && (!vb.addr_taken && LH_LOK.with(|m| m.borrow().contains(&vkey(v)))
+                            // (or taken only after this loop, inside no other
+                            // (NOLHLESC; ext pdo.c PDOmGR))
+                            || std::env::var("NOLHLESC").is_err() && LH_LEND.with(|c| c.get()).map_or(false, |end| LH_LESC.with(|m| m.borrow().iter().any(|(k, l)| *k == vkey(v) && *l > end)))) {
                             return Some((vkey(v), -2 - *off as i64));
                         }
                     }
@@ -1872,11 +1938,42 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
     }
     fn clobbers(e: &Expr, v: VKey, global: bool) -> bool {
         let mut hit = false;
+        // (a frame struct's member: its address read through only, never
+        // stored through nor passed on (NOLHLMEM))
+        let mut rd_only = false;
+        if !global && std::env::var("NOLHLMEM").is_err() {
+            let root = |p: &Expr| -> bool { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } matches!(&q.kind, ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v && w.borrow().ty.is_struct())) };
+            let (mut all, mut rd, mut st) = (0usize, 0usize, false);
+            crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v) => all += 1,
+                ExprKind::Deref(p) if root(p) => rd += 1,
+                ExprKind::Member(m, ..) if matches!(&strip_casts(m).kind, ExprKind::Deref(p) if root(p)) => {}
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => { let mut y = strip_casts(l); while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); } if let ExprKind::Deref(p) = &y.kind { if root(p) {
+                    // (past the member, at a constant offset and
+                    // indexes: not it (NOLHLPAST; ext pdo.c PDOmGR))
+                    let mut c = 0i64;
+                    let mut q = strip_casts(p);
+                    while let ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) = &q.kind { if let Some(k) = const_val(b) { c += if *op == BinOp::Sub { -k } else { k }; } else if *op == BinOp::Sub { c = i64::MIN / 2; } q = strip_casts(a); }
+                    let past = std::env::var("NOLHLPAST").is_err() && LH_MOFF.with(|m| m.get()).map_or(false, |(o, z)| c >= o + z);
+                    st |= !past;
+                } } }
+                _ => {}
+            });
+            rd_only = all > 0 && all == rd && !st;
+        }
         crate::ast::walk_expr(e, &mut |x| match &x.kind {
             ExprKind::Call(..) if global => hit = true,
             ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
                 if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == v) {
                     hit = true;
+                }
+                // (a member of it stored to (NOLHLMEM))
+                if !global && std::env::var("NOLHLMEM").is_err() {
+                    let mut y = strip_casts(l);
+                    while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); }
+                    if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == v) {
+                        hit = true;
+                    }
                 }
                 // (a global's read: any store to memory)
                 if global && std::env::var("NOLH2").is_err() && LH_LOAD.with(|c| c.get()) {
@@ -1890,7 +1987,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
             }
             // (a global's read: its address taken is not a store, any store
             // to memory counting already)
-            ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v) && !(global && LH_LOAD.with(|c| c.get()) && std::env::var("NOLHGK").is_err()) => hit = true,
+            ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v) && !(global && LH_LOAD.with(|c| c.get()) && std::env::var("NOLHGK").is_err()) && !rd_only => hit = true,
             _ => {}
         });
         hit
@@ -2187,6 +2284,12 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
     }
     match s {
         Stmt::For(init, c, step, b, ..) => {
+            {
+                let mut end = 0u32;
+                each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |x| end = end.max(x.line)));
+                for e in [&*c, &*step].into_iter().flatten() { crate::ast::walk_expr(e, &mut |x| end = end.max(x.line)); }
+                LH_LEND.with(|x| x.set(if LH_DEPTH.with(|d| d.get()) == 0 { Some(end) } else { None }));
+            }
             let mut keys: Vec<(VKey, i64, Expr)> = vec![];
             // (not one inside another)
             let mut look = |e: &Expr| {
@@ -2208,6 +2311,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
             let mut sets = vec![];
             for (v, k, m) in keys {
                 LH_LOAD.with(|c| c.set(k < 0 && (k > -100 || k <= -1_000_000)));
+                LH_MOFF.with(|c| c.set(if k <= -2 && k > -100 { Some((-2 - k, m.ty.size(&Default::default()) as i64)) } else { None }));
                 let mut base: &Expr = match &m.kind { ExprKind::Bin(_, a, _) => a, ExprKind::Member(b, ..) => b, ExprKind::Deref(_) => lh_elem(&m).map_or(&m, |x| x.0), _ => &m };
                 if k <= -1_000_000 {
                     base = strip_casts(base);
@@ -2279,7 +2383,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 }
                 // (a global's read: not past any call or store to memory,
                 // even one leaving the loop)
-                if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHLDEXIT").is_err() && stmt_clobbers(b, v, true) {
+                if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHLDEXIT").is_err() && (global || std::env::var("NOLHLMEM").is_ok()) && stmt_clobbers(b, v, true) {
                     // (only a store to the global itself, when what leaves
                     // the loop does so by a break)
                     let own = { let mut w = false; each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { let mut y = strip_casts(l); while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); } w |= matches!(&y.kind, ExprKind::Var(q) if vkey(q) == v); })); w };
@@ -2486,7 +2590,10 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     None => set,
                 });
             }
+            LH_DEPTH.with(|d| d.set(d.get() + 1));
             loop_hoist_x(b, 0);
+            LH_DEPTH.with(|d| d.set(d.get() - 1));
+            LH_LEND.with(|x| x.set(None));
         }
         Stmt::Block(v, ..) => {
             v.iter_mut().for_each(|x| loop_hoist_x(x, 0));
@@ -2557,7 +2664,8 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 loop_hoist_x(b, 0);
             }
         }
-        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => loop_hoist_x(b, 0),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => { LH_DEPTH.with(|d| d.set(d.get() + 1)); loop_hoist_x(b, 0); LH_DEPTH.with(|d| d.set(d.get() - 1)); }
+        Stmt::Switch(_, b, _) => loop_hoist_x(b, 0),
         _ => {}
     }
 }
@@ -9607,6 +9715,28 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 if o != d {
                     inter.insert((*d, *o));
                     inter.insert((*o, *d));
+                }
+            }
+        }
+        // (a parameter's stand-in and a named local set from it at its
+        // last read: not one register (NOPSNAMED; ext tcp.c tcp_getstate))
+        if k == 0 && std::env::var("NOPSNAMED").is_err() {
+            let ps: Vec<VKey> = PSTAND.with(|m| m.borrow().iter().copied().collect());
+            for p in &ps {
+                if !live.iter().any(|x| vkey(x) == *p) {
+                    continue;
+                }
+                for n in fl.nodes.iter() {
+                    // (not one set from a call's value (mod tuner_fm_preset_store))
+                    if !n.uses.contains(p) || n.call || fl.live_out[fl.nodes.iter().position(|y| std::ptr::eq(y, n)).unwrap()].contains(p) {
+                        continue;
+                    }
+                    for d in &n.defs {
+                        if d != p && live.iter().any(|v| vkey(v) == *d && !v.borrow().name.starts_with('.') && v.borrow().ty.is_ptr()) {
+                            inter.insert((*p, *d));
+                            inter.insert((*d, *p));
+                        }
+                    }
                 }
             }
         }
@@ -23798,6 +23928,19 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
         }
         seq.reverse();
         let Some(&t) = pos.get(x) else { continue };
+        // (a branch over a jump just after it to its own label: made the
+        // opposite branch to the jump's target first, not followed
+        // (NOSTOVER; gold probe y2e f38))
+        if zt && std::env::var("NOSTOVER").is_err() && {
+            let mut j = i + 1;
+            while matches!(body.get(j), Some(Line::Dbg(_) | Line::Label(_))) { j += 1; }
+            let bra = matches!(body.get(j), Some(Line::Br(o, p, _)) if o == "BRA" && p.is_empty());
+            j += 1;
+            while matches!(body.get(j), Some(Line::Dbg(_))) { j += 1; }
+            bra && matches!(body.get(j), Some(Line::Label(n)) if n == x)
+        } {
+            continue;
+        }
         // (a register's: only within the statement)
         if zt && matches!(seq.first(), Some(Line::Ins(_, a)) if a.starts_with("A, VW") || a.starts_with("A, RW")) {
             let cur = body[..i].iter().rev().find(|l| is_line(l));
