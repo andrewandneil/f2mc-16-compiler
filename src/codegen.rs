@@ -15436,7 +15436,10 @@ impl<'a> Gen<'a> {
         }
         // optimized: a local (in a register, or in A) compared with a
         // file-level word: the local in A, against the word
-        if self.level() >= 1 && sz == 2 && std::env::var("NOCMPAV").is_err() && strip_casts(b).ty.size(&self.m) == 2 && strip_casts(a).ty.size(&self.m) == 2 {
+        // (an unsigned byte local in a register, widened, too (NOCMPAVB;
+        // gold probe gl102 p5-p7: MOVW A,RW0; CMPW A,@RW3+6; BLT))
+        let avb = std::env::var("NOCMPAVB").is_err() && strip_casts(a).ty.size(&self.m) == 1 && !strip_casts(a).ty.is_signed() && strip_casts(a).ty.is_integer() && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Rv(_)));
+        if self.level() >= 1 && sz == 2 && std::env::var("NOCMPAV").is_err() && strip_casts(b).ty.size(&self.m) == 2 && (strip_casts(a).ty.size(&self.m) == 2 || avb) {
             for (x, y, o) in [(a, b, op)] {
                 // (a word in the frame too (NOCMPAVF; gold probe unr uw2:
                 // MOVW A,RW0; CMPW A,@RW3+6))

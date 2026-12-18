@@ -2998,3 +2998,20 @@ through the copy as `OR @RW1+4, A`).
   its set merges into the next statement; and k1 (ext smtp_client.c
   smtpc_sendbody), where the original forwards across an `if (..)
   return;` but keeps the store. Runtime test smg s19.
+- Open: a local set from a call just after a loop is not given the loop
+  counter's register by the original (gold probe gl102 p2, p7: res in RW1
+  beside i in RW0; ext pdo.c PDOmGR has RW4). Making loop locals interfere
+  with every later local lost 15 corpus functions. Restricting it to a set
+  from a call right after the loop still lost lcd.c lcd_send_text and
+  lcd_send_seg_b, and gained nothing in ext. Also open there: a byte loop
+  counter against an int parameter (gl102 p5-p7) is tested `MOVW A, RW0 ;
+  CMPW A, @RW3+6 ; BLT` by the original. Fixed: NOCMPAV now takes an
+  unsigned byte local in a register, widened, as it takes a word
+  (NOCMPAVB; p6 matches).
+- Open: ext util.c putBIN_lword. The original keeps a named long set from
+  `1 << (n - 1)` and read in the next test in RL2 (NOLONGRANK sends it to
+  the frame), and loads the byte count through A (`MOVW A, RW0 ; MOVW
+  RW4, A`), where NOPCOMP uses `MOVW RW4, RW0`. Giving it RL2 when only
+  rank sent it to the frame, with no call while it lives, drifted labels
+  all over corpus af.c (67 functions). Loading the count through A when a
+  constant is shifted lost ext set_boxmask_0/1. Both were reverted.
