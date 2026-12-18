@@ -2758,3 +2758,26 @@ through the copy as `OR @RW1+4, A`).
   (NOFTDPARAM; gl44).
 - With far data the narrowed parameter is not hoisted (the library's memset
   at COMPACT and LARGE reads it each time).
+- A byte register local operated on with another register byte local: its
+  own word loaded first, the other the operand (NORVOPR; ext smtp_client.c
+  smtpc_sendbody, gold probe gl46 s2, s4-s7). Open: gl46 s1's first `j +=
+  i` with j known 0 there (the original folds it to `j = i`).
+- A register byte local the operand of a commutative operation whose other
+  side is computed: `OPW A, RWn` straight (NOBYTERFR); a byte set from a
+  call and compared (== or !=) next with a byte local: carried in A
+  (NOCMPLOCB), compared as a value with A against the local's register; a
+  value compare whose left is carried in A keeps it (it was lost to the
+  right before, a path only this new rule reached) (ext D1Ware.c
+  DS2482_write_config, gold probe gl47).
+- -O 3: a while right after a call statement is guarded, as one first in
+  its block (NOWFGCALL; gold probe gl49 d2, d3, d5, d6). The -g closing
+  lines of loops ending in a loop or if match at -O 1 and -O 3 (gl48).
+- A kept long operated with a near long element at a computed address: the
+  kept value first, the element the operand, at -O 1 and up too
+  (NOLELRL01; ext crc32.c Crc32Sum, Crc32Sum_Check, gold probe gl50 e1).
+  Open: gl50 e2-e4 (a long kept in the frame, not registers).
+- A long just stored and pushed next as an argument: pushed from A
+  (NOLARGHELD); a float converted to an integer argument, the rest
+  constants: converted first, kept in a register, at -O 1 and up too
+  (NOARGFRW01) (ext pid.c main, gold probe gl51). Open: pid.c main keeps
+  it in RW1, the original RW0 (reused after the address CSE's RW0 dies).
