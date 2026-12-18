@@ -32261,6 +32261,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     // (-O 0, a constant made a pointer, to a frame word: through
                     // A (NOKPTRA; gold probe kp k1, k3, k6))
                     let kptr = std::env::var("NOKPTRA").is_err() && self.level() == 0 && matches!(m, Mem::Frame(_)) && r.ty.is_ptr();
+                    // (a small negative constant to a register local: MOVX
+                    // through A (NORVNEGK; gold probes gl127, l79q, l79r))
+                    let rvneg = std::env::var("NORVNEGK").is_err() && matches!(m, Mem::Rv(_)) && ty.is_signed() && (k as i16) < 0 && (k as i16) >= -128;
+                    if rvneg {
+                        self.emit("MOVX", &format!("A, #{}", k as i16));
+                        self.store_mem(m, ty);
+                        return;
+                    }
                     if k > 255 && !kptr && !matches!(m, Mem::AtA | Mem::RegL(..)) && !(self.m.far_data && matches!(m, Mem::Sym(_, _, Space::Io))) {
                         let t = m.fmt_pref();
                         let t = if t.starts_with("S:") { m.fmt() } else { t };

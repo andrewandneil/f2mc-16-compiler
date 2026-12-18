@@ -6756,7 +6756,16 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                                     // (NOHELPA; wrong code before: fuzz seed
                                     // 10 at -O 1))
                                     && !(!a.starts_with('_') && std::env::var("NOHELPA").is_err())
-                                || matches!(o.as_str(), "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A") && a_dead_past(&mut ins2)
+                                || matches!(o.as_str(), "INC" | "DEC" | "INCW" | "DECW" | "SETB" | "CLRB") && !a.starts_with('A') && !a.contains(", A") && a_dead_past(&mut ins2.clone())
+                                // (an immediate stored to memory, then moves
+                                // not touching A, then A loaded (NOPDIMM; ext
+                                // system.c bufsearch))
+                                || std::env::var("NOPDIMM").is_err() && matches!(o.as_str(), "MOV" | "MOVW") && !a.starts_with("RW") && !a.starts_with("VW") && a.contains(", #") && !a.contains('A') && {
+                                    let rest: Vec<&Line> = ins2.clone().collect();
+                                    let notouch = |l: &Line| matches!(l, Line::Ins(o, a) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVEA") && !a.contains('A'));
+                                    let k = rest.iter().position(|l| !notouch(l)).unwrap_or(rest.len());
+                                    a_dead_past(&mut rest[k..].iter().copied())
+                                }
                         }
                         Some(Line::Br(o, p, _)) => o == "BRA" && p.is_empty(),
                         _ => false,
@@ -8489,6 +8498,34 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
     match s {
         Stmt::Block(v, ..) => {
             for k in 0..v.len() {
+                // (a near pointer set from a variable, then a computed
+                // offset added or taken: one sum (NOFOLDPTR; gold probe
+                // gl127 b3, gl128 c1, c6, ext system.c bufsearch))
+                if k + 1 < v.len() && std::env::var("NOFOLDPTR").is_err() {
+                    let ph = match (&v[k], &v[k + 1]) {
+                        (Stmt::Expr(e1), Stmt::Expr(e2)) => match (&e1.kind, &e2.kind) {
+                            (ExprKind::Assign(None, l1, r1), ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), l2, c)) => match (&l1.kind, &l2.kind) {
+                                (ExprKind::Var(a), ExprKind::Var(b)) => vkey(a) == vkey(b) && cands.contains(&vkey(a))
+                                    && l1.ty.is_ptr() && l1.ty.size(&Default::default()) == 2
+                                    && matches!(&strip_casts(r1).kind, ExprKind::Var(q) if q.borrow().ty.q & (Q_VOLATILE | Q_IO) == 0 && vkey(q) != vkey(a)) && r1.ty.size(&Default::default()) == 2 && strip_casts(r1).ty.size(&Default::default()) == 2
+                                    && c.ty.is_integer() && c.ty.size(&Default::default()) == 2 && const_val(strip_casts(c)).is_none() && pure_read(c) && !mentions(c, vkey(a))
+                                    && { let mut h = false; walk_expr(c, &mut |y| h |= y.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&y.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0)); !h },
+                                _ => false,
+                            },
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if ph {
+                        let (Stmt::Expr(e1), Stmt::Expr(e2)) = (v[k].clone(), v[k + 1].clone()) else { unreachable!() };
+                        let (ExprKind::Assign(None, l1, r1), ExprKind::Assign(Some(op), _, c)) = (e1.kind, e2.kind) else { unreachable!() };
+                        let t = l1.ty.unqual();
+                        let val = Expr { kind: ExprKind::Bin(op, r1, c), ty: t, line: e2.line };
+                        // (carried in A when read next (gold probe gl128 c6))
+                        v[k] = Stmt::Expr(Expr { kind: ExprKind::Const(0), ty: e1.ty.clone(), line: e1.line });
+                        v[k + 1] = Stmt::Expr(Expr { kind: ExprKind::Assign(None, l1, Box::new(val)), ty: e2.ty.clone(), line: e2.line });
+                    }
+                }
                 if k + 1 < v.len() {
                     let hit = match (&v[k], &v[k + 1]) {
                         (Stmt::Expr(e1), Stmt::Expr(e2)) => match (&e1.kind, &e2.kind) {
@@ -10574,6 +10611,22 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     indexing.remove(&k);
                     mulleaf.insert(k);
                 }
+            }
+        }
+    }
+    // (a named local not kept over a call, live through a statement that
+    // neither reads nor sets it and calls nothing: not sharing a register
+    // with a named local kept over one (NOSPANSHR; gold probes gl124-gl126,
+    // ext pdo.c PDOmGR))
+    if std::env::var("NOSPANSHR").is_err() {
+        let named = |v: &&&VarRef| !v.borrow().name.starts_with('.');
+        let carried = |o: &VKey| (0..fl.nodes.len()).any(|i| fl.nodes[i].succ.iter().any(|s| *s <= i) && fl.live_out[i].contains(o));
+        let thru: Vec<VKey> = live.iter().filter(|v| named(v) && v.borrow().ty.size(&Default::default()) <= 2).map(|v| vkey(v)).filter(|k| !across_live.contains(k) && !carried(k) && fl.nodes.iter().filter(|n| n.defs.contains(k)).count() == 1 && fl.nodes.iter().filter(|n| n.uses.contains(k)).count() == 1 && (0..fl.nodes.len()).any(|i| { let n = &fl.nodes[i]; n.expr.is_some() && n.depth == 0 && !n.call && !n.uses.contains(k) && !n.defs.contains(k) && fl.live_out[i].contains(k) })).collect();
+        for k in &thru {
+            // (one carried round a loop)
+            for o in live.iter().filter(|v| named(v) || matches!(&*v.borrow().name, ".cse" | ".lc" | ".lh")).map(|v| vkey(v)).filter(|o| *o != *k && carried(o)) {
+                inter.insert((*k, o));
+                inter.insert((o, *k));
             }
         }
     }

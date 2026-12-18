@@ -3082,3 +3082,30 @@ through the copy as `OR @RW1+4, A`).
   index is set at the statement's start, before the read. With a call in
   the loop it also keeps the index in RW0 (box in RW1), where ours takes
   RW7 (NOCSB67) and cannot use `@RW7+_tab`.
+- -O 1: a named word or byte local set once and read once, not kept over a
+  call nor carried round a loop, live through a straight statement (depth
+  0, no call) that does not mention it: no register shared with a local
+  carried round a loop (named, a kept parameter `.cse`, a loop count `.lc`
+  or limit `.lh`) (NOSPANSHR; gold probes gl124 p1, gl125 q1, q6, gl126
+  r2-r4, r6-r8, ext pdo.c PDOmGR). Open: the same with a local kept over a
+  call but in no loop (gl126 r5, r9); widening to that lost corpus
+  functions (ebus_post shares a parameter copy kept over a call), as did
+  ranges with several settings or readings (clk_catch_up, key2_event) and
+  longs (key_event). gl124 p3: a loop's codegen temporary may take the
+  register of a local first set after the loop; ours never shares a
+  temporary with a local's register.
+- -O 1: a signed word register local set to a constant from -128 to -1:
+  `MOVX A, #k ; MOVW RWn, A`, not a word immediate (NORVNEGK; gold probes
+  gl127, l79q, l79r; an unsigned 0xFFFF stays `MOVW RWn, #65535`, ext
+  udp.c).
+- -O 1: a near pointer local set from a variable, then a computed word
+  offset added or taken (`t = p; t += k;`): one sum, `t = p + k`, and,
+  unlike the integer fold (NOFOLDKEEP), carried in A when read next
+  (NOFOLDPTR; gold probes gl127 b3, gl128 c1, c6). Open (ext system.c
+  bufsearch): a frame local read in two statements in a row kept in RW4
+  (`target += position; i = position;`); a register copy of a parameter
+  left in A as well (`MOVW A, RW0`) where the original does not; the
+  continue label placed after the loop's closing lines.
+- A parameter loaded into its register with an immediate stored to memory
+  next, then moves not touching A, then A loaded: straight from the frame,
+  no `MOVW A, RWn` after (NOPDIMM; ext system.c bufsearch).
