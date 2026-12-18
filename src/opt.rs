@@ -1294,6 +1294,12 @@ fn gconst_prop(s: &mut Stmt) {
     }
 }
 
+thread_local! {
+    /// finalize_regs: a local in RW4 (RW5) whose bytes the code uses moved
+    /// out of its way (a retry, the first try's registers given twice)
+    pub static BYTEBUSY: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
 /// The temporaries the optimizer made (named `.lv`), each once.
 pub fn synth_locals(body: &Stmt) -> Vec<VarRef> {
     let mut out: Vec<VarRef> = vec![];
@@ -5032,6 +5038,23 @@ fn cross_jump_x(mut body: Vec<Line>, only_bra: bool) -> Vec<Line> {
             let line_at = |k: usize| -> Option<String> { (0..k).rev().find_map(|j| match &body[j] { Line::Dbg(d) if d.contains("._LINE") => Some(d.trim_start_matches(|c: char| c < ' ').to_string()), _ => None }) };
             let join_line = match body.get(i + 1) { Some(Line::Dbg(d)) if d.contains("._LINE") => Some(d.trim_start_matches(|c: char| c < ' ').to_string()), _ => None };
             let same_line = std::env::var("NOXJSAME").is_err() && join_line.is_some() && preds.iter().all(|&p| line_at(p) == join_line);
+            // (no line at the join, every way in on one line, a ?:'s arms:
+            // that line marked after the label, ahead of what is moved
+            // (NOXJARML; gold probe gl2 a1, a3; ext GetError))
+            if std::env::var("NOXJARML").is_err() && join_line.is_none() && !ltop && at == i + 1 && OPT_LEVEL.with(|l| l.get()) >= 1 {
+                let raw_at = |k: usize| -> Option<Line> { (0..k).rev().find_map(|j| match &body[j] { Line::Dbg(d) if d.contains("._LINE") => Some(body[j].clone()), _ => None }) };
+                let first = line_at(preds[0]);
+                // (not when what is moved brings a line of its own first: gold
+                // probe sametest)
+                // (nor a call moved: that one given its line later)
+                let has_own = moved.iter().take_while(|l| !matches!(l, Line::Ins(..) | Line::Br(..))).any(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE")))
+                    || moved.iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                if first.is_some() && !has_own && preds.iter().all(|&p| line_at(p) == first) {
+                    if let Some(l) = raw_at(preds[0]) {
+                        moved.insert(0, l);
+                    }
+                }
+            }
             if std::env::var("NOXJDROP").is_err() && !same_line && moved.iter().filter(|l| !matches!(l, Line::Dbg(_))).count() == 1 {
                 if let Some(Line::Ins(o, a)) = moved.last() {
                     if o == "MOVW" && a.ends_with(", A") && (a.starts_with("VW") || a.starts_with("RW") && std::env::var("XJDROPRW").is_ok()) {
@@ -6313,6 +6336,29 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let rl = rl || std::env::var("NOMDLWIDE").is_err() && (r == "RW4" || r == "VW4") && (src.starts_with("RW") || src.starts_with("VW"))
                         && matches!(next, Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVX") && a.starts_with("A, "))
                         && matches!(ins.clone().next(), Some(Line::Ins(o, _)) if o == "ZEXTW" || o == "EXTW");
+                    // (a register copied to two others, A loaded after: each
+                    // copied direct, the second from the first (NOPDRR2; ext
+                    // fifo.c fifo_push_uint8, inline parameters))
+                    if std::env::var("NOPDRR2").is_err() && reg && !rl && (src.starts_with("RW") || src.starts_with("VW")) && src[2..].parse::<u32>().is_ok() && src != r {
+                        let mut it = body[i + 2..].iter().enumerate().filter(|(_, x)| !matches!(x, Line::Dbg(_)));
+                        if let Some((k, Line::Ins(o3, a3))) = it.next() {
+                            let r3 = a3.strip_suffix(", A").filter(|x| (x.starts_with("VW") || x.starts_with("RW")) && x[2..].parse::<u32>().is_ok() && *x != r && *x != src);
+                            if let (true, Some(r3)) = (o3 == "MOVW", r3) {
+                                let mut rest = it.map(|(_, x)| x);
+                                if a_dead_past(&mut rest) {
+                                    let r3 = r3.to_string();
+                                    out.push(Line::Ins("MOVW".into(), format!("{}, {}", r, src)));
+                                    let at = i + 2 + k;
+                                    for x in &body[i + 2..at] {
+                                        out.push(x.clone());
+                                    }
+                                    out.push(Line::Ins("MOVW".into(), format!("{}, {}", r3, r)));
+                                    i = at + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     // (not a register to itself; not through the register written)
                     if reg && a_dead && !rl && src != r && !src.contains(&format!("@{}", r)) {
                         out.push(Line::Ins("MOVW".into(), format!("{}, {}", r, src)));
@@ -12557,6 +12603,11 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             }
             _ => false,
         } };
+        // (the code using the register's bytes (R0, R1 of RW4; R2, R3 of
+        // RW5): those cannot move, so the local does (NOBYTEBUSY; the
+        // code's RW4 moved to RW0 left a shift by R0: caught, made in the
+        // frame; gold probe gl3 a2-a5))
+        let busy = busy || BYTEBUSY.with(|c| c.get()) && !hi && temps.iter().any(|r| matches!(r, Reg::B(b) if 4 + b / 2 == v));
         if std::env::var("DBGCSB").is_ok() {
             eprintln!("fin v={} hi={} busy={} indexes={}", v, hi, busy, indexes);
         }

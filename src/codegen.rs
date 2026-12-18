@@ -6447,7 +6447,54 @@ impl<'a> Gen<'a> {
             }
             let pre_fin = body.clone();
             inl_once(&mut body);
+            let pre_fin2 = body.clone();
             let (mut used, vmap) = crate::opt::finalize_regs(&mut body, &vars);
+            // (registers given twice, the code using RW4's or RW5's bytes: tried
+            // again with the local there moved instead of the code's register
+            // (NOBYTEBUSY; gold probe gl3 a2-a5: was made in the frame))
+            let (mut used, vmap) = {
+                let ret = f.var.borrow().ty.func().map_or(0, |t| if t.ret.is_struct() { 0 } else { t.ret.size(&self.m) as u32 });
+                let bytes = body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| matches!(t, "R0" | "R1" | "R2" | "R3"))));
+                if bytes && std::env::var("NOBYTEBUSY").is_err() && std::env::var("NOALLOCCHK").is_err() && self.level() >= 1
+                    && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "???")) && crate::bankchk::alloc(&pre_fin, &body, ret).is_some()
+                {
+                    let mut b2 = pre_fin2.clone();
+                    crate::opt::BYTEBUSY.with(|c| c.set(true));
+                    let (u2, v2) = crate::opt::finalize_regs(&mut b2, &vars);
+                    crate::opt::BYTEBUSY.with(|c| c.set(false));
+                    if crate::bankchk::alloc(&pre_fin, &b2, ret).is_none() {
+                        body = b2;
+                        (u2, v2)
+                    } else {
+                        (used, vmap)
+                    }
+                } else {
+                    (used, vmap)
+                }
+            };
+            // (a shift count made in RW5-RW7 only to be copied into RW4,
+            // RW4 untouched meanwhile: made in RW4 (NOSHCNT4; gold probe gl2
+            // a1, ext GetError))
+            if self.level() >= 1 && std::env::var("NOSHCNT4").is_err() {
+                let toks = |a: &str| -> Vec<String> { a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect() };
+                let mut i = 0;
+                while i < body.len() {
+                    let r = match &body[i] { Line::Ins(o, a) if o == "MOVW" && matches!(a.as_str(), "RW5, A" | "RW6, A" | "RW7, A") => a[..3].to_string(), _ => { i += 1; continue } };
+                    let cp = format!("RW4, {}", r);
+                    let Some(j) = (i + 1..body.len()).find(|&j| !matches!(body[j], Line::Dbg(_)) && !matches!(&body[j], Line::Ins(o, a) if !(o == "MOVW" && *a == cp) && !toks(a).iter().any(|t| matches!(t.as_str(), "RW4" | "RL2" | "R0" | "R1") || *t == r) && !o.starts_with("CALL"))) else { i += 1; continue };
+                    let only = matches!(&body[j], Line::Ins(o, a) if o == "MOVW" && *a == cp)
+                        && matches!(body.get(j + 1), Some(Line::Ins(o, a)) if o.starts_with("LS") || o.starts_with("AS") || o.starts_with("RO") || a.ends_with("R0"))
+                        && {
+                            let al: &[&str] = match r.as_str() { "RW5" => &["RW5", "RL2", "R2", "R3"], "RW6" => &["RW6", "RL3", "R4", "R5"], _ => &["RW7", "RL3", "R6", "R7"] };
+                            body.iter().enumerate().all(|(k, l)| k == i || k == j || !matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| al.contains(&t.as_str()))))
+                        };
+                    if only {
+                        body[i] = Line::Ins("MOVW".into(), "RW4, A".into());
+                        body.remove(j);
+                    }
+                    i += 1;
+                }
+            }
 
             // (the same values at every store, push, call and branch with
             // the registers given (NOALLOCCHK; wrong code before: a pointer
@@ -16381,6 +16428,34 @@ impl<'a> Gen<'a> {
             self.ev(b);
             self.emit("CMPW", "A");
             self.br(branch_op(op, uns), target);
+            return;
+        }
+        // (a byte read through a register on the left, a byte read through
+        // a pointer loaded from memory on the right: the left first, kept
+        // in a register (NOCMPBL; gold probe gl4 a2, ext appLED LED_POS_n))
+        if std::env::var("NOCMPBL").is_err() && self.level() >= 1 && self.rt < 6 && {
+            let (sa, sb) = (strip_casts(a), strip_casts(b));
+            let byte = |e: &Expr| e.ty.size(&self.m) == 1 && e.ty.is_integer() && e.ty.q & Q_VOLATILE == 0;
+            byte(sa) && byte(sb) && matches!(self.mem_operand(sa), Some(m) if (m.fmt().starts_with("@RW") || m.fmt().starts_with("@VW")) && !m.fmt().starts_with("@RW3"))
+                && self.mem_operand(sb).is_none() && match &sb.kind {
+                    ExprKind::Member(p, _, _, None) | ExprKind::Deref(p) => {
+                        let p = match &sb.kind { ExprKind::Member(..) => match &strip_casts(p).kind { ExprKind::Deref(y) => y, _ => p }, _ => p };
+                        let mut q = strip_casts(p);
+                        while let ExprKind::Bin(BinOp::Add, x, k) = &q.kind { if const_of(k).is_none() { break; } q = strip_casts(x); }
+                        matches!(q.kind, ExprKind::Member(..) | ExprKind::Deref(_)) && self.mem_operand(q).is_some()
+                    }
+                    _ => false,
+                }
+        } {
+            self.ev(a);
+            let r = self.to_reg();
+            // (the pointer's register one past the next: RW1 kept, RW4 the
+            // pointer, as the original)
+            self.bump(2);
+            self.ev(b);
+            self.unbump(2);
+            self.emit("CMPW", &format!("A, RW{}", r));
+            self.br(branch_op(swap(op), uns), target);
             return;
         }
         self.ev(b);

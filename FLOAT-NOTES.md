@@ -2569,3 +2569,28 @@ right; before them, 1232. All of these were wrong code.
 Form differences left (right code, not the original's form): nv1 a6, b4,
 b8; nv3 a6; nv6 a3, b1; nv7 a1; nv8; nv10 a2, a4, a6-a8; nv11 a1; nv13 a1-a5
 (register choice); nv14 a4-a6; nv15 a1, a2, a4 (bank load placement).
+
+## -O 1 forms: shifts, compares, inline copies (2026-12-18)
+
+- A `?:` whose arms store to the same place, the store moved to the join: the
+  statement's `._LINE` goes after the join label as the original writes it
+  (`NOXJARML`).
+- A variable shift's count made in A and copied to a spare word, then to RW4:
+  made in RW4 straight away when that word has no other use (`NOSHCNT4`; ext
+  GetError, two functions).
+- A local given RW4 (or RW5) when the code uses R0/R1 (R2/R3), the bytes of
+  that word: the register check caught the clash and the function was made
+  in the frame. The registers are now chosen again with the local moved off
+  that word (`NOBYTEBUSY`; `return (t & (1 << i)) ? 1 : 0` in a register
+  temporary as the original; gold probe gl3 a2-a5).
+- A byte read through a register compared with a byte read through a pointer
+  loaded from memory (`f->next < f->p->sz`): the left made first and kept in
+  a word, the pointer in the next word but one (`NOCMPBL`; gold probe gl4
+  a2, ext appLED LED_START, LED_POS_1-5).
+- A register copied to two others before A is loaded again (inline
+  parameters passed on: `full(f)` calling `used(f)`): `MOVW RW2, RW1; MOVW
+  RW0, RW2`, not through A (`NOPDRR2`; gold probe gl5 push, ext fifo.c
+  fifo_push_uint8/16/32).
+
+Left: gl4 a1, a3-a5 (a5 is BHI against BGT, the same result for bytes); gl5
+push2 (register choice of an inline parameter).
