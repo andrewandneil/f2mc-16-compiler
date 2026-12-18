@@ -5137,7 +5137,9 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         // was: `v1 = v0; v1 += v0;` after `if (v0 == 0)`,
                         // both loads dropped, ADDW A added the old AH;
                         // sgngen seed 204))
-                        let ah = std::env::var("NORLLABAH").is_err() && matches!(next, Some(Line::Ins(o, n)) if n == "A" && ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "MUL", "DIV"].iter().any(|x| o.starts_with(x)));
+                        let ahop = |x: Option<&Line>| matches!(x, Some(Line::Ins(o, n)) if n == "A" && ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "MUL", "DIV"].iter().any(|x| o.starts_with(x)));
+                        // (past an extension, AL only (NORLEXTAH))
+                        let ah = std::env::var("NORLLABAH").is_err() && (ahop(next) || std::env::var("NORLEXTAH").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "EXT" || o == "ZEXT") && n.is_empty()) && ahop(body[i + 1..].iter().filter(|x| !matches!(x, Line::Dbg(_))).nth(1)));
                         if ok && !zt && !ah && (!keep || std::env::var("KEEPRLLAB").is_err()) {
                             if cwb {
                                 out.push(Line::Dbg(format!("\u{0}rlcw\t{}", lab)));
@@ -5155,6 +5157,13 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                     let next = body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_)));
                     let reads_ah = matches!(next, Some(Line::Ins(o, n)) if n == "A" && o != "PUSHW" || n.starts_with("A, ") && matches!(o.as_str(), "CMPW" | "CMP"));
                     let reads_ah = reads_ah && !matches!(next, Some(Line::Ins(o, n)) if o == "CMPW" && n != "A");
+                    // (an extension first, AL only: the operation after it
+                    // reading AH (NORLEXTAH; wrong code was: `MOVW RW1, A ;
+                    // EXT ; ADDW A` added a stale AH; sgngen seed 9103))
+                    let reads_ah = reads_ah || std::env::var("NORLEXTAH").is_err() && matches!(next, Some(Line::Ins(o, n)) if (o == "EXT" || o == "ZEXT") && n.is_empty()) && {
+                        let n2 = body[i + 1..].iter().filter(|x| !matches!(x, Line::Dbg(_))).nth(1);
+                        matches!(n2, Some(Line::Ins(o, n)) if n == "A" && ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "MUL", "DIV"].iter().any(|x| o.starts_with(x)))
+                    };
                     // (a store to a global symbol: the reload kept)
                     let was_load = matches!(prev, Some(Line::Ins(_, p)) if p.starts_with("A, ")) && std::env::var("NORLLDG").is_err();
                     // (an operation on A alone: AH not read)

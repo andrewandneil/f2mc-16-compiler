@@ -3154,3 +3154,32 @@ through the copy as `OR @RW1+4, A`).
   identical load too (`v1 = v0; v1 += v0;` after `if (v0 == 0) return`):
   ADDW A added the old AH. The load is kept when the next operation reads
   AH (NORLLABAH; sgngen seed 204). Runtime test smg s28.
+- WRONG CODE fixed (-O 1 and up): a byte register local read as a byte of
+  the other sign (`UC b; SC e; b = a; e = b;` with b's register read for
+  e): the word taken as it was, extended as b's type; now extended again
+  as the cast's (NORVRETYPE). And a chain of byte casts with ends alike
+  and the other sign between (`e = b = a` folded to `(SC)(UC)a`): read as
+  the outer type (NOBYTECHAIN). narrowgen seed 9004.
+- Did not assemble (-O 1 and up): a byte register local less a value,
+  `e = e - x` gave `SUB RW0, A` and `e = e - 1` gave `DEC RW0` (no byte
+  form names a word register). Computed in A and stored as the original
+  does (NORVSUB1; gold probe gl136 t2, t4-t6; narrowgen seed 9058). Open:
+  gl136 t1 (the original subtracts the kept right side, `MOVW A, RW0 ;
+  SUBW A, RW1`; ours NEGW), t7 (`e = e + 1` on an unsigned char register:
+  the original's INCW without a wrap, original bug 12; ours wraps).
+  Runtime test smg s29.
+- WRONG CODE fixed: a reload of A dropped before an extension when the
+  operation after it reads AH (`MOVW RW1, A ; EXT ; ADDW A`, a stale AH
+  added) (NORLEXTAH; sgngen seed 9103; came with NORVRETYPE's EXT).
+- WRONG CODE fixed (LARGE, -O 1 and up): a far array element stored from
+  another far array element, the destination's address setting what the
+  source's index reads (`tl[j] = ti[i] = tb[i]`, (long)i kept): the source
+  index was read first, before it was set. Not taken that way when the
+  destination sets what the index reads (NOFRIDXSET; callgen seed 9072).
+- WRONG CODE fixed (-O 1 and up, seen at -O 3): ?: frame temporaries made
+  in another order than planned took slots of the wrong size, a long in
+  the word slot at @RW3+-2 over the saved frame pointer (the function
+  returned to the wrong place). A later planned slot of the value's size
+  is swapped in (NOCTSIZE; narrowgen seed 9087). Gold probe gl137 (-O 3)
+  open: the original hoists more of the unrolled loop into its frame.
+  Runtime test smg s30.

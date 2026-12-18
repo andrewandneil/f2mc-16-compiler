@@ -18410,6 +18410,7 @@ impl<'a> Gen<'a> {
         if CONDLA.with(|m| m.borrow().contains(&(e as *const Expr))) {
             eprintln!("INTERNAL: CONDLA temp desync at line {}", e.line);
         }
+        let ctsz_ok = self.level() >= 1;
         let f = self.f.as_mut().unwrap();
         // in reverse order, like the locals
         let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
@@ -18425,6 +18426,18 @@ impl<'a> Gen<'a> {
         let n = std::mem::take(&mut self.cond_swap);
         let swap = n > 0 && k + n < f.temp_sizes.len() && (k + 1..=k + n).all(|j| f.temp_sizes.get(j) == f.temp_sizes.get(k));
         let kk = if swap { k + n } else { k };
+        // (the planned slot not this value's size, the ?:s made in another
+        // order than planned: a later planned slot of its size swapped in,
+        // the slots already taken where they were (NOCTSIZE; wrong code
+        // was: a long in a word slot at @RW3+-2, over the saved frame
+        // pointer, -O 3 unrolled `(a ? 4 : l) | .. - (c ? d : s) * (g ? n :
+        // e)`; narrowgen seed 9087))
+        let esz = e.ty.size(&self.m).max(2) as u32;
+        if !swap && esz <= 4 && !e.ty.is_float() && ctsz_ok && std::env::var("NOCTSIZE").is_err() && f.temp_next < f.temp_sizes.len() && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != esz {
+            if let Some(j) = (kk + 1..f.temp_sizes.len()).find(|&j| f.temp_sizes[j] == esz) {
+                f.temp_sizes.swap(kk, j);
+            }
+        }
         let off: u32 = f.temp_sizes.get(kk..).map(|x| x.iter().sum()).unwrap_or(3);
         let t = Mem::Frame(-(off.max(2) as i32));
         if !swap {
@@ -20251,8 +20264,29 @@ impl<'a> Gen<'a> {
                     return;
                 }
             }
-            if !std::ptr::eq(y, x) && y.ty.is_signed() != from.is_signed() {
+            // (or a byte cast of the other sign between, the ends alike:
+            // `(SC)(UC)a` is a again (NOBYTECHAIN; wrong code was: `e = b =
+            // a` with b unsigned gave e zero-extended; narrowgen seed 9004))
+            let mixed = std::env::var("NOBYTECHAIN").is_err() && {
+                let mut z = x;
+                let mut m = false;
+                while let ExprKind::Cast(w, _) = &z.kind {
+                    if std::ptr::eq(z, y) { break; }
+                    m |= z.ty.is_integer() && z.ty.is_signed() != from.is_signed();
+                    z = w;
+                }
+                m
+            };
+            if !std::ptr::eq(y, x) && (y.ty.is_signed() != from.is_signed() || mixed) {
                 match self.mem_operand(y) {
+                    // (a byte register local: its word is extended as its
+                    // own type, so extended again as the cast's (NORVRETYPE;
+                    // wrong code was: `UC b; SC e; b = a; e = b;` gave e
+                    // zero-extended; narrowgen seed 9004))
+                    Some(m @ Mem::Rv(_)) if std::env::var("NORVRETYPE").is_err() => {
+                        self.load_mem(&m, from);
+                        self.emit0(if from.is_signed() { "EXT" } else { "ZEXT" });
+                    }
                     Some(m) => self.load_mem(&m, from),
                     // (an element or member: read at its address as the cast type)
                     None if matches!(y.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && self.rt == 0 && std::env::var("NOCASTLD").is_err() => {
@@ -27804,7 +27838,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             let (a, b) = (strip_casts(a), strip_casts(b));
                             let o1 = self.level() >= 1 && sz == 1 && (matches!(m, Mem::Sym(..)) || std::env::var("NOADDG").is_err() && { let f = m.fmt(); f.starts_with("@RW") || f.starts_with("@VW") }) && !self.m.far_data;
                             // (one more or less: INC, DEC)
-                            if matches!(bop, BinOp::Add | BinOp::Sub) && same_lvalue(a, l) && const_of(b) == Some(1) {
+                            let rvsub = sz == 1 && *bop == BinOp::Sub && matches!(m, Mem::Rv(_)) && std::env::var("NORVSUB1").is_err();
+                            if matches!(bop, BinOp::Add | BinOp::Sub) && same_lvalue(a, l) && const_of(b) == Some(1) && !rvsub {
                                 self.emit(&format!("{}{}", if *bop == BinOp::Add { "INC" } else { "DEC" }, if sz == 1 { "" } else { "W" }), &m.fmt());
                                 return;
                             }
@@ -27835,6 +27870,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             // global read first, kept over the call (NOBGCALL;
                             // ext NDD21.c Test0_DIN1, gold probe oc))
                             if o1 && matches!(m, Mem::Sym(..)) && same_lvalue(a, l) && has_call(b) && std::env::var("NOBGCALL").is_err() && ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) == 0 {
+                                self.store_to(&m, &ty, r);
+                                return;
+                            }
+                            // (a byte register local less a value: no byte
+                            // form to a word register, so computed in A and
+                            // stored (NORVSUB1; was `SUB RW0, A`, which does
+                            // not assemble, or `DEC RW0` for less one; gold
+                            // probe gl136 t4; narrowgen seed 9058))
+                            if rvsub && same_lvalue(a, l) {
                                 self.store_to(&m, &ty, r);
                                 return;
                             }
@@ -27964,7 +28008,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // a far array element with a computed index: the index
                 // first, then the destination address (in RW4)
                 let at_ptr = matches!(&l.kind, ExprKind::Deref(p) if self.mem_operand(p).is_some() && !p.ty.is_far_ptr(&self.m));
-                if let (Some((sym, idx, d)), false) = (far_indexed(strip_casts(r), &self.m), at_ptr) {
+                // (not when the destination's address sets what the index
+                // reads: the index would be read before it is set
+                // (NOFRIDXSET; wrong code was: `tl[j] = ti[i] = tb[i]`, LARGE,
+                // with (long)i kept, read for tb before set for ti; callgen
+                // seed 9072))
+                let sets_idx = |idx: &Expr| std::env::var("NOFRIDXSET").is_err() && {
+                    let mut hit = false;
+                    crate::ast::walk_expr(l, &mut |y| if let ExprKind::Assign(_, t, _) | ExprKind::IncDec(_, _, t) = &y.kind {
+                        if let ExprKind::Var(v) = &strip_casts(t).kind { hit |= crate::opt::mentions(idx, crate::opt::vkey(v)); } else { hit = true; }
+                    });
+                    hit
+                };
+                if let (Some((sym, idx, d)), false) = (far_indexed(strip_casts(r), &self.m).filter(|(_, idx, _)| !sets_idx(idx)), at_ptr) {
                     // (a plain index scaled by a power of two: the usual order)
                     let plain = matches!(&strip_casts(idx).kind, ExprKind::Bin(BinOp::Mul, x, c)
                         if matches!(const_of(c), Some(k) if k > 0 && k & (k - 1) == 0) && self.is_simple(strip_casts(x)))
