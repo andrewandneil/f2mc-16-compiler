@@ -5553,7 +5553,9 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
             }
             // (a value's own label, numbered apart: kept)
             // (but an if's shared-end placeholder, both arms leaving: threaded (NOTHR66))
-            if n[2..].parse::<u32>().map_or(false, |k| k >= 50000 && !(std::env::var("NOTHR66").is_err() && (k == 66997 || k == 66998))) && std::env::var("THR5").is_err() {
+            // (not an inlined copy's own numbering (NOTHRINL; gold probe
+            // gl119 m2, ext DIOv1 dio.c main))
+            if n[2..].parse::<u32>().map_or(false, |k| k >= 50000 && !(std::env::var("NOTHR66").is_err() && (k == 66997 || k == 66998)) && !(std::env::var("NOTHRINL").is_err() && k >= crate::inlbody::COPY_BASE)) && std::env::var("THR5").is_err() {
                 continue;
             }
             // (a loop's entry jump reached past a break's line: kept)

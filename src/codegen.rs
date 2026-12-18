@@ -707,6 +707,8 @@ pub struct Gen<'a> {
     /// the model's far code (a __near function is made with near code)
     far_code0: bool,
     static_labels: HashMap<u32, String>,
+    /// the LI_ labels of static arrays
+    static_arrays: std::collections::HashSet<String>,
     dbg: Dbg,
     dbg_on: bool,
     code_section: String,
@@ -1032,6 +1034,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             in_bf_store: false,
             far_code0: m.far_code,
         static_labels: HashMap::new(),
+        static_arrays: Default::default(),
         dbg: Dbg::new(),
         dbg_on: cfg.debug,
         code_section: format!("CODE_{}", stem),
@@ -4014,6 +4017,9 @@ impl<'a> Gen<'a> {
             self.nlab += 1;
             self.static_labels.insert(vb.id, format!("LI_{}", self.nlab));
             STATIC_LABS.with(|m| m.borrow_mut().insert(vb.id, format!("LI_{}", self.nlab)));
+            if vb.ty.is_array() {
+                self.static_arrays.insert(format!("LI_{}", self.nlab));
+            }
         }
         if let Some(i) = vb.init.clone() {
             drop(vb);
@@ -10566,7 +10572,9 @@ impl<'a> Gen<'a> {
                             let x = x.strip_prefix("S:").unwrap_or(x);
                             self.scalars.contains(x) || self.gscalar_regs.iter().any(|r| x == format!("@RW{}", r) || x == format!("@VW{}", r))
                                 // (a static object's too (NOBLKLI; gold probe bs))
-                                || std::env::var("NOBLKLI").is_err() && x.starts_with("LI_") && x[3..].bytes().all(|c| c.is_ascii_digit())
+                                // (not an array's (NOBLKLIA; gold probe gl116 e7,
+                                // gl115 w2))
+                                || std::env::var("NOBLKLI").is_err() && x.starts_with("LI_") && x[3..].bytes().all(|c| c.is_ascii_digit()) && !(std::env::var("NOBLKLIA").is_err() && self.static_arrays.contains(x))
                         };
                         // (any read of a global, or a store but of a call's
                         // result; NOBLKRD: stores only)
@@ -24025,6 +24033,24 @@ impl<'a> Gen<'a> {
                     self.emit(&format!("{}W", ins), &format!("A, RW{}", self.vh_reg));
                     return;
                 }
+                // (optimized, a volatile word variable on the left, a value
+                // worked out on the right: the variable read first, into a
+                // register (NOVOLLFIRST; gold probe gl121 r1-r3, r6, ext
+                // CAN.c onCANReceive_0))
+                if sz == 2 && self.level() >= 1 && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add) && std::env::var("NOVOLLFIRST").is_err() && !self.is_simple(b) && !has_call(b) && !calls_helper(b) {
+                    let sa = strip_casts(a);
+                    let vol = matches!(&sa.kind, ExprKind::Var(v) if v.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0) && sa.ty.size(&self.m) == 2 && a.ty.size(&self.m) == 2;
+                    if let (true, Some(m @ Mem::Sym(..))) = (vol, self.mem_operand(sa)) {
+                        let r = self.rt;
+                        self.use_reg(r);
+                        self.emit("MOVW", &format!("RW{}, {}", r, m.fmt()));
+                        self.bump(1);
+                        self.ev(b);
+                        self.unbump(1);
+                        self.emit(&format!("{}W", ins), &format!("A, RW{}", r));
+                        return;
+                    }
+                }
                 if !self.is_simple(b) {
                     // (a short re-typed as int is the same operand (NOSHORTOP;
                     // ext GLOBAL.C program.Error & (1 << 15 - i)))
@@ -36283,10 +36309,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // SERv2 ser.c main, gold probe gl35 m1))
                 let av = match &a.kind { ExprKind::Cast(x, _) if std::env::var("NOARGVCAST").is_err() && a.ty.is_ptr() && matches!(x.kind, ExprKind::Var(_)) && x.ty.size(&self.m) == 2 && !x.ty.is_float() && a.ty.size(&self.m) == 2 => &**x, _ => a };
                 let kept_home = matches!(self.mem_operand(av), Some(Mem::Frame(_))) || matches!(self.mem_operand(av), Some(Mem::Rv(n)) if n < 8 && n != 4 && n != 5);
-                let vlocal = std::env::var("NOARGVSAVE").is_err() && kept_home && self.level() >= 1 && a.ty.size(&self.m) == 2 && !a.ty.is_float() && match &av.kind {
+                // (a byte parameter in the frame too (NOARGVBYTE; gold probe
+                // gl120 c1, c2, ext can.c CAN_ConfigMsgBox))
+                let vbyte = std::env::var("NOARGVBYTE").is_err() && a.ty.size(&self.m) == 1 && (matches!(self.mem_operand(av), Some(Mem::Frame(o)) if o > 0) || matches!(self.mem_operand(av), Some(Mem::Rv(n)) if n < 8 && n != 4 && n != 5)) && matches!(&av.kind, ExprKind::Var(v) if (v.borrow().param || v.borrow().name.starts_with(".cse") && matches!(self.mem_operand(av), Some(Mem::Rv(_)))) && v.borrow().ty.size(&self.m) == 1 && v.borrow().ty.is_integer());
+                let vlocal = std::env::var("NOARGVSAVE").is_err() && kept_home && self.level() >= 1 && (a.ty.size(&self.m) == 2 || vbyte) && !a.ty.is_float() && match &av.kind {
                     ExprKind::Var(v) => {
                         let b = v.borrow();
-                        !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) && !b.addr_taken && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && b.ty.size(&self.m) == 2
+                        !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) && !b.addr_taken && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && (b.ty.size(&self.m) == 2 || vbyte)
                             && !args.iter().any(|x| {
                                 let mut w = false;
                                 crate::ast::walk_expr(x, &mut |y| match &y.kind {

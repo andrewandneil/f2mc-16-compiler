@@ -3052,3 +3052,33 @@ through the copy as `OR @RW1+4, A`).
   - `j = i;` with both locals sharing one register: the copy dropped
     (NOSAMECPSGN).
   Runtime test smg s22.
+- -O 1: a store to a static array before a loop does not keep the loop's
+  first test, as a store to a static scalar does (NOBLKLIA; gold probes
+  gl116 e7, gl115 w2).
+- -O 1: jumps to a jump are threaded in an inlined copy too: its labels,
+  numbered from 1 000 000 until placed, are not "a value's own label"
+  (NOTHRINL; gold probe gl119 m2, ext DIOv1 dio.c main). Open: the
+  copy's labels themselves. In the original an inner if in the outer
+  if's then-arm is numbered before the outer if (gl119 m2: 54 inner,
+  56 outer, 58 the else-arm's inner, 60 the shared tail), where a
+  function's own body is numbered outer first (d1).
+- Open: a kept static array's address (gl117): the original keeps it for
+  3 stores and 2 indexed loop reads, 4+1, or 5 stores, but not 3+1, 2+3,
+  4 alone or 0+3. Parameter stand-ins compete for the same registers, so
+  no weight rule fits yet.
+- -O 1: with a call in a later argument, a byte parameter (or a common
+  value kept for one, in a register the callee keeps) is pushed in its
+  turn, not saved first, as a word local is (NOARGVBYTE; gold probe gl120
+  c1, c2, ext can.c CAN_ConfigMsgBox). Runtime test smg s24. Open: gl120
+  c3, the original stepping the loop variable to `i + 1` (INCW at the top).
+- -O 1: a volatile (or io) word variable on the left of a commutative
+  operation whose right is worked out: the variable read first into a
+  register, the right made in A, then the operation with that register
+  (NOVOLLFIRST; gold probe gl121 r1-r3, r6). Open: gl121's one-line
+  `continue` has one line marker fewer in the original.
+- Open: gl122 (ext CAN.c onCANReceive_0). A volatile member `RCR & tab[box]`:
+  the original reads the member into RW4 first, then sets the kept scaled
+  index (box*2, RW0) and does `MOVW A, RW4 ; ANDW A, @RW0+_tab`. Our kept
+  index is set at the statement's start, before the read. With a call in
+  the loop it also keeps the index in RW0 (box in RW1), where ours takes
+  RW7 (NOCSB67) and cannot use `@RW7+_tab`.
