@@ -12689,7 +12689,23 @@ impl<'a> Gen<'a> {
             let bi = v.iter().position(|x| std::ptr::eq(*x, b) || std::ptr::eq(strip_casts(x), strip_casts(b)));
             bi.map_or(false, |bi| bi >= 1 && RELINED.with(|m| m.borrow().contains(&(v[bi - 1] as *const Expr as usize)) || m.borrow().contains(&(strip_casts(v[bi - 1]) as *const Expr as usize))))
         });
-        let lead_mem = lead_mem || after_bb || after_bit;
+        // (optimized: the third operand of a chain and on (NORL3RD; gold probe
+        // gl14, ext nmtSlave.c proceedNMTstateChange))
+        let third = std::env::var("NORL3RD").is_err() && self.level() >= 1 && self.roots.last().map_or(false, |&r| {
+            fn leaves<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+                match &strip_casts(e).kind {
+                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) => {
+                        leaves(l, out);
+                        leaves(r, out);
+                    }
+                    _ => out.push(e),
+                }
+            }
+            let mut v = vec![];
+            leaves(unsafe { &*r }, &mut v);
+            v.iter().position(|x| std::ptr::eq(*x, b) || std::ptr::eq(strip_casts(x), strip_casts(b))).map_or(false, |bi| bi >= 2)
+        });
+        let lead_mem = lead_mem || after_bb || after_bit || third;
         // (or a volatile variable compared with a constant (NOVOLCMPOWE;
         // gold probe ao b1, b2, b6, ext global.c CAN0_SendMessage_R))
         // (a byte one already owed, as a value widened)

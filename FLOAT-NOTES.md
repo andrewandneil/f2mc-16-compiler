@@ -2646,3 +2646,26 @@ push2 (register choice of an inline parameter).
 
 Left: gl11 a4 (which of two low locals gets RW0); gl12 a2 (`p->b |= v`
 through the copy as `OR @RW1+4, A`).
+
+## Chain lines, a leaf switch beside a parameter (2026-12-18)
+
+- In an optimized `||` or `&&` chain of three or more, the statement's line
+  is written again before each operand from the third on (NORL3RD; gold
+  probe gl14, ext nmtSlave.c proceedNMTstateChange).
+- In a leaf function the switch's temporary goes first, in RW4, except when
+  the only other registers are parameter stand-ins and a kept global's
+  address: then the parameter takes RW4 (NOLEAFSWP; gold probe gl13 a3).
+- A `?:` joined at the function's end: no second line after the join label,
+  the closing line is written there already (NOXJARMLEND; gold probe gl14 a7).
+- A plain copy into a local overwritten in the same block before any read
+  (statements between not naming it, no labels) is dropped once its value
+  is propagated, so the local is set once and its last value can stay in A
+  (NOFWD1DD; ext ethernet.c inNE2000, gold probe gl15 a1-a4). Not when the
+  overwrite was folded from a compound or reads what was copied (system.c
+  hextoascii).
+- In a leaf function, a parameter's stand-in used as an index outside loops,
+  a named pointer about and nothing live beside it, is no longer kept low,
+  nor does it pull every other local low (NOLEAFIDXP; ext tcp.c
+  tcp_getstate, gold probe gl16). Open: gl16 a1/a4, where the original
+  gives the pointer RW5 rather than reusing the index's RW4.
+
