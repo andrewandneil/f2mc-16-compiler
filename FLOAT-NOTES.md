@@ -2594,3 +2594,16 @@ b8; nv3 a6; nv6 a3, b1; nv7 a1; nv8; nv10 a2, a4, a6-a8; nv11 a1; nv13 a1-a5
 
 Left: gl4 a1, a3-a5 (a5 is BHI against BGT, the same result for bytes); gl5
 push2 (register choice of an inline parameter).
+
+## Low registers over an if's arms; a global's member kept (2026-12-18)
+
+- A temporary in an if's arm may take the register of a low local set only
+  in the else arm: a call in the arm, which jumps over the else, no longer
+  stops it (`NOTMPNCARM`; not when the run is in a loop: corpus lcd.c
+  lcd_send_text; gold probe gl6, ext global.c build_cmd_b).
+- A word member of a global struct by its name, read again after byte stores
+  into another global array (`net_buf[44] = tftps.bn >> 8; net_buf[45] =
+  tftps.bn;`): kept in a register from the first read (`NOAVOBJ`; ext
+  tftps.c tftps_sendack, gold probe gl7 a2, a4). Stores to bit fields, words
+  or a union's member still end it (corpus af.c rds_pi_received, kernel.c
+  key_poll); a plain global by its name is read again (gl7 a3).

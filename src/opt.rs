@@ -13304,7 +13304,21 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         if std::env::var("NOTMPVARNC").is_err() && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
                             return false;
                         }
-                        if std::env::var("NOTMPVARNC").is_err() && w < 4 && body[sp.1..vs.0].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+                        // (only a call on the way to the local: not one in an
+                        // if's arm jumped over to the else where the local
+                        // is set (NOTMPNCARM; ext global.c build_cmd_b,
+                        // gold probe gl6))
+                        let nc_from = if std::env::var("NOTMPNCARM").is_err() {
+                            match (sp.1..vs.0).rev().find(|&i| matches!(&body[i], Line::Br(o, p, _) if o == "BRA" && p.is_empty())) {
+                                Some(b) if body[b + 1..vs.0].iter().any(|l| matches!(l, Line::Label(_)))
+                                    && !body[sp.1..b].iter().any(|l| matches!(l, Line::Br(_, _, t) if body[b + 1..vs.0].iter().any(|y| matches!(y, Line::Label(n) if n == t))))
+                                    && !body[vs.0..].iter().any(|l| matches!(l, Line::Br(_, _, t) if body[sp.0..=b].iter().any(|y| matches!(y, Line::Label(n) if n == t))))
+                                    // (the run not in a loop: lcd.c lcd_send_text)
+                                    && !body[sp.1..b].iter().any(|l| matches!(l, Line::Br(_, _, t) if body[..=sp.0].iter().any(|y| matches!(y, Line::Label(n) if n == t)))) => b,
+                                _ => sp.1,
+                            }
+                        } else { sp.1 };
+                        if std::env::var("NOTMPVARNC").is_err() && w < 4 && body[nc_from..vs.0].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
                             return false;
                         }
                         if body[sp.0..vs.0].iter().any(|l| matches!(l, Line::Label(_))) && std::env::var("NOCSBUB").is_ok() || !body[sp.1..vs.0].iter().any(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))) {

@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 struct Occ {
     at: *mut Expr,
+    /// the named object read, not through a pointer
+    root: Option<VKey>,
     uses: Vec<*mut Expr>,
     vars: Vec<VKey>,
     /// the expression it was read in
@@ -221,6 +223,32 @@ fn effects(e: &Expr) -> usize {
 struct Kill {
     all: bool,
     vars: Vec<VKey>,
+    /// named global objects stored to, not through a pointer (NOAVOBJ)
+    objs: Vec<VKey>,
+}
+
+/// The named object `e` is part of, read not through a pointer: a global
+/// or static by its name, its member or its element.
+fn obj_root(e: &Expr) -> Option<VKey> {
+    match &e.kind {
+        ExprKind::Member(b, ..) => obj_root(b),
+        ExprKind::Var(v) => {
+            let b = v.borrow();
+            (b.global || matches!(b.storage, Storage::Extern | Storage::Static)).then(|| vkey(v))
+        }
+        ExprKind::Deref(p) => {
+            let mut p = strip_casts(p);
+            loop {
+                match &p.kind {
+                    ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) => p = strip_casts(a),
+                    ExprKind::Addr(x) => return obj_root(x),
+                    ExprKind::Var(v) if v.borrow().ty.is_array() => return obj_root(p),
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
 }
 
 /// A local no pointer reaches.
@@ -234,7 +262,16 @@ fn kill_expr(e: &Expr, k: &mut Kill) {
         ExprKind::Call(..) | ExprKind::Builtin(..) => k.all = true,
         ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => match &strip_casts(l).kind {
             ExprKind::Var(v) if own_local(v) => k.vars.push(vkey(v)),
-            _ => k.all = true,
+            // (a named global's part, not volatile: only what is read of
+            // that object, or through a pointer, changed (NOAVOBJ; ext
+            // tftps.c tftps_sendack, gold probe gl7))
+            _ => match obj_root(strip_casts(l)) {
+                // (only a byte stored into an array's element: corpus af.c
+                // rds_pi_received and kernel.c key_poll read again after
+                // stores to bit fields, words and a union's member)
+                Some(o) if std::env::var("NOAVOBJ").is_err() && !vol(&l.ty) && l.ty.q & Q_IO == 0 && size(&l.ty) == 1 && matches!(&strip_casts(l).kind, ExprKind::Deref(_)) && !matches!(&strip_casts(l).kind, ExprKind::Member(..)) => k.objs.push(o),
+                _ => k.all = true,
+            },
         },
         _ => {}
     });
@@ -257,7 +294,7 @@ fn kill_stmt(s: &Stmt, k: &mut Kill) {
 impl Av {
     fn drop(&self, st: &mut State, k: &Kill) {
         if let Some(m) = st {
-            if k.all { m.clear(); } else { m.retain(|_, o| !self.occs[*o].vars.iter().any(|v| k.vars.contains(v))); }
+            if k.all { m.clear(); } else { m.retain(|_, o| !self.occs[*o].vars.iter().any(|v| k.vars.contains(v)) && (k.objs.is_empty() || self.occs[*o].root.map_or(false, |r| !k.objs.contains(&r)))); }
         }
     }
 
@@ -282,7 +319,10 @@ impl Av {
             self.visit_lv(e, r, st);
             let mut vars = vec![];
             walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { vars.push(vkey(v)); });
-            self.occs.push(Occ { at: e as *mut Expr, uses: vec![], vars, region: r, hoist: false });
+            // (only a member of a global struct by its name: corpus af.c
+            // rds_pi_received, kernel.c key_poll read their globals again)
+            let root = if matches!(&e.kind, ExprKind::Member(b, ..) if matches!(&b.kind, ExprKind::Var(_))) { obj_root(e) } else { None };
+            self.occs.push(Occ { at: e as *mut Expr, root, uses: vec![], vars, region: r, hoist: false });
             if let Some(m) = st { m.insert(k, self.occs.len() - 1); }
             return;
         }
