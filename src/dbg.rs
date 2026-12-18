@@ -11,11 +11,14 @@ pub struct Dbg {
     pub local: bool,
     /// -INF: a marker (\u{3}O<line>) after each definition
     pub inf_mark: bool,
+    /// a function typedef's own type being given: its parameters' records
+    /// take the function's near or far (NOFTDPARAM; gold probe gl44)
+    pub fn_typedef: bool,
 }
 
 impl Dbg {
     pub fn new() -> Self {
-        Dbg { next_id: 16, pending: vec![], local: false, inf_mark: false }
+        Dbg { next_id: 16, pending: vec![], local: false, inf_mark: false, fn_typedef: false }
     }
 
     pub fn header(&mut self, out: &mut String) {
@@ -138,6 +141,16 @@ impl Dbg {
         (id, tail)
     }
 
+    /// A function type far: qualified so, or its return type (where a
+    /// typedef's qualifier lands), else the code model (NOFPRETNEAR).
+    fn fn_far(t: &Ty, m: &Model) -> bool {
+        let rq = if std::env::var_os("NOFPRETNEAR").is_none() { t.func().map_or(0, |f| f.ret.q) } else { 0 };
+        if (t.q | rq) & Q_NEAR != 0 {
+            return false;
+        }
+        m.far_code || (t.q | rq) & Q_FAR != 0
+    }
+
     fn quals(tail: &mut String, t: &Ty, m: &Model) {
         // (const before volatile (ext: volatile T const *))
         if t.q & Q_CONST != 0 {
@@ -150,7 +163,7 @@ impl Dbg {
             tail.push_str("\t._TYPED\tI\n");
         }
         let far = if t.is_func() {
-            m.far_code || t.q & Q_FAR != 0
+            Self::fn_far(t, m)
         } else {
             // (data is far by default in COMPACT/LARGE)
             t.q & Q_FAR != 0 || m.far_data && t.q & Q_NEAR == 0
@@ -213,9 +226,17 @@ impl Dbg {
                 // a (void) prototype lists one void parameter
                 let params: Vec<Ty> = if f.proto && f.params.is_empty() { vec![Ty::base(Base::Void)] } else { f.params.clone() };
                 let _ = writeln!(tail, "\t._FPARAM\tS, {}, {}", params.len(), if f.variadic { "V" } else { "F" });
+                let ftd = std::mem::take(&mut self.fn_typedef);
                 for p in &params {
                     let mut pt = String::new();
                     let id = self.chain(pre, &mut pt, p, m, true);
+                    if ftd {
+                        let fl = if Self::fn_far(t, m) { "\t._TYPED\tF\n" } else { "\t._TYPED\tN\n" };
+                        let at = [pt.find("\t._TYPED\tN\n"), pt.find("\t._TYPED\tF\n")].into_iter().flatten().min();
+                        if let Some(at) = at {
+                            pt.replace_range(at..at + fl.len(), fl);
+                        }
+                    }
                     let _ = writeln!(tail, "\t._SYMBOL\t\"\", P, {}, A, 0", id);
                     tail.push_str(&pt);
                 }

@@ -2724,3 +2724,37 @@ through the copy as `OR @RW1+4, A`).
   the scratch register, A loaded from it again if the value is used
   (NOPINCBRV; ext Terminal.c hextoB, gold probe gl34 k1-k4). Open: gl34
   register order (the pointer's stand-in after the named local).
+- A local pushed in its turn as an argument (NOARGVSAVE) also when cast to
+  another pointer type (NOARGVCAST; ext SERv2 ser.c main, gold probe gl35
+  m1).
+- An inlined function not emitted itself: its frame locals' symbols in the
+  copies given at offset 0 (NOINLFR0; gold probes gl36, gl37). Open: gl36 m1
+  one label fewer in the original; gl37 m4 a second closing line.
+- A static's kept address loaded straight into its register (NOCSESADDRD)
+  also when a call of a C function comes next, which reads no A
+  (NOCSESADDRC; ext FSMv1 appLED.c appLED, gold probe gl39 s1).
+- So too when a bit's load comes next, or a load followed by NEG, NOT, ZEXT
+  or EXT, which read AL alone (NOCSESADDRB; ext uart.c irq_uart0_rx, whose
+  `.g` and local order is still open).
+- Word arithmetic local_const leaves on two constants folded for `<<` too
+  (NOLCWSHL); an unsigned byte compared with an unsigned byte's constant
+  local_const put in: compared unsigned, the constant plain, `MOVN A, #k;
+  CMPW A; BC` (NOLCCMPU; ext uart.c putbytehex, gold probe gl40 p1-p3; a
+  literal there is compared signed, p5).
+- -O 1: a word parameter narrowed to a byte in a loop: the byte read once
+  before the loop, kept in a register (NOLHNARROW; gold probe gl40 p4, p6).
+- A local set from a volatile read, read once next by a store through a
+  plain near pointer variable: carried in A, as the value is made before the
+  pointer (NOFLDEREF; gold probe gl42 r1, r3, r5). Open: gl41 q6, q7 (`*ch =
+  io` the pointer read after into A in the probe, into a register in ext
+  bootloader.c get_ch_).
+- Wrong code fixed: a pointer to a function typedef'd `__near` (the
+  qualifier on the return type) was taken as far in the medium and large
+  code models: 4 bytes of storage and a CALLP, where the function returns
+  with RET. Now a word, called with CALL, read straight into RW0 when in
+  memory or read through a pointer variable (NOFPRETNEAR; gold probes gl44,
+  gl45, at -O 0 and -O 1). A function typedef's own parameters' records take
+  the function's near or far, and the typedef's own record its `__near`
+  (NOFTDPARAM; gl44).
+- With far data the narrowed parameter is not hoisted (the library's memset
+  at COMPACT and LARGE reads it each time).

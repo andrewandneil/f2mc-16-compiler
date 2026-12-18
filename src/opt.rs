@@ -825,6 +825,9 @@ fn lc_fold_word(e: &mut Expr, cmp: bool) {
     let k = |x: &Expr| matches!(strip_casts(x).kind, ExprKind::Const(_)) && x.ty.is_integer() && !x.ty.is_ptr() && x.ty.size(&Default::default()) <= 2;
     let ops = match &e.kind {
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, ..) => true,
+        // (a left shift too (NOLCWSHL; ext uart.c putbytehex, gold probe gl40
+        // p1, p3))
+        ExprKind::Bin(BinOp::Shl, ..) => std::env::var("NOLCWSHL").is_err(),
         ExprKind::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) => cmp,
         _ => false,
     };
@@ -1794,6 +1797,17 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         let vb = v.borrow();
                         if vb.global && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 {
                             return Some((vkey(v), -2 - *off as i64));
+                        }
+                    }
+                }
+                // (-O 1: a word parameter narrowed to a byte (NOLHNARROW; ext
+                // uart.c putdec, gold probe gl40 p4, p6); not with far data,
+                // where the library's memset reads it each time)
+                ExprKind::Cast(a, _) if sz == 1 && e.ty.is_integer() && OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOLHNARROW").is_err() && !crate::ast::cur_model().far_data => {
+                    if let ExprKind::Var(v) = &a.kind {
+                        let vb = v.borrow();
+                        if vb.param && !vb.addr_taken && vb.ty.is_integer() && !vb.ty.is_ptr() && vb.ty.size(&Default::default()) == 2 && vb.ty.q & Q_VOLATILE == 0 && !vb.name.starts_with('.') {
+                            return Some((vkey(v), -300));
                         }
                     }
                 }
@@ -7961,6 +7975,10 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         } => first_leaf(r),
         // (an element of a frame array at a constant place: stored after)
         ExprKind::Assign(None, l, r) if std::env::var("NOFLEL").is_err() && const_place(l) => first_leaf(r),
+        // (a store through a plain near pointer variable: the value first
+        // (NOFLDEREF; gold probe gl42 r1, r3, r5))
+        ExprKind::Assign(None, l, r) if std::env::var("NOFLDEREF").is_err() && l.ty.size(&Default::default()) <= 2 && !l.ty.is_float() && l.ty.q & Q_VOLATILE == 0
+            && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(pv) if { let b = pv.borrow(); b.ty.size(&Default::default()) == 2 && b.ty.q & Q_VOLATILE == 0 })) => first_leaf(r),
         // (a call's last argument: pushed first)
         ExprKind::Call(_, args) if std::env::var("NOFLCALL").is_err() && args.last().map_or(false, |a| !a.ty.is_struct() && a.ty.size(&Default::default()) <= 2) => first_leaf(args.last().unwrap()),
         // (a global's element at a constant place)

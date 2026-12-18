@@ -220,10 +220,14 @@ impl Ty {
                 if t.is_func() {
                     // function pointer: code model, unless the function is
                     // qualified (where the pointer is stored does not count)
-                    if t.q & Q_NEAR != 0 {
+                    // (or its return type, where a typedef's `__near` lands
+                    // (NOFPRETNEAR; wrong code before: a near function called
+                    // through a far pointer with CALLP, gold probe gl44))
+                    let rq = if std::env::var_os("NOFPRETNEAR").is_none() { t.func().map_or(0, |f| f.ret.q) } else { 0 };
+                    if (t.q | rq) & Q_NEAR != 0 {
                         return false;
                     }
-                    if t.q & Q_FAR != 0 {
+                    if (t.q | rq) & Q_FAR != 0 {
                         return true;
                     }
                     return m.far_code;

@@ -3276,7 +3276,9 @@ impl<'a> Gen<'a> {
                     }
                     crate::parse::DeclEv::Typedef(name, ty) => {
                         let mut pre = String::new();
+                        self.dbg.fn_typedef = ty.is_func() && std::env::var_os("NOFTDPARAM").is_none();
                         let (id, tail) = self.dbg.type_ref(&mut pre, ty, &self.m);
+                        self.dbg.fn_typedef = false;
                         tdefs.push_str(&pre);
                         let _ = writeln!(tdefs, "\t._SYMBOL\t\"{}\", Y, {}", name, id);
                         tdefs.push_str(&tail);
@@ -3907,7 +3909,11 @@ impl<'a> Gen<'a> {
             let lab = self.static_labels.get(&lb.id).cloned().unwrap_or_default();
             self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, S, \"{}\"", lb.name, id, lab));
         } else if let Some(loc) = crate::inlbody::orig_local(l).and_then(|(f, o)| if std::env::var("NOINLSYM0").is_err() && crate::opt::NOEMIT.with(|m| m.borrow().contains(&f)) && self.reg_vars.contains_key(&std::rc::Rc::as_ptr(l)) { Some("R, \"RW0\"".to_string()) } else { self.inl_syms.get(&(std::rc::Rc::as_ptr(&o) as usize)).cloned() }).filter(|_| std::env::var("NOINLSYM").is_err()) {
-            // (an inlined copy's: where the function itself keeps it)
+            // (an inlined copy's: where the function itself keeps it; in
+            // its frame, a function not emitted: given as 0 (NOINLFR0; gold
+            // probes gl36, gl37, ext SERv2 ser.c main))
+            let ne = crate::inlbody::orig_local(l).map_or(false, |(f, _)| crate::opt::NOEMIT.with(|m| m.borrow().contains(&f)));
+            let loc = if std::env::var("NOINLFR0").is_err() && ne && loc.starts_with("A, ") { "A, 0".to_string() } else { loc };
             self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, {}", lb.name, id, loc));
         } else if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(l)) {
             self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, R, \"VW{}\"", lb.name, id, r));
@@ -6272,9 +6278,19 @@ impl<'a> Gen<'a> {
                             for (k, l) in rest.iter().enumerate() {
                                 match l {
                                     Line::Ins(o, a) if !mentions_a(a) && !o.starts_with("CALL") && !matches!(o.as_str(), "SWAPW" | "ZEXT" | "ZEXTW" | "EXTW" | "EXT" | "NEGW" | "NOTW" | "POPW" | "PUSHW" | "RET" | "RETP") => continue,
-                                    Line::Ins(o, a) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVZ") && a.starts_with("A, ") && !a[3..].contains('A') => {
+                                    // (a call of a C function: A not read
+                                    // (NOCSESADDRC; ext FSMv1 appLED.c appLED,
+                                    // gold probe gl39 s1))
+                                    Line::Ins(o, a) if matches!(o.as_str(), "CALL" | "CALLP") && a.starts_with('_') && !a.starts_with("__") && std::env::var("NOCSESADDRC").is_err() => {
+                                        ok = true;
+                                        break;
+                                    }
+                                    // (a bit's too (NOCSESADDRB; ext uart.c irq_uart0_rx))
+                                    Line::Ins(o, a) if (matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVZ") || o == "MOVB" && std::env::var("NOCSESADDRB").is_err()) && a.starts_with("A, ") && !a[3..].contains('A') => {
                                         ok = match rest.get(k + 1) {
-                                            Some(Line::Ins(o2, a2)) => !(a2 == "A" && o2 != "PUSHW") && !a2.starts_with("A, A"),
+                                            // (a one-operand step of AL alone reads no AH
+                                            // (NOCSESADDRB))
+                                            Some(Line::Ins(o2, a2)) => !(a2 == "A" && o2 != "PUSHW" && !(std::env::var("NOCSESADDRB").is_err() && matches!(o2.as_str(), "NEG" | "NOT" | "NEGW" | "NOTW" | "ZEXT" | "EXT"))) && !a2.starts_with("A, A"),
                                             Some(Line::Br(..)) => true,
                                             _ => false,
                                         };
@@ -14923,6 +14939,15 @@ impl<'a> Gen<'a> {
     }
 
     fn compare_body(&mut self, op: BinOp, a: &Expr, b: &Expr, when: bool, target: &str) {
+        // (optimized: an unsigned byte against an unsigned byte's constant
+        // widened, as local_const leaves it: compared unsigned, the constant
+        // plain (NOLCCMPU; ext uart.c putbytehex, gold probe gl40 p1, p2; a
+        // literal is compared signed, p5))
+        let bfold;
+        let ubk = self.level() >= 1 && std::env::var("NOLCCMPU").is_err() && a.ty.size(&self.m) == 2 && b.ty.size(&self.m) == 2 && b.ty.is_integer() && !b.ty.is_ptr()
+            && matches!(&a.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) == 1 && !x.ty.is_signed() && x.ty.is_integer())
+            && matches!(&b.kind, ExprKind::Cast(x, _) if matches!(x.kind, ExprKind::Const(_)) && x.ty.size(&self.m) == 1 && !x.ty.is_signed() && x.ty.is_integer());
+        let b = if ubk { bfold = Expr { kind: ExprKind::Const(match &b.kind { ExprKind::Cast(x, _) => match x.kind { ExprKind::Const(v) => v & 0xff, _ => 0 }, _ => 0 }), ty: b.ty.clone(), line: b.line }; &bfold } else { b };
         // (-O 0, as a value: a call against a byte: both kept, in the order
         // written (NOCMPVCALL; gold probe cw d2, d4, d5, d6, d9))
         if self.value_cmp && when && self.level() == 0 && std::env::var("NOCMPVCALL").is_err() {
@@ -15133,7 +15158,7 @@ impl<'a> Gen<'a> {
         }
         let ty = &a.ty;
         let sz = ty.size(&self.m);
-        let mut uns = !ty.is_signed() || ty.is_ptr();
+        let mut uns = !ty.is_signed() || ty.is_ptr() || ubk;
         // the condition to branch on
         let op = if when { op } else { negate(op) };
         // (-O 0: a near pointer in memory against a symbol's address: the
@@ -35700,6 +35725,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // an indirect call: the target into RL0 before the arguments
             // (a pointer in memory is called through directly)
             let direct = matches!(&f.kind, ExprKind::Addr(x) if matches!(x.kind, ExprKind::Var(_)));
+            // (a pointer to a near function: a word, as in near code
+            // (NOFPRETNEAR; gold probe gl45))
+            let tfar = self.far_code0 && !(f.ty.is_ptr() && f.ty.pointee().map_or(false, |t| t.is_func()) && !f.ty.is_far_ptr(&self.m) && std::env::var_os("NOFPRETNEAR").is_none());
             let mut target_first = false;
             let mut target_mem = None;
             if !direct && saved == 0 {
@@ -35718,15 +35746,31 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     Some(m @ Mem::Frame(_)) if std::env::var("NOCALLFRAME").is_err() => target_mem = Some(m),
                     // (optimized: one kept in a register, through it (NOFPREG;
                     // ext bootloader.c ServiceBootloadUart, gold probe z2 e2-e7))
-                    Some(m @ Mem::RvL(_)) if self.level() >= 1 && self.far_code0 && std::env::var("NOFPREG").is_err() => target_mem = Some(m),
-                    Some(m @ Mem::Rv(_)) if self.level() >= 1 && !self.far_code0 && std::env::var("NOFPREG").is_err() => target_mem = Some(m),
+                    Some(m @ Mem::RvL(_)) if self.level() >= 1 && tfar && std::env::var("NOFPREG").is_err() => target_mem = Some(m),
+                    Some(m @ Mem::Rv(_)) if self.level() >= 1 && !tfar && std::env::var("NOFPREG").is_err() => target_mem = Some(m),
                     _ if rt0 != 0 => {}
-                    _ if self.far_code0 => {
+                    _ if tfar => {
                         self.ev(f);
                         self.use_reg(0);
                         self.use_reg(1);
                         self.emit("MOVL", "RL0, A");
                         self.rt = 4;
+                        target_first = true;
+                    }
+                    // (far code, a near function's pointer: read straight into
+                    // RW0, through RW0 if itself read through a pointer
+                    // variable (gold probe gl45 v2, v5))
+                    _ if self.far_code0 && !self.m.far_data && f.ty.size(&self.m) == 2 && std::env::var_os("NOFPRETNEAR").is_none() && (matches!(self.mem_operand(strip_casts(f)), Some(Mem::Sym(..) | Mem::Frame(_))) || matches!(ptr_disp(strip_casts(f)), Some((pb, d)) if (0..=255).contains(&d) && !pb.ty.is_far_ptr(&self.m) && matches!(self.mem_operand(strip_casts(pb)), Some(Mem::Frame(_) | Mem::Sym(..))))) => {
+                        self.use_reg(0);
+                        if let Some(m) = self.mem_operand(strip_casts(f)) {
+                            self.emit("MOVW", &format!("RW0, {}", m.fmt()));
+                        } else {
+                            let (pb, d) = ptr_disp(strip_casts(f)).unwrap();
+                            let pm = self.mem_operand(strip_casts(pb)).unwrap();
+                            self.emit("MOVW", &format!("RW0, {}", pm.fmt()));
+                            self.emit("MOVW", &format!("RW0, {}", Mem::Reg(0, d).fmt()));
+                        }
+                        self.rt = 1;
                         target_first = true;
                     }
                     _ => {
@@ -35787,8 +35831,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // os.c main, gold probe ar y1, y2, y4))
                 // (only from the frame or a register the callee keeps: RW4
                 // and RW5 a call takes)
-                let kept_home = matches!(self.mem_operand(a), Some(Mem::Frame(_))) || matches!(self.mem_operand(a), Some(Mem::Rv(n)) if n < 8 && n != 4 && n != 5);
-                let vlocal = std::env::var("NOARGVSAVE").is_err() && kept_home && self.level() >= 1 && a.ty.size(&self.m) == 2 && !a.ty.is_float() && match &a.kind {
+                // (a pointer cast to another pointer likewise (NOARGVCAST; ext
+                // SERv2 ser.c main, gold probe gl35 m1))
+                let av = match &a.kind { ExprKind::Cast(x, _) if std::env::var("NOARGVCAST").is_err() && a.ty.is_ptr() && matches!(x.kind, ExprKind::Var(_)) && x.ty.size(&self.m) == 2 && !x.ty.is_float() && a.ty.size(&self.m) == 2 => &**x, _ => a };
+                let kept_home = matches!(self.mem_operand(av), Some(Mem::Frame(_))) || matches!(self.mem_operand(av), Some(Mem::Rv(n)) if n < 8 && n != 4 && n != 5);
+                let vlocal = std::env::var("NOARGVSAVE").is_err() && kept_home && self.level() >= 1 && a.ty.size(&self.m) == 2 && !a.ty.is_float() && match &av.kind {
                     ExprKind::Var(v) => {
                         let b = v.borrow();
                         !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) && !b.addr_taken && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && b.ty.size(&self.m) == 2
@@ -36564,8 +36611,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             if matches!(&f.kind, ExprKind::Addr(x) if matches!(&x.kind, ExprKind::Var(v) if fn_is_near(&v.borrow().ty))) && std::env::var("NONEARFN").is_err() {
                 c = "CALL";
             }
+            // (through a pointer to a near function: CALL, the pointer a word
+            // (NOFPRETNEAR; wrong code before: CALLP, gold probe gl44, gl45))
+            let nptr = self.far_code0 && f.ty.is_ptr() && f.ty.pointee().map_or(false, |t| t.is_func()) && !f.ty.is_far_ptr(&self.m) && std::env::var_os("NOFPRETNEAR").is_none();
+            if nptr {
+                c = "CALL";
+            }
             if target_first {
-                self.emit(c, if self.far_code0 { "@RL0" } else { "@RW0" });
+                self.emit(c, if self.far_code0 && !nptr { "@RL0" } else { "@RW0" });
             } else if let Some(m) = target_mem {
                 self.emit(c, &format!("@{}", m.fmt()));
             } else {
