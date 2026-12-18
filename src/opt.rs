@@ -19270,6 +19270,11 @@ thread_local! {
 pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey, VKey)>) {
     let mut out = vec![];
     let mut promoted = vec![];
+    // (entry copies inserted: a parameter dead on entry has none, so the
+    // next copy is not put after the first statement (NOPDEADAT; wrong
+    // code: the parameter's register read before its copy; narrowgen,
+    // gold probe nv2 a7))
+    let mut copies = 0usize;
     for p in params {
         let k = vkey(p);
         {
@@ -19572,7 +19577,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         if let Stmt::Block(v, ..) = &mut b2 {
             if !narrow {
                 // on entry, ahead of the first line (in the parameters' order)
-                let at = if std::env::var("NOPARAMORD").is_err() { promoted.len().min(v.len()) } else { 0 };
+                let at = if std::env::var("NOPARAMORD").is_err() { (if std::env::var("NOPDEADAT").is_err() { copies } else { promoted.len() }).min(v.len()) } else { 0 };
                 // (the parameter first met, in the body itself, as a plain
                 // store not reading it: no copy on entry, the stand-in a
                 // new variable (NOPDEAD; gold u75 dp.c p1-p6, dq.c s3, s4,
@@ -19581,6 +19586,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 let dead = std::env::var("NOPDEAD").is_err() && written && param_dead_on_entry(&*body, k);
                 if !dead {
                     v.insert(at, Stmt::Expr(set));
+                    copies += 1;
                 }
                 *body = b2;
                 promoted.push((vkey(&tv), k));
@@ -27566,4 +27572,69 @@ pub fn disp8_legal(mut body: Vec<Line>) -> Vec<Line> {
         j += 1;
     }
     body
+}
+
+/// A byte's value wanted from a store of a wider or other-signed value: the
+/// store's own conversion made explicit, so the value is the byte's, made
+/// first, as the original (NOBYTEVAL; wrong code: `gl = ts[k] = d` gave d's
+/// low word, `if ((*ps = *pu) < 57)` compared *pu unsigned; narrowgen, gold
+/// probe nv1).
+pub fn byte_values(unit: &mut crate::parse::Unit) {
+    if std::env::var("NOBYTEVAL").is_ok() {
+        return;
+    }
+    fn ex(e: &mut Expr, used: bool) {
+        match &mut e.kind {
+            ExprKind::Assign(op, l, r) => {
+                if used && op.is_none() && l.ty.size(&Default::default()) == 1 && l.ty.is_integer() {
+                    if let ExprKind::Cast(x, true) = &r.kind {
+                        if x.ty.is_integer() && (x.ty.size(&Default::default()) == 4 || x.ty.size(&Default::default()) == 1 && x.ty.is_signed() != l.ty.is_signed()
+                            || x.ty.size(&Default::default()) == 2 && matches!(x.kind, ExprKind::Var(_) | ExprKind::Deref(_) | ExprKind::Member(..)) && std::env::var("NOBYTEVALW").is_err()) && const_val(x).is_none() {
+                            if x.ty.size(&Default::default()) == 1 {
+                                // (the sign only: marked by a cast to the
+                                // same type over it, for codegen's cast)
+                                let inner = (**r).clone();
+                                r.kind = ExprKind::Cast(Box::new(inner), false);
+                            } else {
+                                let ExprKind::Cast(_, imp) = &mut r.kind else { unreachable!() };
+                                *imp = false;
+                            }
+                        }
+                    }
+                }
+                ex(l, true);
+                ex(r, true);
+            }
+            ExprKind::Comma(a, b) => { ex(a, false); ex(b, used); }
+            ExprKind::Cond(a, b, c) => { ex(a, true); ex(b, used); ex(c, used); }
+            ExprKind::Bin(_, a, b) => { ex(a, true); ex(b, true); }
+            ExprKind::Un(_, a) | ExprKind::IncDec(_, _, a) | ExprKind::Deref(a) | ExprKind::Addr(a) | ExprKind::Member(a, ..) => ex(a, true),
+            ExprKind::Cast(a, _) => ex(a, used),
+            ExprKind::Call(f, v, ..) => { ex(f, true); v.iter_mut().for_each(|x| ex(x, true)); }
+            ExprKind::Builtin(_, v) => v.iter_mut().for_each(|x| ex(x, true)),
+            _ => {}
+        }
+    }
+    fn st(s: &mut Stmt) {
+        match s {
+            Stmt::Expr(e) => ex(e, false),
+            Stmt::Block(v, ..) => v.iter_mut().for_each(st),
+            Stmt::If(c, a, b, _) => { ex(c, true); st(a); if let Some(b) = b { st(b); } }
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { ex(c, true); st(b); }
+            Stmt::For(i, c, p, b, ..) => {
+                if let Some(i) = i { ex(i, false); }
+                if let Some(c) = c { ex(c, true); }
+                if let Some(p) = p { ex(p, false); }
+                st(b);
+            }
+            Stmt::Switch(c, b, _) => { ex(c, true); st(b); }
+            Stmt::Return(Some(e), _) => ex(e, true),
+            _ => {}
+        }
+    }
+    for it in unit.items.iter_mut() {
+        if let crate::ast::TopItem::Func(f) = it {
+            st(&mut f.body);
+        }
+    }
 }

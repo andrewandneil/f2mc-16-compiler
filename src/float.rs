@@ -4349,7 +4349,15 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
             let mut s = a.as_str();
             while let Some(i) = s.find("@RW0") {
                 let rest = &s[i + 4..];
-                let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+                // (a symbol or a displacement past a byte: RW4 has no such
+                // form (NOLEAFR4SYM; was `@RW4+_ti`, out of range: build
+                // failure, narrowgen n161))
+                let ok = rest.starts_with('+') && if std::env::var("NOLEAFR4SYM").is_err() {
+                    let d: String = rest[1..].chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                    d.parse::<i32>().map_or(false, |v| (-128..=127).contains(&v)) && !rest[1 + d.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                } else {
+                    rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-')
+                };
                 if !ok {
                     return;
                 }
@@ -4400,7 +4408,15 @@ pub(super) fn leaf_r4(body: &mut [Line], used: &mut [bool; 8]) {
             let mut s = a.as_str();
             while let Some(i) = s.find("@RW1") {
                 let rest = &s[i + 4..];
-                let ok = rest.starts_with('+') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+                // (a symbol or a displacement past a byte: RW4 has no such
+                // form (NOLEAFR4SYM; was `@RW4+_ti`, out of range: build
+                // failure, narrowgen n161))
+                let ok = rest.starts_with('+') && if std::env::var("NOLEAFR4SYM").is_err() {
+                    let d: String = rest[1..].chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                    d.parse::<i32>().map_or(false, |v| (-128..=127).contains(&v)) && !rest[1 + d.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                } else {
+                    rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_' || c == '-')
+                };
                 if !ok {
                     return;
                 }

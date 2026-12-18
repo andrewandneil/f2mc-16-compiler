@@ -379,6 +379,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     if unit.errors > 0 {
         return false;
     }
+    opt::byte_values(&mut unit);
     if cfg.level() >= 1 {
         opt::OPT_LEVEL.with(|l| l.set(cfg.level()));
         opt::inline_pragma(&mut unit);

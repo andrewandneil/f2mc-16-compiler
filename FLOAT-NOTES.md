@@ -2512,3 +2512,60 @@ gains.
   expression with a pointer or a computed side are all read first; `(r & 255)
   + (1 << n)` does the shift first; a `?:` as the value of a byte element or of
   a chain; `r / 10 % 10` unsigned; `t[i + 1] = r % 10 + 1`.
+
+## Byte stores, far updates and register moves (narrowgen, 2026-12-18)
+
+`narrowgen.py` makes programs that mix signed and unsigned chars, ints and
+longs: steps and compound stores used as values, conversions, compares and
+`--c >= 0` loops. It no longer steps an `unsigned char` local, because the
+original's own register step of one has no wrap (see ORIGINAL-BUGS.md). With
+the rules below, 200 seeds at every level and both models (1600 programs) run
+right; before them, 1232. All of these were wrong code.
+
+- A byte stored from a byte of the other sign, or from a long or a plain int
+  load, and its value used: the value is now converted as the target's type
+  (`NOBYTEVAL`, `NOBYTEVALW`, `NOBYTESIGN`; `gl = ts[k] = d`, `return *ps =
+  *pu`; gold probes nv1, nv2). The same for a byte in a register
+  (`NORVBSIGN`, `NORVRETYPE`; `if ((f = a) == 25)`, f unsigned, a signed;
+  gold probe nv13).
+- A signed byte's value from an add of two bytes: ADDW and EXT, not ADD
+  (`NOSBADD2`; probe nv2 a5, b6).
+- `?:` frame slots: the slot for a spilled left side is taken after the left
+  is made (`NOSPILLAFTER`); a nested `?:` in an index store takes the slot
+  after its own (`NOSPIXNEST`); with several spills about one `?:` the
+  innermost's slot is planned first, as codegen takes them (`NOSPILLREV`;
+  `(gl & 255) + ((b << 3) - (b ? e : c))` put a long in a word's slot; gold
+  probe nv12).
+- A parameter dead on entry has no entry copy, so the next one's copy went
+  after the first statement (`NOPDEADAT`).
+- Far data: a volatile byte operand in an element update (`NOFRMWVOL`); `ts[k]
+  -= vs` gained its NEGW (`NOFRMWNEG`); a long operand needing a helper or
+  computed is made before the address (`NOFARLHELP`); an abandoned far
+  element update gives back its frame slots (`NOIXRMWTN`; the next try
+  spilled a long to `@RW3-3`).
+- RL1 is the frame pointer's pair: a compare of two computed longs no longer
+  puts one in RL1 (`NORL1CMP`); a step through RL-addressed memory whose value
+  register would overlap the address is made with frame temporaries
+  (`NOFRLOVER`).
+- `@RW4+sym` does not exist; the leaf RW4 move keeps `@RW0+d` only for a small
+  number (`NOLEAFR4SYM`).
+- A signed byte in a register stepped as a value: word step and EXT
+  (`NOSBRVSTEP`).
+- `ev_past` with a long register address stepped past RW*n*, not past RL*n*
+  (`NORLPAST`); with no register left past the address (RL3, RW7) a value
+  that overwrites it makes the statement again in the frame (`NOPASTTOP`).
+  LARGE `s[k & 3].u ^= ts[k & 7]` read through the wrong address.
+- A byte `op=` a long, its value used: made as a long, the byte widened to an
+  int and then a long (`NOCVLONG`; LARGE `return gs += d` added d's two
+  halves; gold probe nv14).
+- The bank pass, keeping a computed left side in RW1 or RW4 while it loads a
+  far byte, swaps a subtraction's operands: the NEGW after it is now dropped,
+  or one added (`NOBNKSUBNEG`; LARGE `x + (vs - (*ps >> 2))` had the sign
+  wrong; probe nv15).
+- A far address moved from RL0 to RL2 for its one read is left in RL0 when it
+  is read again (a store) before RL0 is set (`NOFBF3ONCE`; LARGE `c = ++*ps`
+  stored through RL0 after loading through RL2).
+
+Form differences left (right code, not the original's form): nv1 a6, b4,
+b8; nv3 a6; nv6 a3, b1; nv7 a1; nv8; nv10 a2, a4, a6-a8; nv11 a1; nv13 a1-a5
+(register choice); nv14 a4-a6; nv15 a1, a2, a4 (bank load placement).
