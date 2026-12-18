@@ -9672,6 +9672,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a nested loop's hoisted row: just under the named counter it is
+    // worked from (NOLHSRC; ext nmtMaster.c initCANopenMaster, gold probe
+    // gl76))
+    if std::env::var("NOLHSRC").is_err() {
+        for t in live.iter().filter(|v| &*v.borrow().name == ".lh") {
+            let tk = vkey(t);
+            let srcs: Vec<VKey> = fl.nodes.iter().filter(|n| n.defs.contains(&tk) && n.depth >= 1).flat_map(|n| n.uses.iter().copied()).filter(|o| *o != tk && live.iter().any(|v| vkey(v) == *o && !v.borrow().name.starts_with('.'))).collect();
+            if let Some(m) = srcs.iter().filter_map(|o| w.get(o).copied()).min() {
+                let e = w.entry(tk).or_insert(0);
+                *e = (*e).min(m.saturating_sub(1));
+            }
+        }
+    }
     for (k, x) in given {
         w.insert(*k, *x);
     }
@@ -10976,6 +10989,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
         // (an index named local, outside loops and not across a call: before
         // a parameter's stand-in across one)
+        // (a named local live across a call before a parameter's stand-in
+        // live across one (NOPSXAC; ext D1Ware.c DS2482_write_config, gold
+        // probe gl75))
+        if std::env::var("NOPSXAC").is_err() {
+            let nx = |v: &VarRef| { let b = v.borrow(); let k = vkey(v); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&k)) && across_call.contains(&k)
+                && { let d: Vec<&Node> = fl.nodes.iter().filter(|n| n.defs.contains(&k)).collect(); d.len() == 1 && d[0].call && !d[0].uses.contains(&k) }
+                && fl.nodes.iter().filter(|n| n.uses.contains(&k)).count() == 1 };
+            let ps = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && v.borrow().ty.size(&Default::default()) == 1;
+            if nx(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
+            if nx(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
+        }
         if std::env::var("NOPSLAST").is_err() {
             let nl = |v: &VarRef| !v.borrow().name.starts_with('.') && !across_call.contains(&vkey(v)) && indexing.contains(&vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
             let ps = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v));
@@ -10992,7 +11016,20 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 let sz = |v: &VarRef| v.borrow().ty.size(&Default::default());
                 let wr = |v: &VarRef| !PSTAND_RO.with(|m| m.borrow().contains(&vkey(v)));
                 let o = if std::env::var("NOPSTSZ").is_err() && wr(a.1) && wr(b.1) { sz(b.1).cmp(&sz(a.1)) } else { std::cmp::Ordering::Equal };
-                o.then(a.1.borrow().ty.is_ptr().cmp(&b.1.borrow().ty.is_ptr()))
+                // (of two only read, the pointer first (NOPSTIERO; ext
+                // global.c CanSendMsg_R, gold probe gl74 v1, v3, v4))
+                // (a pointer only passed on, never read through)
+                let pass = |v: &VarRef| v.borrow().ty.is_ptr() && {
+                    let k = vkey(v);
+                    let mut d = false;
+                    each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Deref(q) | ExprKind::Member(q, ..) = &x.kind { crate::ast::walk_expr(q, &mut |y| d |= matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k)); }));
+                    !d
+                };
+                if std::env::var("NOPSTIERO").is_err() && !wr(a.1) && !wr(b.1) && (pass(a.1) || pass(b.1)) {
+                    o.then(pass(b.1).cmp(&pass(a.1)))
+                } else {
+                    o.then(a.1.borrow().ty.is_ptr().cmp(&b.1.borrow().ty.is_ptr()))
+                }
             } else { std::cmp::Ordering::Equal }
         }).then_with(|| {
             // (at equal weight: a named local before such a stand-in)
@@ -13173,6 +13210,15 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             };
             // (the pair: RW5's local first when its run covers RW4's)
             let rev = std::env::var("NOP54N").is_err() && match (vspan(5), vspan(4)) { (Some((a, b)), Some((c, d))) => a < c && b > d, _ => false };
+            // (not when RW4's is read in a loop deeper than any RW5's is:
+            // RW4's first (NOP54DEEP; gold probe gl76, ext nmtMaster.c
+            // initCANopenMaster))
+            let rev = rev && !(std::env::var("NOP54DEEP").is_err() && {
+                let labs: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                let loops: Vec<(usize, usize)> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Br(_, _, t) = l { labs.get(t.as_str()).filter(|&&j| j < i).map(|&j| (j, i)) } else { None }).collect();
+                let depth = |w: u8| body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(w)))).map(|(i, _)| loops.iter().filter(|(a, b)| *a <= i && i <= *b).count()).max().unwrap_or(0);
+                depth(4) > depth(5)
+            });
             // (or RW5's set once, then only read, and RW4's not: RW5's
             // first (NOP54ONCE; gold probe lh2 h8))
             let once = |w: u8| body.iter().filter(|l| matches!(l, Line::Ins(o, x) if x.starts_with(&format!("VW{}, ", w)) || (o.starts_with("INC") || o.starts_with("DEC")) && *x == format!("VW{}", w))).count() == 1;

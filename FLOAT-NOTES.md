@@ -2873,3 +2873,18 @@ through the copy as `OR @RW1+4, A`).
   jump just after it (`if (g) break;` last in a `while (g)`) is first made
   the opposite branch to the jump's target, so it is not followed to the
   loop's own test (NOSTOVER; gold probe y2e f38).
+- Two parameters' stand-ins only read, at equal weight with calls: a
+  pointer only passed on (never read or stored through) goes first
+  (NOPSTIERO; ext global.c CanSendMsg_R, CanReciveMsg_R, gold probe gl74).
+  A pointer read through keeps the old order, pointer after (ext Timer.c
+  setTime).
+- A named local set once from a call's value and read once, live across
+  a call, goes before a byte parameter's read-only stand-in live across
+  calls (NOPSXAC; ext D1Ware.c DS2482_write_config, gold probe gl75 k1-k3,
+  k5). Taken wider (any named local across a call), or with a word
+  stand-in (corpus af_switch_to), it loses many.
+- A nested loop's hoisted row (`.lh` set in the outer loop from a named
+  counter) weighs just under that counter (NOLHSRC); and the RW4/RW5 pair
+  moved down keeps RW4's local first when it is read in a deeper loop than
+  RW5's, even when RW5's run covers it (NOP54DEEP). Ext nmtMaster.c
+  initCANopenMaster, gold probe gl76 (a3, a word array, still open).
