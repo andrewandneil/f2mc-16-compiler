@@ -8121,13 +8121,18 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     }
     // (a local never read, kept for a call's value: the stores of a value
     // narrowed dropped all the same)
+    let mut volgone: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOCALLKEEPN").is_err() {
         let unread: std::collections::HashSet<VKey> = cands.iter().filter(|k| n.get(k).copied().unwrap_or(0) == 0 && !dead.contains(k) && !in_a.contains(k)).copied().collect();
         stmt_exprs_mut(body, &mut |e| {
             if let ExprKind::Assign(None, l, r) = &e.kind {
                 if let ExprKind::Var(v) = &l.kind {
                     let c = strip_casts(r);
-                    if unread.contains(&vkey(v)) && matches!(c.kind, ExprKind::Call(..)) && c.ty.size(&Default::default()) > l.ty.size(&Default::default()) && l.ty.size(&Default::default()) == 1 {
+                    // (a volatile read converted: the read alone (NOUNRDVOL;
+                    // gold probe gl106 d1-d9))
+                    let vol = std::env::var("NOUNRDVOL").is_err() && !std::ptr::eq(c, &**r) && !matches!(c.kind, ExprKind::Call(..)) && side_effects(c) && { let mut h = false; crate::ast::walk_expr(c, &mut |y| h |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..))); !h };
+                    if unread.contains(&vkey(v)) && (vol || matches!(c.kind, ExprKind::Call(..)) && c.ty.size(&Default::default()) > l.ty.size(&Default::default()) && l.ty.size(&Default::default()) == 1) {
+                        if vol { volgone.insert(vkey(v)); }
                         let line = e.line;
                         let mut c = c.clone();
                         c.line = line;
@@ -8136,6 +8141,16 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                 }
             }
         });
+        // (all its stores gone: unused)
+        if !volgone.is_empty() {
+            stmt_exprs_mut(body, &mut |e| walk_mut(e, &mut |x| {
+                if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+                    if let ExprKind::Var(v) = &strip_casts(l).kind { volgone.remove(&vkey(v)); }
+                }
+                false
+            }));
+            dead.extend(volgone.iter().copied());
+        }
     }
     dead.extend(in_a.iter().copied());
     // (an address put aside: kept)
@@ -11754,6 +11769,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if is_long {
             // (a long: the pair RW0, RW1)
             let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
+            // (a pointer parameter's stand-in in RW0/RW1, set on entry: not
+            // shared (NOLPSTAND; gold probe gl111 s1, ext bootloader
+            // ServiceBootloadCan))
+            let lps = std::env::var("NOLPSTAND").is_err() && out.iter().any(|(o, rr)| *rr <= 1 && PSTAND.with(|m| m.borrow().contains(o)))
+                // (only when RL2 will have it)
+                && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
+                && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k))
+                && !out.iter().any(|(o, rr)| (*rr == 4 || *rr == 5 || longs.contains(o) && *rr + 1 == 4) && inter.contains(&(k, *o)));
+            let clash0 = clash;
+            let clash = clash || lps;
             // (a named long whose shifts, the uses needing it in a
             // register, are all outside the deepest loop a named word
             // local is used in, it used in a loop: the frame (NOLONGRANK))
@@ -11772,6 +11797,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 out.insert(k, 0);
                 longs.insert(k);
                 if fptr { fplongs.insert(k); }
+            } else if lps && !clash0 && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
+                && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k))
+                && !out.iter().any(|(o, rr)| (*rr == 4 || *rr == 5 || longs.contains(o) && *rr + 1 == 4) && inter.contains(&(k, *o)))
+            {
+                // (then RL2)
+                out.insert(k, 4);
+                longs.insert(k);
+                if fptr { fplongs.insert(k); }
             }
             if std::env::var("DBGA").is_ok() {
                 eprintln!("LONG {} w={} reg={:?}", v.borrow().name, w.get(&k).copied().unwrap_or(0), out.get(&k));
@@ -11788,6 +11821,22 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (in a leaf function with no pointer about and nothing indexing, a
         // hoisted row: RW4, RW5 first like a local; a named local whose run
         // covers it: RW5 first (NOLHHI; gold probe ra8, ra9, ext getSDOfreeLine))
+        // (in a leaf function storing an io value through a pointer in the
+        // frame, the pointer read into a register of its own: a named
+        // local low, alone with it (NOIOADDRLOW; gold probe gl109, gl110
+        // h1, h2, h5; ext bootloader get_ch_))
+        let ioaddr_low = std::env::var("NOIOADDRLOW").is_err() && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.call)
+            && live.iter().filter(|x| !x.borrow().name.starts_with('.')).count() == 1 && live.len() == 1 && {
+            let mut hit = false;
+            each_expr(body, &mut |e| if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let Some((pb, 0)) = crate::codegen::ptr_disp(l) {
+                    let mut io = false;
+                    walk_expr(r, &mut |x| io |= matches!(&x.kind, ExprKind::Var(w) if w.borrow().ty.q & Q_IO != 0 && w.borrow().ty.q & Q_VOLATILE == 0));
+                    hit |= io && l.ty.size(&Default::default()) <= 2 && matches!(&strip_casts(pb).kind, ExprKind::Var(p) if { let b = p.borrow(); b.ty.is_ptr() && !b.ty.is_far_ptr(&Default::default()) && (b.param || !b.global && !matches!(b.storage, Storage::Extern | Storage::Static)) && !live.iter().any(|y| vkey(y) == vkey(p)) });
+                }
+            });
+            hit
+        };
         let lhhi = std::env::var("NOLHHI").is_err() && !fl.nodes.iter().any(|n| n.call) && !live.iter().any(|x| deref0.contains(&vkey(x)) || x.borrow().ty.is_ptr() || indexing.contains(&vkey(x)));
         let solo = std::env::var("NOLEAF1V").is_err() && live.len() == 1 && indexing.contains(&k) && !fl.nodes.iter().any(|n| n.call) && !deref0.contains(&k) && !v.borrow().name.starts_with('.');
         // (in a leaf function, a parameter's stand-in indexing, outside
@@ -11825,6 +11874,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // kept global's address: kept low)
         let regs: &[u8] = if std::env::var("NOLEAFG").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && (v.borrow().name.starts_with(".cse") || &*v.borrow().name == ".lv") && live.iter().any(|x| &*x.borrow().name == ".g" && out.contains_key(&vkey(x))) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if solo { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
+        let regs: &[u8] = if ioaddr_low { &[0, 1, 2, 6, 7] } else { regs };
         // (a kept local address with a named long about that is never
         // read: RW7, then RW6 (NOCLA67; gold probe gl58, ext init.c
         // setNodeId; a long read: as before, sync.c computeSYNC))

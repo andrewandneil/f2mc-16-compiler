@@ -28485,7 +28485,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     // (NOIOADDR1; probe pe_io))
                     let mut io_rd = false;
                     if std::env::var("NOIOADDR1").is_err() {
-                        crate::ast::walk_expr(r, &mut |x| io_rd |= matches!(&x.kind, ExprKind::Var(v) if v.borrow().ty.q & Q_IO != 0));
+                        // (not a volatile one (NOIOADDRV; gold probe gl107, gl108))
+                        let nov = std::env::var("NOIOADDRV").is_err();
+                        crate::ast::walk_expr(r, &mut |x| io_rd |= matches!(&x.kind, ExprKind::Var(v) if v.borrow().ty.q & Q_IO != 0 && !(nov && v.borrow().ty.q & Q_VOLATILE != 0)));
                     }
                     if io_rd && disp == 0 && sz <= 2 && self.rt == 0 && !pb.ty.is_far_ptr(&self.m) && matches!(self.mem_operand(pb), Some(Mem::Frame(_))) {
                         let m = self.mem_operand(pb).unwrap();

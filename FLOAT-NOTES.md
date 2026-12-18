@@ -3015,3 +3015,21 @@ through the copy as `OR @RW1+4, A`).
   rank sent it to the frame, with no call while it lives, drifted labels
   all over corpus af.c (67 functions). Loading the count through A when a
   constant is shifted lost ext set_boxmask_0/1. Both were reverted.
+- -O 1: a local never read whose set is a volatile read converted to its
+  type (`int c = RDR0;`, a byte register into an int) loses the store: the
+  read is done alone and the local is listed unused (`A, 0`). A set needing
+  no conversion keeps the local in a register (NOUNRDVOL; gold probes gl104
+  u3, gl106 d1-d9).
+- -O 1: storing a volatile io variable through a pointer in the frame
+  loads the value first, then the pointer into A (`MOV @AL, AH`); only a
+  non-volatile io value takes the pointer into a register first
+  (NOIOADDRV; gold probes gl107, gl108). In a leaf function with such a
+  store, a lone named local goes low (RW0), the pointer into the next
+  register (NOIOADDRLOW; gold probes gl109, gl110 h1, h2, h5; ext
+  bootloader get_ch_). Open: gl110 h6, two locals with it (c RW5, e RW1).
+- -O 1: a named long (a far code pointer too) does not share RL0 with a
+  pointer parameter's stand-in set on entry in RW0/RW1, though they never
+  meet: RL2 when it is free and the long is kept over no call (NOLPSTAND;
+  gold probe gl111 s1, ext bootloader ServiceBootloadCan). Runtime test smg
+  s20. Open: gl111 s3, the stand-in made at its use (RW0) where we keep it
+  in RW4.
