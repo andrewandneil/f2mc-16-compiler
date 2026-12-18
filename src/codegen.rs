@@ -6445,6 +6445,55 @@ impl<'a> Gen<'a> {
                     i += 1;
                 }
             }
+            // (optimized: a pointer local set only from an element's address at
+            // a computed index, `p = &tab[i]`: an operation on what it
+            // points at in place (OR, INC, INCL and the like) through a
+            // copy in the code's own register (NORMWCOPY; gold probe gl12
+            // a1-a6, ext udp.c udp_getsocket, tcp.c tcp_close))
+            // (not -K SIZE: ext udp.c udp_getsocket there uses the local)
+            if self.level() >= 1 && std::env::var("NORMWCOPY").is_err() && !self.cfg.kopts.iter().any(|k| k == "SIZE") {
+                let mut sets: HashMap<*const std::cell::RefCell<crate::ast::Var>, (usize, usize)> = HashMap::new();
+                crate::opt::each_expr(&f.body, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                    ExprKind::Assign(op, l, r) => if let ExprKind::Var(v) = &strip_casts(l).kind {
+                        let idx = |q: &Expr| matches!(&strip_casts(q).kind, ExprKind::Bin(BinOp::Add, a, b) if const_of(a).is_none() && const_of(b).is_none());
+                        let ix = op.is_none() && (matches!(&strip_casts(r).kind, ExprKind::Addr(y) if matches!(&y.kind, ExprKind::Deref(q) if idx(q))) || idx(r));
+
+                        let en = sets.entry(std::rc::Rc::as_ptr(v)).or_default();
+                        en.0 += 1;
+                        en.1 += ix as usize;
+                    },
+                    ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => if let ExprKind::Var(v) = &strip_casts(l).kind { sets.entry(std::rc::Rc::as_ptr(v)).or_default().0 += 1; },
+                    _ => {}
+                }));
+                let regs: Vec<u8> = self.reg_vars.iter().filter(|(k, _)| sets.get(*k).map_or(false, |&(n, i)| n >= 1 && n == i) && unsafe { &***k }.borrow().ty.is_ptr() && !unsafe { &***k }.borrow().param).map(|(_, r)| *r).collect();
+                if !regs.is_empty() && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "???")) {
+                    let rmw = |o: &str| matches!(o, "OR" | "AND" | "XOR" | "ORW" | "ANDW" | "XORW" | "ADD" | "SUB" | "ADDW" | "SUBW" | "INC" | "DEC" | "INCW" | "DECW" | "INCL" | "DECL");
+                    let mut i = 0;
+                    while i < body.len() {
+                        let hit = match &body[i] {
+                            Line::Ins(o, a) if rmw(o) => regs.iter().find(|&&r| { let t = format!("@VW{}+", r); (a.starts_with(&t) || a.starts_with(&format!("@VW{}, ", r)) || *a == format!("@VW{}", r)) && !a[t.len().min(a.len())..].starts_with('_') }).copied(),
+                            _ => None,
+                        };
+                        if let Some(r) = hit {
+                            if let Line::Ins(_, a) = &mut body[i] {
+                                *a = a.replacen(&format!("@VW{}", r), "@RW0", 1);
+                            }
+                            // (at the statement's start, before its value, when
+                            // nothing there uses RW0 or jumps)
+                            let st = (0..i).rev().find(|&j| matches!(&body[j], Line::Dbg(d) if d.contains("._LINE")) || matches!(&body[j], Line::Label(_) | Line::Br(..))).map_or(0, |j| j + 1);
+                            let free = body[st..i].iter().all(|l| match l {
+                                Line::Ins(o, a) => !o.starts_with("CALL") && !crate::opt::reg_tokens_pub(a).iter().any(|w| *w == 0),
+                                Line::Dbg(_) => true,
+                                _ => false,
+                            });
+                            let at = if free { st } else { i };
+                            body.insert(at, Line::Ins("MOVW".into(), format!("RW0, VW{}", r)));
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
             let pre_fin = body.clone();
             inl_once(&mut body);
             let pre_fin2 = body.clone();
@@ -16119,6 +16168,20 @@ impl<'a> Gen<'a> {
                 if matches!(m, Mem::AtA | Mem::RegL(0xff, _)) {
                     // a computed address: the load at once
                     self.read_mem(&m, &sa.ty);
+                    // (as a value, a byte on the right: the left kept in a register,
+                    // the branch unsigned for two unsigned bytes (NOVCMPB;
+                    // gold probe gl9 a1, a2, a4, a7, gl8 a5))
+                    let sb = strip_casts(b);
+                    if self.value_cmp && self.level() >= 1 && std::env::var("NOVCMPB").is_err() && matches!(m, Mem::AtA) && sa.ty.size(&self.m) <= 2 && sb.ty.size(&self.m) == 1 && sa.ty.is_integer() && sb.ty.is_integer() {
+                        let r = self.to_reg();
+                        self.bump(1);
+                        self.ev(b);
+                        self.unbump(1);
+                        self.emit("CMPW", &format!("A, RW{}", r));
+                        let u = uns || !sa.ty.is_signed() && !sb.ty.is_signed();
+                        self.br(branch_op(swap(op), u), target);
+                        return;
+                    }
                     self.ev(b);
                     self.emit("CMPW", "A");
                     self.br(branch_op(op, uns), target);
@@ -16381,7 +16444,11 @@ impl<'a> Gen<'a> {
                 }
             }
             self.emit("CMPW", &format!("A, RW{}", r));
-            self.br(branch_op(swap(op), uns), target);
+            // (as a value, two unsigned bytes: an unsigned branch (NOVCMPU;
+            // gold probe gl4 a5))
+            let ub = |e: &Expr| { let x = strip_casts(e); x.ty.size(&self.m) == 1 && x.ty.is_integer() && !x.ty.is_signed() };
+            let u = uns || self.value_cmp && std::env::var("NOVCMPU").is_err() && self.level() >= 1 && ub(a) && ub(b);
+            self.br(branch_op(swap(op), u), target);
             return;
         }
         // (far data, as a value: a word in memory against a far read: compared
@@ -16403,7 +16470,11 @@ impl<'a> Gen<'a> {
             self.ev(a);
             self.unbump(1);
             self.emit("CMPW", &format!("A, RW{}", r));
-            self.br(branch_op(op, uns), target);
+            // (two unsigned bytes: an unsigned branch (NOVCMPU; gold probe
+            // gl4 a5))
+            let ub = |e: &Expr| { let x = strip_casts(e); x.ty.size(&self.m) == 1 && x.ty.is_integer() && !x.ty.is_signed() };
+            let u = uns || std::env::var("NOVCMPU").is_err() && self.level() >= 1 && ub(a) && ub(b);
+            self.br(branch_op(op, u), target);
             return;
         }
         // (two bytes, signed: as written)
@@ -18074,6 +18145,11 @@ impl<'a> Gen<'a> {
             let mut j = n - 2;
             while j > 0 && std::env::var("NOFOLDLSL").is_err() && matches!(&self.out[j], Line::Ins(o, a) if o == "LSLW" && a == "A") {
                 j -= 1;
+            }
+            // (or by a count in R0 (NOFOLDLSR0; ext http_server.c
+            // https_searchsession, gold probe gl8 a1, a4))
+            if j > 1 && std::env::var("NOFOLDLSR0").is_err() && matches!(&self.out[j], Line::Ins(o, a) if o == "LSLW" && a == "A, R0") && matches!(&self.out[j - 1], Line::Ins(o, a) if o == "MOV" && a.starts_with("R0, #")) {
+                j -= 2;
             }
             matches!(&self.out[j], Line::Ins(o, a) if o == "MULUW" && a.starts_with("A, VW") || j < n - 2 && o == "MOVW" && a.starts_with("A, VW"))
         };

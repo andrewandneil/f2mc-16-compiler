@@ -9859,6 +9859,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // row's start (NOMULST0; gold probe ra1, ra10, ra11, ra20-ra23, tmo_clear vs
     // ext timer_pool_init); with no store through it, only when it is not
     // read through either (NOMULRD; gold probe ra8, ra9, ext getSDOfreeLine))
+    // (no loop in the function: kept low all the same (NOMULNOLOOP; gold
+    // probe gl11 a1-a3, ext udp.c udp_releasesocket; the rule's probes are
+    // all loops))
+    let noloop = leafx && std::env::var("NOMULNOLOOP").is_err() && { let mut lp = false; stmts_ref(body, &mut |y| lp |= matches!(y, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..))); !lp };
     let mulst0 = leafx && {
         let mut fam: Vec<VKey> = vec![];
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
@@ -9904,7 +9908,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         walk_mut(&mut e, &mut |x| {
             // (a variable multiplied by a constant not a power of two)
             if let ExprKind::Bin(BinOp::Mul, a, b) = &x.kind {
-                if std::env::var("NOMULLOW").is_err() && (!leafx || std::env::var("NOMULST0").is_ok() || mulst0) {
+                if std::env::var("NOMULLOW").is_err() && (!leafx || std::env::var("NOMULST0").is_ok() || mulst0 || noloop) {
                     for (p, c) in [(a, b), (b, a)] {
                         if let (ExprKind::Var(v), Some(k)) = (&strip_casts(p).kind, const_val(strip_casts(c))) {
                             if k > 0 && k & (k - 1) != 0 {
@@ -11744,6 +11748,11 @@ enum Reg {
 /// plain move into one its setting, every other mention a read.
 /// Where a temporary register's value is held, by flow: each line it is
 /// live into or out of, or set at.
+/// The physical words (not VWn) an operand string names.
+pub fn reg_tokens_pub(a: &str) -> Vec<u8> {
+    reg_tokens(a).into_iter().filter(|t| !matches!(t.2, Reg::V(_))).flat_map(|t| words(t.2)).collect()
+}
+
 fn tlive(body: &[Line], fixed: &[bool], r: Reg) -> Vec<bool> {
     let n = body.len();
     let name = match r { Reg::W(k) => format!("RW{}", k), Reg::L(k) => format!("RL{}", k), _ => return vec![false; n] };
@@ -12698,7 +12707,9 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             let plain = |t: u8| body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.split(&format!("@RW{}", t)).skip(1).any(|r| !r.starts_with('+'))));
             // (by a shift: not with a parameter read from the frame
             // (NOLEAF1VPAR; gold probe l7 d1, d2, ext Timer.c del_timer))
-            let par = sh && std::env::var("NOLEAF1VPAR").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.contains("@RW3+")));
+            // (only one an operation's operand: a parameter loaded plainly
+            // into A does not count (NOLEAF1VPLD; gold probe gl8 a2, a3))
+            let par = sh && std::env::var("NOLEAF1VPAR").is_err() && body.iter().any(|l| matches!(l, Line::Ins(o, a) if a.contains("@RW3+") && !(std::env::var("NOLEAF1VPLD").is_err() && matches!(o.as_str(), "MOV" | "MOVW" | "MOVX") && a.starts_with("A, @RW3+"))));
             // (not a temporary read at a displacement past a byte's: RW5
             // has none such (NOLEAF1VD16; gold u69 md.c d1, d6))
             let d16 = |t: u8| std::env::var("NOLEAF1VD16").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.split(&format!("@RW{}+", t)).skip(1).any(|r| r.split(|c: char| !c.is_ascii_digit() && c != '-').next().and_then(|d| d.parse::<i32>().ok()).map_or(false, |d| !(-128..=127).contains(&d)))));
@@ -12817,6 +12828,54 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     }
     // (the switch's value moved off the local's register)
     let mut temps = temps;
+    // (RW4's local moved to RW0 for its indexing, the code's own RW0 and RW1
+    // both in use: those shifted up, RW0's to RW1, RW1's to RW4, as the
+    // original numbers them past the local (NOTSHIFT1; ext tcp_client_demo.c
+    // tcpc_demo_send, gold probe gl10))
+    if std::env::var("NOTSHIFT1").is_err() && keep4.is_none() && vars.contains(&0) && !vars.contains(&1) && !vars.contains(&4)
+        && temps.contains(&Reg::W(0)) && temps.contains(&Reg::W(1))
+        && temps.iter().all(|r| matches!(r, Reg::V(_) | Reg::W(0) | Reg::W(1)))
+        // (each statement using RW1 using RW0 too: corpus af.c
+        // rds_timer_stop's lone RW1 kept)
+        && {
+            let is_line = |l: &Line| matches!(l, Line::Dbg(d) if d.contains("._LINE"));
+            let uses = |l: &Line, w: u8| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::W(w)));
+            (0..body.len()).filter(|&i| uses(&body[i], 1)).all(|i| {
+                let a = (0..i).rev().find(|&j| is_line(&body[j])).unwrap_or(0);
+                let b = (i..body.len()).find(|&j| is_line(&body[j])).unwrap_or(body.len());
+                // (and no call there: RW4 is not kept over one)
+                body[a..b].iter().any(|l| uses(l, 0)) && !body[a..b].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")))
+            })
+            // (nor RW1 live over a statement's end)
+            && { let lv = tlive(body, &vec![false; body.len()], Reg::W(1)); (0..body.len()).all(|i| !is_line(&body[i]) || !lv[i]) }
+        }
+        && !body.iter().any(|l| matches!(l, Line::Ins(o, a) | Line::Br(o, a, _) if { let _ = o; false } || a.contains("@RW1+_") || a.contains("RL0") || a.contains("RW4") || a.contains("R0") && !a.contains("RW0") || {
+            // (RW1 read at a displacement past a byte's: none at RW4)
+            a.split("@RW1+").skip(1).any(|r| r.split(|c: char| !c.is_ascii_digit() && c != '-').next().and_then(|d| d.parse::<i32>().ok()).map_or(true, |d| !(-128..=127).contains(&d)))
+        }))
+    {
+        for l in body.iter_mut() {
+            if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+                let toks = reg_tokens(a);
+                if toks.iter().any(|t| t.2 == Reg::W(0) || t.2 == Reg::W(1)) {
+                    let mut out = String::new();
+                    let mut at = 0;
+                    for (x, y, r) in toks {
+                        out.push_str(&a[at..x]);
+                        match r {
+                            Reg::W(0) => out.push_str("RW1"),
+                            Reg::W(1) => out.push_str("RW4"),
+                            _ => out.push_str(&a[x..y]),
+                        }
+                        at = y;
+                    }
+                    out.push_str(&a[at..]);
+                    *a = out;
+                }
+            }
+        }
+        temps = temps.into_iter().map(|r| match r { Reg::W(0) => Reg::W(1), Reg::W(1) => Reg::W(4), r => r }).collect();
+    }
     if let Some((rs, to)) = &keep4 {
         for l in body.iter_mut() {
             if let Line::Ins(_, a) | Line::Br(_, a, _) = l {

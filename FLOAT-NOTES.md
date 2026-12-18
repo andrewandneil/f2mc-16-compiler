@@ -2607,3 +2607,36 @@ push2 (register choice of an inline parameter).
   tftps.c tftps_sendack, gold probe gl7 a2, a4). Stores to bit fields, words
   or a union's member still end it (corpus af.c rds_pi_received, kernel.c
   key_poll); a plain global by its name is read again (gl7 a3).
+
+## -O 1 registers and forms, second batch (2026-12-18)
+
+- In a loop, a row scaled by a count in R0 (`MOV R0, #4; LSLW A, R0`) keeps
+  the member's displacement, read through a register, as one scaled by
+  `LSLW A` steps does (`NOFOLDLSR0`; ext http_server.c
+  https_searchsession, gold probe gl8 a1, a4).
+- A leaf's only local in RW4 used as a shifted index: a parameter loaded
+  plainly into A (`MOV A, @RW3+4`) no longer counts as the parameter read
+  that keeps the code's temporary out of RW5 (`NOLEAF1VPLD`; gl8 a2, a3).
+- A compare as a value with a byte on the right and a read through a
+  computed address on the left: the left kept in a register, the branch
+  unsigned for two unsigned bytes (`NOVCMPB`; gl9, gl8 a5, a6); two
+  unsigned bytes compared as a value in the general path likewise take an
+  unsigned branch (`NOVCMPU`; gl4 a5, BHI not BGT).
+- A local in RW0 with the code's own RW0 and RW1 both used in a statement:
+  those numbered past the local, RW0's to RW1 and RW1's to RW4, when no
+  statement using RW1 has a call and RW1 is not live over a statement's
+  end (`NOTSHIFT1`; ext tcp_client_demo.c, tcp_server_demo.c, gold probe
+  gl10).
+- In a leaf with no loop, a variable multiplied by a constant (a row index)
+  is kept low as in a function with calls (`NOMULNOLOOP`; ext udp.c and
+  tcp.c socket functions, gl11 a1-a3). The earlier rule's probes (ra*) are
+  all loops.
+- An operation in place (OR, INC, INCL and the like) through a pointer local
+  set only from an element's address at a computed index (`soc =
+  &tab[i]`) goes through a copy in the code's own register, made at the
+  statement's start (`NORMWCOPY`; not at -K SIZE; gl12 a1, a3-a6, ext
+  udp_getsocket). A pointer parameter or one loaded from a global is used
+  directly (gl12 a7, a9).
+
+Left: gl11 a4 (which of two low locals gets RW0); gl12 a2 (`p->b |= v`
+through the copy as `OR @RW1+4, A`).
