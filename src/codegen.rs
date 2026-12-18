@@ -622,6 +622,10 @@ pub struct Gen<'a> {
     /// copy the same slots (NOUNRTMP; wrong code: the copies past the
     /// planned slots, one at -3 over another's)
     unr_tn: HashMap<(u32, u32), usize>,
+    /// if arms in loops that never fall through (NOFOLDEXIT)
+    exit_arms: std::collections::HashSet<*const Stmt>,
+    /// the loop depth at which each arm being made was entered
+    exit_at: Vec<usize>,
     /// (an unrolled copy without its step: its closing line owed too)
     unr_defer_bend: bool,
     /// (statements of a do loop's body itself)
@@ -887,6 +891,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             rot_for_line: None,
             unr_n: 0,
             unr_tn: HashMap::new(),
+            exit_arms: Default::default(),
+            exit_at: vec![],
             unr_defer_bend: false,
             in_do_body: false,
             w1_for: false,
@@ -4778,6 +4784,7 @@ impl<'a> Gen<'a> {
                 crate::opt::IXGA.with(|m| m.borrow_mut().clear());
                 crate::opt::IXGA_R.with(|m| m.borrow_mut().clear());
                 self.unr_tn.clear();
+                self.exit_arms.clear();
                 crate::opt::PSTAND_RO.with(|m| m.borrow_mut().clear());
                 // (a pointer wider in this model than the optimizer sizes
                 // it (a code pointer, medium model): left in the frame
@@ -7395,6 +7402,19 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ statements
 
     fn stmt(&mut self, s: &Stmt) {
+        // (an if's arm in a loop that never falls through: out of the loop
+        // for the displacement fold (NOFOLDEXIT; gold probes gl81 f2, gl82))
+        if let Stmt::If(_, a, None, _) = s {
+            if std::env::var("NOFOLDEXIT").is_err() && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && !stmt_falls(a) {
+                self.exit_arms.insert(&**a as *const Stmt);
+                if let Stmt::Block(v, ..) = &**a {
+                    for x in v { self.exit_arms.insert(x as *const Stmt); }
+                }
+            }
+        }
+        self.stmt_x(s);
+    }
+    fn stmt_x(&mut self, s: &Stmt) {
         if let Stmt::If(c, a, _, _) = s {
             let first = match &**a { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))), x => Some(x) };
             if let Some(f) = first.filter(|f| matches!(f, Stmt::For(i, ..) if i.as_ref().map_or(true, only_lh))) {
@@ -7448,6 +7468,16 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
+        let n = self.f.as_ref().map_or(0, |f| f.conts.len());
+        if self.exit_arms.contains(&(s as *const Stmt)) && self.exit_at.last() != Some(&n) {
+            self.exit_at.push(n);
+            self.stmt_t2(s, tail);
+            self.exit_at.pop();
+            return;
+        }
+        self.stmt_t2(s, tail);
+    }
+    fn stmt_t2(&mut self, s: &Stmt, tail: bool) {
         let _lt = float::LoopTest::enter(s);
         // (what was marked as the last line belongs to the statement before:
         // a trial's, taken back, may leave its position to another line, e.g.
@@ -18491,7 +18521,8 @@ impl<'a> Gen<'a> {
         };
         // (a store's address: folded all the same (NOFOLDST))
         let stf = self.st_fold && std::env::var("NOFOLDST").is_err();
-        if std::env::var("NOFOLDLOOP").is_err() && !stf && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && rv_index {
+        let in_loop = self.f.as_ref().map_or(false, |f| f.conts.len() > self.exit_at.last().copied().unwrap_or(0));
+        if std::env::var("NOFOLDLOOP").is_err() && !stf && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && in_loop && rv_index {
             return disp;
         }
         // (a long register's index after the symbol: the index first, the

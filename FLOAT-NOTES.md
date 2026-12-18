@@ -2910,3 +2910,28 @@ through the copy as `OR @RW1+4, A`).
   the register weights (NOPOSTVAL; gold probe gl78 o1-o3; o5, a plain
   loop test, still open). Applied more widely, it lost bootloader.c
   puts_count and corpus climate.
+- In a leaf function, a loop's local that indexes a store to a struct
+  element's member is kept low (RW0) when that element is also read in
+  another statement (`if (tab[i].free == 1) { tab[i].free = 0; return i; }`).
+  A store alone (`tab[i].free = 0` for every i) keeps the leaf order
+  (NOLEAFIXST; ext timers.c get_timer, gold probes gl80, gl81 f1, f4, f7).
+  gl81 f2 (`return tab[i].x` read as `ADDW A, #_tab+5 ; MOV A, @A`) is
+  still open.
+- An if's arm in a loop that never falls through (it returns or breaks)
+  counts as outside the loop for the displacement fold: `return tab[i].x`
+  there is `ADDW A, #_tab+5 ; MOV A, @A` (NOFOLDEXIT; gold probes gl81 f2,
+  gl82 h2, h4, h5; runtime test smg s13). gl82 h3 (the row kept for a call
+  argument) and h6 are still open.
+- Open (gold probes gl83, gl84; ext pdo.c PDOmGR): a named local not live
+  over a call, set after a loop's counter is done, does not take the
+  counter's register (RW0) but RW1. The loop's own address temporary also
+  sits in RW1 (`MOVEA RW1, @RW0+_pvar`). Across a call (gl84 n6) it does
+  share RW0. Forcing the interference alone (tried as NOLOOPSHNC) moves the
+  local but leaves the temporary in RW4.
+- A kept scaled index made in an if's test also covers a nested if that is
+  the then arm's only statement: that if's test, and its own arm's leading
+  statements when that arm has no jump. One such nested test is enough
+  (NOCSBNEST; ext http_server.c https_bindsession, gold probe gl85 b1, b2,
+  b4; runtime test smg s14). With more statements after the nested if, the
+  original keeps no index (corpus timer_set). gl85 b3 (`&&` in the test)
+  is still open.
