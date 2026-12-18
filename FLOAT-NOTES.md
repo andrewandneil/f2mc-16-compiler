@@ -3033,3 +3033,22 @@ through the copy as `OR @RW1+4, A`).
   gold probe gl111 s1, ext bootloader ServiceBootloadCan). Runtime test smg
   s20. Open: gl111 s3, the stand-in made at its use (RW0) where we keep it
   in RW4.
+- -O 1: a float argument converted to a word and held while later
+  arguments are pushed (NOARGFRW0's RW0) shares the register of a kept
+  value whose last mention is before it, nothing jumping back over that
+  value's run (NOTMPAFTER; gold probe gl112, ext pid.c main). Sharing any
+  temporary so lost corpus functions (key_read, u0_dispatch and 8 more):
+  the original does not do it in general. Runtime test smg s21.
+- -O 1: a known constant forwarded into a later op= also past an `if (c)
+  return;` not mentioning the local; the store is then kept (NOKOPIFRET;
+  gold probe gl101 k1, ext smtp_client.c smtpc_sendbody). A byte local
+  copied into one of the other signedness is not put in its reads' place
+  (NOSGNCOPY; gold probe gl113).
+- Wrong code fixed (MEDIUM and LARGE, -O 1 and up, all earlier builds): a
+  signed byte copied into an unsigned byte local (or the other way round)
+  was not re-extended, so a later word read of it saw the old sign:
+  - `i = sc(); j = i;`, i dead and carried in A (NOREGSGN);
+  - `j = sc(); return j;`, the call's value left in A (NOINASGN);
+  - `j = i;` with both locals sharing one register: the copy dropped
+    (NOSAMECPSGN).
+  Runtime test smg s22.

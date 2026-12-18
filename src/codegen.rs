@@ -8028,7 +8028,11 @@ impl<'a> Gen<'a> {
                 // (optimized: a copy between two locals kept in the same
                 // register: nothing (NOSAMECP))
                 let same_cp = self.level() >= 1 && std::env::var("NOSAMECP").is_err() && match &e.kind {
-                    ExprKind::Assign(None, l, r) => matches!((&strip_casts(l).kind, &strip_casts(r).kind), (ExprKind::Var(_), ExprKind::Var(_))) && strip_casts(l).ty.size(&self.m) == strip_casts(r).ty.size(&self.m) && matches!((self.mem_operand(strip_casts(l)), self.mem_operand(strip_casts(r))), (Some(Mem::Rv(a)), Some(Mem::Rv(b))) if a == b),
+                    // (not a byte of the other signedness: extended in
+                    // place (NOSAMECPSGN; wrong code before, a signed byte
+                    // copied to an unsigned one read sign-extended)
+                    ExprKind::Assign(None, l, r) => matches!((&strip_casts(l).kind, &strip_casts(r).kind), (ExprKind::Var(_), ExprKind::Var(_))) && strip_casts(l).ty.size(&self.m) == strip_casts(r).ty.size(&self.m) && matches!((self.mem_operand(strip_casts(l)), self.mem_operand(strip_casts(r))), (Some(Mem::Rv(a)), Some(Mem::Rv(b))) if a == b)
+                        && !(std::env::var("NOSAMECPSGN").is_err() && strip_casts(l).ty.size(&self.m) == 1 && strip_casts(l).ty.is_integer() && strip_casts(r).ty.is_integer() && strip_casts(l).ty.is_signed() != strip_casts(r).ty.is_signed()),
                     _ => false,
                 };
                 if same_cp {
@@ -25456,6 +25460,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 matches!(y.kind, ExprKind::Var(_)) && y.ty.size(&self.m) == 1 && y.ty.is_integer() && y.ty.is_signed() == l.ty.is_signed() && y.ty.q & Q_VOLATILE == 0
             })
         } && std::env::var("NORVX").is_err();
+        // (a byte register local set from a byte local of the other
+        // signedness, in a register or in A: extended as its own
+        // (NOREGSGN; wrong code before: `j = i;`, j unsigned, i signed,
+        // j read as a word sign-extended; gold probe gl113, gl114)
+        let narrow = narrow || op.is_none() && l.ty.size(&self.m) == 1 && self.level() >= 1 && std::env::var("NOREGSGN").is_err()
+            && matches!(l.kind, ExprKind::Var(_)) && matches!(self.mem_operand(l), Some(Mem::Rv(_))) && {
+            let x = strip_casts(r);
+            matches!(x.kind, ExprKind::Var(_)) && x.ty.is_integer() && l.ty.is_integer() && x.ty.size(&self.m) == 1 && x.ty.is_signed() != l.ty.is_signed() && matches!(self.mem_operand(x), Some(Mem::Rv(_) | Mem::InA))
+        };
         // (-O 0, far data: a far pointer variable stepped, its new value
         // used: kept in RL0 while stored (NOFARPCV; rtl _doprnt va_arg))
         if want && matches!(op, Some(BinOp::Add | BinOp::Sub)) && self.level() == 0 && self.m.far_data && !self.f16 && self.rt == 0 && l.ty.is_far_ptr(&self.m) && l.ty.q & Q_VOLATILE == 0 && std::env::var("NOFARPCV").is_err() {

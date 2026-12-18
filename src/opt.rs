@@ -542,10 +542,13 @@ thread_local! {
     /// Locals whose constant's store const_opassign dropped with a call
     /// before the op= it went into: allocated as across that call.
     pub static KOPAC: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (a store kept past its constant's forwarding over an if: local, line)
+    pub static KOPKEEP: std::cell::RefCell<std::collections::HashSet<(VKey, u32)>> = Default::default();
 }
 
 fn const_opassign(body: &mut Stmt) {
     KOPAC.with(|m| m.borrow_mut().clear());
+    KOPKEEP.with(|m| m.borrow_mut().clear());
     let Stmt::Block(v, ..) = body else { return };
     // (a local, plain, unaliased)
     fn plain_local(w: &VarRef) -> bool {
@@ -576,7 +579,20 @@ fn const_opassign(body: &mut Stmt) {
             };
             let k = vkey(w);
             let qk = src.as_ref().map(|s| match &strip_casts(s).kind { ExprKind::Var(q) => vkey(q), _ => unreachable!() });
+            let mut over_if = false;
             for m in i + 1..v.len() {
+                // (an if that only returns, not mentioning it: passed, the
+                // store kept (NOKOPIFRET; gold probe gl101 k1, ext
+                // smtp_client.c smtpc_sendbody))
+                if std::env::var("NOKOPIFRET").is_err() && !has_label(&v[m]) && c.is_some() {
+                    if let Stmt::If(cnd, th, None, _) = &v[m] {
+                        let ret = match &**th { Stmt::Return(None, _) => true, Stmt::Block(b, ..) => b.len() == 1 && matches!(b[0], Stmt::Return(None, _)), _ => false };
+                        if ret && !mentions(cnd, k) && !writes_k(cnd, k) {
+                            over_if = true;
+                            continue;
+                        }
+                    }
+                }
                 if has_label(&v[m]) || !matches!(v[m], Stmt::Expr(_) | Stmt::Empty(_)) {
                     return None;
                 }
@@ -612,11 +628,11 @@ fn const_opassign(body: &mut Stmt) {
                         return None;
                     }
                 }
-                return Some((m, op, rhs, c, src));
+                return Some((m, op, rhs, c, src, over_if));
             }
             None
         })();
-        if let Some((m, op, rhs, c, src)) = hit {
+        if let Some((m, op, rhs, c, src, over_if)) = hit {
             let Stmt::Expr(x) = &mut v[m] else { unreachable!() };
             let ExprKind::Assign(_, l2, _) = &x.kind else { unreachable!() };
             let l2 = (**l2).clone();
@@ -650,6 +666,11 @@ fn const_opassign(body: &mut Stmt) {
                 KOPAC.with(|m| m.borrow_mut().insert(lk));
             }
             // (the store gone, its line kept)
+            if over_if {
+                if let (Stmt::Expr(e), Some(lk)) = (&v[i], lk) { KOPKEEP.with(|m| m.borrow_mut().insert((lk, e.line))); }
+                i += 1;
+                continue;
+            }
             let ln = if let Stmt::Expr(e) = &v[i] { e.line } else { 0 };
             v[i] = Stmt::Empty(0x4000_0000 | ln);
             // (the new value may be a copy in turn: tried again from it)
@@ -7201,7 +7222,15 @@ fn update(e: &Expr, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
             // (a parameter copied into a temporary of ours: left (gold
             // probes l78s, l78t, f04_condst b2))
             let ptemp = v.borrow().name.starts_with('.') && matches!(&strip_casts(r).kind, ExprKind::Var(p) if p.borrow().param && !cands.contains(&vkey(p)));
-            if cands.contains(&vkey(v)) && !narg && !ptemp {
+            // (optimized: a byte local copied into one of the other
+            // signedness: not put in its reads' place (NOSGNCOPY; gold
+            // probe gl113 q1, q2, ext smtp_client.c smtpc_sendbody))
+            let sgn = std::env::var("NOSGNCOPY").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && !v.borrow().name.starts_with('.') && {
+                let c = strip_casts(r);
+                matches!(&c.kind, ExprKind::Var(q) if !q.borrow().name.starts_with('.') && !q.borrow().global && !q.borrow().param) && c.ty.is_integer() && l.ty.is_integer()
+                    && c.ty.size(&Default::default()) == 1 && l.ty.size(&Default::default()) == 1 && c.ty.is_signed() != l.ty.is_signed()
+            };
+            if cands.contains(&vkey(v)) && !narg && !ptemp && !sgn {
                 if let Some((deps, m)) = simple(r, cands) {
                     if !deps.contains(&vkey(v)) {
                         av.map.push((vkey(v), (**r).clone(), deps, m));
@@ -7952,7 +7981,10 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         if let ExprKind::Assign(None, l, r) = &e.kind {
             if let ExprKind::Var(x) = &l.kind {
                 let c = strip_casts(r);
-                if in_a.contains(&vkey(x)) && matches!(c.kind, ExprKind::Call(..)) && c.ty.size(&Default::default()) > l.ty.size(&Default::default()) {
+                // (or a byte of the other signedness (NOINASGN; wrong code
+                // before: `j = sc(); return j;`, j unsigned, not extended))
+                let sgn = std::env::var("NOINASGN").is_err() && c.ty.is_integer() && l.ty.is_integer() && c.ty.size(&Default::default()) == 1 && l.ty.size(&Default::default()) == 1 && c.ty.is_signed() != l.ty.is_signed();
+                if in_a.contains(&vkey(x)) && matches!(c.kind, ExprKind::Call(..)) && (c.ty.size(&Default::default()) > l.ty.size(&Default::default()) || sgn) {
                     wide.insert(vkey(x));
                 }
             }
@@ -8197,7 +8229,8 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             let e = unsafe { &*e };
             if let ExprKind::Assign(None, l, r) = &e.kind {
                 if let ExprKind::Var(v) = &strip_casts(l).kind {
-                    let kept = cross.get(&vkey(v)).map_or(false, |&ln| r.line == ln && const_val(r).is_some() && !dead.contains(&vkey(v)));
+                    let kept = cross.get(&vkey(v)).map_or(false, |&ln| r.line == ln && const_val(r).is_some() && !dead.contains(&vkey(v)))
+                        || KOPKEEP.with(|m| m.borrow().contains(&(vkey(v), e.line)));
                     if cands.contains(&vkey(v)) && !fl.live_out[k].contains(&vkey(v)) && !side_effects(r) && !kept && &*v.borrow().name != ".pa" {
                         gone.insert(e as *const Expr);
                     }
@@ -13845,6 +13878,29 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
         !body.iter().enumerate().any(|(j, l)| j > ts.0 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= ts.1 && ti < j)))
     };
+    // (a word temporary wholly after a local's last mention, nothing
+    // jumping back over the local's run: the register shared (NOTMPAFTER;
+    // gold probe gl112 m1, m3, m4, ext pid.c main))
+    let after_var = |r: &Reg| -> bool {
+        let Reg::W(w) = r else { return false };
+        if std::env::var("NOTMPAFTER").is_ok() || held.iter().any(|(h, _)| h == w) {
+            return false;
+        }
+        let (Some(&vs), Some(&ts)) = (span.get(&Reg::V(*w)), span.get(r)) else { return false };
+        if vs.1 >= ts.0 || body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(_)) && words(t.2).contains(w)))) {
+            return false;
+        }
+        // (only a float's value held as an argument, set from the helper's A)
+        if !(matches!(&body[ts.0], Line::Ins(o, a) if o == "MOVW" && *a == format!("RW{}, A", w))
+            && matches!(body[..ts.0].iter().rev().find(|l| matches!(l, Line::Ins(..))), Some(Line::Ins(o, a)) if o == "CALLP" && a.starts_with("FTO"))) {
+            return false;
+        }
+        let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+        !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(true, |&ti| ti <= vs.1)))
+            && !body.iter().any(|l| matches!(l, Line::Ins(o, a) if o.starts_with("JMP") || a.contains("#L_")))
+    };
+    let afters: std::collections::HashSet<Reg> = temps.iter().copied().filter(|r| after_var(r)).collect();
+    let after_var = |r: &Reg| afters.contains(r);
     // (a word temporary set afresh several times in straight code: each
     // setting moved on its own)
     let mut posmap: std::collections::HashMap<usize, Vec<(Reg, Reg)>> = Default::default();
@@ -13852,7 +13908,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     if std::env::var("NOSEG").is_err() {
         for r in &temps {
             let Reg::W(n) = r else { continue };
-            if !vars.contains(n) || before_var(r) {
+            if !vars.contains(n) || before_var(r) || after_var(r) {
                 continue;
             }
             let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
@@ -14023,7 +14079,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         if split.contains(r) {
             continue;
         }
-        if (words(*r).iter().any(|w| vars.contains(w) || unr05 && *w == 0) || defer.contains(r)) && !before_var(r) {
+        if (words(*r).iter().any(|w| vars.contains(w) || unr05 && *w == 0) || defer.contains(r)) && !before_var(r) && !after_var(r) {
             let sp = span[r];
             let to = match r {
                 // (a temporary within straight code: a scratch register
