@@ -4721,6 +4721,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_saddrs(&mut b2));
                     tmps.extend(crate::opt::cse_laddrs(&mut b2));
                     tmps.extend(crate::opt::cse_callstore(&mut b2));
+                    tmps.extend(crate::opt::cse_memopcall(&mut b2));
                 }
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
@@ -22095,6 +22096,11 @@ impl<'a> Gen<'a> {
                                         self.n_emit += 1;
                                         self.out.push(Line::Ins("ZEXT".into(), String::new()));
                                     } else if z && !matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "ZEXT" || o == "MOV" && x.starts_with("A, ")) {
+                                        self.emit0("ZEXT");
+                                    // (optimized: a call's byte value too
+                                    // (NOSHL8CALL; gold probe gl132 m1, m8,
+                                    // ext ethernet.c NE2000ReceiveFrame))
+                                    } else if !z && std::env::var("NOSHL8CALL").is_err() && matches!(sa.kind, ExprKind::Call(..)) && sa.ty.size(&self.m) == 1 && sa.ty.is_integer() && !matches!(self.out.last(), Some(Line::Ins(o, _)) if o == "ZEXT") {
                                         self.emit0("ZEXT");
                                     }
                                 }

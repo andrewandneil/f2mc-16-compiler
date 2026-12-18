@@ -3109,3 +3109,23 @@ through the copy as `OR @RW1+4, A`).
 - A parameter loaded into its register with an immediate stored to memory
   next, then moves not touching A, then A loaded: straight from the frame,
   no `MOVW A, RWn` after (NOPDIMM; ext system.c bufsearch).
+- Open: gl131 (ext bootloader.c _strlen). A leaf whose loop tests
+  `*(p++)` (the copy in RW4): the original puts the pointer's stand-in in
+  RW5 and the counter in RW1, the stand-in first though lighter. Taking
+  NOPSTEPLAST to equal weight only lost ext system.c strlen and six
+  corpus functions; a [5, 1, 2, 0, 6, 7] list for such leaves lost the
+  four ethernet.c NE2000 copy loops.
+- -O 1 and up: a word member of a static or global structure op= a value
+  with a call in it (|, +, &, ^): the member read first into a temporary
+  (`.mo`) kept over the call, `MOVW RWn, mem ; CALLP ; ORW A, RWn ; MOVW
+  mem, A`. The temporary shares no other local's register, as the code's
+  own temporaries do not, but such temporaries share one with each other
+  (NOMOPCALL; gold probe gl132 m1, m2, m4, m5, ext ethernet.c
+  NE2000ReceiveFrame). With it: a word just stored, read back into a
+  register right before a call or a constant load into A, read from
+  memory, not copied from A (NORLMEMREG, NORLMEMREGA); a call's byte made
+  a word and shifted left by 8, ZEXT before the SWAP at -O 1 as at -O 0
+  (NOSHL8CALL; a byte returned is zero-extended all the same, so not wrong
+  code); an if's then arm stepping a member the test read, the else only
+  returning a constant or nothing: the value kept from the test as with no
+  else (NOCSEIFTR; gold probe gl132 m6). Runtime test smg s26.

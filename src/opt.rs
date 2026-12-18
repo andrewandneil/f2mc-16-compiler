@@ -4849,7 +4849,12 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let src = &a[3..];
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let vol = out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}volrd"));
-                if !vol && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) && !crate::codegen::freload_for_conv(&body[i + 1..])
+                // (not one copied into a register right before a call: read
+                // from memory into the register (NORLMEMREG; gold probe
+                // gl132 m1, m2))
+                let mut nx = body[i + 1..].iter().filter(|x| !matches!(x, Line::Dbg(_)));
+                let regcall = std::env::var("NORLMEMREG").is_err() && a.starts_with("A, _") && matches!(nx.next(), Some(Line::Ins(o, p)) if o == "MOVW" && (p.starts_with("RW") || p.starts_with("VW")) && p.ends_with(", A") && p[2..p.len() - 3].parse::<u32>().is_ok()) && matches!(nx.next(), Some(Line::Ins(o, p)) if o == "CALLP" || o == "CALL" || std::env::var("NORLMEMREGA").is_err() && matches!(o.as_str(), "MOVN" | "MOV" | "MOVW" | "MOVX") && p.starts_with("A, #"));
+                if !vol && !regcall && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) && !crate::codegen::freload_for_conv(&body[i + 1..])
                     // (not the second of two loads of it, nor one whose AH is
                     // then used, both halves the value (NORLMEM2; memgen m17:
                     // `p->a[1] = 1; p->a[1] += p->a[1];`))
@@ -10643,6 +10648,24 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a member's value kept over the call of its op= (cse_memopcall): no
+    // other local's register, as a temporary of the code's (gold probe
+    // ext ethernet.c NE2000ReceiveFrame))
+    // (set and read in one statement, so never live with each other)
+    for m in live.iter().filter(|v| &*v.borrow().name == ".mo") {
+        for o in live.iter() {
+            if vkey(o) == vkey(m) {
+                continue;
+            }
+            if &*o.borrow().name == ".mo" {
+                inter.remove(&(vkey(m), vkey(o)));
+                inter.remove(&(vkey(o), vkey(m)));
+            } else {
+                inter.insert((vkey(m), vkey(o)));
+                inter.insert((vkey(o), vkey(m)));
+            }
+        }
+    }
     // (a bit-field's read-back value and a later one: not shared)
     if std::env::var("NOCSENOSHARE").is_err() {
         let sh: Vec<VKey> = live.iter().filter(|v| { let n = v.borrow().name.clone(); &*n == ".cse2" || &*n == ".fd" }).map(|v| vkey(v)).collect();
@@ -11415,7 +11438,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (-O 4: a long value first of all (NORCFIRST; gold probe icl c0, c1))
         // (a long one only: a word's after the rest still (iic_check_next))
         let rc0 = std::env::var("NORCFIRST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4;
-        let rk = |v: &VarRef| match &*v.borrow().name { ".rc" if rc0 && v.borrow().ty.size(&Default::default()) == 4 => -1, ".rc" => 1, ".ra" => 2, ".rb" => 3, ".pcs" if std::env::var("NOPCALLST").is_err() => 4, _ => 0 };
+        let rk = |v: &VarRef| match &*v.borrow().name { ".rc" if rc0 && v.borrow().ty.size(&Default::default()) == 4 => -1, ".rc" => 1, ".ra" => 2, ".rb" => 3, ".pcs" if std::env::var("NOPCALLST").is_err() => 4, ".mo" => 5, _ => 0 };
         order.sort_by_key(|x| rk(x.1));
     }
     // (in a leaf function, a switch's temporary first, in RW4, and the
@@ -16218,6 +16241,45 @@ fn has_call_e(e: &Expr) -> bool {
     let mut c = false;
     crate::ast::walk_expr(e, &mut |x| if matches!(x.kind, ExprKind::Call(..)) { c = true; });
     c
+}
+/// -O 1 and up: a word member of a static or global structure op= a value
+/// with a call in it (|, +, &, ^): the member read first, kept in a
+/// temporary over the call (NOMOPCALL; gold probe gl132 m1, m2, m4, m5,
+/// ext ethernet.c NE2000ReceiveFrame). Returns the new locals.
+pub fn cse_memopcall(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOMOPCALL").is_ok() {
+        return out;
+    }
+    stmt_exprs_mut(body, &mut |e| {
+        let ExprKind::Assign(Some(op @ (BinOp::Or | BinOp::Add | BinOp::And | BinOp::Xor)), l, r) = &e.kind else { return };
+        let ls = strip_casts(l);
+        let ExprKind::Member(b, _, _, None) = &ls.kind else { return };
+        let mut root = strip_casts(b);
+        while let ExprKind::Member(y, _, _, None) = &root.kind { root = strip_casts(y); }
+        let ExprKind::Var(g) = &root.kind else { return };
+        {
+            let gb = g.borrow();
+            if !(gb.global || matches!(gb.storage, Storage::Static | Storage::Extern)) || gb.ty.q & (Q_VOLATILE | Q_IO) != 0 { return; }
+        }
+        if !ls.ty.is_integer() || ls.ty.size(&Default::default()) != 2 || ls.ty.q & (Q_VOLATILE | Q_IO) != 0 || l.ty.size(&Default::default()) != 2 || !has_call_e(r) || r.ty.size(&Default::default()) != 2 {
+            return;
+        }
+        let ty = ls.ty.unqual();
+        let line = e.line;
+        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            name: ".mo".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
+            offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
+            ord: 0, referenced: true, implicit: false, implicit_read: 0,
+        }));
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
+        let rd = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), l.clone()), ty: ty.clone(), line };
+        let opx = Expr { kind: ExprKind::Bin(*op, Box::new(tvar), r.clone()), ty: l.ty.unqual(), line };
+        let cm = Expr { kind: ExprKind::Comma(Box::new(rd), Box::new(opx)), ty: l.ty.unqual(), line };
+        *e = Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(cm)), ty: e.ty.clone(), line };
+        out.push(tv);
+    });
+    out
 }
 pub fn cse_callstore(body: &mut Stmt) -> Vec<VarRef> {
     PCS_SRC.with(|m| m.borrow_mut().clear());
@@ -25076,6 +25138,24 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                         if est && tst {
                             try_else_step(c, a, out, true);
                             crate::loopa::CT_TE.with(|m| m.borrow_mut().extend(out[n..].iter().map(Rc::as_ptr)));
+                        }
+                    }
+                    // (the else only returning a constant or nothing: the then
+                    // arm's step as with no else (NOCSEIFTR; gold probe
+                    // gl132 m6, ext ethernet.c NE2000ReceiveFrame))
+                    let ret_only = |st: &Stmt| match st {
+                        Stmt::Return(None, _) => true,
+                        Stmt::Return(Some(e), _) => const_val(strip_casts(e)).is_some(),
+                        Stmt::Block(v, ..) => { let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect(); matches!(w.as_slice(), [Stmt::Return(None, _)]) || matches!(w.as_slice(), [Stmt::Return(Some(e), _)] if const_val(strip_casts(e)).is_some()) }
+                        _ => false,
+                    };
+                    if out.len() == n && std::env::var("NOCSEIFTR").is_err() && ret_only(b) {
+                        let first = match &**a {
+                            Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
+                            s => Some(s),
+                        };
+                        if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..))) {
+                            try_else_step(c, a, out, true);
                         }
                     }
                 } else if std::env::var("NOCSEIFT").is_err() {
