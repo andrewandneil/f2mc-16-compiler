@@ -2696,4 +2696,18 @@ through the copy as `OR @RW1+4, A`).
   a3 (`TCR &= ~tcr`: the original's own temporary RW1, and `ANDW _TCR, A`
   when `~tcr` is kept), a4 (a volatile read kept in A past such a load),
   gl22 b1 (the non-volatile local dropped altogether).
+- `*p++` of a byte pointer kept in the frame: the pointer read into A, read
+  through, then `INCW` in place, as for a global pointer (NOFPINC; ext
+  crc32.c Crc32Sum, gold probe gl23 a1); and a long index scaled as a long
+  at -O 1 too, as at -O 0 (NOLIDXL1). Open: gl23 a1's `XORL` operand
+  order (the golds have both orders: 18 element first, 7 kept long first).
 
+- A word stored at a constant near address: the address into the next
+  register, stored through it, a constant only at no displacement and a value
+  only at one (NOKADDRST); a register local set from such a word: straight
+  into it (NOKADDRLD; ext global.c InitProgrammVar, gold probe gl26 a2, a5,
+  a6). Open: gl26 a1 (a frame local kept, the address made again).
+- Constant ifs in a row: the first one's line only, after the last one's arm
+  (NOLITHOLD; gold probes gl27, gl28, gl29, gl30). Open: ext InitProgrammVar
+  writes it after the first arm instead; gl31 e1, e3 (a global's store under
+  an if dropped when the next statement stores it again).

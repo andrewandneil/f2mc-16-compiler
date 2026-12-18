@@ -11270,10 +11270,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let lhhi = std::env::var("NOLHHI").is_err() && !fl.nodes.iter().any(|n| n.call) && !live.iter().any(|x| deref0.contains(&vkey(x)) || x.borrow().ty.is_ptr() || indexing.contains(&vkey(x)));
         let solo = std::env::var("NOLEAF1V").is_err() && live.len() == 1 && indexing.contains(&k) && !fl.nodes.iter().any(|n| n.call) && !deref0.contains(&k) && !v.borrow().name.starts_with('.');
         // (in a leaf function, a parameter's stand-in indexing, outside
-        // loops, a named pointer about, nothing live beside it: not kept
-        // low, nor all else with it
+        // loops, a named pointer about (none read at offset 0), nothing
+        // live beside it: not kept low, nor all else with it
         // (NOLEAFIDXP; ext tcp.c tcp_getstate, gold probe gl16))
-        let idxp = |q: VKey| std::env::var("NOLEAFIDXP").is_err() && indexing.contains(&q) && !fl.nodes.iter().any(|n| n.call) && PSTAND.with(|m| m.borrow().contains(&q)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&q) || n.defs.contains(&q))) && live.iter().any(|x| vkey(x) != q && x.borrow().ty.is_ptr() && !x.borrow().name.starts_with('.')) && !live.iter().any(|x| vkey(x) != q && inter.contains(&(q, vkey(x))));
+        let idxp = |q: VKey| std::env::var("NOLEAFIDXP").is_err() && indexing.contains(&q) && !fl.nodes.iter().any(|n| n.call) && PSTAND.with(|m| m.borrow().contains(&q)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&q) || n.defs.contains(&q))) && live.iter().any(|x| vkey(x) != q && x.borrow().ty.is_ptr() && !x.borrow().name.starts_with('.')) && !live.iter().any(|x| vkey(x) != q && inter.contains(&(q, vkey(x)))) && !live.iter().any(|x| deref0.contains(&vkey(x)));
         let leaf_only = !solo && (std::env::var("NOLEAF").is_err() && fl.nodes.iter().any(|n| n.call)
             || std::env::var("NOLOWALL").is_err() && !(std::env::var("NOLEAFIDX").is_err() && !fl.nodes.iter().any(|n| n.call) && !indexing.contains(&k) && !deref0.contains(&k) && !v.borrow().name.starts_with('.') && (!fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) && !live.iter().any(|x| deref0.contains(&vkey(x)) || x.borrow().ty.is_ptr()) && live.iter().any(|x| vkey(x) != k && indexing.contains(&vkey(x)) && inter.contains(&(k, vkey(x)))))) && live.iter().any(|x| indexing.contains(&vkey(x)) && !idxp(vkey(x)) && (std::env::var("NOCSBLOW").is_ok() || &*x.borrow().name != ".csb")));
         // (in a leaf function: RW4, RW5, then RW2 before RW1 and RW0; a
