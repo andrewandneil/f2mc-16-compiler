@@ -2888,3 +2888,25 @@ through the copy as `OR @RW1+4, A`).
   moved down keeps RW4's local first when it is read in a deeper loop than
   RW5's, even when RW5's run covers it (NOP54DEEP). Ext nmtMaster.c
   initCANopenMaster, gold probe gl76 (a3, a word array, still open).
+- An index temporary outside calls (`buf[n++] = c`), next to a kept
+  global's address that is not yet placed: RW4/RW5 first, so the address
+  can take a low register. The element's address is then made with
+  `MOVW A, #sym ; ADDW RW4, A` rather than MOVEA (NOIXGADDR; ext Terminal.c
+  build_cmd; runtime test smg s9).
+- Wrong code fixed (-O 3 and up, in every earlier build): each copy of an
+  unrolled loop took fresh ?: temporaries past the ones planned for the
+  function. Past the end of the plan a word slot fell at @RW3+-3, over the
+  next one at -2. Every copy now reuses the first copy's slots; each such
+  temporary lives only within its statement (NOUNRTMP; runtime tests smg
+  s9, s10; the old binary made 20 odd-offset stores on s10).
+- Wrong code fixed (-O 1 and up, in every earlier build): `if (c) return 1;
+  else return 0;` was made `return c`, so `if (s & 2) return 1;` returned 2.
+  A condition that is not already 0 or 1 (not a comparison, `!`, `&&` or
+  `||`) is now tested against 0, as the original does (NOIFVNE; gold probe
+  gl79, at -O 0/1/3/4; runtime test smg s11, where the old binary got 2/8
+  right). With it, ext D1Ware.c OWReset.
+- A post-increment or post-decrement used as a value inside `&&` or `||`
+  (`while ((s & 1) && (p++ < 200))`) also counts its old value's copy in
+  the register weights (NOPOSTVAL; gold probe gl78 o1-o3; o5, a plain
+  loop test, still open). Applied more widely, it lost bootloader.c
+  puts_count and corpus climate.

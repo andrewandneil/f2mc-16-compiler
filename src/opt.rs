@@ -1407,7 +1407,15 @@ fn if_to_value(s: &mut Stmt) {
     }
     let ty = ea.ty.clone();
     let l = *line;
-    let v = if ka == 1 {
+    // (a condition not already 0 or 1, `x & 2`: tested against 0 (wrong
+    // code: `if (x & 2) return 1; else return 0;` returned 2; NOIFVNE,
+    // gold probe gl79))
+    let boolish = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Un(UnOp::LNot, _));
+    let v = if ka == 1 && std::env::var("NOIFVNE").is_err() && !boolish(c) {
+        let z = Expr { kind: ExprKind::Const(0), ty: Ty::int(), line: l };
+        let x = if c.ty.size(&Default::default()) < 2 { Expr { kind: ExprKind::Cast(Box::new(c.clone()), true), ty: Ty::int(), line: c.line } } else { c.clone() };
+        Expr { kind: ExprKind::Bin(BinOp::Ne, Box::new(x), Box::new(z)), ty: Ty::int(), line: l }
+    } else if ka == 1 {
         c.clone()
     } else if let (ExprKind::Un(UnOp::LNot, x), true) = (&c.kind, std::env::var("NODBLNOT").is_err()) {
         // (`!!x`: x tested against 0)
@@ -6284,6 +6292,14 @@ fn dead_index_any(mut body: Vec<Line>) -> Vec<Line> {
         }
         let Line::Ins(o2, _) = body[i].clone() else { unreachable!() };
         body[i] = Line::Ins(o2, format!("@{}, A", r));
+        // (an index given RW4/RW5 for a kept global's address: the symbol
+        // added (NOIXGADDR))
+        if r[2..].parse::<u8>().map_or(false, |n| IXGA_R.with(|m| m.borrow().contains(&n))) {
+            body.insert(s, Line::Ins("ADDW".into(), format!("{}, A", r)));
+            body.insert(s, Line::Ins("MOVW".into(), format!("A, #{}", sym)));
+            i += 3;
+            continue;
+        }
         body.insert(s, Line::Ins("MOVEA".into(), format!("{}, @{}+{}", r, r, sym)));
         i += 2;
     }
@@ -9514,6 +9530,32 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             *w.entry(*v).or_insert(0) += f;
         }
     }
+    // (a post-increment or -decrement used as a value inside && or ||: its
+    // old value's copy counted too (NOPOSTVAL; ext D1Ware.c OWReset, gold probe gl78))
+    if std::env::var("NOPOSTVAL").is_err() {
+        for n in &fl.nodes {
+            let Some(e) = n.expr else { continue };
+            let e = unsafe { &*e };
+            let top = strip_casts(e) as *const Expr;
+            let f = 10u64.pow(n.wdepth.min(6));
+            // (only inside an operand of && or ||)
+            let mut inl: std::collections::HashSet<*const Expr> = Default::default();
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) = &x.kind {
+                for o in [a, b] { crate::ast::walk_expr(o, &mut |y| { inl.insert(y as *const Expr); }); }
+            });
+            crate::ast::walk_expr(e, &mut |x| {
+                if let ExprKind::IncDec(_, false, y) = &x.kind {
+                    if x as *const Expr != top && inl.contains(&(x as *const Expr)) {
+                        if let ExprKind::Var(v) = &strip_casts(y).kind {
+                            if !v.borrow().ty.is_ptr() {
+                                if let Some(q) = w.get_mut(&vkey(v)) { *q += f; }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
     // (the settings' share, for a pointer's weight counted three times
     // over only for its reads (NOPMULDEF; ext udp.c udp_close, udp_open))
     let mut dw: std::collections::HashMap<VKey, u64> = Default::default();
@@ -11815,6 +11857,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // not an index itself: RW1 first (NOLHC1))
         let regs: &[u8] = if std::env::var("NOLHC1").is_err() && regs.first() == Some(&0) && !v.borrow().name.starts_with('.') && !indexing.contains(&k) && lhadd.contains(&k) { &[1, 0, 2, 6, 7] } else { regs };
         let regs: &[u8] = if blt.contains(&k) { &[4, 5, 7, 6, 0, 1, 2] } else { regs };
+        // (an index outside calls, a kept global's address not yet placed
+        // beside it: RW4/RW5 first, the low ones left to the address
+        // (NOIXGADDR; ext Terminal.c build_cmd))
+        let regs: &[u8] = if std::env::var("NOIXGADDR").is_err() && regs == &[0, 1, 2, 6, 7] && indexing.contains(&k) && !across_call.contains(&k) && v.borrow().name.starts_with('~') && live.iter().any(|o| &*o.borrow().name == ".g" && !out.contains_key(&vkey(o)) && inter.contains(&(k, vkey(o)))) { IXGA.with(|m| m.borrow_mut().insert(k)); &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} id={} {:?} deref0={} idx={} loff={} ac={} else={}", v.borrow().name, u32::MAX - v.borrow().id, regs, deref0.contains(&k), indexing.contains(&k), CSB_LOFF.with(|m| m.borrow().contains(&k)), across_call.contains(&k), CSB_ELSE.with(|m| m.borrow().contains(&k))); }
         // (a kept scaled index beside a kept long row in RL3: RW5 before RW4)
         let lc3 = std::env::var("NOLCRL3").is_err() && &*v.borrow().name == ".csb" && longs.iter().any(|o| out.get(o) == Some(&6) && inter.contains(&(k, *o)));
@@ -20098,6 +20144,11 @@ pub fn cse_source(body: &Stmt, t: &VarRef) -> Option<VKey> {
 }
 
 thread_local! {
+    /// indexes put in RW4/RW5 for a kept global's address (NOIXGADDR):
+    /// their address made by adding the symbol, not with MOVEA
+    pub static IXGA: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// and the registers they were given
+    pub static IXGA_R: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// parameters' stand-ins
     pub static PSTAND: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// parameters' stand-ins never written (zero-extended from the frame)

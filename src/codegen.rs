@@ -618,6 +618,10 @@ pub struct Gen<'a> {
     /// a for loop's own line, for rotated_loop
     rot_for_line: Option<u32>,
     unr_n: u32,
+    /// each unrolled loop's ?: temporaries' start, by its lines: every
+    /// copy the same slots (NOUNRTMP; wrong code: the copies past the
+    /// planned slots, one at -3 over another's)
+    unr_tn: HashMap<(u32, u32), usize>,
     /// (an unrolled copy without its step: its closing line owed too)
     unr_defer_bend: bool,
     /// (statements of a do loop's body itself)
@@ -882,6 +886,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             unr_whole_save: Vec::new(),
             rot_for_line: None,
             unr_n: 0,
+            unr_tn: HashMap::new(),
             unr_defer_bend: false,
             in_do_body: false,
             w1_for: false,
@@ -4770,6 +4775,9 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_lsplit(&mut b2));
                 }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
+                crate::opt::IXGA.with(|m| m.borrow_mut().clear());
+                crate::opt::IXGA_R.with(|m| m.borrow_mut().clear());
+                self.unr_tn.clear();
                 crate::opt::PSTAND_RO.with(|m| m.borrow_mut().clear());
                 // (a pointer wider in this model than the optimizer sizes
                 // it (a code pointer, medium model): left in the frame
@@ -5143,6 +5151,7 @@ impl<'a> Gen<'a> {
                     self.var_keep = all.clone();
                     self.var_keep.extend(tmps.iter().cloned());
                     self.reg_vars = rv;
+                    crate::opt::IXGA_R.with(|m| { let mut m = m.borrow_mut(); m.clear(); for (k, r) in &self.reg_vars { if crate::opt::IXGA.with(|x| x.borrow().contains(k)) { m.insert(*r); } } });
                     break;
                 }
                 // (a parameter's stand-in with no register: the parameter
@@ -12020,6 +12029,7 @@ impl<'a> Gen<'a> {
     /// step's line is the body's last, the test's two lines (dropped with
     /// the test) owed past the next conditional jump (unr_marks).
     fn unr_copy(&mut self, body: &Stmt, step: Option<&Expr>, cline: u32, bend: u32) -> bool {
+        self.unr_tmp_start((cline, bend));
         let ph = format!("L_{}", 849000 + { self.unr_n += 1; self.unr_n });
         self.push_loop(Some(ph.clone()));
         self.stmt(body);
@@ -12098,7 +12108,17 @@ impl<'a> Gen<'a> {
     }
     /// One copy of an unrolled while's body; the closing line after it, or
     /// owed past the next conditional jump.
+    /// The copies of one unrolled loop: the first's ?: temporaries again.
+    fn unr_tmp_start(&mut self, key: (u32, u32)) {
+        if std::env::var("NOUNRTMP").is_ok() { return; }
+        let Some(f) = self.f.as_mut() else { return };
+        match self.unr_tn.get(&key) {
+            Some(&t) => f.temp_next = t,
+            None => { self.unr_tn.insert(key, f.temp_next); }
+        }
+    }
     fn unr_wcopy(&mut self, body: &Stmt, bend: u32, sink: bool) {
+        self.unr_tmp_start((bend, u32::MAX));
         self.push_loop(None);
         self.stmt(body);
         let _ = self.pop_loop();
