@@ -1226,7 +1226,7 @@ impl<'a> Gen<'a> {
             return;
         }
         self.n_emit += 1;
-        if let Ok(t) = std::env::var("DBGBT") { if format!("{} {}", op, args) == t { eprintln!("BT {} {}\n{}", op, args, std::backtrace::Backtrace::force_capture()); } }
+        if let Ok(t) = std::env::var("DBGBT") { if format!("{} {}", op, args) == t || t.strip_prefix('~').map_or(false, |p| format!("{} {}", op, args).contains(p)) { eprintln!("BT {} {}\n{}", op, args, std::backtrace::Backtrace::force_capture()); } }
         // (a far pointer's deferred step: after the access through its copy)
         if !self.pinc_pending.is_empty() {
             if let Some(i) = self.pinc_pending.iter().position(|p| args.contains(&p.0)) {
@@ -3722,16 +3722,30 @@ impl<'a> Gen<'a> {
         // io externs first, in declaration order
         let mut io: Vec<&VarRef> = vars.iter().filter(|v| is_io(v)).collect();
         io.reverse();
-        for v in io {
-            let _ = writeln!(s, "\t.GLOBAL\t_{}", v.borrow().name);
-        }
         // (defined io variables first, in declaration order, the words not
         // put ahead (NOIODEF1; probe pe_io))
         let io_def = |v: &VarRef| std::env::var("NOIODEF1").is_err() && v.borrow().ty.q & Q_IO != 0 && v.borrow().defined;
         let mut iod: Vec<&VarRef> = vars.iter().filter(|v| io_def(v)).collect();
         iod.reverse();
-        for v in iod {
-            self.walk_var(&mut s, v, &mut cur_sec, &mut far_const_started, stem);
+        // (io externs and defined io variables together, in declaration
+        // order (NOIOXORD; gold probe gl91))
+        if !iod.is_empty() && std::env::var("NOIOXORD").is_err() {
+            let mut all: Vec<&VarRef> = io.iter().chain(iod.iter()).cloned().collect();
+            all.sort_by_key(|v| v.borrow().ord);
+            for v in all {
+                if is_io(v) {
+                    let _ = writeln!(s, "\t.GLOBAL\t_{}", v.borrow().name);
+                } else {
+                    self.walk_var(&mut s, v, &mut cur_sec, &mut far_const_started, stem);
+                }
+            }
+        } else {
+            for v in &io {
+                let _ = writeln!(s, "\t.GLOBAL\t_{}", v.borrow().name);
+            }
+            for v in iod {
+                self.walk_var(&mut s, v, &mut cur_sec, &mut far_const_started, stem);
+            }
         }
         let rest: Vec<&VarRef> = vars.iter().filter(|v| !is_io(v) && !io_def(v)).collect();
         let (big, small): (Vec<&VarRef>, Vec<&VarRef>) = rest.into_iter().partition(|v| v.borrow().ty.align(&self.m) >= 2);
@@ -4726,6 +4740,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_exitload(&mut b2));
                     tmps.extend(crate::opt::cse_ldiv(&mut b2));
                     tmps.extend(crate::opt::cse_lrow(&mut b2));
+                    if self.level() >= 1 { tmps.extend(crate::opt::cse_lmaddr(&mut b2)); }
                     crate::opt::lc_hoist(&mut b2);
                     if self.level() >= 1 { tmps.extend(crate::opt::cse_bfrow(&mut b2)); }
                     tmps.extend(crate::opt::cse_lbf(&mut b2));
@@ -17531,6 +17546,17 @@ impl<'a> Gen<'a> {
                     }
                     self.emit("MOV", "ADB, A");
                     self.emit("MOVL", &format!("A, ADB:@RW0{}", ds));
+                } else if let (Mem::RegL(rl, d), false, true) = (m, self.f16, std::env::var("NOFARRLL").is_err()) {
+                    // (another long register: its bank into ADB the same
+                    // (NOFARRLL; was MOVL A, @RLi: did not assemble))
+                    if *rl < 0x80 {
+                        let ds = if *d == 0 { String::new() } else { format!("+{}", d) };
+                        self.emit("MOVW", &format!("A, RW{}", 2 * rl + 1));
+                        self.emit("MOV", "ADB, A");
+                        self.emit("MOVL", &format!("A, ADB:@RW{}{}", 2 * rl, ds));
+                    } else {
+                        self.emit("MOVL", &format!("A, {}", m.fmt()));
+                    }
                 } else {
                     self.emit("MOVL", &format!("A, {}", m.fmt()));
                 }
@@ -17606,6 +17632,19 @@ impl<'a> Gen<'a> {
             self.use_reg(*r as usize);
             self.emit("MOVW", &format!("VW{}, A", r));
             return;
+        }
+        // (a long through a long register: `@RLi+disp` is the MOV and MOVW
+        // family's only: the two words, A as it was after (NOFARRLL; was
+        // MOVL @RL2, A: did not assemble, -model LARGE))
+        if let Mem::RegL(rl, d) = m {
+            if sz == 4 && *rl < 0x80 && *d + 2 <= 127 && std::env::var("NOFARRLL").is_err() {
+                let at = |d: i32| if d == 0 { format!("@RL{}", rl) } else { format!("@RL{}+{}", rl, d) };
+                self.emit("MOVW", &format!("{}, A", at(*d)));
+                self.emit0("SWAPW");
+                self.emit("MOVW", &format!("{}, A", at(*d + 2)));
+                self.emit0("SWAPW");
+                return;
+            }
         }
         match sz {
             1 => self.emit("MOV", &format!("{}, A", m.fmt_pref())),
@@ -29901,7 +29940,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     return;
                 }
                 let n_rmw = self.out.len();
-                let m = self.rmw_address(l);
+                let mut m = self.rmw_address(l);
+                // (far data, a long through a long register: `@RLi+disp` is
+                // the MOV and MOVW family's only; through ADB, the bank set
+                // from the register's high word (NOFARRLL; was ADDL A, @RL2:
+                // did not assemble; gold probe gl88 k5, -model LARGE))
+                if let Mem::RegL(rl, d) = m {
+                    let simple = const_of(r).is_some() || matches!(strip_casts(r).kind, ExprKind::Var(_)) && self.mem_operand(strip_casts(r)).map_or(false, |x| matches!(x, Mem::Reg(..) | Mem::Rv(_) | Mem::Frame(_)));
+                    if rl < 0x80 && sz == 4 && self.m.far_data && !self.f16 && simple && std::env::var("NOFARRLL").is_err() {
+                        self.emit("MOVW", &format!("A, RW{}", 2 * rl + 1));
+                        self.emit("MOV", "ADB, A");
+                        m = Mem::Adb(2 * rl, d);
+                    }
+                }
                 // (far data: a long member op= a long member through another
                 // far pointer: the destination in RL0, its old value in RL2,
                 // the other member reached through RW7; optimized, the old
@@ -30614,6 +30665,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let ty = l.ty.clone();
         let sz = ty.size(&self.m);
         if self.rt != 0 || ty.q & Q_VOLATILE != 0 || ty.is_struct() || matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) || !matches!(sz, 1 | 2 | 4) {
+            return false;
+        }
+        // (not with far data: a 16-bit base loses the bank (NOFARSHRMW; gold
+        // probe gl88 k6, -model LARGE))
+        if self.m.far_data && !self.f16 && std::env::var("NOFARSHRMW").is_err() {
             return false;
         }
         // (-O 0: the base computed, made into RW0 (NOSPLITGEN; ext sdo.c
@@ -31706,8 +31762,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.rt = into;
                 self.ev(off);
                 if disp != 0 {
-                    self.emit("MOVN", &format!("A, #{}", disp));
-                    self.emit("ADDW", "A");
+                    // (a long offset (far data): the displacement added as a
+                    // long (NOIXLDISP; was MOVN A, #d ; ADDW A, the high word
+                    // lost: wrong code, -model LARGE ng2 n150))
+                    if strip_casts(off).ty.size(&self.m) == 4 && std::env::var("NOIXLDISP").is_err() {
+                        self.emit("ADDL", &format!("A, #{}", disp));
+                    } else {
+                        self.emit("MOVN", &format!("A, #{}", disp));
+                        self.emit("ADDW", "A");
+                    }
                 }
                 self.to_reg();
                 self.rt = reg;

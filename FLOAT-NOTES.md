@@ -2935,3 +2935,44 @@ through the copy as `OR @RW1+4, A`).
   b4; runtime test smg s14). With more statements after the nested if, the
   original keeps no index (corpus timer_set). gl85 b3 (`&&` in the test)
   is still open.
+- A 2-D array's element at two scaled indexes never written, reached twice
+  or more: the two scaled indexes' sum is kept, built in place (`MOVW RW0, A
+  ... ADDW RW0, A`; NO2DIX; ext sdo.c getSDOerror, gold probe gl86 g2-g5).
+- A long member at a kept index, pushed as a call's argument: its address
+  is made first, `MOVEA RW1, @RW0+_tab+4 ; MOVL A, @RW1` (NOLMADDR; gold
+  probes gl86, gl87 k1). As an operand elsewhere it is read in place
+  (`CMPL A, @RW1+_https+2`, ext https_loadbuffer). Still open: gl87 k2 (the
+  index's own register reused at its last read), k3, k4 (the member's
+  offset folded into the kept sum), gl86 g1 (a struct returned). Runtime
+  test smg s15 (MEDIUM).
+- Fixed, -model LARGE (in all earlier builds):
+  - A long op= through an address in a long register made `ADDL A, @RL2 ;
+    MOVL @RL2, A`, which does not assemble (`@RLi+disp8` is MOV and MOVW
+    only). Now the bank goes into ADB (`ADDL A, ADB:@RW4`), or the two
+    words are stored with MOVW and SWAPW (NOFARRLL; gold probe gl88 k5).
+  - A displaced member op= at an indexed element kept a 16-bit `#_tab` in
+    RW0 and went through DTB: wrong code when the array is outside DTB's
+    bank. Not done with far data now (NOFARSHRMW; gl88 k6).
+  - The kept long row (cse_lrow) was set in a call's first argument but
+    read in a later one, which is pushed first. That read RL0 before it was
+    set: wrong code (smg s15 g1, gold probe gl90). set_flow now walks
+    arguments last first, and the set moves to the first use reached
+    (NOSFREV). Runtime tests smg s15 and s16. Master failed 3 of 8 builds
+    on s16.
+  - Still open: gl88 and gl90 differ from the original in register choice
+    and in where the row constant is folded.
+- With far data, an indexed element's member offset was added to a long
+  index with `MOVN A, #d ; ADDW A`, which loses the high word (ix_prologue).
+  It is now `ADDL A, #d` (NOIXLDISP). Only reachable once NOFARSHRMW sends
+  these op= to the indexed path: ng2 failed 34 of 1600 before the fix.
+  Runtime test smg s17.
+- `__io` externs and defined `__io` variables are listed together in
+  declaration order. An extern is a bare `.GLOBAL` at its place, in the IO
+  section once a defined one has opened it (NOIOXORD; gold probe gl91).
+- Open: in a file with any inline asm (`#pragma asm` or `__asm`), the
+  original lays out `._LINE` differently around empty-bodied loops (ext
+  bootloader putch_, gold probes gl98 vs gl99, the same code without the
+  asm block). For a bit-test loop it has 3 lines before the branch and 1
+  after, against 2 and 2; for a compare loop, one fewer on each side. Our
+  layout matches the original only for files without asm. Probe flavour
+  O1B in fp.py adds `-T p,-B`, the ext runs' `//` comment option.
