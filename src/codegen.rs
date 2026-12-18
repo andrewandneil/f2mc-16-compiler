@@ -6466,6 +6466,19 @@ impl<'a> Gen<'a> {
                     _ => {}
                 }));
                 let regs: Vec<u8> = self.reg_vars.iter().filter(|(k, _)| sets.get(*k).map_or(false, |&(n, i)| n >= 1 && n == i) && unsafe { &***k }.borrow().ty.is_ptr() && !unsafe { &***k }.borrow().param).map(|(_, r)| *r).collect();
+                // (the register that local's alone, and only ever set from an
+                // address just computed in A: wrong code before, igen g177
+                // `used++` through a kept global's address sharing VW1 with
+                // an inlined `p`, its copy put over a live RW4)
+                let regs: Vec<u8> = regs.into_iter().filter(|&r| {
+                    let vw = format!("VW{}, ", r);
+                    self.reg_vars.values().filter(|&&x| x == r).count() == 1
+                        && body.iter().enumerate().all(|(j, l)| match l {
+                            Line::Ins(o, a) if a.starts_with(&vw) => o == "MOVW" && *a == format!("VW{}, A", r) && j > 0 && matches!(body[..j].iter().rev().find(|y| !matches!(y, Line::Dbg(_))), Some(Line::Ins(o2, _)) if o2 == "ADDW"),
+                            Line::Ins(o, a) if (o.starts_with("INC") || o.starts_with("DEC")) && *a == format!("VW{}", r) => false,
+                            _ => true,
+                        })
+                }).collect();
                 if !regs.is_empty() && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "???")) {
                     let rmw = |o: &str| matches!(o, "OR" | "AND" | "XOR" | "ORW" | "ANDW" | "XORW" | "ADD" | "SUB" | "ADDW" | "SUBW" | "INC" | "DEC" | "INCW" | "DECW" | "INCL" | "DECL");
                     let mut i = 0;
@@ -6475,19 +6488,23 @@ impl<'a> Gen<'a> {
                             _ => None,
                         };
                         if let Some(r) = hit {
+                            // (at the statement's start, before its value)
+                            let st = (0..i).rev().find(|&j| matches!(&body[j], Line::Dbg(d) if d.contains("._LINE")) || matches!(&body[j], Line::Label(_) | Line::Br(..))).map_or(0, |j| j + 1);
+                            // (the statement using no register of the code's own
+                            // and calling nothing, else left as it is)
+                            let en = (i + 1..body.len()).find(|&j| matches!(&body[j], Line::Dbg(d) if d.contains("._LINE")) || matches!(&body[j], Line::Label(_) | Line::Br(..))).unwrap_or(body.len());
+                            let plain = body[st..en].iter().all(|l| match l {
+                                Line::Ins(o, a) => !o.starts_with("CALL") && crate::opt::reg_tokens_pub(a).iter().all(|w| *w == 3),
+                                _ => true,
+                            });
+                            if !plain {
+                                i += 1;
+                                continue;
+                            }
                             if let Line::Ins(_, a) = &mut body[i] {
                                 *a = a.replacen(&format!("@VW{}", r), "@RW0", 1);
                             }
-                            // (at the statement's start, before its value, when
-                            // nothing there uses RW0 or jumps)
-                            let st = (0..i).rev().find(|&j| matches!(&body[j], Line::Dbg(d) if d.contains("._LINE")) || matches!(&body[j], Line::Label(_) | Line::Br(..))).map_or(0, |j| j + 1);
-                            let free = body[st..i].iter().all(|l| match l {
-                                Line::Ins(o, a) => !o.starts_with("CALL") && !crate::opt::reg_tokens_pub(a).iter().any(|w| *w == 0),
-                                Line::Dbg(_) => true,
-                                _ => false,
-                            });
-                            let at = if free { st } else { i };
-                            body.insert(at, Line::Ins("MOVW".into(), format!("RW0, VW{}", r)));
+                            body.insert(st, Line::Ins("MOVW".into(), format!("RW0, VW{}", r)));
                             i += 1;
                         }
                         i += 1;

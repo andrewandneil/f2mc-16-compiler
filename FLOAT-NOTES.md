@@ -2637,6 +2637,12 @@ push2 (register choice of an inline parameter).
   statement's start (`NORMWCOPY`; not at -K SIZE; gl12 a1, a3-a6, ext
   udp_getsocket). A pointer parameter or one loaded from a global is used
   directly (gl12 a7, a9).
+  Wrong code in c4e8620 (public a44ff81), fixed next: the register test
+  went by VW number, and a kept global's address shared VW1 with an inlined
+  `p`; `used++` was made through a copy put over a live RW4 (ig set g177,
+  loops never advanced). Now the register must be that local's alone, set
+  only from an address just computed in A, and the statement must use no
+  register of the code's own and call nothing.
 
 Left: gl11 a4 (which of two low locals gets RW0); gl12 a2 (`p->b |= v`
 through the copy as `OR @RW1+4, A`).
