@@ -2815,3 +2815,23 @@ through the copy as `OR @RW1+4, A`).
 - An unsigned byte register local, widened, against a word in memory: its
   word in A against the memory (NOCMPAB; gold probe gl60). Open: g2 (A
   from a far test not reused in the body), g5 (a word local reloaded).
+- A pointer local set once to an automatic local's address, read in no
+  loop: the address read in its place, the pointer gone (NOLCADDRL; ext
+  sync.c computeSYNC, gold probe gl61 q1-q3, q7). Open: q4 (`p++`, the
+  original propagates through it), q6 (`*p` counted as a use of the kept
+  address, made in place).
+- A long local set and then pushed as a call's last argument: left in A
+  (NOFLCALLL; computeSYNC `cob_id`).
+- NOCLA67 only with a long never read about (computeSYNC: RW2).
+- A near read at a frame local's address plus a register local plus a
+  displacement (`m.d[i]`): the displacement in the MOVEA, the register
+  added, read through @A (NOFRMIDX; ext bootloader.c
+  ServiceBootloadCanStart, gold probe gl62 m2). Open: m1 (a loop's bound
+  `m.len` kept in RW1), m3 (an index in the frame: index plus offset into
+  RW0 first), m4 (stores to a local array never read dropped).
+- A word or byte member of a struct element through any kept row (not
+  only an else arm's), nothing read at the row's plain element since it
+  was set: the element's address by MOVEA into RW4, the member's offset
+  the displacement (NOCSBIXMV; ext Timer.c timerInterrupt, gold probe
+  gl63 t1-t3, t6). A named local as the row keeps `@RW0+_sym+k`
+  (sdo.c SDOmGR).

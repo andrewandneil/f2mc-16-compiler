@@ -593,6 +593,22 @@ fn local_const1(body: &mut Stmt) {
                     count_uses(x, &mut m);
                 }
                 m.get(&k).copied() == Some(1)
+            }
+            // (an automatic local's own address, the pointer read in no
+            // loop: likewise (NOLCADDRL; ext sync.c computeSYNC, gold probe
+            // gl61 q1, q2, q7; not q5))
+            || std::env::var("NOLCADDRL").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && w.borrow().ty.is_ptr() && matches!(&strip_casts(r).kind, ExprKind::Addr(y) if matches!(&strip_casts(y).kind, ExprKind::Var(q) if { let b = q.borrow(); !b.param && !b.global && matches!(b.storage, Storage::Auto | Storage::Register) && !b.ty.is_array() && b.ty.q & Q_VOLATILE == 0 })) && {
+                fn loop_reads(s: &Stmt, k: VKey, inl: bool) -> bool {
+                    match s {
+                        Stmt::Block(v, ..) => v.iter().any(|x| loop_reads(x, k, inl)),
+                        Stmt::If(c, a, b, _) => inl && mentions(c, k) || loop_reads(a, k, inl) || b.as_ref().map_or(false, |b| loop_reads(b, k, inl)),
+                        Stmt::Switch(c, b, _) => inl && mentions(c, k) || loop_reads(b, k, inl),
+                        Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) => { let mut h = false; each_expr(s, &mut |e| h |= mentions(e, k)); h }
+                        Stmt::Expr(e) | Stmt::Return(Some(e), _) => inl && mentions(e, k),
+                        _ => false,
+                    }
+                }
+                !v.iter().any(|x| loop_reads(x, k, false)) && writes.get(&k).copied() == Some(1)
             };
         let c = match const_val(strip_casts(r)) { Some(c) => c, None if asym => 0, None => continue };
         let b = w.borrow();
@@ -624,7 +640,7 @@ fn local_const1(body: &mut Stmt) {
                 }
             }
             if let ExprKind::Addr(y) = &strip_casts(r).kind {
-                if matches!(&strip_casts(y).kind, ExprKind::Var(q) if q.borrow().param) {
+                if matches!(&strip_casts(y).kind, ExprKind::Var(q) if q.borrow().param || std::env::var("NOLCADDRL").is_err() && !q.borrow().global && matches!(q.borrow().storage, Storage::Auto | Storage::Register)) {
                     todo.push((k, Expr { kind: ExprKind::Addr(y.clone()), ty, line: 0 }, i, end));
                     continue;
                 }
@@ -7983,7 +7999,9 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         ExprKind::Assign(None, l, r) if std::env::var("NOFLDEREF").is_err() && l.ty.size(&Default::default()) <= 2 && !l.ty.is_float() && l.ty.q & Q_VOLATILE == 0
             && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(pv) if { let b = pv.borrow(); b.ty.size(&Default::default()) == 2 && b.ty.q & Q_VOLATILE == 0 })) => first_leaf(r),
         // (a call's last argument: pushed first)
-        ExprKind::Call(_, args) if std::env::var("NOFLCALL").is_err() && args.last().map_or(false, |a| !a.ty.is_struct() && a.ty.size(&Default::default()) <= 2) => first_leaf(args.last().unwrap()),
+        ExprKind::Call(_, args) if std::env::var("NOFLCALL").is_err() && args.last().map_or(false, |a| !a.ty.is_struct() && (a.ty.size(&Default::default()) <= 2
+            // (a long's, pushed from A (NOFLCALLL; ext sync.c computeSYNC))
+            || std::env::var("NOFLCALLL").is_err() && OPT_LEVEL.with(|c| c.get()) >= 1 && a.ty.size(&Default::default()) == 4 && a.ty.is_integer() && matches!(&strip_casts(a).kind, ExprKind::Var(_)))) => first_leaf(args.last().unwrap()),
         // (a global's element at a constant place)
         ExprKind::Assign(None, l, r) if std::env::var("NOGFLEL").is_err() && gconst_place(l) => first_leaf(r),
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b) if std::env::var("NOFLAR").is_err() && const_val(b).is_some() => first_leaf(a),
@@ -11417,9 +11435,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // kept global's address: kept low)
         let regs: &[u8] = if std::env::var("NOLEAFG").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && (v.borrow().name.starts_with(".cse") || &*v.borrow().name == ".lv") && live.iter().any(|x| &*x.borrow().name == ".g" && out.contains_key(&vkey(x))) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if solo { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
-        // (a kept local address with a named long about: RW7, then RW6
-        // (NOCLA67; gold probe gl58, ext init.c setNodeId))
-        let cla67 = std::env::var("NOCLA67").is_err() && &*v.borrow().name == ".cla" && live.iter().any(|x| { let b = x.borrow(); !b.name.starts_with('.') && b.ty.size(&Default::default()) == 4 && b.ty.is_integer() && !b.ty.is_ptr() });
+        // (a kept local address with a named long about that is never
+        // read: RW7, then RW6 (NOCLA67; gold probe gl58, ext init.c
+        // setNodeId; a long read: as before, sync.c computeSYNC))
+        let cla67 = std::env::var("NOCLA67").is_err() && &*v.borrow().name == ".cla" && live.iter().any(|x| { let b = x.borrow(); !b.name.starts_with('.') && b.ty.size(&Default::default()) == 4 && b.ty.is_integer() && !b.ty.is_ptr() && { let xk = vkey(x); !fl.nodes.iter().any(|n| n.uses.contains(&xk)) } });
         let regs: &[u8] = if cla67 { &[7, 6, 2, 0, 1] } else { regs };
         // (a logical value stored through a pointer held low: low as well
         // (NOLOGTMPP0; gold probe cq d4, d5))

@@ -18708,6 +18708,39 @@ impl<'a> Gen<'a> {
                 let far = p.ty.is_far_ptr(&self.m);
                 let load_only = std::mem::take(&mut self.load_only);
                 let member_off = std::mem::take(&mut self.far_member_off);
+                // (optimized: a frame local's address plus a local in a
+                // register, a displacement: the displacement in the
+                // address taken, the register added, read through A
+                // (NOFRMIDX; ext bootloader.c ServiceBootloadCanStart, gold
+                // probe gl62 m1, m2))
+                if !far && disp != 0 && member_off.is_none() && self.level() >= 1 && std::env::var("NOFRMIDX").is_err() {
+                    if let ExprKind::Bin(BinOp::Add, x, y) = &strip_casts(base).kind {
+                        let fo = |e: &Expr| -> Option<i32> {
+                            let ExprKind::Addr(v) = &strip_casts(e).kind else { return None };
+                            let ExprKind::Var(v) = &v.kind else { return None };
+                            let b = v.borrow();
+                            (!b.global && !b.param && matches!(b.storage, Storage::Auto | Storage::Register) && (b.ty.is_struct() || b.ty.is_array())).then_some(b.offset)
+                        };
+                        let rvx = |g: &mut Self, e: &Expr| -> Option<u8> {
+                            let s = strip_casts(e);
+                            if !matches!(s.kind, ExprKind::Var(_)) || s.ty.size(&g.m) > 2 || s.ty.size(&g.m) == 1 && s.ty.is_signed() && e.ty.size(&g.m) == 2 {
+                                return None;
+                            }
+                            if let Some(Mem::Rv(r)) = g.mem_operand(s) { Some(r) } else { None }
+                        };
+                        let pick = match (fo(x), fo(y)) {
+                            (Some(o), None) => rvx(self, y).map(|r| (o, r)),
+                            (None, Some(o)) => rvx(self, x).map(|r| (o, r)),
+                            _ => None,
+                        };
+                        if let Some((o, r)) = pick {
+                            self.emit("MOVEA", &format!("A, @RW3+{}", o + disp));
+                            self.use_reg(r as usize);
+                            self.emit("ADDW", &format!("A, {}", Mem::Rv(r).fmt()));
+                            return Mem::AtA;
+                        }
+                    }
+                }
                 // optimized, far data: a table's two indexes, the first kept
                 // in RL2 (RL3 when that took RL2), the second added, then the
                 // symbol with the displacement; read through RL2
@@ -19587,12 +19620,25 @@ impl<'a> Gen<'a> {
                     // (a row kept for an if, at a member's offset: the
                     // element's address by MOVEA, the offset as the
                     // displacement)
+                    // (any kept row so, a word or byte member, nothing read at
+                    // the row's plain element since it was set (NOCSBIXMV;
+                    // ext Timer.c timerInterrupt, gold probe gl63))
                     Mem::Ix(r, sym) if r >= 0x80 && *off != 0 && (r & 0x7f) < 4 && std::env::var("NOCSBELSM").is_err() && {
                         let mut hit = false;
+                        let mut any = false;
                         if let ExprKind::Deref(p) = &strip_casts(b).kind {
-                            crate::ast::walk_expr(p, &mut |x| if let ExprKind::Var(v) = &x.kind { if &*v.borrow().name == ".csb" && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) { hit = true; } });
+                            crate::ast::walk_expr(p, &mut |x| if let ExprKind::Var(v) = &x.kind { if &*v.borrow().name == ".csb" {
+                                if crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) { hit = true; }
+                                if !crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) { any = true; }
+                            } });
                         }
-                        hit
+                        hit || any && self.level() >= 1 && e.ty.size(&self.m) <= 2 && std::env::var("NOCSBIXMV").is_err() && !sym.contains('+') && {
+                            let rr = r & 0x7f;
+                            let plain = format!("@VW{}+{}", rr, sym);
+                            let set = format!("VW{}, ", rr);
+                            let from = self.out.iter().rposition(|l| matches!(l, Line::Ins(o, a) if a.starts_with(&set) && o.starts_with("MOV"))).map_or(0, |k| k + 1);
+                            !self.out[from..].iter().any(|l| matches!(l, Line::Ins(o, a) if o != "MOVEA" && (a.ends_with(&plain) || a.contains(&format!("{},", plain)))))
+                        }
                     } => {
                         let t = self.rt;
                         self.use_reg(t);
