@@ -629,6 +629,14 @@ pub struct Gen<'a> {
     /// loops made whose first test is known to pass
     known_loops: u32,
     loops_left: u32,
+    /// a for's step `n--` made at the body's one read of `n - 1`: that
+    /// read, the step, the register, and whether the step narrows it
+    /// again (NOSTEPMERGE)
+    step_merge: Option<(*const Expr, *const Expr, u8, bool, *const Expr)>,
+    step_merge_on: bool,
+    step_merge_wide: bool,
+    /// the merged step's DECW made (else the step made as it is)
+    step_merge_done: bool,
     /// -O 3, late: the ifs being made, one inside another's arm
     if_nest: u32,
     /// -O 3, late: if_nest at each open loop
@@ -881,6 +889,10 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             unr_marks: Vec::new(),
             known_loops: 0,
             loops_left: 0,
+            step_merge: None,
+            step_merge_on: false,
+            step_merge_wide: false,
+            step_merge_done: false,
             if_nest: 0,
             loop_ifn: vec![],
             nest_lend: String::new(),
@@ -10105,6 +10117,110 @@ impl<'a> Gen<'a> {
     }
 
     fn rotated_loop(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
+        // (optimized: the step `n--` of a register counter made at the
+        // body's one read of `n - 1`, n read nowhere after it: DECW there,
+        // a byte narrowed again at the step if read as an int
+        // (NOSTEPMERGE; ext util.c putBIN, putBIN_int, putBIN_lword, gold
+        // probe gl53 b1-b4, b6, b8))
+        let saved_merge = (self.step_merge.take(), self.step_merge_done, self.step_merge_wide, std::mem::replace(&mut self.step_merge_on, false));
+        if let (Some(st), Some(c), true) = (step, c, self.level() >= 1 && std::env::var("NOSTEPMERGE").is_err()) {
+            self.step_merge = self.step_merge_find(st, c, body);
+            self.step_merge_done = false;
+            self.step_merge_wide = self.step_merge.is_some() && matches!(&st.kind, ExprKind::IncDec(_, _, x) | ExprKind::Assign(_, x, _) if x.ty.size(&self.m) == 2);
+        }
+        self.rotated_loop_in(init, c, step, body, cline, bend);
+        (self.step_merge, self.step_merge_done, self.step_merge_wide, self.step_merge_on) = saved_merge;
+    }
+    /// the merged step's read of `n - 1`, n already stepped: its register
+    fn step_merged(&self, e: &Expr) -> Option<u8> {
+        let (occ, _, r, _, _) = self.step_merge?;
+        if !self.step_merge_on {
+            return None;
+        }
+        let mut x = e;
+        loop {
+            if std::ptr::eq(occ, x) {
+                return Some(r);
+            }
+            match &x.kind {
+                ExprKind::Cast(y, _) if x.ty.size(&self.m) >= 2 => x = y,
+                _ => return None,
+            }
+        }
+    }
+    fn step_merge_find(&mut self, st: &Expr, c: &Expr, body: &Stmt) -> Option<(*const Expr, *const Expr, u8, bool, *const Expr)> {
+        let n = match &st.kind {
+            ExprKind::IncDec(false, _, x) => x,
+            ExprKind::Assign(Some(BinOp::Sub), x, k) if const_of(k) == Some(1) => x,
+            _ => return None,
+        };
+        let ExprKind::Var(v) = &n.kind else { return None };
+        let nsz = n.ty.size(&self.m);
+        if !n.ty.is_integer() || nsz > 2 || n.ty.q & Q_VOLATILE != 0 {
+            return None;
+        }
+        let Some(Mem::Rv(r)) = self.mem_operand(n) else { return None };
+        let is_n = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Var(w) if Rc::ptr_eq(v, w));
+        // (n at least one on entering the body: the test `n > 0`, `n != 0`
+        // or `n` of an unsigned counter, `n > 0` of a signed)
+        let pos = match &strip_casts(c).kind {
+            ExprKind::Bin(BinOp::Gt, a, k) if is_n(a) && const_of(k) == Some(0) => true,
+            ExprKind::Bin(BinOp::Ne, a, k) if is_n(a) && const_of(k) == Some(0) && !n.ty.is_signed() => true,
+            _ => is_n(c) && !n.ty.is_signed(),
+        };
+        let Stmt::Block(v_stmts, ..) = body else { return None };
+        // (no continue or break of this loop, no goto, label or asm)
+        fn ctl(s: &Stmt, inner: bool, sw: bool) -> bool {
+            match s {
+                Stmt::Continue(_) => !inner,
+                Stmt::Break(_) => !inner && !sw,
+                Stmt::Goto(..) | Stmt::Label(..) | Stmt::Asm(..) => true,
+                Stmt::Block(v, ..) => v.iter().any(|x| ctl(x, inner, sw)),
+                Stmt::If(_, a, b, _) => ctl(a, inner, sw) || b.as_ref().map_or(false, |b| ctl(b, inner, sw)),
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => ctl(b, true, sw),
+                Stmt::Switch(_, b, _) => ctl(b, inner, true),
+                _ => false,
+            }
+        }
+        if v_stmts.iter().any(|x| ctl(x, false, false)) {
+            return None;
+        }
+        let count = |s: &Stmt| -> usize {
+            let mut k = 0;
+            crate::ast::walk_stmt(s, &mut |e| if let ExprKind::Var(w) = &e.kind { if Rc::ptr_eq(v, w) { k += 1; } });
+            k
+        };
+        // (the last statement reading n: an expression statement reading
+        // it once, as `n - 1`, not under && || or ?:)
+        let li = v_stmts.iter().rposition(|x| count(x) > 0)?;
+        let Stmt::Expr(e) = &v_stmts[li] else { return None };
+        if count(&v_stmts[li]) != 1 {
+            return None;
+        }
+        fn find(e: &Expr, is_n: &dyn std::ops::Fn(&Expr) -> bool, narrow: bool, m: &Model) -> Option<(*const Expr, bool)> {
+            match &e.kind {
+                ExprKind::Bin(BinOp::Sub, a, k) if is_n(a) && const_of(k) == Some(1) => Some((e as *const Expr, narrow)),
+                ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..) => None,
+                // (not in an address: folded into it (ext bootloader.c
+                // putdec_ `buf[i-1]`))
+                ExprKind::Deref(_) | ExprKind::Member(..) | ExprKind::Addr(_) => None,
+                _ if e.ty.is_ptr() => None,
+                ExprKind::Cast(x, _) => find(x, is_n, e.ty.size(m) == 1, m),
+                _ => {
+                    let mut out = None;
+                    crate::ast::walk_children(e, &mut |x| if out.is_none() { out = find(x, is_n, false, m); });
+                    out
+                }
+            }
+        }
+        let m = self.m.clone();
+        let (occ, narrow) = find(e, &is_n, false, &m)?;
+        // (a byte read as an int: narrowed at the step; as a byte, not when
+        // n is at least one there)
+        let renorm = nsz == 1 && !(narrow && pos);
+        Some((occ, st as *const Expr, r, renorm, e as *const Expr))
+    }
+    fn rotated_loop_in(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
         // (`*p` and `*p` through the same pointer variable)
         fn same_gref(a: &Expr, b: &Expr) -> bool {
             match (&strip_casts(a).kind, &strip_casts(b).kind) {
@@ -10942,7 +11058,15 @@ impl<'a> Gen<'a> {
         let (pre, lazy_at) = match (&pre, body) {
             (Some(_), Stmt::Block(v, ..)) if std::env::var("NOPREPOST").is_err() && (self.level() == 1 || self.cfg.kopts.iter().any(|k| k == "SIZE")) => {
                 let mut it = v.iter().filter(|x| !matches!(x, Stmt::Empty(_)));
+                let n_left = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count();
                 match (it.next(), it.next()) {
+                    // (the body's last an if with an else: the step's label
+                    // after the body, as with no if before (NOPREPOSTEL; ext
+                    // util.c putBIN_int, gold probe gl54 l2, l3, gl53 b1))
+                    (Some(Stmt::If(_, a, None, _)), Some(_)) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, _, Some(_), _))) && n_left >= 2 && std::env::var("NOPREPOSTEL").is_err() && !stmt_exits(a) && (matches!(&**a, Stmt::Expr(_)) || matches!(&**a, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Expr(_))))) => {
+                        self.label_n -= 1;
+                        (None, None)
+                    }
                     (Some(Stmt::If(_, a, None, _)), Some(nx)) if std::env::var("NOLAZYNEST").is_err() && !stmt_exits(a) && matches!(match &**a { Stmt::Block(w, ..) => w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), x => Some(x) }, Some(Stmt::If(..))) || matches!(&**a, Stmt::Expr(_)) || matches!(&**a, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Expr(_)))) => {
                         self.label_n -= 1;
                         (None, Some(nx as *const Stmt))
@@ -16660,6 +16784,28 @@ impl<'a> Gen<'a> {
 
     /// Evaluate for side effects only.
     fn effect(&mut self, e: &Expr) {
+        if let Some((_, st, r, renorm, se)) = self.step_merge {
+            if std::ptr::eq(st, e) && self.step_merge_done {
+                if renorm {
+                    self.emit("MOVW", &format!("A, VW{}", r));
+                    self.emit0("ZEXT");
+                    self.emit("MOVW", &format!("VW{}, A", r));
+                } else {
+                    // (nothing made: a hidden line in its place, keeping the
+                    // markers about it)
+                    self.out.push(Line::Dbg("\u{0}smg".into()));
+                }
+                return;
+            }
+            if std::ptr::eq(se, e) && !self.step_merge_on {
+                self.emit("DECW", &format!("VW{}", r));
+                self.step_merge_done = true;
+                self.step_merge_on = true;
+                self.effect(e);
+                self.step_merge_on = false;
+                return;
+            }
+        }
         // (optimized: a register local set from a volatile word global, the
         // value not used: straight into the register (NOVOLRV; ext CAN.c
         // onCANTransmit_0, gold probe gl22 b2, b3))
@@ -17054,6 +17200,9 @@ impl<'a> Gen<'a> {
         true
     }
     fn mem_operand(&mut self, e: &Expr) -> Option<Mem> {
+        if let Some(r) = self.step_merged(e) {
+            return Some(Mem::Rv(r));
+        }
         if let Some(m) = fhoist::held_mem(e).or_else(|| oplong::held(e)).or_else(|| volord::held(e)) {
             return Some(m);
         }
@@ -17405,6 +17554,10 @@ impl<'a> Gen<'a> {
     fn ev(&mut self, e: &Expr) {
         // (the stand-in for a value already in A: nothing to do)
         if is_atemp(e) {
+            return;
+        }
+        if let Some(r) = self.step_merged(e) {
+            self.emit("MOVW", &format!("A, VW{}", r));
             return;
         }
         // (a conversion worked out first: its register (NOFCONVHOIST))
@@ -19973,7 +20126,14 @@ impl<'a> Gen<'a> {
                 self.load_mem(&m, to);
                 return;
             }
-            if self.narrow_loads && !to.is_signed() {
+            // (the merged step's word counter read as a byte argument:
+            // extended (gold probe gl53 b4, b8))
+            if self.narrow_loads && self.step_merged(x).is_some() && self.step_merge_wide {
+                self.ev(x);
+                self.emit0("ZEXT");
+                return;
+            }
+            if self.narrow_loads && !to.is_signed() && self.step_merged(x).is_none() {
                 if let Some((o, a, k)) = byte_step(x) {
                     // a byte add of a small constant (to an unsigned byte)
                     self.ev(a);
@@ -24006,6 +24166,19 @@ impl<'a> Gen<'a> {
                         self.emit("SUBW", &format!("A, {}", mb.fmt()));
                         return;
                     }
+                }
+                // (optimized: a byte in memory and a register byte local,
+                // AND, OR or XOR: the register the operand (NOBYTERV2; ext
+                // util.c putBIN))
+                if self.level() >= 1 && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && std::env::var("NOBYTERV2").is_err() && {
+                    let (sa, sb) = (strip_casts(a), strip_casts(b));
+                    sa.ty.size(&self.m) == 1 && sb.ty.size(&self.m) == 1 && matches!(sb.kind, ExprKind::Var(_)) && matches!(self.mem_operand(sb), Some(Mem::Rv(_)))
+                        && matches!(self.mem_operand(sa), Some(Mem::Frame(_) | Mem::Sym(..)))
+                } {
+                    let mb = self.mem_operand(strip_casts(b)).unwrap();
+                    self.ev(a);
+                    self.emit(&format!("{}W", ins), &format!("A, {}", mb.fmt()));
+                    return;
                 }
                 self.ev(a);
                 self.ev(b);

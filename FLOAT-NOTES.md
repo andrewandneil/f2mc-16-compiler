@@ -2781,3 +2781,20 @@ through the copy as `OR @RW1+4, A`).
   constants: converted first, kept in a register, at -O 1 and up too
   (NOARGFRW01) (ext pid.c main, gold probe gl51). Open: pid.c main keeps
   it in RW1, the original RW0 (reused after the address CSE's RW0 dies).
+- A float held across a helper call may take the pair of a register that
+  held only a static's address, set once and dead by then (NOFTVARADR; ext
+  klm.c main with debug inlined).
+- A for's step `n--` on a register counter whose body's last statement
+  reading n reads it once, as `n - 1`: DECW at that statement, the read the
+  register, a byte read as an int narrowed again at the step (ZEXT), no
+  step otherwise (NOSTEPMERGE; ext util.c putBIN, putBIN_int, gold probe
+  gl53 b1-b4, b6, b8). Not in an address (bootloader.c putdec_ `buf[i-1]`),
+  not with a continue or break of the loop; the step made as usual if the
+  statement's DECW was not made. Open: b5, b7 (n read again: the original
+  keeps n - 1 in RW1 and copies it at the step); -O 3's own form.
+- A variable set by a shift by a variable count (in R0 of RW4) is not
+  offered RW4/RW5 (NONC45SH); a byte in memory AND/OR/XOR a register byte
+  local: the register the operand (NOBYTERV2); a stepped loop whose body
+  starts with a plain if and ends in an if with an else: the step's label
+  after the body (NOPREPOSTEL; gold probe gl54 l2, l3). Open: gl54 l1
+  operand order of `p & n` with n the counter.

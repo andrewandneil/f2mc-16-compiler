@@ -4132,7 +4132,7 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
         // its closing lines and its test label all on one line; probe pr1 p2
         // c; an empty while body after its own label still once, ext
         // (NOLINE3))
-        if dropped && is_line(&l) && out.last() == Some(&l) && !(std::env::var("NOLINE3").is_err() && out.len() >= 3 && is_line(&out[out.len() - 2]) && matches!(&out[out.len() - 3], Line::Ins(..))) && !(std::env::var("NODUPKEEP").is_err() && out.len() >= 2 && matches!(&out[out.len() - 2], Line::Label(m) if body[..i].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == m)))
+        if dropped && is_line(&l) && out.last() == Some(&l) && !(std::env::var("NOLINE3").is_err() && out.len() >= 3 && is_line(&out[out.len() - 2]) && (matches!(&out[out.len() - 3], Line::Ins(..)) || matches!(&out[out.len() - 3], Line::Dbg(d) if d == "\u{0}smg"))) && !(std::env::var("NODUPKEEP").is_err() && out.len() >= 2 && matches!(&out[out.len() - 2], Line::Label(m) if body[..i].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == m)))
             // (not when a plain jump comes next: that label's jumps go on
             // past it (NODUPKBRA; gold probe fe a1, ie m1))
             && !(std::env::var("NODUPKBRA").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_) | Line::Label(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty()))) {
@@ -11509,7 +11509,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (in a function with calls, a named local whose extent holds none:
         // RW4/RW5 first (NONC45; gold probe tn t2, t3))
         let nc_owned: Vec<u8>;
-        let regs: &[u8] = if std::env::var("NONC45").is_err() && !v.borrow().name.starts_with('.') && fl.nodes.iter().any(|n| n.call) && !across_call.contains(&k) && fl.nodes.iter().any(|n| n.depth >= 1 && (n.defs.contains(&k) || n.uses.contains(&k))) && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); !p.is_empty() && !fl.nodes[p[0]..=p[p.len() - 1]].iter().any(|n| n.call) && {
+        // (not one set by a shift by a variable count, the count in R0 of
+        // RW4 (NONC45SH; ext util.c putBIN_int, gold probe gl53 b1, b2))
+        let vshift_def = std::env::var("NONC45SH").is_err() && fl.nodes.iter().any(|n| n.defs.contains(&k) && n.expr.map_or(false, |e| { let mut c = false; crate::ast::walk_expr(unsafe { &*e }, &mut |y| c |= matches!(&y.kind, ExprKind::Bin(BinOp::Shl | BinOp::Shr, _, b) if !matches!(strip_casts(b).kind, ExprKind::Const(_))) && y.ty.size(&Default::default()) <= 2); c }));
+        let regs: &[u8] = if std::env::var("NONC45").is_err() && !vshift_def && !v.borrow().name.starts_with('.') && fl.nodes.iter().any(|n| n.call) && !across_call.contains(&k) && fl.nodes.iter().any(|n| n.depth >= 1 && (n.defs.contains(&k) || n.uses.contains(&k))) && { let p: Vec<usize> = fl.nodes.iter().enumerate().filter(|(_, n)| n.defs.contains(&k) || n.uses.contains(&k)).map(|(i, _)| i).collect(); !p.is_empty() && !fl.nodes[p[0]..=p[p.len() - 1]].iter().any(|n| n.call) && {
             // (its loop holding a call: from its last read on, round the loop
             // back to where it is first set)
             let (f0, l0) = (p[0], p[p.len() - 1]);
@@ -13838,7 +13841,26 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     // pair, dead there or not (NOFTVAR; gold probe o10_hold
                     // h3, h4))
                     let ftmp = std::env::var("NOFTVAR").is_err() && segs.iter().any(|s| (s.0..=s.1).any(|i| i > 0 && matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a.ends_with(", A") && reg_tokens(a).iter().any(|t| t.2 == *r && t.0 == 0)) && matches!(&body[i - 1], Line::Ins(o, a) if o == "CALLP" && (a.starts_with('F') || a.ends_with("TOF")))));
-                    let ok = |w: u8, s: (usize, usize)| ok(w, s) && !(ftmp && vars.contains(&w));
+                    // (but a register holding only a static's address, set
+                    // once (NOFTVARADR; ext klm.c main, inlined debug))
+                    let adr_only = |w: u8| std::env::var("NOFTVARADR").is_err() && {
+                        let vw = format!("VW{}", w);
+                        let defs: Vec<&Line> = body.iter().filter(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("{}, ", vw)) || a.contains(&format!("VL{}", w & !1)) || matches!(l, Line::Ins(o, _) if o.starts_with("INC") || o.starts_with("DEC")) && a.contains(&vw))).collect();
+                        defs.len() == 1 && matches!(defs[0], Line::Ins(o, a) if o == "MOVW" && a.starts_with(&format!("{}, #", vw)) && !a[vw.len() + 3..].starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+                    };
+                    // (its last read before, nothing jumping back over it)
+                    let adr_dead = |w: u8, sp: (usize, usize)| -> bool {
+                        if !ftmp || !vars.contains(&w) || !adr_only(w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) || lsh(w, sp) || lclob(w, sp) {
+                            return false;
+                        }
+                        let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                        if vs.1 >= sp.0 {
+                            return false;
+                        }
+                        let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                        !body.iter().enumerate().any(|(j, l)| j > vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= vs.1)))
+                    };
+                    let ok = |w: u8, s: (usize, usize)| ok(w, s) && !(ftmp && vars.contains(&w) && !adr_only(w)) || adr_dead(w, s);
                     let t = [0u8, 2, 3].iter().find(|l| segs.iter().all(|s| ok(2 * **l, *s) && ok(2 * **l + 1, *s))).map(|l| Reg::L(*l));
                     if std::env::var("DBGLSEG").is_ok() {
                         for l in [0u8, 2, 3] {
