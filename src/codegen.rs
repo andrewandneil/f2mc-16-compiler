@@ -32351,6 +32351,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NOREGNARROW").is_err() && matches!(strip_casts(r).kind, ExprKind::Var(_)) && strip_casts(r).ty.size(&self.m) >= 2 && matches!(self.mem_operand(strip_casts(r)), None | Some(Mem::Rv(_))) {
             self.rv_narrow = true;
         }
+        // (so too from a word local kept in A (NOINANARROW; wrong code was:
+        // `v1 = sc(); v2 = v1;` with v1 kept in A after the call, the byte
+        // local given A's high byte too; sgngen seed 166))
+        if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NOINANARROW").is_err() && matches!(strip_casts(r).kind, ExprKind::Var(_)) && strip_casts(r).ty.size(&self.m) >= 2 && matches!(self.mem_operand(strip_casts(r)), Some(Mem::InA)) {
+            self.rv_narrow = true;
+        }
         self.ev(r);
         self.bit_narrow = nb;
         // (a word call's value into a byte register variable: extended, the

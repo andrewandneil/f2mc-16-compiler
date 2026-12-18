@@ -603,6 +603,12 @@ fn const_opassign(body: &mut Stmt) {
                     }
                 }
                 if !mentions(x, k) {
+                    // (set again in between, not read: the first value gone
+                    // (wrong code was: `x = 5; g = a; x = 7; x += a` gave 5
+                    // + a; random program sgn2 g60 f7))
+                    if writes_k(x, k) {
+                        return None;
+                    }
                     continue;
                 }
                 // (j op= x, or j = j op x, or j = x op j)
@@ -5126,7 +5132,13 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         let keep = matches!(next, Some(Line::Ins(o, n)) if (o == "MOV" || o == "MOVW") && n.starts_with('_') && n.ends_with(", A") && std::env::var("NOKEEPRLG").is_err());
                         // (the load testing the value for the branch after it: kept)
                         let zt = std::env::var("NORLLABZT").is_err() && matches!(next, Some(Line::Br(o, p, _)) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"));
-                        if ok && !zt && (!keep || std::env::var("KEEPRLLAB").is_err()) {
+                        // (the next operation reading AH as well: the load,
+                        // which moves AL into AH, kept (NORLLABAH; wrong code
+                        // was: `v1 = v0; v1 += v0;` after `if (v0 == 0)`,
+                        // both loads dropped, ADDW A added the old AH;
+                        // sgngen seed 204))
+                        let ah = std::env::var("NORLLABAH").is_err() && matches!(next, Some(Line::Ins(o, n)) if n == "A" && ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "MUL", "DIV"].iter().any(|x| o.starts_with(x)));
+                        if ok && !zt && !ah && (!keep || std::env::var("KEEPRLLAB").is_err()) {
                             if cwb {
                                 out.push(Line::Dbg(format!("\u{0}rlcw\t{}", lab)));
                                 out.push(l.clone());

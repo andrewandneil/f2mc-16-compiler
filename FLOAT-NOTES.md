@@ -3129,3 +3129,28 @@ through the copy as `OR @RW1+4, A`).
   code); an if's then arm stepping a member the test read, the else only
   returning a constant or nothing: the value kept from the test as with no
   else (NOCSEIFTR; gold probe gl132 m6). Runtime test smg s26.
+- Open: gl133 (ext ip.c ip_checksum). A byte local the right operand of
+  byte sums and compares, in a leaf: the original gives it RW2 (NOOPRW1
+  gives RW1) and uses it straight (`ADDW A, RW2`, `CMPW A, RW2`); taking
+  bytes out of NOOPRW1 lost corpus md_scroll. gl133 k2, k3: `(x = x + b)
+  < b` kept in RW5, compared the other way round (`CMPW A, RW5 ; BLS`).
+- Open: gl135 (ext tcp.c tcp_send). t2: `if (d + 20 > p->m) { if (p->m >
+  20) ...` the original keeps p->m in RW5 from the first test for the
+  second (ours a .ct in RW1, sum kept in RW4 first); tcp_send's blen read
+  from the frame each time (no stand-in) where gl135 t1, much the same,
+  has one; `soc->send_mtu - 20` after `soc->send_mtu > 20` taken from A.
+- WRONG CODE fixed (from 8051356, public c226e5c on, -O 1 and up): a
+  local's constant or copy forwarded into its next op= past a statement
+  storing the local again without reading it: `x = 5; g = a; x = 7; x +=
+  a` gave 5 + a, `v0 = v1; v0 = 0; v0 += v1` gave v1 + v1. A store to the
+  local now ends the search. Found by the signedness program generator
+  (sgngen.py seed 60, 97); runtime test smg s27.
+- WRONG CODE fixed (-O 1 and up): a byte register local set from a word
+  local kept in A (`v1 = sc(); v2 = v1;`): A stored whole, its high byte
+  given to the byte local (read whole later). Narrowed as from a register
+  (NOINANARROW; sgngen seed 166).
+- WRONG CODE fixed (-O 1 and up, from 663d364): a reload of A after a
+  label reached only by a branch on its compare was dropped, then the next
+  identical load too (`v1 = v0; v1 += v0;` after `if (v0 == 0) return`):
+  ADDW A added the old AH. The load is kept when the next operation reads
+  AH (NORLLABAH; sgngen seed 204). Runtime test smg s28.
