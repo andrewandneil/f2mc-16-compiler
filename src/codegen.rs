@@ -4689,6 +4689,7 @@ impl<'a> Gen<'a> {
                 if self.level() >= 1 {
                     tmps.extend(crate::opt::cse_saddrs(&mut b2));
                     tmps.extend(crate::opt::cse_laddrs(&mut b2));
+                    tmps.extend(crate::opt::cse_callstore(&mut b2));
                 }
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
@@ -6515,6 +6516,21 @@ impl<'a> Gen<'a> {
                             _ => true,
                         })
                 }).collect();
+                // (the lines of plain stores of a value worked from the same
+                // place, `p->e = p->e - 1`: no copy there (NORMWPLAIN; gold
+                // probe gl68 u8))
+                let mut plain_lines: std::collections::HashSet<u32> = Default::default();
+                if std::env::var("NORMWPLAIN").is_err() {
+                    crate::opt::each_expr(&f.body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind {
+                        if !matches!(strip_casts(l).kind, ExprKind::Var(_)) {
+                            if let ExprKind::Bin(_, a, _) = &strip_casts(r).kind {
+                                if same_lvalue(strip_casts(a), strip_casts(l)) {
+                                    plain_lines.insert(x.line);
+                                }
+                            }
+                        }
+                    }));
+                }
                 if !regs.is_empty() && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "???")) {
                     let rmw = |o: &str| matches!(o, "OR" | "AND" | "XOR" | "ORW" | "ANDW" | "XORW" | "ADD" | "SUB" | "ADDW" | "SUBW" | "INC" | "DEC" | "INCW" | "DECW" | "INCL" | "DECL");
                     let mut i = 0;
@@ -6533,7 +6549,8 @@ impl<'a> Gen<'a> {
                                 Line::Ins(o, a) => !o.starts_with("CALL") && crate::opt::reg_tokens_pub(a).iter().all(|w| *w == 3),
                                 _ => true,
                             });
-                            if !plain {
+                            let pl = (0..i).rev().find_map(|j| match &body[j] { Line::Dbg(d) if d.contains("._LINE") => d.rsplit(", ").next().and_then(|x| x.trim().parse::<u32>().ok()), _ => None });
+                            if !plain || pl.map_or(false, |n| plain_lines.contains(&n)) {
                                 i += 1;
                                 continue;
                             }

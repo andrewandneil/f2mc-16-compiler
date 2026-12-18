@@ -2835,3 +2835,17 @@ through the copy as `OR @RW1+4, A`).
   the displacement (NOCSBIXMV; ext Timer.c timerInterrupt, gold probe
   gl63 t1-t3, t6). A named local as the row keeps `@RW0+_sym+k`
   (sdo.c SDOmGR).
+- A named pointer local set once to an element's address in a global
+  array at a variable index, read twice or more: a call's value stored
+  through it, or a long op= (calling nothing) through it, goes through a
+  copy of the pointer made just before (NOPCALLST, NOPCALLOPL; ext tcp.c
+  tcp_connect, gold probes gl65-gl67). The copy never shares the
+  pointer's register; RW1 first, then RW7 across the call, RW4 for an
+  op=. Open: tcp_send takes RW4 where gl69 v2 takes RW7.
+- The in-place copy rule (NORMWCOPY) leaves out a plain store of a value
+  worked from the same place, `p->e = p->e - 1` (NORMWPLAIN; gold probe
+  gl68 u8).
+- A pointer's weight in the allocator's order: its reads three times
+  over, its plain settings (not a `p++`) once (NOPMULDEF; ext udp.c
+  udp_close: `soc` set once and stored through once goes after the
+  parameter's stand-in).
