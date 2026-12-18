@@ -2668,4 +2668,32 @@ through the copy as `OR @RW1+4, A`).
   nor does it pull every other local low (NOLEAFIDXP; ext tcp.c
   tcp_getstate, gold probe gl16). Open: gl16 a1/a4, where the original
   gives the pointer RW5 rather than reusing the index's RW4.
+- A word set from a value cut to an unsigned byte, then a plain variable
+  added with `+=`: one sum kept in A (NOFOLDB; ext ethernet.c
+  NE2000DMAInit_position, gold probe gl17 a1, a4). Without the cut the
+  original keeps the two statements (gl17 a3). Open: gl17 a2, the sum
+  only passed to a call, given RW4 where the original uses RW0.
+- `x++` on an unsigned frame byte, the old value used: read, then `INC` in
+  place, as for a global (NOPOSTINCF; ext util.c HexToBinD, gold probe
+  gl19 a1).
+- A register local set from a value with a step after use in it, the
+  assignment tested: `NEGW A` before the branch (NOASTEPT; gold probe gl19;
+  4 such tests in all the golds against 77 plain ones). Open: gl19 a2, a3
+  register order (`ix` and `n`).
+- Open: an extern array's element member in a loop, the scaled index kept:
+  the original makes the element's address with `MOVEA RW4, @RW0+_sym`
+  then `@RW4+off` where we use `@RW0+_sym+off` (gold probe gl18; ext
+  Timer.c timerInterrupt); no rule found yet for when it combines.
+- A pointer local set to a parameter's own address and read once: that
+  address read in its place, the parameter then read from the frame
+  directly (NOLCADDRF; ext global.c check_NaN_Inf, gold probe gl20 a1, a4,
+  a5). Open: gl20 a3, read twice, where the original keeps the pointer but
+  reads the first time from the frame.
+- A local set from a volatile read, then a compound with a constant: not
+  folded into one sum (NOFOLDVOL); and a register local set from a volatile
+  word global, the value unused: `MOVW RWn, _sym` straight (NOVOLRV; ext
+  CAN.c onCANTransmit_0, gold probes gl21 a2, gl22 b2, b3). Open: gl21 a1,
+  a3 (`TCR &= ~tcr`: the original's own temporary RW1, and `ANDW _TCR, A`
+  when `~tcr` is kept), a4 (a volatile read kept in A past such a load),
+  gl22 b1 (the non-volatile local dropped altogether).
 

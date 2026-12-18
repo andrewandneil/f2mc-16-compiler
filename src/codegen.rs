@@ -13394,7 +13394,12 @@ impl<'a> Gen<'a> {
         // the join, fuzz seed 1482 f1 at -O 4; probe l77o))
         let n = self.out.len();
         let boolv = std::env::var("NOBOOLT").is_err() && sz <= 2 && n >= 2 && matches!(&self.out[n - 1], Line::Label(_)) && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "MOVN" && a == "A, #0");
-        if narrowed || boolv {
+        // (optimized: a register local set from a value with a step after
+        // use in it, tested: NEGW too (NOASTEPT; ext util.c HexToBinD,
+        // gold probe gl19))
+        let astep = std::env::var("NOASTEPT").is_err() && self.level() >= 1 && sz <= 2 && matches!(&strip_casts(e).kind, ExprKind::Assign(None, l, r) if matches!(self.mem_operand(strip_casts(l)), Some(Mem::Rv(_))) && { let mut f = false; crate::ast::walk_expr(r, &mut |y| f |= matches!(y.kind, ExprKind::IncDec(_, false, _))); f })
+            && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A"));
+        if narrowed || boolv || astep {
             self.emit("NEGW", "A");
         } else if sz == 4 && matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::And, _, k) if const_of(k).is_some()) {
             // a long mask is done word by word: the flags from both words
@@ -16586,6 +16591,23 @@ impl<'a> Gen<'a> {
 
     /// Evaluate for side effects only.
     fn effect(&mut self, e: &Expr) {
+        // (optimized: a register local set from a volatile word global, the
+        // value not used: straight into the register (NOVOLRV; ext CAN.c
+        // onCANTransmit_0, gold probe gl22 b2, b3))
+        if self.level() >= 1 && std::env::var("NOVOLRV").is_err() {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let (ExprKind::Var(_), ExprKind::Var(g)) = (&l.kind, &r.kind) {
+                    let gv = g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0 && r.ty.size(&self.m) == 2 && l.ty.size(&self.m) == 2 && r.ty.is_integer();
+                    if gv {
+                        if let (Some(Mem::Rv(v)), Some(m @ Mem::Sym(_, _, Space::Near | Space::Io))) = (self.mem_operand(l), self.mem_operand(r)) {
+                            self.use_reg(v as usize);
+                            self.emit("MOVW", &format!("VW{}, {}", v, m.fmt()));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         let at = self.out.len();
         let n0 = self.n_emit;
         self.effect_body(e);
@@ -35344,7 +35366,8 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.emit(if inc { "INCW" } else { "DECW" }, &format!("VW{}", r));
             return;
         }
-        if let Some(m) = self.mem_operand(x).filter(|m| std::env::var("NOPOSTINCG").is_err() && self.level() >= 1 && !pre && sz <= 2 && step == 1 && matches!(m, Mem::Sym(..))) {
+        // (a frame byte too (NOPOSTINCF; ext util.c HexToBinD, gold probe gl19 a1))
+        if let Some(m) = self.mem_operand(x).filter(|m| std::env::var("NOPOSTINCG").is_err() && self.level() >= 1 && !pre && sz <= 2 && step == 1 && (matches!(m, Mem::Sym(..)) || std::env::var("NOPOSTINCF").is_err() && sz == 1 && !x.ty.is_signed() && x.ty.q & Q_VOLATILE == 0 && matches!(m, Mem::Frame(_)))) {
             // x++ on a global: read, then stepped in place
             self.load_mem(&m, &x.ty);
             let s = if sz == 1 { "" } else { "W" };

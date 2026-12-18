@@ -545,7 +545,16 @@ fn local_const1(body: &mut Stmt) {
         // (a pointer set to a static's own address, offset none: that
         // address read instead, but not as the base of a variable index
         // (NOLCADDR; ext arp.c arp_init, gold probe ca c1-c5, cb d1-d8))
-        let asym = std::env::var("NOLCADDR").is_err() && w.borrow().ty.is_ptr() && sym_addr0(r);
+        let asym = std::env::var("NOLCADDR").is_err() && w.borrow().ty.is_ptr() && sym_addr0(r)
+            // (a parameter's own address, the pointer read once: likewise
+            // (NOLCADDRF; ext global.c check_NaN_Inf, gold probe gl20))
+            || std::env::var("NOLCADDRF").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && w.borrow().ty.is_ptr() && matches!(&strip_casts(r).kind, ExprKind::Addr(y) if matches!(&strip_casts(y).kind, ExprKind::Var(q) if { let b = q.borrow(); b.param && !b.ty.is_array() && b.ty.q & Q_VOLATILE == 0 })) && {
+                let mut m = std::collections::HashMap::new();
+                for x in v.iter() {
+                    count_uses(x, &mut m);
+                }
+                m.get(&k).copied() == Some(1)
+            };
         let c = match const_val(strip_casts(r)) { Some(c) => c, None if asym => 0, None => continue };
         let b = w.borrow();
         if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !(b.ty.is_integer() || asym) || b.ty.size(&Default::default()) > 2 && !(std::env::var("NOLCLONG").is_err() && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 4) || b.name.starts_with('.') {
@@ -573,6 +582,12 @@ fn local_const1(body: &mut Stmt) {
                         end = j;
                         break;
                     }
+                }
+            }
+            if let ExprKind::Addr(y) = &strip_casts(r).kind {
+                if matches!(&strip_casts(y).kind, ExprKind::Var(q) if q.borrow().param) {
+                    todo.push((k, Expr { kind: ExprKind::Addr(y.clone()), ty, line: 0 }, i, end));
+                    continue;
                 }
             }
             todo.push((k, Expr { kind: ExprKind::Cast(Box::new((**r).clone()), true), ty, line: 0 }, i, end));
@@ -8087,9 +8102,16 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                     let hit = match (&v[k], &v[k + 1]) {
                         (Stmt::Expr(e1), Stmt::Expr(e2)) => match (&e1.kind, &e2.kind) {
                             (ExprKind::Assign(None, l1, _), ExprKind::Assign(Some(op), l2, c)) => matches!((&l1.kind, &l2.kind), (ExprKind::Var(a), ExprKind::Var(b)) if vkey(a) == vkey(b) && cands.contains(&vkey(a)))
-                                && (const_val(c).is_some() || std::env::var("NOFOLDK").is_err() && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add) && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if const_val(r1).is_some()) && pure_read(c) && !matches!(&l1.kind, ExprKind::Var(a) if mentions(c, vkey(a))))
+                                && (const_val(c).is_some() || std::env::var("NOFOLDK").is_err() && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add) && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if const_val(r1).is_some()) && pure_read(c) && !matches!(&l1.kind, ExprKind::Var(a) if mentions(c, vkey(a)))
+                                    // (a word set from a value cut to a byte, a variable
+                                    // added: one sum (NOFOLDB; ext ethernet.c
+                                    // NE2000DMAInit_position, gold probe gl17))
+                                    || std::env::var("NOFOLDB").is_err() && matches!(op, BinOp::Add) && l1.ty.size(&Default::default()) == 2 && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if matches!(&r1.kind, ExprKind::Cast(y, _) if y.ty.size(&Default::default()) == 1 && y.ty.is_integer() && !y.ty.is_signed() && matches!(&y.kind, ExprKind::Cast(z, _) if z.ty.size(&Default::default()) >= 2 && const_val(z).is_none()))) && matches!(&strip_casts(c).kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) == 0) && pure_read(c) && !matches!(&l1.kind, ExprKind::Var(a) if mentions(c, vkey(a))))
                                 && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub)
-                                && l1.ty.is_integer() && l1.ty.size(&Default::default()) <= 2,
+                                && l1.ty.is_integer() && l1.ty.size(&Default::default()) <= 2
+                                // (not a volatile read: kept apart (NOFOLDVOL; ext CAN.c
+                                // onCANTransmit_0, gold probe gl22 b2, b3))
+                                && !(std::env::var("NOFOLDVOL").is_err() && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if { let mut h = false; walk_expr(r1, &mut |y| h |= y.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&y.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0)); h })),
                             _ => false,
                         },
                         _ => false,
