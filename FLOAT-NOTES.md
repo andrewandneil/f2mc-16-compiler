@@ -2798,3 +2798,20 @@ through the copy as `OR @RW1+4, A`).
   starts with a plain if and ends in an if with an else: the step's label
   after the body (NOPREPOSTEL; gold probe gl54 l2, l3). Open: gl54 l1
   operand order of `p & n` with n the counter.
+- A frame local's own address (a struct's, a scalar's, a parameter's)
+  used twice or more outside the loops, or in one loop's body outside its
+  inner loops, its first use not in an if's arm: kept in a register, set
+  at the first use (NOCSELADDR; ext sync.c sendSYNC, init.c setNodeId,
+  gold probes gl55, gl56). Not an element's access (`m.data[0]`:
+  nmtSlave.c slaveSendBootUp). Register order (NOCLAORD): outside loops,
+  the one live across more calls on every path first (a call in an if's
+  arm not counted), a named local on a tie, two such addresses by which
+  is set first; with a named long about, RW7 then RW6 (NOCLA67).
+  Open: a parameter's stand-in against one (gl55 s5, gl57 t3, t4).
+- A long local never read, set from a long call: kept in RL0, its stores
+  made (NOCALLKEEPL), in a loop too (NOLRANKUNR; gold probes gl58, gl59).
+- A local array's initial copy with a register local in RW0 set before
+  and used after: RW0 saved round it (NODECLRW0; setNodeId).
+- An unsigned byte register local, widened, against a word in memory: its
+  word in A against the memory (NOCMPAB; gold probe gl60). Open: g2 (A
+  from a far test not reused in the body), g5 (a word local reloaded).

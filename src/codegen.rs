@@ -4688,6 +4688,7 @@ impl<'a> Gen<'a> {
                 tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
                 if self.level() >= 1 {
                     tmps.extend(crate::opt::cse_saddrs(&mut b2));
+                    tmps.extend(crate::opt::cse_laddrs(&mut b2));
                 }
                 if !no_scse {
                     tmps.extend(crate::opt::cse_scaled(&mut b2));
@@ -4845,6 +4846,7 @@ impl<'a> Gen<'a> {
                 }
                 if std::env::var("DBGIG").is_ok() { eprintln!("IGNAME {}", f.var.borrow().name); }
                 let mut rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
+                if std::env::var("DBGTMPS").is_ok() { eprintln!("TMPS {} {:?} gs={}", f.var.borrow().name, tmps.iter().map(|t| (t.borrow().name.to_string(), rv.get(&std::rc::Rc::as_ptr(t)).copied())).collect::<Vec<_>>(), gs.len()); }
                 // (kept global addresses of one weight: the lower registers
                 // to those referenced least in the whole file, then to
                 // those declared first; the same ones kept)
@@ -8185,12 +8187,27 @@ impl<'a> Gen<'a> {
                         self.templates.push((k, vb.ord, vb.ty.clone(), init));
                         let (off, size) = (vb.offset, vb.ty.size(&self.m));
                         drop(vb);
+                        // (a register local in RW0 set before the copy and
+                        // used after it: saved round it, as a struct copy
+                        // (NODECLRW0; ext init.c setNodeId))
+                        let ln = *line;
+                        let save = std::env::var("NODECLRW0").is_err() && self.level() >= 1 && self.reg_vars.iter().any(|(k, r)| *r == 0 && matches!(self.var_lines.get(k), Some((a, u)) if *a < ln && *u > ln));
+                        if save {
+                            self.emit("MOVW", "A, RW0");
+                            self.emit("PUSHW", "A");
+                        }
                         self.emit("MOVEA", &format!("A, @RW3+{}", off));
                         self.emit("MOVW", &format!("A, #LS_{}", k));
-                        self.rw0_count();
+                        if !save {
+                            self.rw0_count();
+                        }
                         self.emit("MOVW", &format!("RW0, #{}", size));
                         self.use_reg(0);
                         self.emit("MOVSI", "DTB, DTB");
+                        if save {
+                            self.emit("POPW", "A");
+                            self.emit("MOVW", "RW0, A");
+                        }
                     }
                     None => {}
                 }
@@ -15370,7 +15387,10 @@ impl<'a> Gen<'a> {
             };
             // a local whose value A still holds (just stored, or left in A)
             // compared with a word in memory: A against it
-            if std::env::var("NOCMPA").is_err() && strip_casts(b).ty.size(&self.m) == 2 && strip_casts(a).ty.size(&self.m) == 2 {
+            // (an unsigned byte local in a register, widened: its word
+            // likewise (NOCMPAB; gold probe gl60, ext init.c setNodeId))
+            let ab = std::env::var("NOCMPAB").is_err() && a.ty.size(&self.m) == 2 && matches!(&a.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) == 1 && !x.ty.is_signed() && matches!(x.kind, ExprKind::Var(_))) && rv(self, a).is_some();
+            if std::env::var("NOCMPA").is_err() && strip_casts(b).ty.size(&self.m) == 2 && (strip_casts(a).ty.size(&self.m) == 2 || ab) {
                 if let Some(bm @ Mem::Sym(..)) = self.mem_operand(strip_casts(b)) {
                     let am = if matches!(strip_casts(a).kind, ExprKind::Var(_)) { self.mem_operand(strip_casts(a)) } else { None };
                     let held = match &am {
