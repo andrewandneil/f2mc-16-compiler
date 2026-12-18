@@ -2711,3 +2711,16 @@ through the copy as `OR @RW1+4, A`).
   (NOLITHOLD; gold probes gl27, gl28, gl29, gl30). Open: ext InitProgrammVar
   writes it after the first arm instead; gl31 e1, e3 (a global's store under
   an if dropped when the next statement stores it again).
+- An if left with nothing but global stores dropped as overwritten, its test
+  reading plainly (no call, volatile, pointer read, division or float): gone,
+  line and all, its labels numbered all the same (NOGDSEIF; gold probes gl31
+  e1, e3, gl32 g2, g4, g5).
+- A long variable masked with a constant, OR or XOR a narrower value widened:
+  the masked long first, kept, then the widened value (NOLPROMR2; ext
+  global.c InitProgrammVar, gold probe gl33 h4). Open: gl33 h1, h5 (register
+  order; a long local kept in registers across a call).
+- A register local set from `*p++` of a byte, p in a register or in the
+  frame: the byte read to a scratch register, p stepped, the local set from
+  the scratch register, A loaded from it again if the value is used
+  (NOPINCBRV; ext Terminal.c hextoB, gold probe gl34 k1-k4). Open: gl34
+  register order (the pointer's stand-in after the named local).

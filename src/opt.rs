@@ -462,6 +462,45 @@ fn global_dse(body: &mut Stmt) {
     }
     if !gone.is_empty() {
         drop_stores(body, &gone);
+        // (an if left with nothing but dropped stores, its test reading
+        // plainly: gone, line and all (NOGDSEIF; gold probes gl31 e1, e3,
+        // gl32 g2, g4, g5))
+        if std::env::var("NOGDSEIF").is_err() {
+            fn dropped(s: &Stmt, gone: &std::collections::HashSet<*const Expr>, any: &mut bool) -> bool {
+                match s {
+                    Stmt::Expr(e) => { let d = gone.contains(&(e as *const Expr)); *any |= d; d }
+                    Stmt::Empty(_) => true,
+                    Stmt::Block(v, ..) => v.iter().all(|x| dropped(x, gone, any)),
+                    _ => false,
+                }
+            }
+            fn plain(c: &Expr) -> bool {
+                let mut ok = crate::codegen::expr_pure(c);
+                crate::ast::walk_expr(c, &mut |x| if matches!(x.kind, ExprKind::Deref(_) | ExprKind::Bin(BinOp::Div | BinOp::Mod, ..)) || x.ty.is_float() { ok = false });
+                ok
+            }
+            fn walk(s: &mut Stmt, gone: &std::collections::HashSet<*const Expr>) {
+                match s {
+                    Stmt::Block(v, ..) => v.iter_mut().for_each(|x| walk(x, gone)),
+                    Stmt::If(c, a, b, _) => {
+                        let mut any = false;
+                        if plain(c) && dropped(a, gone, &mut any) && b.as_deref().map_or(true, |b| dropped(b, gone, &mut any)) && any {
+                            // (its labels numbered all the same: two, three
+                            // with an else)
+                            *s = Stmt::Empty(if b.is_some() { crate::codegen::float::IF_DROP3 } else { crate::codegen::float::IF_DROP2 });
+                            return;
+                        }
+                        walk(a, gone);
+                        if let Some(b) = b {
+                            walk(b, gone);
+                        }
+                    }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => walk(b, gone),
+                    _ => {}
+                }
+            }
+            walk(body, &gone);
+        }
     }
 }
 

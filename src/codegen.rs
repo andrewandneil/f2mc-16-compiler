@@ -22378,7 +22378,12 @@ impl<'a> Gen<'a> {
                     // (a local array's address: the index first)
                     let frame_a = matches!(&strip_casts(a).kind, ExprKind::Addr(v) if matches!(self.mem_operand(v), Some(Mem::Frame(_))));
                     let rshift = matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And) && std::env::var("NOLOPFIRSTR").is_err() && self.shift_first(b, a);
-                    if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && !light(self, b) && !frame_a && !rshift {
+                    // (optimized: a word or byte widened on the right, a masked
+                    // long on the left: the left first too (NOLPROMR2; ext
+                    // global.c InitProgrammVar, gold probe gl33 h3, h4))
+                    let promr2 = self.level() >= 1 && std::env::var("NOLPROMR2").is_err() && matches!(op, BinOp::Or | BinOp::Xor) && !std::ptr::eq(strip_casts(b), b) && strip_casts(b).ty.size(&self.m) < 4 && const_of(b).is_none()
+                        && matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::And, p, q) if const_of(q).is_some() && matches!(strip_casts(p).kind, ExprKind::Var(_)) && strip_casts(p).ty.size(&self.m) == 4);
+                    if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && (!light(self, b) || promr2) && !frame_a && !rshift {
                         // (a far pointer difference, the left in the frame,
                         // the right read through a far pointer: its address
                         // first, then the left less it (NOPDIFFADB; gold
@@ -24719,6 +24724,49 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             self.emit("MOVW", &format!("{}, A", at));
                         }
                         return;
+                    }
+                }
+            }
+        }
+        // (optimized: a register local set from `*p++` of a byte, p in a
+        // register: the byte read to a scratch register, p stepped, the
+        // local set from it, the value back in A if wanted (NOPINCBRV; ext
+        // Terminal.c hextoB, gold probe gl34 k1-k4))
+        if op.is_none() && self.level() >= 1 && !self.f16 && std::env::var("NOPINCBRV").is_err() && self.rt < 7 && self.rt != 2 && self.rt != 3 {
+            let sr = strip_casts(r);
+            if let (Some(Mem::Rv(bv)), ExprKind::Deref(p)) = (self.mem_operand(strip_casts(l)), &sr.kind) {
+                if let ExprKind::IncDec(inc, false, x) = &p.kind {
+                    let step = x.ty.pointee().map(|t| t.size(&self.m)).unwrap_or(0);
+                    // (p in the frame likewise: read into A, through it, then
+                    // stepped in place (ext Terminal.c hextoB))
+                    let fr_ok = |v: &Expr, m: &Model| matches!(&strip_casts(v).kind, ExprKind::Var(y) if !y.borrow().addr_taken) && v.ty.q & (Q_VOLATILE | Q_IO) == 0 && v.ty.size(m) == 2;
+                    let frok = fr_ok(x, &self.m);
+                    if let (Some(fm @ Mem::Frame(_)), true) = (self.mem_operand(x), frok && sr.ty.size(&self.m) == 1 && step == 1 && sr.ty.q & Q_VOLATILE == 0 && sr.ty.is_integer() && !x.ty.is_far_ptr(&self.m) && l.ty.size(&self.m) <= 2 && l.ty.is_integer() && (l.ty.size(&self.m) == 1 || !std::ptr::eq(sr, r))) {
+                        let t = self.rt;
+                        self.use_reg(t);
+                        self.emit("MOVW", &format!("A, {}", fm.fmt()));
+                        self.emit(if sr.ty.is_signed() { "MOVX" } else { "MOV" }, "A, @A");
+                        self.emit("MOVW", &format!("RW{}, A", t));
+                        self.emit(if *inc { "INCW" } else { "DECW" }, &fm.fmt());
+                        self.emit("MOVW", &format!("{}, RW{}", Mem::Rv(bv).fmt(), t));
+                        if want {
+                            self.emit("MOVW", &format!("A, RW{}", t));
+                        }
+                        return;
+                    }
+                    if let (Some(Mem::Rv(pn)), true) = (self.mem_operand(x), sr.ty.size(&self.m) == 1 && step == 1 && sr.ty.q & Q_VOLATILE == 0 && sr.ty.is_integer() && !x.ty.is_far_ptr(&self.m) && matches!(strip_casts(x).kind, ExprKind::Var(_)) && l.ty.size(&self.m) <= 2 && l.ty.is_integer() && (l.ty.size(&self.m) == 1 || !std::ptr::eq(sr, r))) {
+                        let t = self.rt;
+                        if pn != bv {
+                            self.use_reg(t);
+                            self.load_mem(&Mem::Vp(pn, 0), &sr.ty);
+                            self.emit("MOVW", &format!("RW{}, A", t));
+                            self.emit(if *inc { "INCW" } else { "DECW" }, &Mem::Rv(pn).fmt());
+                            self.emit("MOVW", &format!("{}, RW{}", Mem::Rv(bv).fmt(), t));
+                            if want {
+                                self.emit("MOVW", &format!("A, RW{}", t));
+                            }
+                            return;
+                        }
                     }
                 }
             }

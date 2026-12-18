@@ -5134,8 +5134,8 @@ pub(super) const IF_GONE3: u32 = u32::MAX - 41;
 pub(super) const ELSE_GONE: u32 = u32::MAX - 43;
 
 /// As IF_GONE2, IF_GONE3, for an `if` emptied by dead stores.
-pub(super) const IF_DROP2: u32 = u32::MAX - 44;
-pub(super) const IF_DROP3: u32 = u32::MAX - 45;
+pub const IF_DROP2: u32 = u32::MAX - 44;
+pub const IF_DROP3: u32 = u32::MAX - 45;
 
 pub(super) fn if_gone_labels(l: u32) -> u32 {
     match l {
