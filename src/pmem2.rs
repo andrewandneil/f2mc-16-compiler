@@ -208,7 +208,10 @@ fn if_exit(v: &mut Vec<Stmt>, whole: &Stmt, out: &mut Vec<VarRef>) {
     if std::env::var("NOPMEMIF").is_ok() {
         return;
     }
-    let calm = |e: &Expr| { let mut ok = true; walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..))); ok };
+    // (above -O 1, an inlined function's value too (NOPMIFINL; gold probe
+    // gl153 p1, p2 at -O 3, -O 4, -K SIZE; ext fifo.c fifo_push_*))
+    let inl = crate::opt::OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOPMIFINL").is_err();
+    let calm = |e: &Expr| { let mut ok = true; walk_expr(e, &mut |x| ok &= !matches!(&x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..)) && !matches!(&x.kind, ExprKind::Builtin(n, _) if !(inl && n == "__inl"))); ok };
     let mut i = 0;
     while i < v.len() {
         // (with an else: the else arm's statements (NOPMIFE; gold u87 gd.c

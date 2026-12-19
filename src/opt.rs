@@ -683,7 +683,9 @@ fn const_opassign(body: &mut Stmt) {
                 KOPAC.with(|m| m.borrow_mut().insert(lk));
             }
             // (the store gone, its line kept)
-            if over_if {
+            // (above -O 1 the store goes too (NOKOPIFRET3; gold probe gl155,
+            // ext smtp_client.c smtpc_sendbody at -O 3, -K SIZE))
+            if over_if && (OPT_LEVEL.with(|l| l.get()) < 2 || std::env::var("NOKOPIFRET3").is_ok()) {
                 if let (Stmt::Expr(e), Some(lk)) = (&v[i], lk) { KOPKEEP.with(|m| m.borrow_mut().insert((lk, e.line))); }
                 i += 1;
                 continue;
@@ -8393,7 +8395,11 @@ fn first_leaf(e: &Expr) -> Option<&Expr> {
         // (a store through a plain near pointer variable: the value first
         // (NOFLDEREF; gold probe gl42 r1, r3, r5))
         ExprKind::Assign(None, l, r) if std::env::var("NOFLDEREF").is_err() && l.ty.size(&Default::default()) <= 2 && !l.ty.is_float() && l.ty.q & Q_VOLATILE == 0
-            && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(pv) if { let b = pv.borrow(); b.ty.size(&Default::default()) == 2 && b.ty.q & Q_VOLATILE == 0 })) => first_leaf(r),
+            && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(pv) if { let b = pv.borrow(); b.ty.size(&Default::default()) == 2 && b.ty.q & Q_VOLATILE == 0 }))
+            // (not a far pointer: its address made in A first (NOFLDEREFFAR;
+            // wrong code was `*pu = f & 2047`, f kept in A, stored the
+            // pointer's low byte; narrowgen seed 9780, LARGE))
+            && !(std::env::var("NOFLDEREFFAR").is_err() && crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if strip_casts(p).ty.is_far_ptr(&crate::ast::Model { far_data: true, ..Default::default() }))) => first_leaf(r),
         // (a call's last argument: pushed first)
         ExprKind::Call(_, args) if std::env::var("NOFLCALL").is_err() && args.last().map_or(false, |a| !a.ty.is_struct() && (a.ty.size(&Default::default()) <= 2
             // (a long's, pushed from A (NOFLCALLL; ext sync.c computeSYNC))

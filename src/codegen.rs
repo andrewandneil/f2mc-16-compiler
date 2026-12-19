@@ -1058,6 +1058,11 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
     }
     F16.store(g.f16, std::sync::atomic::Ordering::Relaxed);
     FAR_DATA.store(g.m.far_data, std::sync::atomic::Ordering::Relaxed);
+    // (the passes before the first function's code see the model too
+    // (NOFDEARLY; was near data for the first function of a file))
+    if std::env::var("NOFDEARLY").is_err() {
+        crate::loopa::FAR_DATA.with(|c| c.set(g.m.far_data));
+    }
     if cfg.inf.as_deref() == Some("SRCIN") {
         let b = std::fs::read(&files[0]).unwrap_or_default();
         let t = String::from_utf8_lossy(&b).to_string();
@@ -31243,6 +31248,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         };
         let incdec_byte = r.is_none() && sz == 1;
         if matches!(opnd, Op::E) && (off == 0 || bop == BinOp::Sub || !reg_free(r.unwrap())) {
+            return false;
+        }
+        // (a long operand: made through RL0, over the base and index in
+        // RW0, RW1 (NOELEMLONG; wrong code, far data, `s[k & 3].u &= (d -
+        // a)`; narrowgen seed 9777))
+        if matches!(opnd, Op::E) && r.map_or(false, |r| strip_casts(r).ty.size(&self.m) > 2 || r.ty.size(&self.m) > 2) && std::env::var("NOELEMLONG").is_err() {
             return false;
         }
         let ins = rmw_ins(bop, 2);

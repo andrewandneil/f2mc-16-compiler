@@ -3282,3 +3282,30 @@ through the copy as `OR @RW1+4, A`).
   RL0 (NOLCONDBOTH). Softune keeps such ?: values in registers with no
   temporary at all (gold probes gl150, gl151 at O1/O3): not done.
   Runtime test smg s42.
+- WRONG CODE fixed (LARGE, -O 1 up): `f = ...; *pu = f & 2047;`, f kept
+  in A for its one use, pu a far pointer: the store's address was made
+  in A first, over f, and the pointer's low byte stored. The rule that
+  the value of a store through a pointer variable comes first held only
+  for near pointers but asked the pointer's size of the default (near)
+  model (NOFLDEREFFAR). Also the loop passes' far-data flag is now set
+  before the first function of a file (NOFDEARLY; it was near data
+  there). narrowgen seed 9780; runtime test smg s43.
+- WRONG CODE fixed (LARGE, all levels): `s[k & 3].u &= (d - a)`, d a
+  long: the element op= path put the array's base and index in RW0, RW1
+  and then made the long operand through RL0, over them. A long operand
+  now goes the general way (NOELEMLONG). Gold (probe gl152) makes a
+  byte op= a long in LARGE as a long operation (`MOVL RL0, A; MOV A,
+  byte; EXTW; ANDL A, RL0`); ours still uses the byte op on memory
+  there, which is right but not Softune's. narrowgen seed 9777; runtime
+  test smg s44.
+- -O 3 up (and -K SIZE): `if (inlined_test(p)) return ..;` then plain
+  statements: a member of p read in the inlined test and after is kept
+  in a register from the test (NOPMEMIF), the inlined value no longer
+  stopping it there (NOPMIFINL; at -O 1 Softune does not). Gold probe
+  gl153 p1, p2; ext fifo.c fifo_push_* (+4 at -O 3, -O 4, -K SIZE,
+  -K SPEED).
+- -O 3 up (and -K SIZE): `j = 0; ..; if (t) return; ..; j += i`: the
+  op= made `j = i` and the first store dropped as well (it is kept at
+  -O 1) (NOKOPIFRET3; gold probe gl155 q1, ext smtp_client.c
+  smtpc_sendbody). Still open in gl155: q2 (a byte local's ZEXT),
+  q3 (branch order), q4 (`return 1` in the if; j dropped entirely).
