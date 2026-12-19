@@ -12200,7 +12200,24 @@ impl<'a> Gen<'a> {
         // gold u73 il.c r1-r6, dl.c q1-q3, ext udp_demo.c udp_demo_init))
         let inf_late = std::env::var("NOINFNOLN").is_err() && self.loops_late() && c.is_none();
         if std::env::var("NOEMPTYB").is_err() && self.level() >= 1 && !inf_late && !(empty_w && o3_skip) && !aw_empty && !empty_step && (matches!(body, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_)))) || std::env::var("NOEMPTYS").is_err() && matches!(body, Stmt::Empty(_))) {
-            self.line(x);
+            // (a test of && or ||: the closing line once more after the
+            // test's first branch instead (NOEMPTYLC; gold probe w6 q1-q7,
+            // ext pul.c main `while (NOT(IsPulseCaptureFinished()));`))
+            let mut sc = c;
+            while let Some(ExprKind::Un(UnOp::LNot | UnOp::Not, y)) = sc.map(|e| &e.kind) { sc = Some(y); }
+            let lc = std::env::var("NOEMPTYLC").is_err() && matches!(sc.map(|e| &e.kind), Some(ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)));
+            let at = if lc {
+                (at_bot..self.out.len()).find(|&i| matches!(&self.out[i], Line::Br(op, ..) if !op.starts_with("BRA") && op != "JMP"))
+                    .filter(|&i| matches!(self.out.get(i + 1), Some(Line::Dbg(d)) if d.starts_with("._LINE")))
+            } else {
+                None
+            };
+            if let Some(i) = at {
+                let d = self.out[i + 1].clone();
+                self.out.insert(i + 2, d);
+            } else {
+                self.line(x);
+            }
         }
         // the value the test loaded still in A for the body's first use
         // (the test entered first for it)
@@ -25015,6 +25032,22 @@ impl<'a> Gen<'a> {
 
     /// `m = r` whose value is wanted: a simple right side is evaluated
     /// again; a computed one is kept in a register.
+    /// A byte `y` just loaded into A, kept as the value of a byte of type
+    /// `ty` of the other signedness: read as `ty`, or extended as it
+    /// (NOBYTERESGN; wrong code before: `s.w = tu[2] = (UC)s.c` gave s.w
+    /// the signed byte; narrowgen n11169).
+    fn byte_resign(&mut self, y: &Expr, ty: &Ty) {
+        if std::env::var("NOBYTERESGN").is_ok() || !(y.ty.is_integer() && ty.is_integer() && y.ty.size(&self.m) == 1 && ty.size(&self.m) == 1 && y.ty.is_signed() != ty.is_signed()) {
+            return;
+        }
+        let want = if ty.is_signed() { "MOVX" } else { "MOV" };
+        let other = if ty.is_signed() { "MOV" } else { "MOVX" };
+        match self.out.last_mut() {
+            Some(Line::Ins(o, a)) if o == other && a.starts_with("A, ") && !a.starts_with("A, #") => { *o = want.into(); }
+            _ => self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" }),
+        }
+    }
+
     fn store_value(&mut self, m: &Mem, ty: &Ty, r: &Expr) {
         // an address constant: kept in a register while stored
         // (-O 1 and up: a symbol's address stored first, made again for
@@ -25049,6 +25082,10 @@ impl<'a> Gen<'a> {
         if self.is_simple(r) && !volr && !converted && !(std::env::var("NOASNVAR").is_err() && self.level() >= 1 && !matches!(strip_casts(r).kind, ExprKind::Var(_)) && const_of(r).is_none()) {
             self.store_to(m, ty, r);
             self.ev(r);
+            if ty.size(&self.m) == 1 && all_casts(r).ty.size(&self.m) == 1 {
+                let y = all_casts(r).clone();
+                self.byte_resign(&y, ty);
+            }
             return;
         }
         // a chain of assignments of a simple value: that value again
@@ -25141,7 +25178,10 @@ impl<'a> Gen<'a> {
                     self.ev(all_casts(r));
                     self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
                 }
-                (Some(y), _) => self.ev(y),
+                (Some(y), _) => {
+                    self.ev(y);
+                    self.byte_resign(y, ty);
+                }
                 (None, Some(x)) => {
                     self.ev(x);
                     self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
@@ -25161,6 +25201,13 @@ impl<'a> Gen<'a> {
         if reload && self.sym_address(strip_casts(r)).is_some() {
             self.store_mem(m, ty);
             self.ev(r);
+            if ty.size(&self.m) == 1 {
+                let y = all_casts(r);
+                if y.ty.size(&self.m) == 1 {
+                    let y = y.clone();
+                    self.byte_resign(&y, ty);
+                }
+            }
             return;
         }
         // (optimized: a word to a frame slot, A unchanged by the store
@@ -29354,6 +29401,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                 self.ev_narrow(r, &ty);
                             } else {
                                 self.ev(r);
+                                if sz == 1 && all_casts(r).ty.size(&self.m) == 1 {
+                                    let y = all_casts(r).clone();
+                                    self.byte_resign(&y, &ty);
+                                }
                             }
                             let reg = self.to_reg();
                             self.bump(1);

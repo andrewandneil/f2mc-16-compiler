@@ -4199,6 +4199,17 @@ fn strip_mut(e: &mut Expr) -> &mut Expr {
 fn const_val(e: &Expr) -> Option<i64> {
     match &e.kind {
         ExprKind::Const(k) => Some(*k),
+        // (a cast to a narrower integer: the value it gives (NOCVNARROW;
+        // wrong code before: `UC f; int n = 256; f = n; return n + f`, f
+        // read as 256; narrowgen n11254))
+        ExprKind::Cast(x, _) if e.ty.is_integer() && !e.ty.is_ptr() && x.ty.is_integer() && !x.ty.is_ptr() && e.ty.size(&Default::default()) < x.ty.size(&Default::default()) && std::env::var("NOCVNARROW").is_err() => {
+            let c = const_val(x)?;
+            Some(match (e.ty.size(&Default::default()), e.ty.is_signed()) {
+                (1, true) => c as i8 as i64, (1, false) => c as u8 as i64,
+                (2, true) => c as i16 as i64, (2, false) => c as u16 as i64,
+                _ => c,
+            })
+        }
         ExprKind::Cast(x, _) => const_val(x),
         _ => None,
     }
@@ -8106,7 +8117,21 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                 }
             }));
         }
-        in_a.retain(|k| !(n.get(k).copied() == Some(1) && defs.get(k).copied().unwrap_or(0) - kdefs.get(k).copied().unwrap_or(0) > 1));
+        // (a variable stepped or set by op=: never so (NOFWDSTEP; wrong
+        // code before: `n = -56; n--; n = x; return n + m`, n forwarded,
+        // the step left as a decrement through x as an address;
+        // narrowgen n11185))
+        let mut stepped: std::collections::HashSet<VKey> = Default::default();
+        if std::env::var("NOFWDSTEP").is_err() {
+            each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                if let ExprKind::IncDec(_, _, l) | ExprKind::Assign(Some(_), l, _) = &x.kind {
+                    if let ExprKind::Var(v) = &strip_casts(l).kind {
+                        stepped.insert(vkey(v));
+                    }
+                }
+            }));
+        }
+        in_a.retain(|k| !(n.get(k).copied() == Some(1) && (defs.get(k).copied().unwrap_or(0) - kdefs.get(k).copied().unwrap_or(0) > 1 || stepped.contains(k) && kdefs.get(k).copied().unwrap_or(0) > 0)));
         // (those constant settings dropped)
         let gone: std::collections::HashSet<VKey> = in_a.iter().filter(|k| n.get(k).copied() == Some(1) && kdefs.get(k).copied().unwrap_or(0) > 0 && defs.get(k).copied().unwrap_or(0) > 1).copied().collect();
         if !gone.is_empty() {

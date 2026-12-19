@@ -3683,3 +3683,32 @@ through the copy as `OR @RW1+4, A`).
     made the byte narrowing load the whole word, the long given 764
     rather than 252. The cast dropped inside a byte narrowing
     (NONARNOPCAST; smg s104, n11019).
+- Open lead: a file with inline assembly anywhere (`#pragma asm` or
+  `__asm` in any function) changes the original's line records of an
+  empty-bodied while at -O 1: the closing line our NOEMPTYB adds after
+  the loop goes before a bit-test branch (BBC/BBS) instead, and for a
+  compare loop (`while (v == 0);`) one record before the test and that
+  one go, with label numbers shifted by one. The same functions without
+  assembly in the file match. Gold probe (scratch) w4.c with w3.c as the
+  no-assembly twin; ext bootloader.c _putch_ (MEDIUM, -O 1).
+- An empty-bodied while whose test is an && / || chain (under any `!`):
+  the closing line that NOEMPTYB adds goes right after the test's first
+  branch, doubling the line record there, not at the loop's end
+  (NOEMPTYLC; gold probe w6 q1-q7, ext pul.c main
+  `while (NOT(IsPulseCaptureFinished()));`, now label-only at -O 1 and
+  -K SIZE). Open: `!(!a && ((b && c) || d))` (q1) numbers its inner
+  label one higher than the original (a spare taken first).
+- Fixed wrong code from narrowgen batch ng9 (seeds 11161-11280):
+  - -O 1 and up: `UC f; int n = 256; f = n; return n + f`: a constant
+    under a narrowing cast was read through the cast whole (opt
+    const_val), f taken as 256. const_val now gives the narrowed value
+    (NOCVNARROW; smg s106, n11254).
+  - -O 1 and up, memory corrupted: `n = -56; n--; n = x; return n + m`:
+    n, read once, was forwarded into its read though stepped; the step
+    was left as a decrement through x taken as an address (`DECW @RW0`).
+    A stepped variable (or one set by op=) with a constant setting is
+    no longer forwarded (NOFWDSTEP; smg s107, n11185).
+  - all levels: `s.w = tu[2] = (UC)s.c`: the byte assignment's value,
+    used whole, kept as the signed byte read (MOVX). Now read as the
+    destination's type, or extended as it (NOBYTERESGN; smg s108,
+    n11169).
