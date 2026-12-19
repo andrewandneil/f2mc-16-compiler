@@ -14032,8 +14032,11 @@ impl<'a> Gen<'a> {
             && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A"));
         if narrowed || boolv || astep {
             self.emit("NEGW", "A");
-        } else if sz == 4 && matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::And, _, k) if const_of(k).is_some()) {
+        } else if sz == 4 && matches!(&strip_casts(e).kind, ExprKind::Bin(op, _, k) if const_of(k).is_some() && (*op == BinOp::And || matches!(op, BinOp::Or | BinOp::Xor) && std::env::var("NOLXORT").is_err())) {
             // a long mask is done word by word: the flags from both words
+            // (so too | and ^ with a constant (NOLXORT; wrong code before:
+            // `(m ^ (b + c)) ? x : y` tested the high word only;
+            // narrowgen n11488))
             self.emit("ORW", "A");
         } else {
             self.flags_after_call(sz);
@@ -15989,7 +15992,7 @@ impl<'a> Gen<'a> {
             self.ev(a);
             if self.value_cmp {
                 self.emit("CMPL", "A, #0");
-            } else if matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::And, _, k) if const_of(k).is_some())
+            } else if matches!(&strip_casts(a).kind, ExprKind::Bin(op, _, k) if const_of(k).is_some() && (*op == BinOp::And || matches!(op, BinOp::Or | BinOp::Xor) && std::env::var("NOLXORT").is_err()))
                 || matches!(&strip_casts(a).kind, ExprKind::Member(_, _, _, Some(_)))
             {
                 // a long mask is done word by word: the flags from both words
@@ -30877,7 +30880,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.muldiv_at(bop, &m, &ty, r);
                     return;
                 }
-                if sz <= 2 && matches!(bop, BinOp::Add | BinOp::Sub) && const_of(r) == Some(1) {
+                // (not through a long register: no such form (NORLINCDEC;
+                // assembly failed before: `DEC @RL2`; narrowgen n11436))
+                if sz <= 2 && matches!(bop, BinOp::Add | BinOp::Sub) && const_of(r) == Some(1) && !(matches!(m, Mem::RegL(..)) && std::env::var("NORLINCDEC").is_err()) {
                     let w = if sz == 1 { "" } else { "W" };
                     self.emit(&format!("{}{}", if bop == BinOp::Add { "INC" } else { "DEC" }, w), &m.fmt());
                     return;

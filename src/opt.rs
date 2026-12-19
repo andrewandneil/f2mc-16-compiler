@@ -3531,7 +3531,29 @@ fn cond_temp(s: &mut Stmt) {
     }
     t.line = line;
     let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
-    let rv = if reuse && tty.size(&Default::default()) < 2 && std::env::var("NOCRZ").is_err() {
+    // (a narrowing cast between, `gi = (UC)(c ? e : x)`: kept, the
+    // temporary inside it (NOCONDSTNAR; wrong code before: the byte's cast
+    // dropped, gi given the word; narrowgen n11445))
+    let narrows = {
+        let mut y: &Expr = r;
+        let mut n = false;
+        while let ExprKind::Cast(z, _) = &y.kind {
+            n |= y.ty.is_integer() && y.ty.size(&Default::default()) < cv.ty.size(&Default::default());
+            y = z;
+        }
+        n
+    };
+    let rv = if narrows && !reuse && std::env::var("NOCONDSTNAR").is_err() {
+        fn put(y: &mut Expr, t: &Expr) {
+            match &mut y.kind {
+                ExprKind::Cast(z, _) => put(z, t),
+                _ => *y = t.clone(),
+            }
+        }
+        let mut x = (**r).clone();
+        put(&mut x, &t);
+        x
+    } else if reuse && tty.size(&Default::default()) < 2 && std::env::var("NOCRZ").is_err() {
         // (read as the conditional's int)
         Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: cv.ty.clone(), line }
     } else if r.ty.size(&Default::default()) == tty.size(&Default::default()) && r.ty.is_signed() == tty.is_signed() {
@@ -12107,7 +12129,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 // (only when RL2 will have it)
                 && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
                 && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k))
-                && !out.iter().any(|(o, rr)| (*rr == 4 || *rr == 5 || longs.contains(o) && *rr + 1 == 4) && inter.contains(&(k, *o)));
+                && !out.iter().any(|(o, rr)| (*rr == 4 || *rr == 5 || longs.contains(o) && *rr + 1 == 4) && inter.contains(&(k, *o)))
+                // (nor one read by a long division or product, whose helper
+                // takes its right operand in RL2 (NOLPSDIV; wrong code
+                // before: COMPACT -O 1, `m % 1000L` with m in RL2 gave
+                // m % m; fltgen f10394))
+                && !(std::env::var("NOLPSDIV").is_err() && fl.nodes.iter().any(|n| n.uses.contains(&k) && n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= matches!(&y.kind, ExprKind::Bin(BinOp::Div | BinOp::Mod | BinOp::Mul, _, _)) && y.ty.size(&Default::default()) == 4 && !y.ty.is_float()); h })));
             let clash0 = clash;
             let clash = clash || lps;
             // (a named long whose shifts, the uses needing it in a

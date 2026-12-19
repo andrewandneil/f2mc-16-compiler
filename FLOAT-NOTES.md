@@ -3712,3 +3712,21 @@ through the copy as `OR @RW1+4, A`).
     used whole, kept as the signed byte read (MOVX). Now read as the
     destination's type, or extended as it (NOBYTERESGN; smg s108,
     n11169).
+- Fixed from narrowgen batch ng11 (seeds 11401-11520):
+  - assembly failed, far data -O 1 and up: a byte op= 1 through a long
+    register made `DEC @RL2`, which has no form; now loaded, operated
+    on and stored (NORLINCDEC; smg s109, n11436).
+  - wrong code, -O 1 and up: `gi = b = (t ? e : (SC)c--)`, b unsigned
+    and dead: cond_temp put the ?: in a temporary and dropped the
+    narrowing cast between (as NOCONDIFNAR had fixed for an if's test);
+    the casts now kept round the temporary (NOCONDSTNAR; smg s110,
+    n11445).
+  - wrong code, -O 1 and up: `(m ^ x) ? a : b`, m a long, the xor with
+    a constant made word by word (SWAPW between) and the branch read the
+    high word's flags only. Tested by ORW A, as for a long & mask
+    (NOLXORT; smg s111, n11488).
+  - wrong code, -O 1 and up, a pointer parameter's stand-in in RW0/RW1:
+    a long local then given RL2 (NOLPSTAND) though a long division or
+    product reads it, whose helper takes the right operand in RL2:
+    `m % 1000L` gave m % m. Not RL2 then (NOLPSDIV; smg s112, fltgen
+    f10394, COMPACT).
