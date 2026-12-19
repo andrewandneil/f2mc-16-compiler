@@ -3548,3 +3548,23 @@ through the copy as `OR @RW1+4, A`).
   given one register: the comma interference rule only looked at a comma
   at the top of the statement, now at any comma in it (NOCOMMAIN). smg
   s77; miscgen m8341.
+- Fixed wrong code at -O 4/-K SPEED: a frame local loaded into a register
+  through A (`MOVW A, @RW3+d / MOVW VWn, A`) was made a direct load when
+  the next instruction was a move not naming A, such as `MOV R0, #15`, but
+  the one after that (`ASRW A, R0`, the in-line signed remainder) read A,
+  never loaded; A must now also be dead past such moves (NOPDMOVR0; smg
+  s78, miscgen m8329: a table call through a garbage pointer).
+- Fixed wrong code at -O 1 and up: `a <<= n` on a long was made in int
+  (the constant just stored to `a` shifted as a word, then widened); the
+  word-shift rewrite is now for words only (NOPCOMPL; smg s79, longgen
+  g8617).
+- Fixed wrong code at -O 1 and up: the code's own long scratch for an add,
+  moved off RL0 to RL2 when a variable lives in RW0/RW1, overwrote a
+  helper's operand already in RL2 (DIVL's divisor); RL2 or RL3 is now
+  taken only when not read after the add before being set again
+  (NORL0TMPLV; smg s80, longgen g8608, g8660).
+- Fixed wrong code at -O 1 and -K SIZE: with a kept scaled index in RW4/5
+  that already had the array's symbol added in place this statement, a
+  read of another member of the same element went by `MOVEA RWt, @VWn+sym`
+  and added the symbol again; the earlier NOCSBLD4TWICE check now comes
+  first (NOCSBADDMV; smg s81, structgen t9037).

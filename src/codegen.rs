@@ -6923,7 +6923,28 @@ impl<'a> Gen<'a> {
                 for (i, j) in rl0_tmp.iter().copied() {
                     if !matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a == "RL0, A") || !matches!(&body[j], Line::Ins(o, a) if o == "ADDL" && a == "A, RL0") { continue; }
                     let win = |ks: &[&str]| body[i + 1..j].iter().any(|l| matches!(l, Line::Ins(o, a) if ment(a, ks) || o.starts_with("CALL")));
-                    let r = if !win(&k45) { "RL2" } else if !v67 && !win(&k67) { "RL3" } else { continue };
+                    // (nor one read after the add before it is set again,
+                    // a helper's operand such as DIVL's divisor in RL2
+                    // (NORL0TMPLV; wrong code before: the divisor
+                    // overwritten; longgen g8660))
+                    let live = |ks: &[&str]| std::env::var("NORL0TMPLV").is_err() && {
+                        let mut r = false;
+                        for l in &body[j + 1..] {
+                            match l {
+                                Line::Ins(o, a) if o.starts_with("CALL") && !a.starts_with('_') && !a.starts_with('@') => { r = true; break; }
+                                Line::Ins(o, a) if ment(a, ks) => {
+                                    let (d, src) = a.split_once(", ").unwrap_or((a.as_str(), ""));
+                                    r = !(matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && ment(d, ks) && !d.starts_with('@') && !ment(src, ks) && ks.iter().any(|k| d == *k && k.starts_with("RL")));
+                                    break;
+                                }
+                                Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("RET") => break,
+                                Line::Ins(..) | Line::Dbg(_) => {}
+                                _ => break,
+                            }
+                        }
+                        r
+                    };
+                    let r = if !win(&k45) && !live(&k45) { "RL2" } else if !v67 && !win(&k67) && !live(&k67) { "RL3" } else { continue };
                     if r == "RL3" {
                         for w in [6u8, 7] { if !used.contains(&w) { used.push(w); } }
                     }
@@ -19636,6 +19657,19 @@ impl<'a> Gen<'a> {
                             // plain element: gold probe cd d1-d4, un u1-u6)
                             let selem = match &e.kind { ExprKind::Deref(p) => matches!(&split_disp(p).0.kind, ExprKind::Bin(BinOp::Add, x, _) if x.ty.pointee().map_or(false, |t| t.is_struct())), _ => false };
                             let bix = std::env::var("NOIXMEMBB").is_err() && selem && matches!(&strip_casts(o).kind, ExprKind::Var(v) if v.borrow().ty.size(&self.m) == 1 && !v.borrow().ty.is_signed() && !v.borrow().name.starts_with('.'));
+                            // (the symbol already added in place to the kept
+                            // index this statement: the element's address,
+                            // through it as it is, whatever the member
+                            // (NOCSBADDMV; wrong code before: `a[i].f = (a[i].
+                            // r[1] + k) & 15` added the symbol twice;
+                            // structgen t9037))
+                            if std::env::var("NOCSBADDMV").is_err() && std::env::var("NOCSBLD4TWICE").is_err() {
+                                if let ExprKind::Var(v) = &strip_casts(o).kind {
+                                    if self.csb_added.contains(&(std::rc::Rc::as_ptr(v), strip_casts(o).line as u32)) {
+                                        return Mem::Vp(r, d);
+                                    }
+                                }
+                            }
                             if d != 0 && !bix && std::env::var("NOIXMEMB").is_err() && !NO_IXMEMB.with(|c| c.get()) && self.level() >= 1 && e.ty.size(&self.m) <= 2 && matches!(&strip_casts(o).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || std::env::var("NOIXMEMBD").is_err() && &*v.borrow().name == ".csb" && !(std::env::var("NOLC3IX").is_err() && crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v)))) && (crate::opt::IFL_T.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || std::env::var("NOCSBELSD").is_err() && crate::opt::CSB_ELSE.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) || {
                                 let plain = format!("@VW{}+{}", r, sym);
                                 // (only since the register was last set: another

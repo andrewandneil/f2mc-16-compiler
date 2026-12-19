@@ -6881,6 +6881,11 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
                                 || o.starts_with("MOV") && !a.contains('A') && !a.contains("RW")
+                                    // (A not read after it either (NOPDMOVR0;
+                                    // wrong code at -K SPEED before: `MOV R0,
+                                    // #15 / ASRW A, R0`, the in-line remainder
+                                    // of a frame local, A never loaded))
+                                    && (std::env::var("NOPDMOVR0").is_ok() || { let rest: Vec<&Line> = ins2.clone().collect(); let k = rest.iter().position(|l| !matches!(l, Line::Ins(o, a) if o.starts_with("MOV") && !a.contains('A'))).unwrap_or(rest.len()); a_dead_past(&mut rest[k..].iter().copied()) })
                                 // (a register copied to another (NOPDRR))
                                 || std::env::var("NOPDRR").is_err() && o == "MOVW" && { let p: Vec<&str> = a.split(", ").collect(); p.len() == 2 && p.iter().all(|x| (x.starts_with("RW") || x.starts_with("VW")) && x[2..].parse::<u32>().is_ok()) }
                                 // (a word read through a register into
@@ -7206,7 +7211,10 @@ fn subst_x(e: &mut Expr, av: &Avail, step_unused: bool) {
         ExprKind::Assign(op, l, r) => {
             // (a local known to be a constant shifted: set to the constant
             // shifted)
-            if std::env::var("NOPCOMP").is_err() && matches!(op, Some(BinOp::Shl)) && l.ty.is_integer() {
+            // (a word only: the shift is made in int (NOPCOMPL; wrong code
+            // before: `long a = 777679L; a <<= n;` shifted 56783 and
+            // widened; longgen g8617))
+            if std::env::var("NOPCOMP").is_err() && matches!(op, Some(BinOp::Shl)) && l.ty.is_integer() && (l.ty.size(&Default::default()) <= 2 || std::env::var("NOPCOMPL").is_ok()) {
                 if let ExprKind::Var(v) = &l.kind {
                     if let Some(x) = av.get(vkey(v)).filter(|x| matches!(x.kind, ExprKind::Const(_))) {
                         let k = const_val(x).unwrap();
