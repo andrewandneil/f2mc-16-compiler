@@ -15164,6 +15164,11 @@ fn hi_row_store(body: &mut Vec<Line>) {
 
 /// A word's value read on some path from `from` before it is set again.
 fn word_live_from(body: &[Line], from: usize, w: u8) -> bool {
+    word_live_skip(body, from, w, &[])
+}
+
+/// As word_live_from, lines within `skip` neither reading nor setting it.
+fn word_live_skip(body: &[Line], from: usize, w: u8, skip: &[(usize, usize)]) -> bool {
     let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
     let mut seen = vec![false; body.len() + 1];
     let mut stack = vec![from];
@@ -15173,6 +15178,7 @@ fn word_live_from(body: &[Line], from: usize, w: u8) -> bool {
         }
         seen[i] = true;
         match &body[i] {
+            Line::Ins(o, _) if skip.iter().any(|s| s.0 <= i && i <= s.1) && !o.starts_with("RET") && !o.starts_with("JMP") => stack.push(i + 1),
             Line::Ins(o, a) => {
                 if o.starts_with("RET") || o.starts_with("JMP") {
                     continue;
@@ -15245,6 +15251,15 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
             // (the value only in the slot since the last run)
             let mut in_slot = false;
             for (ri, &(a, b)) in runs.iter().enumerate() {
+                // (the word set again since the last run: the slot's value
+                // old (NOLSPSETBETW; wrong code before, large model: j * 2
+                // saved, j * 3 set over it, read back from the slot))
+                if in_slot && ri > 0 && std::env::var("NOLSPSETBETW").is_err() {
+                    let pb = runs[ri - 1].1;
+                    if (pb + 1..a).any(|k| ment(&body[k], w) && !rep.iter().any(|(q, _)| *q == k) && matches!(&body[k], Line::Ins(o, x) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && reg_tokens(x).first().map_or(false, |t| t.0 == 0 && words(t.2).contains(&w) && x[t.1..].starts_with(", ")))) {
+                        in_slot = false;
+                    }
+                }
                 let inner: Vec<usize> = (a..=b).filter(|&i| matches!(&body[i], Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| t.2 != pl && words(t.2).contains(&w)))).collect();
                 let made_in = match inner.as_slice() {
                     [] => None,
@@ -15262,7 +15277,12 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                         continue;
                     }
                 };
-                if !word_live_from(body, b + 1, w) {
+                // (the pair's other runs keep the word themselves: not
+                // settings of it (NOLSPRUNS; wrong code before, large
+                // model: `k + 1` kept in RW6, the loop's first run taken for
+                // its setting, the second run saving nothing))
+                let others: Vec<(usize, usize)> = if std::env::var("NOLSPRUNS").is_err() { runs.iter().copied().filter(|r| *r != (a, b)).collect() } else { vec![] };
+                if !word_live_skip(body, b + 1, w, &others) {
                     in_slot = false;
                     continue;
                 }
@@ -15299,8 +15319,12 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                 }
                 let next = runs.get(ri + 1).map(|r| r.0);
                 // (none before the next run: left in the slot)
+                // (nor when that is the next run's start: the temporary's own
+                // setting, the word saved there again before read back
+                // (NOLSPNEXTRUN; wrong code before, large model: the read
+                // back and the new save at one place, the save first))
                 if let (Some(jj), Some(n)) = (j, next) {
-                    if jj > n { continue; }
+                    if jj > n || jj == n && std::env::var("NOLSPNEXTRUN").is_err() { continue; }
                 }
                 if j.is_none() && next.is_some() && !body[b + 1..next.unwrap()].iter().any(|l| straight_end(l)) {
                     continue;
@@ -20340,6 +20364,36 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                 }
                             });
                             n += h as u32;
+                            // (reads through it at more than one symbol in
+                            // the statement: the
+                            // first emitted not its last (NOCSBSYMS; wrong code
+                            // before: `printf(.., g1[i][j], g3[i][j])`, g3's
+                            // symbol added in place, then g1's to that))
+                            if std::env::var("NOCSBSYMS").is_err() {
+                                // (an assignment's destination not counted:
+                                // its address made last, as NOCSBSTLAST)
+                                let mut lhs: Vec<*const Expr> = vec![];
+                                crate::ast::walk_expr(e, &mut |c| {
+                                    if let ExprKind::Assign(_, l, _) = &c.kind { lhs.push(strip_casts(l) as *const Expr); }
+                                });
+                                let mut syms: Vec<String> = vec![];
+                                crate::ast::walk_expr(e, &mut |y| {
+                                    if lhs.contains(&(y as *const Expr)) { return; }
+                                    if let ExprKind::Deref(q) = &y.kind {
+                                        if mentions_at(q, tk, p.1) {
+                                            crate::ast::walk_expr(q, &mut |z| {
+                                                if let ExprKind::Addr(x) = &z.kind {
+                                                    if let ExprKind::Var(w) = &strip_casts(x).kind {
+                                                        let nm = w.borrow().name.to_string();
+                                                        if !syms.contains(&nm) { syms.push(nm); }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                                if syms.len() > 1 { n += 2; }
+                            }
                             // (a store at `sym + it` (@RWn+sym) of a value read
                             // through it too: the store's address made after the
                             // value, so the value's read is not its last

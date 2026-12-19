@@ -3439,3 +3439,30 @@ through the copy as `OR @RW1+4, A`).
   the index; now as a long (NOIXLDISPC; smg s58). The original keeps the
   displacement in the instruction instead (gold probe gl171, not
   matched).
+- Fixed wrong code, large model at -O 1 and up: a long temporary given a
+  pair that holds a value over a loop (`k + 1` kept in RW6) saved it about
+  one run but not another, the liveness walk taking the first run's own
+  setting of the pair, coming round the loop, for a new setting of the
+  word. The pair's other runs now neither read nor set it there
+  (NOLSPRUNS; smg s59, arrgen a7511 and four more).
+- Fixed wrong code, large model: a word saved about one run, read from
+  its slot after it, set again before the next run, was not saved again
+  there; the old value came back from the slot (NOLSPSETBETW; smg s60,
+  arrgen a7546 -K SIZE).
+- Fixed wrong code, large model at -O 1 and up: a word saved about a long
+  temporary's run, next mentioned at the next run's start (the
+  temporary's own setting), was read back there and saved again at the
+  same place, the save first: the slot then held the temporary
+  (NOLSPNEXTRUN; smg s61, arrgen a7539).
+- Fixed wrong code, large model: a long stored through an address held in
+  RL2 (RL1, RL3) whose value's code set that pair or a byte of it (an
+  element read through RL2, a shift count in R0) stored to the wrong
+  place; the address is now pushed about the value (NORLVALPUSH; smg s62,
+  arrgen a7502, a7539). The original makes the index parts first, into
+  frame slots, and keeps the address in RL3 (gold probe gl172, not
+  matched).
+- Fixed wrong code at -O 3 and up (small and medium): a kept scaled index
+  read through at two symbols in one statement (`g1[i][j] + g3[i][j]`, or
+  two arguments of a call) had the first symbol added in place, the second
+  added to that (NOCSBSYMS; smg s62, s63). An assignment's destination is
+  not counted (its address is made last, as NOCSBSTLAST).

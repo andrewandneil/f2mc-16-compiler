@@ -30059,6 +30059,34 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 } else {
                     self.store_to(&m, &ty, r);
                 }
+                // (an address held whole in RL1 to RL3, the value's own code
+                // setting that pair or a byte of it: the address kept on the
+                // stack about the value (NORLVALPUSH; wrong code before,
+                // large model: `g3[a][b] = (long)(g1[c][d] & 0x3FF) + 5`,
+                // the value's element address made in RL2 over it))
+                if let Mem::RegL(k @ 1..=3, _) = m {
+                    if !want && std::env::var("NORLVALPUSH").is_err() && self.out.len() > n_val {
+                        let lo = 2 * k;
+                        let names: Vec<String> = {
+                            let mut v = vec![format!("RL{}", k), format!("RW{}", lo), format!("RW{}", lo + 1)];
+                            if k >= 2 { for b in 0..4 { v.push(format!("R{}", (lo - 4) * 2 + b)); } }
+                            v
+                        };
+                        let at = format!("@RL{}", k);
+                        // (the store's own lines at the end)
+                        let mut st = self.out.len();
+                        while st > n_val && matches!(&self.out[st - 1], Line::Ins(o, a) if a.starts_with(&at) || o == "SWAPW") {
+                            st -= 1;
+                        }
+                        let sets = |a: &str| { let d = a.split(',').next().unwrap_or("").trim(); names.iter().any(|n| n == d) };
+                        let hit = self.out[n_val..st].iter().any(|l| matches!(l, Line::Ins(o, a) if sets(a) && !o.starts_with("CMP") || o.starts_with("XCH") && names.iter().any(|n| a.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == n))));
+                        if hit && st > n_val {
+                            let list = format!("(RW{},RW{})", lo, lo + 1);
+                            self.out.insert(st, Line::Ins("POPW".into(), list.clone()));
+                            self.out.insert(n_val, Line::Ins("PUSHW".into(), list));
+                        }
+                    }
+                }
                 self.rw0_skip = was0;
                 self.rt = saved;
                 // (a far store through ADB whose value's own code sets ADB
