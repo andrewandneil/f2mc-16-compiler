@@ -3638,3 +3638,25 @@ through the copy as `OR @RW1+4, A`).
   field stored through @RL2 (or RW4) shifted into place through `MOV R0,
   #n`, R0 being RW4's low byte, the unit's address broken. Shifted one
   bit at a time there (NOBFINSR0; smg s91, structgen t10407).
+- Fixed wrong code (all builds, -O 1 and up): an if test's value kept
+  for its arm (cse_iftest try_if), the value `*q` (a struct's first int
+  member, folded), replaced the `*q` inside `(*q).m1` in the arm too, so
+  q->m1 read q->r0[0]. The value's own type only (NOCSEIFTY; smg s93,
+  structgen t10488).
+- Fixed (narrowgen seeds 10801-10920):
+  - wrong code, -O 0 far data: `x - y`, both holding ?:s, RL0 held (a far
+    destination pointer): the right worked out first, the ?: temporaries
+    taken out of planned order, a long in a word's slot over the spilled
+    compare. Now the left first into RL2, as the commutative case
+    (NOLCONDSUB0; smg s95, n10827). The original keeps the pointer in the
+    frame instead (not matched).
+  - wrong code, far data: a far byte pointer's widened read compared with
+    a value using R0 read as a word (NOFARW0B; smg s96).
+  - assembly failure, -O 1 and up: `MOVEA RW4, @RW4+191`, a temporary
+    with a displacement past a byte's moved from RW0 (no 16-bit form on
+    RW4-RW7); made through A as for symbols (NOHIDISP; smg s97, n10880).
+  - wrong code, -O 1 and up: `a = (long)s.u`, a a signed char register
+    local, kept unextended (NONARCASTSGN; smg s98, n10863).
+  - wrong code, -O 1 and up: `f = (--a - d)`, f and a byte register
+    locals: f's narrowing taken by a's store (NORVNREG; smg s99, n10813).
+  - n10850: host artefact, `(int)d` of a long differs on a 32-bit int host.

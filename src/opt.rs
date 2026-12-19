@@ -15945,7 +15945,14 @@ pub fn high_index(body: Vec<Line>, used: &mut Vec<u8>, vars: &std::collections::
         // @RW4+LI_2` before, master too: a static array of structures
         // indexed by a parameter, ext can.c; probe l77g))
         let li = std::env::var("NOHILI").is_err() && a.get(i + 5..).map_or(false, |x| x.starts_with("LI_"));
-        if !('4'..='7').contains(&n) || a.as_bytes().get(i + 4) != Some(&b'+') || a.as_bytes().get(i + 5) != Some(&b'_') && !li {
+        // (a number past a byte's displacement too (NOHIDISP; invalid
+        // `MOVEA RW4, @RW4+191` before: `gi++ + n`, n a known 191, the
+        // temporary moved from RW0; narrowgen n10880 MEDIUM))
+        let big = std::env::var("NOHIDISP").is_err() && a.get(i + 5..).map_or(false, |x| {
+            let d = x.split(|c: char| !c.is_ascii_digit() && c != '-').next().unwrap_or("");
+            x[d.len()..].chars().next().map_or(true, |c| c == ',') && d.parse::<i32>().map_or(false, |d| !(-128..=127).contains(&d))
+        });
+        if !('4'..='7').contains(&n) || a.as_bytes().get(i + 4) != Some(&b'+') || a.as_bytes().get(i + 5) != Some(&b'_') && !li && !big {
             return None;
         }
         let end = a[i..].find(',').map_or(a.len(), |e| i + e);
@@ -26525,6 +26532,11 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         } else {
             e1
         };
+        // (of the value's own type: `*q` a struct's first member read as
+        // an int, and `(*q).m1` beside it, the struct, not the value
+        // (NOCSEIFTY; wrong code before: `if (q->r0[0] > 18) acc -=
+        // q->m1;` read q->r0[0] for q->m1; structgen t10488))
+        let same_ty = |x: &Expr, k: &Expr| std::env::var("NOCSEIFTY").is_ok() || x.ty.is_integer() && x.ty.size(&Default::default()) == k.ty.size(&Default::default());
         for k in cands {
             let key = sx(&k);
             // (read there, never written there)
@@ -26535,7 +26547,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if sx(strip_casts(l)) == key => writes = true,
                     _ => {}
                 }
-                if sx(x) == key {
+                if sx(x) == key && same_ty(x, &k) {
                     reads += 1;
                 }
             });
@@ -26608,7 +26620,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 false
             });
             walk_mut(e1, &mut |x| {
-                if sx(x) == key {
+                if sx(x) == key && same_ty(x, &k) {
                     let line = x.line;
                     let ty = x.ty.clone();
                     *x = tvar.clone();

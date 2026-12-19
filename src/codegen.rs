@@ -429,6 +429,9 @@ pub struct Gen<'a> {
     ina_ext: usize,
     /// a byte register local being set from a wider value
     rv_narrow: bool,
+    // (the register local rv_narrow is for: not a register stored inside
+    // its value first (NORVNREG))
+    rv_narrow_reg: Option<u8>,
     /// (a long's explicit narrowing stored as a byte: not extended (NOLNARST))
     byte_dest: bool,
     o0_wnarrow: bool,
@@ -1014,6 +1017,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             kf_tail: None,
             last_real: false,
             rv_narrow: false,
+            rv_narrow_reg: None,
             byte_dest: false,
             o0_wnarrow: false,
             far_member_off: None,
@@ -16196,7 +16200,14 @@ impl<'a> Gen<'a> {
                                 self.use_reg(4);
                                 self.use_reg(5);
                                 self.emit("MOVL", "RL2, A");
-                                self.load_mem(&Mem::RegL(0, pd), &inner.ty);
+                                // (a byte widened to the word: read as the
+                                // byte, extended (NOFARW0B; wrong code
+                                // before: `*ps > (m | u)`, ps a far signed
+                                // char pointer, read as a word; narrowgen
+                                // n10827))
+                                let x = strip_casts(inner);
+                                let lt = if x.ty.size(&self.m) == 1 && x.ty.is_integer() && std::env::var("NOFARW0B").is_err() { x.ty.clone() } else { inner.ty.clone() };
+                                self.load_mem(&Mem::RegL(0, pd), &lt);
                                 self.emit0(if inner.ty.is_signed() { "EXTW" } else { "ZEXTW" });
                                 self.emit("CMPL", "A, RL2");
                                 self.br(branch_op(op, uns), target);
@@ -17983,7 +17994,11 @@ impl<'a> Gen<'a> {
             return;
         }
         if let Mem::Rv(r) = m {
-            if sz == 1 && std::mem::take(&mut self.rv_narrow) {
+            // (only the store it is for: `f = --a - d`, both byte register
+            // locals, the narrowing taken by a's store and f left with its
+            // word (NORVNREG; wrong code before; narrowgen n10813))
+            let mine = std::env::var("NORVNREG").is_ok() || self.rv_narrow_reg.map_or(true, |x| x == *r);
+            if sz == 1 && mine && std::mem::take(&mut self.rv_narrow) {
                 self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
             }
             self.use_reg(*r as usize);
@@ -23853,6 +23868,28 @@ impl<'a> Gen<'a> {
                         self.emit(&format!("{}L", ins), "A, RL2");
                         return;
                     }
+                    // (a subtraction the same, the right then taken from
+                    // RL2 through RL3: right first, the ?: temporaries were
+                    // taken out of their planned order, a long one in a
+                    // word's slot (NOLCONDSUB0; wrong code before, -O 0
+                    // LARGE: `*pu = a = (x + (c ? b : g)) - ((s != l) - (t ?
+                    // l : k))`; narrowgen n10827))
+                    if (1..=4).contains(&self.rt) && std::env::var("NOLCONDSUB0").is_err() && std::env::var("NOLCONDBOTH").is_err() && op == BinOp::Sub
+                        && hascond(a) && hascond(b) && !has_call(b) && !calls_helper(b) && !has_call(a) && !calls_helper(a) && !a.ty.is_float() && !b.ty.is_float() {
+                        self.ev(a);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        let rt0 = std::mem::replace(&mut self.rt, 6);
+                        self.ev(b);
+                        self.rt = rt0;
+                        self.use_reg(6);
+                        self.use_reg(7);
+                        self.emit("MOVL", "RL3, A");
+                        self.emit("MOVL", "A, RL2");
+                        self.emit("SUBL", "A, RL3");
+                        return;
+                    }
                     self.ev(b);
                     if self.rt == 0 {
                         // the working long register
@@ -26039,6 +26076,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 matches!(y.kind, ExprKind::Var(_)) && y.ty.size(&self.m) == 1 && y.ty.is_integer() && y.ty.is_signed() == l.ty.is_signed() && y.ty.q & Q_VOLATILE == 0
             })
         } && std::env::var("NORVX").is_err();
+        // (a byte register local set from a byte of the other signedness
+        // widened by casts: extended as its own (NONARCASTSGN; wrong code
+        // before: `a = (long)s.u`, a a signed char register parameter, kept
+        // as 140; narrowgen n10863))
+        let narrow = narrow || op.is_none() && l.ty.size(&self.m) == 1 && self.level() >= 1 && std::env::var("NONARCASTSGN").is_err() && std::env::var("NONARCAST").is_err()
+            && matches!(l.kind, ExprKind::Var(_)) && matches!(self.mem_operand(l), Some(Mem::Rv(_))) && {
+            let x = strip_casts(r);
+            let mut c = x;
+            while let ExprKind::Cast(z, _) = &c.kind { c = strip_casts(z); }
+            !std::ptr::eq(c, x) && c.ty.is_integer() && l.ty.is_integer() && c.ty.size(&self.m) == 1 && c.ty.is_signed() != l.ty.is_signed()
+        };
         // (a byte register local set from a byte local of the other
         // signedness, in a register or in A: extended as its own
         // (NOREGSGN; wrong code before: `j = i;`, j unsigned, i signed,
@@ -26075,8 +26123,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
         }
         let save = std::mem::replace(&mut self.rv_narrow, narrow);
+        let lreg = match self.mem_operand(l) { Some(Mem::Rv(x)) if narrow => Some(x), _ => None };
+        let save_reg = std::mem::replace(&mut self.rv_narrow_reg, lreg);
         self.assign_in(op, l, r, want);
         self.rv_narrow = save;
+        self.rv_narrow_reg = save_reg;
     }
 
     fn dst_first(&mut self, l: &Expr, r: &Expr) -> bool {
@@ -33050,12 +33101,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // word narrowed (NOREGNARROW))
         if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NOREGNARROW").is_err() && matches!(strip_casts(r).kind, ExprKind::Var(_)) && strip_casts(r).ty.size(&self.m) >= 2 && matches!(self.mem_operand(strip_casts(r)), None | Some(Mem::Rv(_))) {
             self.rv_narrow = true;
+            if let Mem::Rv(x) = m { self.rv_narrow_reg = Some(*x); }
         }
         // (so too from a word local kept in A (NOINANARROW; wrong code was:
         // `v1 = sc(); v2 = v1;` with v1 kept in A after the call, the byte
         // local given A's high byte too; sgngen seed 166))
         if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NOINANARROW").is_err() && matches!(strip_casts(r).kind, ExprKind::Var(_)) && strip_casts(r).ty.size(&self.m) >= 2 && matches!(self.mem_operand(strip_casts(r)), Some(Mem::InA)) {
             self.rv_narrow = true;
+            if let Mem::Rv(x) = m { self.rv_narrow_reg = Some(*x); }
         }
         self.ev(r);
         self.bit_narrow = nb;
