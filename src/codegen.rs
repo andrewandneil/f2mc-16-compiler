@@ -25536,6 +25536,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             && matches!(l.kind, ExprKind::Var(_)) && matches!(self.mem_operand(l), Some(Mem::Rv(_))) && {
             let x = strip_casts(r);
             matches!(x.kind, ExprKind::Var(_)) && x.ty.is_integer() && l.ty.is_integer() && x.ty.size(&self.m) == 1 && x.ty.is_signed() != l.ty.is_signed() && matches!(self.mem_operand(x), Some(Mem::Rv(_) | Mem::InA))
+            // (or a byte of the other sign just stored, its value in A as
+            // its own type (NORVBSIGN; wrong code was: `UC f; f = gs =
+            // -120;` left f at -120 in its word; narrowgen seed 9252))
+            || std::env::var("NORVBSIGN").is_err() && matches!(x.kind, ExprKind::Assign(..)) && x.ty.is_integer() && l.ty.is_integer() && x.ty.size(&self.m) == 1 && x.ty.is_signed() != l.ty.is_signed()
         };
         // (-O 0, far data: a far pointer variable stepped, its new value
         // used: kept in RL0 while stored (NOFARPCV; rtl _doprnt va_arg))
@@ -27548,7 +27552,18 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 }
                 if self.mem_operand(l).is_some() && self.mem_operand(l2).is_some() {
                     self.assign(None, l2, r2, false);
-                    self.assign(None, l, r2, false);
+                    // (a byte of the other sign: the constant as the outer
+                    // type's (NOCHAINKSGN; wrong code was: `UC f; f = gs =
+                    // -120;` gave f -120, in a register read as a word;
+                    // narrowgen seed 9252))
+                    let k = const_of(r2).unwrap();
+                    if sz == 1 && ty.is_integer() && l2.ty.is_integer() && ty.is_signed() != l2.ty.is_signed() && std::env::var("NOCHAINKSGN").is_err() {
+                        let kv = if ty.is_signed() { k as u8 as i8 as i64 } else { k as u8 as i64 };
+                        let rk = Expr { kind: ExprKind::Const(kv as _), ty: ty.clone(), line: r2.line };
+                        self.assign(None, l, &rk, false);
+                    } else {
+                        self.assign(None, l, r2, false);
+                    }
                     return;
                 }
             }

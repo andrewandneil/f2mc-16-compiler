@@ -3194,3 +3194,15 @@ through the copy as `OR @RW1+4, A`).
   displacement as 16 bits (NOSZSYMD16; `MOVEA A, @RW0+_tb` 4, taken for
   2); a bank prefix before a symbol's address one byte more (NOBNKDSZ;
   `ADD A, ADB:_g` 5, taken for 2). volgen seed 9142; runtime test smg s32.
+- WRONG CODE fixed (-O 1 and up): a byte register local set through a
+  byte of the other sign. `UC f; f = gs = -120;` (gs signed): the chain
+  split into two stores of the same constant, f's register given -120
+  sign-extended; the constant is now taken as f's type (NOCHAINKSGN). And
+  `f = gs = gi`: the value in A extended as gs's type, stored to f's word
+  unchanged; now extended as f's (NORVBSIGN, with NOREGSGN). narrowgen
+  seed 9252; runtime test smg s33.
+- WRONG CODE fixed (-O 1): an if comparing a ?: made a byte with a
+  constant, `if ((f = (n ? gs : gi)) > 25)` with f an unsigned char (dead
+  after): the ?: put through a register temporary (NOCONDIF) with the
+  byte's cast dropped, the word compared. The narrowing cast kept around
+  the temporary (NOCONDIFNAR; narrowgen seed 9369; runtime test smg s34).

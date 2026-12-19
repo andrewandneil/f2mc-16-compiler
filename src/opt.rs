@@ -3185,7 +3185,30 @@ fn cond_temp(s: &mut Stmt) {
             }
             t.line = line;
             let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
-            let rv = if x.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && x.ty.is_signed() == cv.ty.is_signed() { let mut t = t; t.ty = x.ty.clone(); t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: x.ty.clone(), line } };
+            // (a narrowing cast between, `(f = c ? a : b) > 25` with f a
+            // byte: kept, the temporary inside it (NOCONDIFNAR; wrong code
+            // was: the byte's cast dropped, the word compared; narrowgen
+            // seed 9369))
+            let narrows = {
+                let mut y: &Expr = x;
+                let mut n = false;
+                while let ExprKind::Cast(z, _) = &y.kind {
+                    n |= y.ty.size(&Default::default()) < cv.ty.size(&Default::default());
+                    y = z;
+                }
+                n
+            };
+            let rv = if narrows && std::env::var("NOCONDIFNAR").is_err() {
+                fn put(y: &mut Expr, t: &Expr) {
+                    match &mut y.kind {
+                        ExprKind::Cast(z, _) => put(z, t),
+                        _ => *y = t.clone(),
+                    }
+                }
+                let mut r = (**x).clone();
+                put(&mut r, &t);
+                r
+            } else if x.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && x.ty.is_signed() == cv.ty.is_signed() { let mut t = t; t.ty = x.ty.clone(); t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: x.ty.clone(), line } };
             // (set within the test: the if's labels first)
             let Stmt::Expr(se) = set else { unreachable!() };
             let ty = rv.ty.clone();
