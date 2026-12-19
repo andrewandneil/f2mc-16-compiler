@@ -30080,7 +30080,45 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         }
                         let sets = |a: &str| { let d = a.split(',').next().unwrap_or("").trim(); names.iter().any(|n| n == d) };
                         let hit = self.out[n_val..st].iter().any(|l| matches!(l, Line::Ins(o, a) if sets(a) && !o.starts_with("CMP") || o.starts_with("XCH") && names.iter().any(|n| a.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == n))));
-                        if hit && st > n_val {
+                        // (the address code and the store renamed to a pair
+                        // the value's code does not name, the allocator then
+                        // keeping the two apart; else the pair pushed about
+                        // the value)
+                        let toks = |a: &str| a.split(|c: char| !c.is_ascii_alphanumeric()).map(|t| t.to_string()).collect::<Vec<_>>();
+                        let names_of = |p: u8| -> Vec<String> {
+                            let mut v = vec![format!("RL{}", p), format!("RW{}", 2 * p), format!("RW{}", 2 * p + 1)];
+                            if p >= 2 { for b in 0..4 { v.push(format!("R{}", (2 * p - 4) * 2 + b)); } }
+                            v
+                        };
+                        let named = |range: std::ops::Range<usize>, ns: &[String]| self.out[range].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| ns.contains(t))));
+                        let addr_words = self.out[n_addr..n_val].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| names[1..3].contains(t))));
+                        let alt = if std::env::var("NORLVALREN").is_err() && self.level() >= 1 && !addr_words {
+                            [3u8, 0, 2].into_iter().filter(|p| *p != k).find(|p| { let ns = names_of(*p); !named(n_val..st, &ns) && !named(n_addr..n_val, &ns) && !named(st..self.out.len(), &ns) })
+                        } else { None };
+                        if let (true, Some(p)) = (hit && st > n_val, alt) {
+                            let from = format!("RL{}", k);
+                            let to = format!("RL{}", p);
+                            let ren = |a: &str| -> String {
+                                let mut o = String::new();
+                                let mut i = 0;
+                                while let Some(j) = a[i..].find(&from) {
+                                    let at = i + j;
+                                    let ok = !a[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) && !a[at + from.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
+                                    o.push_str(&a[i..at]);
+                                    o.push_str(if ok { &to } else { &from });
+                                    i = at + from.len();
+                                }
+                                o.push_str(&a[i..]);
+                                o
+                            };
+                            for i in (n_addr..n_val).chain(st..self.out.len()) {
+                                if let Line::Ins(_, a) | Line::Br(_, a, _) = &mut self.out[i] {
+                                    *a = ren(a);
+                                }
+                            }
+                            self.use_reg(2 * p as usize);
+                            self.use_reg(2 * p as usize + 1);
+                        } else if hit && st > n_val {
                             let list = format!("(RW{},RW{})", lo, lo + 1);
                             self.out.insert(st, Line::Ins("POPW".into(), list.clone()));
                             self.out.insert(n_val, Line::Ins("PUSHW".into(), list));

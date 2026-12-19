@@ -3466,3 +3466,31 @@ through the copy as `OR @RW1+4, A`).
   two arguments of a call) had the first symbol added in place, the second
   added to that (NOCSBSYMS; smg s62, s63). An assignment's destination is
   not counted (its address is made last, as NOCSBSTLAST).
+- Fixed wrong code, large model: a word saved about a long temporary's
+  only run in a loop, read from its slot after it, was taken for dead
+  there (the run's own setting met coming round the loop) and never read
+  back; the next pass saved garbage (NOLSPSELF; smg s64, arrgen a7503).
+- Fixed a build failure: `DECL _g` and `INCL _g` (and `@RW0` forms,
+  `ADDL A, @RW0`) had no size; taken for two bytes, a short branch over
+  them was out of range (E4541A; smg s65, arrgen a7544 medium -O 0).
+  Sizes as INCW's and DECW's (the same encoding).
+- Fixed wrong code, large model at -O 3: a word saved about a long
+  temporary's run and read from its slot after it was left there when the
+  next read before the next run lay past a call, jump or label (an
+  unrolled loop's second index read RW1 itself, past `CALLP MODW`); now
+  read back (NOLSPAGAIN; smg s66, arrgen a7610, a7615).
+- Fixed a build failure: `MOV DTB:@RW6, A` (a bank prefix, @RW4 to @RW7
+  with no displacement) sized as the plain form plus one, three bytes; the
+  assembler encodes @RW6 as @RW6+0, four (NODTBRW47; smg s67, arrgen a7631
+  medium -O 1: E4541A).
+- Fixed wrong code, large -K SPEED: a long scratch pair's high word read
+  alone (the bank, `MOVW A, RW5` after `MOVL RL2, A`) was not tied to the
+  pair for RW4 to RW7, and in an unrolled loop's later copies it went to
+  RW2 while the pair stayed (NOPAIRHALF47; smg s68, arrgen a7506 and 19
+  more).
+- NORLVALPUSH revised: the destination's pair, in the address code and the
+  store, is renamed to a pair the value's code does not name (RL0, RL3),
+  so the allocator keeps the two apart; the push is only the fallback (it
+  was wrong where the allocator moved the address pair to RL3 and the
+  push still named RW4 and RW5: smg s69, arrgen a7651 -K SPEED)
+  (NORLVALREN).

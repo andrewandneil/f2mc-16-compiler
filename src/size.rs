@@ -252,11 +252,23 @@ fn sibling(sh: &str) -> Option<u32> {
 pub fn size(op: &str, args: &str) -> Option<u32> {
     sibling(&shape(op, args)).or_else(|| {
         // (a bank prefix: one byte before the instruction)
+        // (@RW4-7 with no displacement as +0, as the assembler encodes them
+        // (NODTBRW47; `MOV DTB:@RW6, A` taken for three bytes, a short
+        // branch over it out of range, arrgen a7631 medium -O 1))
+        let rw47 = |a: &str| -> Option<u32> {
+            let b = a.as_bytes();
+            let k = (0..b.len().saturating_sub(3)).find(|&k| &a[k..k + 3] == "@RW" && (b'4'..=b'7').contains(&b[k + 3]) && b.get(k + 4).map_or(true, |c| *c != b'+'))?;
+            size(op, &format!("{}+0{}", &a[..k + 4], &a[k + 4..]))
+        };
+        let plain_or_47 = |a: &str| -> Option<u32> {
+            if std::env::var("NODTBRW47").is_err() { if let Some(n) = rw47(a) { return Some(n); } }
+            size(op, a)
+        };
         if args.contains("DTB:@") {
-            size(op, &args.replace("DTB:@", "@")).map(|n| n + 1)
+            plain_or_47(&args.replace("DTB:@", "@")).map(|n| n + 1)
         } else if args.contains("ADB:@") && std::env::var("NOADBSZ").is_err() {
             // (and ADB: _doscan/fgetc far x++ branches out of range)
-            size(op, &args.replace("ADB:@", "@")).map(|n| n + 1)
+            plain_or_47(&args.replace("ADB:@", "@")).map(|n| n + 1)
         } else if let Some(p) = ["SPB:@", "PCB:@"].into_iter().find(|p| args.contains(p)).filter(|_| std::env::var("NOSPBSZ").is_err()) {
             // (and SPB:, PCB: (far data stores through RW4 at -O 1 and up
             // sized 2, a short branch out of range: mrc-rtl

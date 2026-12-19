@@ -13923,7 +13923,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         for &r in temps.iter() {
             let Reg::W(k) = r else { continue };
             let l = Reg::L(k / 2);
-            if !temps.contains(&l) || k >= 4 { continue; }
+            // (RW4 to RW7 too (NOPAIRHALF47; wrong code before, large -K
+            // SPEED: an unrolled loop's bank read from RW5 after `MOVL RL2,
+            // A`, moved to RW2 in the later copies, RL2 left))
+            if !temps.contains(&l) || k >= 4 && std::env::var("NOPAIRHALF47").is_ok() { continue; }
             let (Some(&ls), Some(&ws)) = (span.get(&l), span.get(&r)) else { continue };
             let wn = format!("RW{}", k);
             let mut ok = ws.0 > ls.0;
@@ -15281,7 +15284,8 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                 // settings of it (NOLSPRUNS; wrong code before, large
                 // model: `k + 1` kept in RW6, the loop's first run taken for
                 // its setting, the second run saving nothing))
-                let others: Vec<(usize, usize)> = if std::env::var("NOLSPRUNS").is_err() { runs.iter().copied().filter(|r| *r != (a, b)).collect() } else { vec![] };
+                // (this run too, reached round a loop (NOLSPSELF))
+                let others: Vec<(usize, usize)> = if std::env::var("NOLSPRUNS").is_err() { runs.iter().copied().filter(|r| *r != (a, b) || std::env::var("NOLSPSELF").is_err()).collect() } else { vec![] };
                 if !word_live_skip(body, b + 1, w, &others) {
                     in_slot = false;
                     continue;
@@ -15334,8 +15338,12 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                 if let Some(jj) = j {
                     let rw = format!("RW{}", w);
                     let plain = matches!(&body[jj], Line::Ins(o, x) if matches!(o.as_str(), "MOVW" | "ADDW" | "SUBW" | "CMPW" | "ANDW" | "ORW" | "XORW") && *x == format!("A, {}", rw));
-                    let again = (jj + 1..body.len()).take_while(|&q| !straight_end(&body[q]) && next.map_or(true, |n| q < n)).any(|q| ment(&body[q], w));
-                    let last = !word_live_from(body, jj + 1, w);
+                    // (any read before the next run, past calls, jumps
+                    // and labels too (NOLSPAGAIN; wrong code before, large
+                    // -O 3: an unrolled loop's second index read RW1
+                    // itself, past a call to MODW))
+                    let again = (jj + 1..body.len()).take_while(|&q| (std::env::var("NOLSPAGAIN").is_err() || !straight_end(&body[q])) && next.map_or(true, |n| q < n)).any(|q| ment(&body[q], w));
+                    let last = !word_live_skip(body, jj + 1, w, &others);
                     if std::env::var("NOLSPILLMEM").is_err() && plain && (last || next.map_or(false, |n| jj < n && !again)) {
                         if let Line::Ins(_, x) = &body[jj] { rep.push((jj, x.replace(&rw, &mem))); }
                         continue;
