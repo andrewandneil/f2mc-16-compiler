@@ -402,6 +402,10 @@ pub struct Gen<'a> {
     /// one, nearest first: each with the variables set before it and where
     /// its code began (NOWPREVN)
     prev_far: Vec<(Expr, Vec<*const std::cell::RefCell<crate::ast::Var>>, usize)>,
+    /// optimized: plain locals set to constants just before (NOGUPREVK)
+    prev_consts: Vec<(crate::ast::VarRef, Expr)>,
+    /// (the same, for the -O 3 entry test of the loop being made)
+    guard_consts: Vec<(crate::ast::VarRef, Expr)>,
     /// where the expression statement before the last began
     expr_at_prev: usize,
     /// optimized: the line of the switch being dispatched
@@ -984,6 +988,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             prev_ifne: false,
             prev_stmt2: None,
             prev_far: Vec::new(),
+            prev_consts: Vec::new(),
+            guard_consts: Vec::new(),
             gandk_owe: 0,
             expr_at_prev: 0,
             switch_line: None,
@@ -7984,6 +7990,7 @@ impl<'a> Gen<'a> {
         let prev_stmt = self.prev_stmt.take();
         let prev_stmt2 = self.prev_stmt2.take();
         let prev_far = std::mem::take(&mut self.prev_far);
+        let prev_consts = std::mem::take(&mut self.prev_consts);
         let block_defs = std::mem::take(&mut self.block_defs);
         match s {
             Stmt::Block(v, e, st) if tail => {
@@ -8026,6 +8033,7 @@ impl<'a> Gen<'a> {
                     self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     stmt_starts.push(self.out.len());
                     self.prev_far = prev_far_of(v, k, &stmt_starts);
+                    self.prev_consts = prev_consts_of(v, k);
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
                     self.next_lit = matches!(v[k + 1..].iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))), Some(Stmt::If(c2, _, _, _)) if matches!(c2.kind, ExprKind::Const(_)));
@@ -8259,6 +8267,7 @@ impl<'a> Gen<'a> {
                     self.prev_stmt2 = if k > 1 && self.prev_stmt.is_some() { if let Stmt::Expr(e) = &v[k - 2] { Some((e.clone(), defs_before(v, k - 2))) } else { None } } else { None };
                     stmt_starts.push(self.out.len());
                     self.prev_far = prev_far_of(v, k, &stmt_starts);
+                    self.prev_consts = prev_consts_of(v, k);
                     self.block_defs = defs_before(v, k);
                     self.last_stmt = k + 1 == v.len();
                     self.last_real = v[k + 1..].iter().all(|x| matches!(x, Stmt::Empty(_)));
@@ -9487,7 +9496,9 @@ impl<'a> Gen<'a> {
                 } else {
                     None
                 };
+                self.guard_consts = prev_consts.clone();
                 self.rotated_loop(init.as_ref().or(pinit.as_ref()), c.as_ref(), step.as_ref(), body, *cline, *bend);
+                self.guard_consts.clear();
                 }
                 // (-O 3, numbered again late: `for (;;)` with nothing to set:
                 // no line of its own ahead of its top)
@@ -10793,6 +10804,28 @@ impl<'a> Gen<'a> {
                             }
                             false
                         });
+                        // (-O 3: locals set to constants just before the loop,
+                        // not by its own setting: their constants too
+                        // (NOGUPREVK; ext appLED.c getNoteFrequency, gold
+                        // probe gl158 q1-q3))
+                        if std::env::var("NOGUPREVK").is_err() {
+                            for (pv, pk) in std::mem::take(&mut self.guard_consts) {
+                                let mut set = false;
+                                crate::ast::walk_expr(i, &mut |x| set |= matches!(&x.kind, ExprKind::Assign(_, y, _) | ExprKind::IncDec(_, _, y) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if Rc::ptr_eq(&pv, z))));
+                                if set { continue; }
+                                crate::opt::walk_mut(&mut g, &mut |x| {
+                                    if matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(&pv, w)) {
+                                        let (ty, line) = (x.ty.clone(), x.line);
+                                        *x = pk.clone();
+                                        if x.ty.size(&Model::default()) != ty.size(&Model::default()) || x.ty.is_signed() != ty.is_signed() || x.ty.is_float() != ty.is_float() {
+                                            *x = Expr { kind: ExprKind::Cast(Box::new(x.clone()), true), ty, line };
+                                        }
+                                        return true;
+                                    }
+                                    false
+                                });
+                            }
+                        }
                         // (a constant converted: the constant itself)
                         if std::env::var("NOGUCONST").is_err() {
                             crate::opt::walk_mut(&mut g, &mut |x| {
@@ -40088,6 +40121,45 @@ pub fn shape(e: &Expr) -> String {
 /// The expression statements before v[k-2], back to the first that is not
 /// one, nearest first, with the variables set before each and where its
 /// code began (NOWPREVN)
+/// Plain locals set to constants by the statements just before v[k]
+/// (declarations with constant values among them), nearest first; the
+/// run ends at any other statement (NOGUPREVK).
+fn prev_consts_of(v: &[Stmt], k: usize) -> Vec<(crate::ast::VarRef, Expr)> {
+    let mut out: Vec<(crate::ast::VarRef, Expr)> = vec![];
+    if std::env::var("NOGUPREVK").is_ok() {
+        return out;
+    }
+    let plain = |d: &crate::ast::VarRef| { let b = d.borrow(); !b.global && !b.param && !b.addr_taken && matches!(b.storage, Storage::Auto | Storage::Register) && b.ty.q & Q_VOLATILE == 0 && b.ty.is_scalar() && !b.ty.is_ptr() && !b.name.starts_with('.') };
+    let konst = |e: &Expr| matches!(strip_casts(e).kind, ExprKind::Const(_) | ExprKind::FConst(_));
+    let mut j = k;
+    while j > 0 {
+        j -= 1;
+        match &v[j] {
+            Stmt::Empty(_) => {}
+            Stmt::Decl(d, _) => {
+                let db = d.borrow();
+                if db.storage == Storage::Static { continue; }
+                match &db.init {
+                    None => {}
+                    Some(Init::Expr(e)) if konst(e) && plain(d) => {
+                        if !out.iter().any(|(x, _)| Rc::ptr_eq(x, d)) { out.push((d.clone(), e.clone())); }
+                    }
+                    _ => break,
+                }
+            }
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Assign(None, l, r) if konst(r) && matches!(&l.kind, ExprKind::Var(d) if plain(d)) => {
+                    let ExprKind::Var(d) = &l.kind else { unreachable!() };
+                    if !out.iter().any(|(x, _)| Rc::ptr_eq(x, d)) { out.push((d.clone(), (**r).clone())); }
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
 fn prev_far_of(v: &[Stmt], k: usize, starts: &[usize]) -> Vec<(Expr, Vec<*const std::cell::RefCell<crate::ast::Var>>, usize)> {
     let mut out = vec![];
     if k < 3 || !matches!(v[k - 1], Stmt::Expr(_)) || !matches!(v[k - 2], Stmt::Expr(_)) {

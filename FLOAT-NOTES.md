@@ -3322,3 +3322,14 @@ through the copy as `OR @RW1+4, A`).
   up: RW0's to RW1, RW1's to RW4) (NOTMPVARNC4; ext pdo.c PDOmGR, gold
   probe gl156 m3; a lone temporary keeps the bar: corpus isr.c
   tick_isr, lcd.c lcd_send_seg_b).
+- Open: gold probe gl157 p2, p3, p5 (leaf function, pointer parameter
+  kept for @RWn+d, one plain local): gold gives the local RW0 and the
+  pointer RW1; ours the local RW4. Starting such a local at RW0/RW1
+  (tried as XLEAFD0) fixed the probe but lost ext fifo.c push/pull
+  functions with a second local or an inlined parameter copy.
+- -O 3 and up: a for loop's copied entry test takes the constants plain
+  locals were set to just before the loop (statements `x = k;` and
+  declarations with constant values, back to the first other
+  statement), not only its own setting's; a float's too, left
+  unfolded (NOGUPREVK; ext appLED.c getNoteFrequency, gold probe gl158
+  q1-q3; q4, a long local's register, open).
