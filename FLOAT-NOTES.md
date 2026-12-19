@@ -3345,3 +3345,28 @@ through the copy as `OR @RW1+4, A`).
   _gs; MOV ADB, A` between the load of `a` and the load of `*pu`, which
   moves A's low word to AH for the ORW, so `a` was lost (mixg n9899;
   runtime test smg s46). Caught now, the banks placed plainly there.
+- -O 0: a long + - & | ^ whose two sides both hold a ?: evaluates the
+  left first, as above -O 1 (into RL0; into RL2 when RL0 is held, for
+  the commutative ones) (NOLCONDBOTH0). Wrong code before: in
+  `tu[k & 7] = gu = ((k - 31) ? x : y) ^ (a - (gi ? d : *ps))` the right
+  went first, the spill of `a` planned after its own ?: took the slot
+  the left's long ?: was given, the two overlapping (mixg n9887, medium
+  model; runtime test smg s47; gold probe gl161 shows Softune's other
+  frame layout at -O 0, not matched).
+- A parameter's stand-in live across calls, read in loops only by its
+  own `x--` test: not put before a named local that is not (NOPXPD; ext
+  system.c atoi `while (buflen--)`, +1 at -O 1 and -K SIZE).
+- -O 4 and -K SIZE: `*p++` of a plain byte tested, p a register pointer:
+  `MOV A, @RWn ; INCW RWn ; NEGW A`, p stepped in place rather than
+  through a copy in RW4; such a pointer is no longer put after the
+  locals (NOPSTEPLAST) or kept out of RW0 (NOPSTLPOST) at these levels
+  (NOPINCTST; ext bootloader.c _strlen, gold probe gl160 s1, s2; +1
+  exact at -O 4 and -K SPEED, +2 at -K SIZE).
+- Fixed wrong code, large model: a far pointer's `*p++` tested ended
+  with INCL, and the branch read INCL's flags, so `while (*p++)` never
+  ended; INCL/DECL now count as a step for the test, which gets NEGW
+  (NOINCLFL). And a far pointer stepped down by a computed step took
+  the pointer from the step, `MOVN A, #1 ; ZEXTW ; SUBL A, RL0`; now
+  `MOVL A, RL0 ; SUBL A, #n` (NOFPDECSUB; `while (*q--)` at -O 0, `*d--
+  = *p++` of words). Runtime test smg s48; master failed it in all
+  large-model builds. The original's form for these is not probed.

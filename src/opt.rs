@@ -1092,6 +1092,35 @@ fn lc_wsum(v: &[Stmt], k: VKey) -> u64 {
     v.iter().map(|s| go(s, k, 0)).sum()
 }
 
+/// A pointer stepped only by `*(p++)` in if and loop tests, besides its
+/// setting from a parameter (NOPSTLPOST, NOPINCTST).
+fn post_test_only(body: &Stmt, k: VKey) -> bool {
+    let (mut wr, mut pd) = (0usize, 0usize);
+    fn tests<'a>(s: &'a Stmt, out: &mut Vec<&'a Expr>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter().for_each(|x| tests(x, out)),
+            Stmt::If(c, a, b, _) => { out.push(c); tests(a, out); if let Some(b) = b { tests(b, out); } }
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { out.push(c); tests(b, out); }
+            Stmt::For(_, c, _, b, ..) => { if let Some(c) = c { out.push(c); } tests(b, out); }
+            Stmt::Switch(_, b, _) => tests(b, out),
+            _ => {}
+        }
+    }
+    let mut ts: Vec<&Expr> = vec![];
+    tests(body, &mut ts);
+    for t in ts {
+        crate::ast::walk_expr(t, &mut |y| if let ExprKind::Deref(q) = &y.kind {
+            if matches!(&strip_casts(q).kind, ExprKind::IncDec(true, false, l) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k)) { pd += 1; }
+        });
+    }
+    each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+        ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k) && matches!(&strip_casts(r).kind, ExprKind::Var(q) if q.borrow().param) => {}
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k) => wr += 1,
+        _ => {}
+    }));
+    pd > 0 && wr == pd
+}
+
 fn false_walk_ix(ix: &mut Expr, k: VKey, c: &Expr) -> bool {
     walk_mut(ix, &mut |x| {
         if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) {
@@ -11359,13 +11388,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let cta = l4a && &*a.1.borrow().name == ".ct";
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
-        let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
+        // (-O 4 and -K SIZE: not one stepped only by tested `*p++`, done in
+        // place (NOPINCTST; gold probe gl160 s1, s2))
+        let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !(std::env::var("NOPINCTST").is_err() && (OPT_LEVEL.with(|l| l.get()) >= 4 || KSIZE_ON.with(|c| c.get())) && post_test_only(body, vkey(v))) && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
         // (a kept value live across a call before a local that is not; not
         // a stand-in read only in conditional code outside loops, never
         // live past a call; a pointer's, or one read in a loop (NOPXNP;
         // probe sp w1, i2c_write))
         let pxm = std::env::var("NOPACROSS").err();
-        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(std::env::var("NOPXROW").is_err() && fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))).all(|n| n.expr.map_or(false, |e| crate::pmem2::scaled_only(unsafe { &*e }, vkey(v)))))) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o))
+        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))
+            // (not one read in loops only by its own `x--` test (NOPXPD;
+            // ext system.c atoi `while (buflen--)`))
+            && !(std::env::var("NOPXPD").is_err() && fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))).all(|n| n.expr.map_or(false, |e| matches!(&strip_casts(unsafe { &*e }).kind, ExprKind::IncDec(_, false, y) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if vkey(z) == vkey(v))))))
+            && !(std::env::var("NOPXROW").is_err() && fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))).all(|n| n.expr.map_or(false, |e| crate::pmem2::scaled_only(unsafe { &*e }, vkey(v)))))) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o))
             && !(std::env::var("PXWT").is_ok() && w.get(&vkey(o)).copied().unwrap_or(0) > std::env::var("PXWT").unwrap().parse::<u64>().unwrap_or(1) * w.get(&vkey(v)).copied().unwrap_or(0) / 10);
         let pxa = px(a.1, b.1);
         let pxb = px(b.1, a.1);
@@ -12106,36 +12141,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (or one stepped only where read through, `*(p++)`, read from a
         // copy (NOPSTLPOST; ext bootloader.c _strlen, gold probe gl160 s1,
         // s2; `*p; p++` goes low, s3))
-        let post_only = |x: &VarRef| std::env::var("NOPSTLPOST").is_err() && {
-            let k = vkey(x);
-            let (mut wr, mut pd) = (0usize, 0usize);
-            // (only in tests, where it is read from a copy: not a
-            // statement's `x = *p++` (ext ethernet.c outNE2000againbuf))
-            fn tests<'a>(s: &'a Stmt, out: &mut Vec<&'a Expr>) {
-                match s {
-                    Stmt::Block(v, ..) => v.iter().for_each(|x| tests(x, out)),
-                    Stmt::If(c, a, b, _) => { out.push(c); tests(a, out); if let Some(b) = b { tests(b, out); } }
-                    Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { out.push(c); tests(b, out); }
-                    Stmt::For(_, c, _, b, ..) => { if let Some(c) = c { out.push(c); } tests(b, out); }
-                    Stmt::Switch(_, b, _) => tests(b, out),
-                    _ => {}
-                }
-            }
-            let mut ts: Vec<&Expr> = vec![];
-            tests(body, &mut ts);
-            for t in ts {
-                crate::ast::walk_expr(t, &mut |y| if let ExprKind::Deref(q) = &y.kind {
-                    if matches!(&strip_casts(q).kind, ExprKind::IncDec(true, false, l) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k)) { pd += 1; }
-                });
-            }
-            each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
-                // (its setting from the parameter not counted)
-                ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k) && matches!(&strip_casts(r).kind, ExprKind::Var(q) if q.borrow().param) => {}
-                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k) => wr += 1,
-                _ => {}
-            }));
-            pd > 0 && wr == pd
-        };
+        let post_only = |x: &VarRef| std::env::var("NOPSTLPOST").is_err() && !(std::env::var("NOPINCTST").is_err() && (OPT_LEVEL.with(|l| l.get()) >= 4 || KSIZE_ON.with(|c| c.get()))) && post_test_only(body, vkey(x));
         let pstl = std::env::var("NOPSTLEAF").is_err() && !fl.nodes.iter().any(|n| n.call) && live.len() == 2 && live.iter().any(|x| PSTAND.with(|m| m.borrow().contains(&vkey(x))) && x.borrow().ty.is_ptr() && !across_call.contains(&vkey(x)) && (std::env::var("NOPSTLRO").is_ok() || PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))) || post_only(x))) && fl.nodes.iter().any(|n| n.depth >= 1);
         let regs: &[u8] = if mulleaf.contains(&k) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if swrv { &[1, 2, 6, 7] } else { regs };

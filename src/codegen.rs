@@ -13388,6 +13388,15 @@ impl<'a> Gen<'a> {
             self.emit("NEGW", "A");
             let nz = (o == BinOp::Ne) == when;
             self.br(if nz { "BNE" } else { "BEQ" }, target);
+        } else if let Some((o, n, inc, bty)) = self.pinc_test(e) {
+            // (-O 4 and -K SIZE: `*p++` of a byte tested, p in a register:
+            // read through p, p stepped, negated to test (NOPINCTST; ext
+            // bootloader.c _strlen, gold probe gl160 s1, s2))
+            self.load_mem(&Mem::Vp(n, 0), &bty);
+            self.emit(if inc { "INCW" } else { "DECW" }, &Mem::Rv(n).fmt());
+            self.emit("NEGW", "A");
+            let nz = (o == BinOp::Ne) == when;
+            self.br(if nz { "BNE" } else { "BEQ" }, target);
         } else if let Some((o, z)) = self.pre_byte_test(e) {
             // (optimized: ++x/--x of a byte register variable tested:
             // stepped and stored, negated to test (NOPREBYTE; gold probe pw))
@@ -15255,7 +15264,10 @@ impl<'a> Gen<'a> {
         let popped = matches!(last, Some(Line::Ins(op, a)) if (op == "POPW" && a == "AH") || op == "ADDSP")
             && n >= 2
             && after_call(self.out.get(n - 2));
-        let stepped = std::env::var("NOINCFL").is_err() && matches!(last, Some(Line::Ins(op, a)) if matches!(op.as_str(), "INC" | "DEC" | "INCW" | "DECW") && a != "A");
+        // (a long register stepped likewise (NOINCLFL; wrong code before,
+        // large model: `while (*p++)` tested the far pointer's step, the
+        // loop never ending; smg s48))
+        let stepped = std::env::var("NOINCFL").is_err() && matches!(last, Some(Line::Ins(op, a)) if (matches!(op.as_str(), "INC" | "DEC" | "INCW" | "DECW") || std::env::var("NOINCLFL").is_err() && matches!(op.as_str(), "INCL" | "DECL")) && a != "A");
         // (a multiply or divide leaves Z as it was: tested (NOMULFL))
         let mul = std::env::var("NOMULFL").is_err() && matches!(last, Some(Line::Ins(op, _)) if matches!(op.as_str(), "MULU" | "MULUW" | "MUL" | "MULW" | "DIVU" | "DIVUW" | "DIV" | "DIVW"));
         if popped || after_call(last) || stepped || mul {
@@ -18507,6 +18519,25 @@ impl<'a> Gen<'a> {
     }
 
     /// The frame temporary after the next ?: one (a spill slot).
+    /// `*p++` (or `*p--`) of a plain byte, p a register pointer local, as
+    /// a test (`x`, `x != 0`, `x == 0`), at -O 4 and -K SIZE (NOPINCTST).
+    fn pinc_test(&mut self, e: &Expr) -> Option<(BinOp, u8, bool, crate::ast::Ty)> {
+        if std::env::var("NOPINCTST").is_ok() || !(crate::opt::OPT_LEVEL.with(|l| l.get()) >= 4 || crate::opt::KSIZE_ON.with(|c| c.get())) || self.f16 {
+            return None;
+        }
+        let (o, x) = match &strip_casts(e).kind {
+            ExprKind::Bin(o @ (BinOp::Ne | BinOp::Eq), a, b) if const_of(strip_casts(b)) == Some(0) => (*o, strip_casts(a)),
+            _ => (BinOp::Ne, strip_casts(e)),
+        };
+        let ExprKind::Deref(p) = &x.kind else { return None };
+        let ExprKind::IncDec(inc, false, v) = &p.kind else { return None };
+        if x.ty.size(&self.m) != 1 || !x.ty.is_integer() || x.ty.q & (Q_VOLATILE | Q_IO) != 0 || v.ty.is_far_ptr(&self.m) || v.ty.pointee().map(|t| t.size(&self.m)) != Some(1) || !matches!(strip_casts(v).kind, ExprKind::Var(_)) {
+            return None;
+        }
+        let Some(Mem::Rv(n)) = self.mem_operand(v) else { return None };
+        Some((o, n, *inc, x.ty.clone()))
+    }
+
     fn spill_slot(&self) -> Mem {
         self.spill_slot_n(1)
     }
@@ -18941,8 +18972,16 @@ impl<'a> Gen<'a> {
                             }
                             return Mem::RegL((r / 2) as u8, 0);
                         }
-                        self.load_const(step, 4, false);
-                        self.emit(if *inc { "ADDL" } else { "SUBL" }, &format!("A, RL{}", r / 2));
+                        // (a step down: the pointer less the step, not the
+                        // step less the pointer (NOFPDECSUB; wrong code before,
+                        // large model -O 0: `while (*q--)`; smg s48))
+                        if !*inc && std::env::var("NOFPDECSUB").is_err() {
+                            self.emit("MOVL", &format!("A, RL{}", r / 2));
+                            self.emit("SUBL", &format!("A, #{}", step));
+                        } else {
+                            self.load_const(step, 4, false);
+                            self.emit(if *inc { "ADDL" } else { "SUBL" }, &format!("A, RL{}", r / 2));
+                        }
                         self.store_mem(&xm, &x.ty);
                         return Mem::RegL((r / 2) as u8, 0);
                     }
@@ -23556,7 +23595,11 @@ impl<'a> Gen<'a> {
                     // order, a long in a word slot over the saved frame
                     // pointer at -O 3; narrowgen seed 9703, gold probe gl150)
                     let hascond = |e: &Expr| { let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= matches!(y.kind, ExprKind::Cond(..))); h };
-                    if self.rt == 0 && self.level() >= 1 && matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And | BinOp::Sub) && std::env::var("NOLCONDBOTH").is_err()
+                    // (-O 0 too: the right's spill otherwise planned after
+                    // its own ?: took the left's long slot (NOLCONDBOTH0;
+                    // wrong code before: `(k ? x : y) ^ (a - (g ? d : *p))`,
+                    // a's spill and the ?: temporary overlapping; mixg n9887)
+                    if self.rt == 0 && (self.level() >= 1 || std::env::var("NOLCONDBOTH0").is_err()) && matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And | BinOp::Sub) && std::env::var("NOLCONDBOTH").is_err()
                         && hascond(a) && hascond(b) && !has_call(b) && !calls_helper(b) && !has_call(a) && !a.ty.is_float() && !b.ty.is_float() {
                         self.ev(a);
                         self.use_reg(0);
@@ -23574,6 +23617,20 @@ impl<'a> Gen<'a> {
                         } else {
                             self.emit(&format!("{}L", ins), "A, RL0");
                         }
+                        return;
+                    }
+                    // (RL0 held: the left first all the same, kept in RL2,
+                    // a commutative operation (NOLCONDBOTH0))
+                    if (1..=4).contains(&self.rt) && std::env::var("NOLCONDBOTH0").is_err() && std::env::var("NOLCONDBOTH").is_err() && matches!(op, BinOp::Or | BinOp::Add | BinOp::Xor | BinOp::And)
+                        && hascond(a) && hascond(b) && !has_call(b) && !calls_helper(b) && !has_call(a) && !calls_helper(a) && !a.ty.is_float() && !b.ty.is_float() {
+                        self.ev(a);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        let rt0 = std::mem::replace(&mut self.rt, 6);
+                        self.ev(b);
+                        self.rt = rt0;
+                        self.emit(&format!("{}L", ins), "A, RL2");
                         return;
                     }
                     self.ev(b);
@@ -25670,6 +25727,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.store_mem(&Mem::RegL(3, 0), &l.ty);
                         if step == 1 {
                             self.emit(if *inc { "INCL" } else { "DECL" }, &xm.fmt());
+                        } else if !*inc && std::env::var("NOFPDECSUB").is_err() {
+                            // (a step down: the pointer less the step (NOFPDECSUB))
+                            self.load_mem(&xm, &x.ty);
+                            self.emit("SUBL", &format!("A, #{}", step));
+                            self.store_mem(&xm, &x.ty);
                         } else {
                             self.load_const(step, 4, false);
                             self.emit(if *inc { "ADDL" } else { "SUBL" }, &format!("A, {}", xm.fmt()));
