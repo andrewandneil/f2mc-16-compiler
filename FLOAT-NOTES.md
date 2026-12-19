@@ -3370,3 +3370,41 @@ through the copy as `OR @RW1+4, A`).
   `MOVL A, RL0 ; SUBL A, #n` (NOFPDECSUB; `while (*q--)` at -O 0, `*d--
   = *p++` of words). Runtime test smg s48; master failed it in all
   large-model builds. The original's form for these is not probed.
+- Fixed wrong data: a structure's bitfields initialized are written byte
+  by byte, each field's value in place, up to the byte after the last
+  bit; a byte member after them in the same unit, and a second field,
+  kept (NOBFBYTES). Before, the first field was written as its unit's
+  type and any member starting inside that unit dropped: `{ unsigned a
+  : 5; char c; } = { 31, 27 }` lost the 27, `{ a : 3; b : 2; }` lost b
+  (gold probes gl162, gl163, all forms match: `.DATA.B` per byte, padding
+  `.DATA.B 0`, a partial list the whole run then zeros).
+- Fixed wrong code (all levels): a structure local initialized from
+  another, `struct S t = a[2];` or `= *p` or `= g`, evaluated the
+  source's address and copied nothing; now copied as an assignment is
+  (NODECLSCOPY; gold probe gl164 matches at -O 0, 1, 4, -K SIZE).
+  Found by the new random generator mrc-float-kit/structgen.py (smg s49,
+  s50); mrc-float-kit/ptrgen.py (pointer stepping) found nothing more.
+- Fixed wrong code, bitfield stores (gold probes gl165, gl166 match at
+  -O 0): `a[i].f = x` with f in the element's first unit stored through
+  `@A`, A by then the value (assembler error E4535A at -O 0, wrong code
+  above); the address now kept in a register (NOBFSTATA). -O 0 `q->f ^=
+  k` / `|= k` through a pointer read the field's value into the
+  pointer's own register first; that order now only for a unit at a
+  symbol (NOBFORKREG). An op= on a unit reached through a word register
+  reads the value through that register again instead of evaluating
+  the member afresh (NOBFREUSEREG). Runtime tests smg s51, s52.
+- Fixed wrong code, large model: a bitfield stored from a value that
+  calls a helper (an element's index multiply, MULUL), the unit reached
+  through a register (`a[i].f = (a[i].m + k) & 63`, the address in
+  RL0): the value went first into RW0, inside RL0, the address lost.
+  That order is now kept for units not in a register (NOBFHLPREG). The
+  original's form (gold probe gl167: the address in RL0, the other bits
+  in RW7, the second address in RL2) is not matched: ours now goes
+  through the -O 0 temporaries, which is right (smg s52) but not exact.
+- Fixed wrong code (-O 1 and up): a kept scaled index in RW4/RW5 has
+  its symbol added in place at its last use, found by the statement's
+  line; a bitfield store `a[i].f = (a[i].f + k) & 63` reads the unit
+  twice on that line, and the symbol was added twice. Now once, later
+  reads through the register as it is (NOCSBLD4TWICE; smg s53). Gold
+  probe gl168 keeps the index in RW7 and the row in RW2 instead (not
+  matched).

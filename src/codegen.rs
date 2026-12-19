@@ -450,6 +450,8 @@ pub struct Gen<'a> {
     ix_var: Option<u8>,
     /// Optimized: each kept local's first setting line and last reading line.
     var_lines: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, (u32, u32)>,
+    /// Kept scaled indexes whose symbol was added in place, by line (NOCSBLD4TWICE).
+    csb_added: std::collections::HashSet<(*const std::cell::RefCell<crate::ast::Var>, u32)>,
     /// The locals set by the plain statements just before this one.
     block_defs: Vec<*const std::cell::RefCell<crate::ast::Var>>,
     loop_defs: Vec<*const std::cell::RefCell<crate::ast::Var>>,
@@ -1013,6 +1015,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             far_member_used: false,
             ix_var: None,
             var_lines: Default::default(),
+            csb_added: Default::default(),
             block_defs: vec![],
             loop_defs: vec![],
             cond_defs: HashMap::new(),
@@ -4269,14 +4272,19 @@ impl<'a> Gen<'a> {
                     None => vec![],
                 };
                 let mut pos = 0u32;
-                for (k, (mty, off, _bits)) in members.iter().enumerate() {
+                let bfb = std::env::var("NOBFBYTES").is_err();
+                let mut skip_to = 0usize;
+                for (k, (mty, off, bits)) in members.iter().enumerate() {
+                    if k < skip_to {
+                        continue;
+                    }
                     if *off > pos {
                         for _ in pos..*off {
                             out.push("\t.DATA.B\t0".into());
                         }
                         pos = *off;
                     }
-                    if *off < pos {
+                    if *off < pos && !(bfb && bits.is_some()) {
                         continue; // bitfield sharing a unit
                     }
                     if k >= list.len() && init.is_some() && pos < size {
@@ -4284,6 +4292,54 @@ impl<'a> Gen<'a> {
                         out.push(zero_fill(size - pos));
                         pos = size;
                         break;
+                    }
+                    // (a run of bitfields: its bytes one by one, up to the
+                    // byte after its last bit, each field's value in place;
+                    // a byte member after them in the same unit its own
+                    // (NOBFBYTES; wrong data before: `{ unsigned a : 5;
+                    // char c; }` lost c's value, and a second field's;
+                    // gold probes gl162, gl163))
+                    if bfb && bits.is_some() && t.borrow().kind != TagKind::Union {
+                        let start = pos.min(*off);
+                        let mut j = k;
+                        let mut img: Vec<u8> = vec![];
+                        let mut end = pos;
+                        while j < members.len() {
+                            let (_, o2, b2) = &members[j];
+                            let Some((ub, w)) = b2 else { break };
+                            let at = (o2 * 8 + ub) as u64;
+                            let e = ((at + *w as u64 + 7) / 8) as u32;
+                            end = end.max(e);
+                            if img.len() < (end - start) as usize {
+                                img.resize((end - start) as usize, 0);
+                            }
+                            let v = match list.get(j) {
+                                Some(Init::Expr(x)) => self.const_addr(x).and_then(|c| if c.0.is_none() { Some(c.1) } else { None }).unwrap_or(0),
+                                Some(Init::List(l)) => match l.first() { Some(Init::Expr(x)) => self.const_addr(x).and_then(|c| if c.0.is_none() { Some(c.1) } else { None }).unwrap_or(0), _ => 0 },
+                                _ => 0,
+                            } as u64 & ((1u64 << *w) - 1);
+                            for bit in 0..*w as u64 {
+                                if v >> bit & 1 != 0 {
+                                    let b = at + bit - start as u64 * 8;
+                                    img[(b / 8) as usize] |= 1 << (b % 8);
+                                }
+                            }
+                            j += 1;
+                        }
+                        // (bytes before `pos` were written by an earlier run)
+                        for (i, b) in img.iter().enumerate().skip((pos - start) as usize) {
+                            let _ = i;
+                            out.push(format!("\t.DATA.B\t{}", b));
+                        }
+                        pos = end.max(pos);
+                        skip_to = j;
+                        // (the members after the list ended: zero bytes)
+                        if j > list.len() && init.is_some() && pos < size {
+                            out.push(zero_fill(size - pos));
+                            pos = size;
+                            break;
+                        }
+                        continue;
                     }
                     self.flatten_init(out, mty, list.get(k));
                     pos = off + mty.size(&self.m);
@@ -4661,6 +4717,7 @@ impl<'a> Gen<'a> {
             }
             self.in_a_wide = wide;
             self.var_lines = crate::opt::def_use_lines(&body, &flocals, &dead);
+            self.csb_added.clear();
             // (a local whose constant was carried past a one-exit switch:
             // still read where the source reads it)
             for k in crate::opt::SWONE_VARS.with(|x| x.borrow().clone()) {
@@ -8355,6 +8412,15 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 match crate::simple::init_of(v).map(Init::Expr).or_else(|| vb.init.clone()) {
+                    // (a structure from another: copied, as an assignment
+                    // (NODECLSCOPY; wrong code before: `struct S t = a[2];`
+                    // read the source's address and copied nothing; gold
+                    // probe gl164)
+                    Some(Init::Expr(e)) if matches!(&vb.ty.kind, TyKind::Tag(t) if t.borrow().kind != TagKind::Enum) && std::env::var("NODECLSCOPY").is_err() => {
+                        let lhs = Expr { kind: ExprKind::Var(v.clone()), ty: vb.ty.clone(), line: *line };
+                        drop(vb);
+                        self.struct_copy(&lhs, &e);
+                    }
                     Some(Init::Expr(e)) => {
                         let dst = Mem::Frame(vb.offset);
                         let ty = vb.ty.clone();
@@ -19543,6 +19609,16 @@ impl<'a> Gen<'a> {
                             // (a kept scaled index in RW4..: no displacement
                             // from it, the symbol added in place at its last use)
                             if r >= 4 && r < 6 && std::env::var("NOCSBLD4").is_err() && matches!(&strip_casts(o).kind, ExprKind::Var(v) if &*v.borrow().name == ".csb" && !crate::opt::LC3_CSB.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(v))) && crate::opt::CSEB_LAST.with(|m| m.borrow().contains(&(std::rc::Rc::as_ptr(v), strip_casts(o).line as u32)))) {
+                                // (added once: a second read in the same
+                                // statement, a bitfield's unit and value, through
+                                // it as it is (NOCSBLD4TWICE; wrong code before:
+                                // `a[i].f = (a[i].f + k) & 63` added the symbol
+                                // twice))
+                                let key = match &strip_casts(o).kind { ExprKind::Var(v) => (std::rc::Rc::as_ptr(v), strip_casts(o).line as u32), _ => unreachable!() };
+                                if std::env::var("NOCSBLD4TWICE").is_err() && self.csb_added.contains(&key) {
+                                    return Mem::Vp(r, d);
+                                }
+                                self.csb_added.insert(key);
                                 self.emit("MOVW", &format!("A, #{}", sym));
                                 self.emit("ADDW", &format!("VW{}, A", r));
                                 return Mem::Vp(r, d);
@@ -32808,7 +32884,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             return Some(Field { mem, bytes: ubytes, bo: bit, w, signed: e.ty.is_signed() });
                         }
                         Mem::AtA => {
-                            if *off + boff == 0 {
+                            // (a store: the address kept in a register, as
+                            // the unit is read, then written back (NOBFSTATA;
+                            // wrong code before: `a[i].f = x`, f in the
+                            // first word, stored through `@A`, A the value;
+                            // gold probe gl165))
+                            if *off + boff == 0 && !(self.field_store && std::env::var("NOBFSTATA").is_err()) {
                                 Mem::AtA
                             } else {
                                 let r = self.to_reg();
@@ -33485,7 +33566,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.store_mem(&f.mem, &Ty::base(if f.bytes == 1 { Base::UChar } else { Base::UInt }));
             return;
         }
-        if op.is_none() && pre.is_none() && self.rt == 0 && calls_helper(r) && !matches!(strip_casts(r).kind, ExprKind::Call(..)) {
+        // (not a unit reached through a register: the helper and RW0 would
+        // take it (NOBFHLPREG; wrong code before, large model: `a[i].f =
+        // a[i].m + k`, the address in RL0; gold probe gl167))
+        if op.is_none() && pre.is_none() && self.rt == 0 && calls_helper(r) && !matches!(strip_casts(r).kind, ExprKind::Call(..))
+            && !(std::env::var("NOBFHLPREG").is_err() && matches!(f.mem, Mem::Reg(..) | Mem::RegL(..) | Mem::AtA)) {
             // a value that calls a helper: that part first (RL0), then the
             // other bits (RW4, or RW5 when R0 is needed), then the rest
             let r0 = strip_casts(r);
@@ -33565,7 +33650,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 return;
             }
         }
-        if matches!(op, Some(BinOp::Or | BinOp::Xor)) && (const_of(r) == Some(0) || self.level() == 0 && std::env::var("NOBFORK").is_err() && const_of(r).map_or(false, |k| (1..=0xffff).contains(&k))) && f.bytes == 1 {
+        if matches!(op, Some(BinOp::Or | BinOp::Xor)) && (const_of(r) == Some(0) || self.level() == 0 && std::env::var("NOBFORK").is_err() && const_of(r).map_or(false, |k| (1..=0xffff).contains(&k))) && f.bytes == 1
+            // (not through a register: the value would take the pointer's
+            // register; the other bits first, as below (NOBFORKREG; wrong
+            // code before: `q->f ^= 24` at -O 0; gold probe gl166))
+            && !(std::env::var("NOBFORKREG").is_err() && const_of(r) != Some(0) && matches!(f.mem, Mem::Reg(..) | Mem::AtA | Mem::Adb(..) | Mem::RegL(..))) {
             // f |= 0: the field's own value first, then the other bits
             // (-O 0: f |= k so too, k applied to the value (NOBFORK; ext
             // Main.c WDTC_WT |= 3))
@@ -33708,10 +33797,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if matches!(f.mem, Mem::RegL(r, _) if r & 0x80 == 0) && const_of(r).is_some() && std::env::var("NOBFRL").is_err() {
                     self.bf_reuse = Some(f.clone());
                 }
+                // (a unit reached through a word register: the value read
+                // through it again (NOBFREUSEREG; gold probe gl166))
+                let reg_reuse = matches!(f.mem, Mem::Reg(..)) && const_of(r).is_some() && std::env::var("NOBFREUSEREG").is_err();
+                if reg_reuse {
+                    self.bf_reuse = Some(f.clone());
+                }
                 self.ev(&tmp);
                 self.bf_reuse = None;
                 // the int result narrowed to the field's byte
-                if f.bytes == 1 && matches!(bop, BinOp::And | BinOp::Or | BinOp::Xor) {
+                if f.bytes == 1 && matches!(bop, BinOp::And | BinOp::Or | BinOp::Xor) && !reg_reuse {
                     self.emit0(if f.signed { "EXT" } else { "ZEXT" });
                 }
             }
