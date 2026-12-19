@@ -7281,7 +7281,25 @@ fn subst_x(e: &mut Expr, av: &Avail, step_unused: bool) {
         }
         ExprKind::Comma(a, b) => {
             subst(a, av);
-            subst(b, av);
+            // (what the left side stores: no longer known on the right
+            // (NOCOMMAKILL; wrong code before: `s = k; acc += (s = f(), s +
+            // 1)` read k for the second s, and the store was then dropped
+            // as dead; miscgen m8341))
+            let mut vs = vec![];
+            let mut mem = false;
+            writes(a, &mut vs, &mut mem);
+            if std::env::var("NOCOMMAKILL").is_err() && (mem || !vs.is_empty()) {
+                let mut av2 = av.clone();
+                if mem {
+                    av2.kill_mem();
+                }
+                for v in vs {
+                    av2.kill_var(v);
+                }
+                subst(b, &av2);
+            } else {
+                subst(b, av);
+            }
         }
         ExprKind::Cast(x, _) => {
             let was = matches!(x.kind, ExprKind::Const(_));
@@ -10240,7 +10258,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
             // (a comma's sets (a loop's start with its hoisted values):
             // each live with what the rest reads (NOCOMMAINT))
-            let comma = std::env::var("NOCOMMAINT").is_err() && matches!(e.kind, ExprKind::Comma(..));
+            // (or one inside the expression: `acc += (s = .., t = s + 5, s + t)`
+            // (NOCOMMAIN; wrong code before: s and t in one register))
+            let comma = std::env::var("NOCOMMAINT").is_err() && (matches!(e.kind, ExprKind::Comma(..)) || std::env::var("NOCOMMAIN").is_err() && { let mut c = false; crate::ast::walk_expr(e, &mut |x| c |= matches!(x.kind, ExprKind::Comma(..))); c });
             for (i, (isdef, d)) in ev.iter().enumerate() {
                 if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;

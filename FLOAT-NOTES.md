@@ -3529,3 +3529,22 @@ through the copy as `OR @RW1+4, A`).
   now reuses the entry test's (NOWGTMP; smg s74, flowgen f8137). The
   original keeps that ?: in no frame slot at all here, so this function
   still differs from it.
+- Fixed wrong code in the far-data models (COMPACT, LARGE), all levels:
+  `a[i].f = a[j].m` (a bit-field of an element set from a member of an
+  element of a far array) took the far-element paths, which assume the
+  field's unit needs no register; but the destination's address was
+  already in RL0, and the source index overwrote it, so the unit was read
+  and written at the bare index, without the symbol. Those paths are now
+  skipped when the unit is reached through RL0/RW0/RW1 (NOFBFDSTRL0; smg
+  s76; miscgen, a new generator of unions, function-pointer tables,
+  varargs, static locals, recursion and bit-field arrays).
+- Fixed wrong code at -O 1 and up: a comma expression that sets a local
+  copied from a parameter (`s = k; acc += (s = f(), t = s + 5, s + t);`)
+  had its later reads of s replaced by the parameter's copy (copy
+  propagation killed what a statement wrote only after the whole
+  statement), and the store was then dropped as dead; the comma's left
+  side's writes are now killed before its right side is rewritten
+  (NOCOMMAKILL). Then s and t, both set inside the one expression, were
+  given one register: the comma interference rule only looked at a comma
+  at the top of the statement, now at any comma in it (NOCOMMAIN). smg
+  s77; miscgen m8341.

@@ -33429,8 +33429,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         };
         // a far element indexed by a power of two: a plain index takes the
         // usual order; a computed one is kept (unscaled) in RL0
+        // (not for a unit reached through RL0 itself (NOFBFDSTRL0))
+        let dst_rl0 = std::env::var("NOFBFDSTRL0").is_err() && matches!(f.mem, Mem::RegL(0, _) | Mem::Reg(0 | 1, _) | Mem::Adb(0 | 1, _));
         let far_pow2 = match (op, &pre, far_indexed(strip_casts(r), &self.m)) {
-            (None, None, Some((sym, idx, d))) => match &strip_casts(idx).kind {
+            (None, None, Some((sym, idx, d))) if !dst_rl0 => match &strip_casts(idx).kind {
                 ExprKind::Bin(BinOp::Mul, x, c) if matches!(const_of(c), Some(k) if k > 0 && k & (k - 1) == 0) && strip_casts(idx).ty.size(&self.m) == 4 => {
                     Some((sym, x.as_ref(), const_of(c).unwrap().trailing_zeros(), d, self.is_simple(strip_casts(x))))
                 }
@@ -33491,6 +33493,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         }
         // (an index that is a register variable widened: the usual order)
         let rvix = std::env::var("NOFRVIX").is_err() && matches!(far_indexed(strip_casts(r), &self.m), Some((_, idx, _)) if matches!(&idx.kind, ExprKind::Cast(x, _) if matches!(self.mem_operand(strip_casts(x)), Some(Mem::Rv(_)))));
+        // (the unit itself reached through RL0 (an element too): the index
+        // would take RL0 from it; the general way (NOFBFDSTRL0; wrong code
+        // before, large model: `a[i].f = a[i].m`, the unit read and
+        // written at the index alone, no symbol))
+        let rvix = rvix || dst_rl0;
         if let (None, None, Some((sym, idx, d)), None, false) = (op, &pre, far_indexed(strip_casts(r), &self.m), far_pow2, rvix) {
             // a far element with a computed index: the index first (RL0),
             // the cleared unit in RW4
