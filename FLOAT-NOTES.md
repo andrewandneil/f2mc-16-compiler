@@ -3767,3 +3767,17 @@ through the copy as `OR @RW1+4, A`).
     gave -86: the constant carried through a cast of the same size and
     the other signedness kept its old sign (NOCVRESGN, with NOCVNARROW
     in const_val; smg s117, n12020).
+- Fixed from fltgen batch ft8 (seeds 10601-10720):
+  - wrong code, far data -O 1: a long temporary nothing could place (a
+    float product, the local in RW0/RW1 dead there) was left in RL0 but
+    not held, and a far index's RL2 was moved onto RL0 before the
+    product was read (`x = cl(fa[k & 3] * 2.0f + (float)da[(k + 1) % 3])`
+    after earlier far stores). Such a temporary's pair is now held where
+    it lives (NOLKEEPHELD; smg s118, f10662).
+- Fixed from narrowgen batch ng18 (seeds 12241-12360):
+  - wrong code, -O 1 and up: `SC e; e = gs; ++e; return e + 1000;`:
+    the copy's step made by a byte ADD (opt copy_step, codegen
+    byte_step), which leaves A zero-extended; a register byte is held
+    extended as its type. A signed one is now sign-extended after the
+    step (NOBSTEPSGN; smg s119, n12304). Gold forwards it instead (MOVN
+    A, #1; ADDW A; EXT, probe w8): a code difference left.

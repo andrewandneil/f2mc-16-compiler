@@ -15077,6 +15077,18 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     held.push((w, sp));
                 }
                 map.insert(*r, t);
+            } else if matches!(r, Reg::L(_)) && !map.contains_key(r) && !split.contains(r) && std::env::var("NOLKEEPHELD").is_err() {
+                // (a long temporary nothing above could place, left in its
+                // own pair: that pair held where it lives, so that no later
+                // temporary is put on it there (NOLKEEPHELD; wrong code
+                // before: LARGE -O 1, a float product kept in RL0, a far
+                // index moved from RL2 onto RL0 before the product was
+                // read; fltgen f10662))
+                for w in words(*r) {
+                    for s2 in segments(r).unwrap_or(vec![sp]) {
+                        held.push((w, s2));
+                    }
+                }
             } else if *r == Reg::W(1) && vars.contains(&1) && !map.contains_key(r) && PRIXK_FAIL.with(|c| c.get().is_none()) {
                 // (a second scratch summed for a read less a constant with
                 // no register for it: that site made the old way)

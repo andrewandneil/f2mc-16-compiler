@@ -32997,6 +32997,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if let Some(src) = src {
                     self.ev(a);
                     self.emit(ins, &format!("A, {}", src));
+                    // (a signed byte: a byte ADD leaves A zero-extended, and
+                    // a register byte is held extended as its type: EXT
+                    // (NOBSTEPSGN; wrong code before: `e = gs; ++e; return
+                    // e + 1000;` read e as 250; narrowgen n12304))
+                    if r.ty.is_signed() && std::env::var("NOBSTEPSGN").is_err() {
+                        self.emit0("EXT");
+                    }
                     return true;
                 }
             }
