@@ -3218,3 +3218,24 @@ through the copy as `OR @RW1+4, A`).
   to the very next one (NOFWDEMPTY; probe gl140: printf's `n = _doprnt(..);
   va_end(ap); return n;` and the same with a written `;`, which was
   wrong before too).
+- WRONG CODE fixed (-O 1 up): a byte function returning a word narrowed
+  to the byte of the other sign, `INT8 f(int found) { return
+  (UINT8)found; }`: the value zero-extended, not sign-extended as the
+  return type, and callers do not extend again (f(255) gave 255). Now
+  extended as the return type (NOBYTESIGNW; ext opentcp arp.c arp_alloc,
+  gold probe gl142 r2; runtime test smg s35). Open: gl142 r1/r3 (loop
+  layout, `at[nx].type` through a register).
+- WRONG CODE fixed (-O 1 up, LARGE): a kept long row value with no
+  register (.lc, `(long)i` for tb[i]) is laid over the ?: temporaries'
+  space (NOLCOVER); live across a statement with a ?: it was written over
+  by that statement's spilled left side ((long)(i+1)), and a later tb[i]
+  read tb[i+1]. Now past the temporaries when live across one (NOLCOVLIVE;
+  callgen seed 9508, runtime test smg s36). The original keeps .lc in RL0
+  there (gold probe gl143 O1L, still differs: our parameters take RW0/RW1).
+- -O 1 up: in a loop, a member at a displacement of an element indexed by
+  a value from memory (`at[gn].type`, `at[gi].type`): the element's
+  address kept in a register, read at the displacement, as for a register
+  index (NOFOLDMIDX); in a leaf with one local in RW4, that register RW5
+  (NOLEAF1VM); a loop's test counts as in the loop (NOFOLDLTEST). Gold
+  probes gl144 (all match O1/O3/O4), gl145. Open: gl145 b8 labels; gl145
+  O3 (.g address, unrolling).

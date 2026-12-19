@@ -13578,11 +13578,15 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         // (a leaf function's only local in RW4, a scaled index: its one
         // temporary moved to RW5; scaled by a shift too (NOLEAF1VSH; gold
         // probe ra5, ra6, ext InitTimerService))
-        if busy && !indexes && v == 4 && !hi && std::env::var("NOLEAF1V").is_err() && vars.len() == 1 && keep4.is_none() && (body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && a == "A, VW4")) || std::env::var("NOLEAF1VSH").is_err() && body.windows(2).any(|w| matches!(&w[0], Line::Ins(o, a) if o == "MOVW" && a == "A, VW4") && matches!(&w[1], Line::Ins(o, a) if o == "LSLW" && a == "A"))) && !temp_words.contains(&5) && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+        // (or an index read from memory multiplied, the element's address
+        // kept in the temporary for a member at a displacement (NOLEAF1VM;
+        // gold probes gl144 a6-a8, gl145 b1, b3, b5, b7, b8))
+        let mid = std::env::var("NOLEAF1VM").is_err() && !body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && a == "A, VW4")) && body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && (a == "A" || a.starts_with("A, _"))));
+        if busy && !indexes && v == 4 && !hi && std::env::var("NOLEAF1V").is_err() && vars.len() == 1 && keep4.is_none() && (body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && a == "A, VW4")) || mid || std::env::var("NOLEAF1VSH").is_err() && body.windows(2).any(|w| matches!(&w[0], Line::Ins(o, a) if o == "MOVW" && a == "A, VW4") && matches!(&w[1], Line::Ins(o, a) if o == "LSLW" && a == "A"))) && !temp_words.contains(&5) && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
             let others: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_))).collect();
             // (by a shift only when the temporary is read through at a
             // displacement (af_list_clear))
-            let sh = !body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && a == "A, VW4"));
+            let sh = !mid && !body.iter().any(|l| matches!(l, Line::Ins(o, a) if o == "MULUW" && a == "A, VW4"));
             let plain = |t: u8| body.iter().any(|l| matches!(l, Line::Ins(_, a) if a.split(&format!("@RW{}", t)).skip(1).any(|r| !r.starts_with('+'))));
             // (by a shift: not with a parameter read from the frame
             // (NOLEAF1VPAR; gold probe l7 d1, d2, ext Timer.c del_timer))

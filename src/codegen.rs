@@ -576,6 +576,8 @@ pub struct Gen<'a> {
     ret_same: bool,
     /// (NOIFRBRK) the statement before was an if whose else does not fall
     ifr_brk: std::collections::HashSet<*const Stmt>,
+    /// (NOFOLDLTEST) a loop's test being made
+    ltest: bool,
     case_noline: bool,
     ret_same_e: Option<Expr>,
     loop_first: Option<*const Stmt>,
@@ -870,6 +872,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             ret_known: Default::default(),
             ret_same: false,
             ifr_brk: Default::default(),
+            ltest: false,
             case_noline: false,
             ret_same_e: None,
             loop_first: None,
@@ -5493,8 +5496,53 @@ impl<'a> Gen<'a> {
         // (a bit-field's kept row (cse_bfrow): past all the locals (NOBFROWLAST))
         let bflast: Vec<VarRef> = if std::env::var("NOBFROWLAST").is_err() { self.frame_tmps.iter().filter(|t| crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).cloned().collect() } else { vec![] };
         locs.retain(|l| !bflast.iter().any(|t| std::rc::Rc::ptr_eq(t, l)));
+        // (not over them when one of the kept values is live across a
+        // statement with a ?:, its temporaries then written over it (NOLCOVLIVE;
+        // wrong code was: (long)i kept at @RW3-4, (long)(i+1) spilled there
+        // about a ?: before tb[i] read again; callgen seed 9508 LARGE, gold
+        // probe gl143))
+        let lc_live = std::env::var("NOLCOVLIVE").is_err() && nct > 0 && {
+            // (leaf items in order: has a ?:, the variables read, enclosing loops)
+            struct It { cond: bool, vars: Vec<*const std::cell::RefCell<crate::ast::Var>>, loops: Vec<usize> }
+            fn ex(e: &Expr, loops: &[usize], out: &mut Vec<It>) {
+                let mut it = It { cond: false, vars: vec![], loops: loops.to_vec() };
+                crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                    ExprKind::Cond(..) => it.cond = true,
+                    ExprKind::Var(v) => it.vars.push(std::rc::Rc::as_ptr(v)),
+                    _ => {}
+                });
+                out.push(it);
+            }
+            fn st(s: &Stmt, loops: &mut Vec<usize>, nl: &mut usize, out: &mut Vec<It>) {
+                match s {
+                    Stmt::Expr(e) | Stmt::Return(Some(e), _) => ex(e, loops, out),
+                    Stmt::Block(v, ..) => for x in v { st(x, loops, nl, out) },
+                    Stmt::If(c, a, b, _) => { ex(c, loops, out); st(a, loops, nl, out); if let Some(b) = b { st(b, loops, nl, out); } }
+                    Stmt::Switch(c, b, _) => { ex(c, loops, out); st(b, loops, nl, out); }
+                    Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { *nl += 1; loops.push(*nl); ex(c, loops, out); st(b, loops, nl, out); loops.pop(); }
+                    Stmt::For(i, c, p, b, ..) => {
+                        if let Some(i) = i { ex(i, loops, out); }
+                        *nl += 1; loops.push(*nl);
+                        if let Some(c) = c { ex(c, loops, out); }
+                        st(b, loops, nl, out);
+                        if let Some(p) = p { ex(p, loops, out); }
+                        loops.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let mut items = vec![];
+            st(&f.body, &mut vec![], &mut 0, &mut items);
+            self.frame_tmps.iter().any(|t| {
+                let tp = std::rc::Rc::as_ptr(t);
+                let uses: Vec<usize> = (0..items.len()).filter(|&i| items[i].vars.contains(&tp)).collect();
+                let (Some(&a), Some(&z)) = (uses.first(), uses.last()) else { return false };
+                (a..=z).any(|i| items[i].cond)
+                    || uses.iter().any(|&u| items[u].loops.iter().any(|l| items.iter().any(|y| y.cond && y.loops.contains(l))))
+            })
+        };
         if std::env::var("NOLCOVER").is_err() && !self.frame_tmps.is_empty() {
-            let mut f0 = 0i32;
+            let mut f0 = if lc_live { frame } else { 0i32 };
             // (a value shared over statements (fcse): a local of its own, not
             // over the statement temporaries (fuzz seeds 1596, 1609 at -O 4:
             // a statement's slot made over it before its last read))
@@ -11052,7 +11100,9 @@ impl<'a> Gen<'a> {
             // (NOGLANDA; gold probe y1c))
             let land = if guard_a.is_some() && lbody != lend && std::env::var("NOGLANDA").is_err() && std::env::var("NOGLAND").is_err() { Some(_ltrue.clone()) } else { None };
             if let Some(n) = land {
+                self.ltest = true;
                 self.cond_with(g, false, &lend, &n);
+                self.ltest = false;
                 if self.out[at_g..].iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == n)) {
                     self.label(&n);
                     if crate::opt::LXSW.with(|m| m.borrow().contains(&lbody)) {
@@ -11060,7 +11110,9 @@ impl<'a> Gen<'a> {
                     }
                 }
             } else {
+            self.ltest = true;
             self.cond_with(g, false, &lend, &lbody);
+            self.ltest = false;
             }
             // (a test passed by a jump, `a || b`: to a label ahead of what is
             // set past the test, not to the loop's top (NOGLAND; wrong code
@@ -11851,7 +11903,9 @@ impl<'a> Gen<'a> {
                 self.pd_loop = std::env::var("NOPDLOOP").is_err();
                 let n0 = self.label_n;
                 n0_bottom = n0;
+                self.ltest = true;
                 self.cond_with(c, true, &lbody, &lend);
+                self.ltest = false;
                 self.pd_loop = false;
                 // (-O 3, late: a guarded loop left by a break, a known-true lead
                 // dropped from its test: the chain's own label not numbered (GANDKB))
@@ -18622,10 +18676,16 @@ impl<'a> Gen<'a> {
                 j -= 2;
             }
             matches!(&self.out[j], Line::Ins(o, a) if o == "MULUW" && a.starts_with("A, VW") || j < n - 2 && o == "MOVW" && a.starts_with("A, VW"))
+            // (or a memory index multiplied, `at[gn].type`, `at[gi].type`
+            // (NOFOLDMIDX; ext opentcp arp.c arp_alloc, gold probes gl144
+            // a6-a8, gl145 b1, b3-b5, b7, b8))
+            || std::env::var("NOFOLDMIDX").is_err() && matches!(&self.out[j], Line::Ins(o, a) if o == "MULUW" && (a == "A" || a.starts_with("A, _") || a.starts_with("A, RW")))
         };
         // (a store's address: folded all the same (NOFOLDST))
         let stf = self.st_fold && std::env::var("NOFOLDST").is_err();
-        let in_loop = self.f.as_ref().map_or(false, |f| f.conts.len() > self.exit_at.last().copied().unwrap_or(0));
+        // (a loop's test too, made outside its body (NOFOLDLTEST; gold probe
+        // gl145 b4))
+        let in_loop = self.f.as_ref().map_or(false, |f| f.conts.len() > self.exit_at.last().copied().unwrap_or(0)) || self.ltest && std::env::var("NOFOLDLTEST").is_err();
         if std::env::var("NOFOLDLOOP").is_err() && !stf && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && in_loop && rv_index {
             return disp;
         }
@@ -20519,6 +20579,26 @@ impl<'a> Gen<'a> {
             } else {
                 self.ev(x);
                 // (a byte just read: read as the new type)
+                let ld = match self.out.last() { Some(Line::Ins(o, a)) if (o == "MOV" || o == "MOVX") && a.starts_with("A, @") => Some(a.clone()), _ => None };
+                if let Some(a) = ld {
+                    self.out.pop();
+                    self.emit(if to.is_signed() { "MOVX" } else { "MOV" }, &a);
+                } else {
+                    self.emit0(if to.is_signed() { "EXT" } else { "ZEXT" });
+                }
+            }
+            self.long_ctx = false;
+            return;
+        }
+        // (a byte made a byte of the other sign, the byte itself a word's
+        // narrowing, `return (UINT8)found` from an INT8 function: extended
+        // as the new type (NOBYTESIGNW; wrong code was: zero-extended,
+        // r(255) gave 255; ext arp.c arp_alloc, gold probe gl142 r2))
+        if fs == 1 && ts == 1 && from.is_integer() && to.is_integer() && from.is_signed() != to.is_signed() && self.level() >= 1 && RETBX.with(|c| std::ptr::eq(c.get(), x)) && std::env::var("NOBYTESIGNW").is_err() {
+            if let Some(m) = self.mem_operand(x).filter(|m| !matches!(m, Mem::Rv(_))) {
+                self.load_mem(&m, to);
+            } else {
+                self.ev(x);
                 let ld = match self.out.last() { Some(Line::Ins(o, a)) if (o == "MOV" || o == "MOVX") && a.starts_with("A, @") => Some(a.clone()), _ => None };
                 if let Some(a) = ld {
                     self.out.pop();
