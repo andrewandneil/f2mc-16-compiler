@@ -574,6 +574,9 @@ pub struct Gen<'a> {
     ret_known: std::collections::HashMap<*const Stmt, i64>,
     /// every return gives the same local: loaded once, at the exit
     ret_same: bool,
+    /// (NOIFRBRK) the statement before was an if whose else does not fall
+    ifr_brk: std::collections::HashSet<*const Stmt>,
+    case_noline: bool,
     ret_same_e: Option<Expr>,
     loop_first: Option<*const Stmt>,
     this_loop: Option<*const Stmt>,
@@ -866,6 +869,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             fn_last: std::ptr::null(),
             ret_known: Default::default(),
             ret_same: false,
+            ifr_brk: Default::default(),
+            case_noline: false,
             ret_same_e: None,
             loop_first: None,
             this_loop: None,
@@ -5611,6 +5616,7 @@ impl<'a> Gen<'a> {
         }
         self.ne_none.clear();
         self.loop_last.clear();
+        self.ifr_brk.clear();
         self.thl_ne.clear();
         if self.in_late {
             brk_next_walk(&f.body, 5, &mut self.brk_next);
@@ -7579,6 +7585,30 @@ impl<'a> Gen<'a> {
         let is_lp = matches!(s, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..));
         let low = is_lp && std::mem::take(&mut self.inl_low);
         self.inl_depth += is_lp as u32;
+        // (optimized, in a switch: a break right after an if whose else does
+        // not fall out, the then arm doing so: the break without its line,
+        // and the next case's line not marked either (the original's break
+        // at the if's join, reached only by the then arm's jump, threaded
+        // away; NOIFRBRK; gold probe gl138 k1, ext tcp.c tcp_close))
+        if let Stmt::Block(v, ..) = s {
+            if self.level() >= 1 && self.sw_cur.is_some() && std::env::var("NOIFRBRK").is_err() {
+                let w: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+                for k in 1..w.len() {
+                    fn tail(x: &Stmt) -> &Stmt {
+                        match x {
+                            Stmt::Block(u, ..) => u.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))).map_or(x, tail),
+                            _ => x,
+                        }
+                    }
+                    if matches!(w[k], Stmt::Break(_)) && matches!(tail(w[k - 1]), Stmt::If(_, a, Some(b), _) if stmt_falls(a) && !stmt_falls(b)) {
+                        self.ifr_brk.insert(w[k] as *const Stmt);
+                    }
+                }
+            }
+        }
+        if !matches!(s, Stmt::Empty(_) | Stmt::Case(..) | Stmt::Default(..) | Stmt::Break(_)) {
+            self.case_noline = false;
+        }
         self.stmt_t0(s, tail);
         self.inl_depth -= is_lp as u32;
         if low {
@@ -9967,7 +9997,7 @@ impl<'a> Gen<'a> {
                         && matches!(&self.out[n - 1], Line::Br(o, ..) if o == "BRA")
                         && matches!(&self.out[n - 2], Line::Dbg(d) if d.trim_start_matches('\u{0}').starts_with("._LINE"))
                         && matches!(&self.out[n - 3], Line::Br(o, ..) if o == "BRA");
-                    if !after_case && !after_jl {
+                    if !after_case && !after_jl && !std::mem::take(&mut self.case_noline) {
                         self.line(line);
                     }
                     self.label(&l);
@@ -9978,7 +10008,11 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::Break(line) => {
-                self.line(*line);
+                if self.ifr_brk.contains(&(s as *const Stmt)) {
+                    self.case_noline = true;
+                } else {
+                    self.line(*line);
+                }
                 if let Some(bl) = self.f.as_mut().unwrap().break_lines.last_mut() {
                     if bl.is_none() {
                         *bl = Some(*line);

@@ -70,7 +70,18 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         };
         stmts(&mut body, &mut |s| {
             if let Stmt::Block(v, ..) = s {
-                v.retain(|x| !voidk(x));
+                // (its line kept, as a written `;`'s (NOVOIDKLN; ext
+                // MXenZen appLED, the FSM macros' `(T_void)NULL`))
+                if std::env::var("NOVOIDKLN").is_err() {
+                    for x in v.iter_mut() {
+                        if voidk(x) {
+                            let Stmt::Expr(e) = &*x else { unreachable!() };
+                            *x = Stmt::Empty(if e.line != 0 && e.line < 0x0100_0000 { e.line | crate::ast::EMPTY_STMT } else { 0 });
+                        }
+                    }
+                } else {
+                    v.retain(|x| !voidk(x));
+                }
             }
         });
     }
@@ -8707,6 +8718,14 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                 let clash = |l2: &Expr| -> bool { !rcall && (rmem || base_of(l2).map_or(true, |g| rreads.contains(&g))) };
                                 // (past stores of a nonzero constant to a global byte: A untouched)
                                 let mut j = k + 1;
+                                // (past a written `;` or a constant cast to
+                                // void: nothing made (NOFWDEMPTY; gold probe
+                                // gl140, rtl printf's va_end))
+                                if std::env::var("NOFWDEMPTY").is_err() {
+                                    while j + 1 < v.len() && matches!(v[j], Stmt::Empty(_)) {
+                                        j += 1;
+                                    }
+                                }
                                 if std::env::var("NOFWDK").is_err() && !rvol {
                                     while j + 1 < v.len() && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(None, l2, r2) if !clash(l2) && l2.ty.size(&Default::default()) == 1 && matches!(const_val(r2), Some(c) if c != 0 && (!rcall || std::env::var("NOFWDK16").is_ok() || c as u8 > 15)) && matches!(&strip_casts(l2).kind, ExprKind::Var(g) if g.borrow().global || matches!(g.borrow().storage, Storage::Extern | Storage::Static)) && l2.ty.q & Q_VOLATILE == 0)) {
                                         j += 1;

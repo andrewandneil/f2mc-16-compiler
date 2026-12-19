@@ -3206,3 +3206,15 @@ through the copy as `OR @RW1+4, A`).
   after): the ?: put through a register temporary (NOCONDIF) with the
   byte's cast dropped, the word compared. The narrowing cast kept around
   the temporary (NOCONDIFNAR; narrowgen seed 9369; runtime test smg s34).
+- -O 1 up, -g: a switch case's `break` right after an if/else whose else
+  does not fall out (returns) and whose then arm does: the break's
+  `._LINE` not written, nor the next case's (NOIFRBRK; probe gl138 k1,
+  ext opentcp tcp_close). Open: gl138 k3, the same with no default, where
+  the original keeps a separate join and jump for the then arm.
+- -O 1 up, -g: a constant cast to void as a statement (`(void)0`, the
+  FSM macros' `(T_void)NULL`, va_end) keeps its `._LINE`, as a written
+  `;` (NOVOIDKLN; probe gl139, ext MXenZen appLED LED_START); and a store
+  `n = f(..)` is forwarded to its use past such empty statements as it is
+  to the very next one (NOFWDEMPTY; probe gl140: printf's `n = _doprnt(..);
+  va_end(ap); return n;` and the same with a written `;`, which was
+  wrong before too).
