@@ -21989,6 +21989,22 @@ impl<'a> Gen<'a> {
             return;
         }
         if (matches!(op, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) || op == BinOp::Sub && std::env::var("NOCSUBSP").is_err() && matches!(strip_casts(b).kind, ExprKind::Cond(..)) && strip_casts(b).ty.size(&self.m) == sz && !a.ty.is_ptr() && !whole.ty.is_float()) && cond_spill_left(a, b).is_some() && sz >= 2 {
+            // (no slot planned for the spill (a compound byte assignment's
+            // value, made here): the left held on the stack meanwhile
+            // (NOCSPUNPL; wrong code before: `(ts[2] += (v ? b : n)) + k`
+            // and `tu[2] -= (g ? x : s.c++)`, the left spilled into the
+            // ?:'s own slot; narrowgen n10926, n10928))
+            let unplanned = { let f = self.f.as_ref().unwrap(); f.temp_next + 1 + inner_temps(strip_casts(b)) >= f.temp_sizes.len() };
+            if unplanned && std::env::var("NOCSPUNPL").is_err() && sz == 2 && matches!(strip_casts(b).kind, ExprKind::Cond(..)) && strip_casts(b).ty.size(&self.m) == sz {
+                self.ev(a);
+                self.emit("PUSHW", "A");
+                let t = self.cond_to_temp(strip_casts(b));
+                self.f.as_mut().unwrap().temp_next += 1;
+                self.emit("POPW", "A");
+                let ins = match op { BinOp::Add => "ADDW", BinOp::And => "ANDW", BinOp::Or => "ORW", BinOp::Sub => "SUBW", _ => "XORW" };
+                self.emit(ins, &format!("A, {}", t.fmt()));
+                return;
+            }
             // a computed left side spilled while the ?: is evaluated
             // (its slot after those of what the ?: holds)
             // (the slot after the left side's own temporaries (NOCONDARITH))
@@ -22201,7 +22217,15 @@ impl<'a> Gen<'a> {
                         self.rt = 0;
                         self.emit("MOVL", "RL2, A");
                         self.emit("MOVL", "A, RL0");
-                    } else if self.rt == 0 && touches_rl2(y) {
+                    } else if self.rt == 0 && (touches_rl2(y) || self.m.far_data && std::env::var("NOFARRMWRL2").is_err() && {
+                        // (a far element's op= there: its address in RL2
+                        // (NOFARRMWRL2; wrong code before, LARGE -O 0:
+                        // `((k | (tu[k] -= g)) & 63) * (d & 15)`, d & 15 in
+                        // RL2 lost; narrowgen n10953))
+                        let mut f = false;
+                        crate::ast::walk_expr(y, &mut |z| if let ExprKind::Assign(Some(_), l, _) | ExprKind::IncDec(_, _, l) = &z.kind { f |= far_indexed(l, &self.m).is_some(); });
+                        f
+                    }) {
                         // the other one would use RL2's registers: the first kept in RL0
                         self.ev(x);
                         self.use_reg(0);
@@ -25092,6 +25116,13 @@ impl<'a> Gen<'a> {
             // byte arithmetic
             self.ev(x);
             self.emit(if op == BinOp::Add { "ADD" } else { "SUB" }, &format!("A, #{}", k as u8));
+        } else if ty.size(&self.m) == 1 && ty.is_integer() && std::env::var("NOBYTEKNAR").is_err()
+            && const_of(all_casts(r)).is_some_and(|k| k != if ty.is_signed() { k as i8 as i64 } else { k as u8 as i64 }) {
+            // (a constant past the byte: its byte, the assignment's value
+            // the byte stored (NOBYTEKNAR))
+            let k = const_of(all_casts(r)).unwrap();
+            let nk = if ty.is_signed() { k as i8 as i64 } else { k as u8 as i64 };
+            self.ev(&Expr { kind: ExprKind::Const(nk), ty: Ty::base(Base::Int), line: r.line });
         } else if ty.size(&self.m) == 1 {
             // a byte of the other signedness: loaded as the variable's type
             let retyped = byte_retype(r, ty, &self.m);
@@ -34209,6 +34240,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn ev_narrow(&mut self, r: &Expr, to: &Ty) {
+        // (an explicit cast to the operand's own type inside: dropped, the
+        // byte read alone as without it (NONARNOPCAST; wrong code before:
+        // `s.l = gu = (int)c`, the word kept, s.l given 764 not 252;
+        // narrowgen n11019))
+        if let ExprKind::Cast(y, true) = &r.kind {
+            if let ExprKind::Cast(x, false) = &y.kind {
+                if r.ty.size(&self.m) == 1 && y.ty.is_integer() && x.ty.is_integer() && y.ty.size(&self.m) == x.ty.size(&self.m) && y.ty.is_signed() == x.ty.is_signed() && std::env::var("NONARNOPCAST").is_err() {
+                    let imp = Expr { kind: ExprKind::Cast(x.clone(), true), ty: r.ty.clone(), line: r.line };
+                    self.ev_narrow(&imp, to);
+                    return;
+                }
+            }
+        }
         if let ExprKind::Cast(x, false) = &r.kind {
             if r.ty.size(&self.m) == 1 && x.ty.size(&self.m) >= 2 {
                 // stored to a byte: the cast changes nothing
@@ -37750,6 +37794,27 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             off += *o as u32;
                         }
                         self.far_address(base, None);
+                        // (optimized: RW0, a register local's, kept in RW5
+                        // over the copy, the address in RW4 (NOFARSARG0;
+                        // wrong code before, LARGE -O 1: `take(tab[i])`, k
+                        // in RW0 counted down by the copy; miscgen m11015))
+                        if self.level() >= 1 && off <= 127 && std::env::var("NOFARSARG0").is_err() {
+                            self.use_reg(4);
+                            self.use_reg(5);
+                            self.emit("MOVW", "RW5, RW0");
+                            self.emit("MOVW", "RW4, A");
+                            self.emit0("SWAPW");
+                            self.emit("MOV", "ADB, A");
+                            self.emit("ADDSP", &format!("#-{}", n));
+                            self.emit("MOVW", "A, SP");
+                            self.emit("MOVEA", &if off == 0 { "A, @RW4".to_string() } else { format!("A, @RW4+{}", off) });
+                            self.use_reg(0);
+                            self.emit("MOVW", &format!("RW0, #{}", sz));
+                            self.emit("MOVSI", "SPB, ADB");
+                            self.emit("MOVW", "RW0, RW5");
+                            bytes += n;
+                            continue;
+                        }
                         self.use_reg(0);
                         self.emit("MOVW", "RW0, A");
                         self.emit0("SWAPW");

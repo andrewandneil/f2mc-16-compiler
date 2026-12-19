@@ -13213,6 +13213,18 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 }
             }
         }
+        // (the far copy's: RW0 kept in RW5, the address in RW4 (NOFARSARG0))
+        if matches!(&body[k], Line::Ins(o, a) if o == "MOVW" && a == "RW5, RW0") && std::env::var("NOFARSARG0").is_err() {
+            if let Some(e) = (k + 1..body.len()).find(|&j| matches!(&body[j], Line::Ins(o, a) if o == "MOVW" && a == "RW0, RW5")) {
+                if body[k..e].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("MOVS"))) {
+                    for f in fixed.iter_mut().take(e + 1).skip(k) {
+                        *f = true;
+                    }
+                    k = e + 1;
+                    continue;
+                }
+            }
+        }
         if matches!(&body[k], Line::Ins(o, a) if o == "MOVW" && a == "RW4, RW0") {
             if let Some(e) = (k + 1..body.len()).find(|&j| matches!(&body[j], Line::Ins(o, a) if o == "MOVW" && a == "RW0, RW4")) {
                 if body[k..e].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("MOVS"))) {

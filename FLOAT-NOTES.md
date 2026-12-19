@@ -3660,3 +3660,26 @@ through the copy as `OR @RW1+4, A`).
   - wrong code, -O 1 and up: `f = (--a - d)`, f and a byte register
     locals: f's narrowing taken by a's store (NORVNREG; smg s99, n10813).
   - n10850: host artefact, `(int)d` of a long differs on a 32-bit int host.
+- Fixed wrong code (far data, -O 1 and up): a struct argument copied
+  from a far element by MOVSI, its count in RW0, a register local in RW0
+  counted down. RW0 now kept in RW5 over the copy, the address in RW4,
+  as the near copy keeps RW0 in RW4 (NOFARSARG0; smg s100, miscgen
+  m11006, m11015, m11040).
+- Fixed wrong code from narrowgen batch ng7 (seeds 10921-11040):
+  - -O 1 and up: `d = gu = (f ? 81 << 4 : f)`, the ?: folded to the
+    constant 1296; the assignment's value kept as 1296, not the byte
+    stored (16). A constant past a byte destination now loaded as its
+    byte (NOBYTEKNAR; smg s101, n10971).
+  - -O 1 and up: `(ts[2] += (v ? b : n)) + k` and `tu[2] -= (g ? x :
+    s.c++)`: the compound byte assignment, done as a word operation made
+    in codegen, had no spill slot planned; the left spilled into the
+    ?:'s own temporary. Now held on the stack over the ?: when no slot
+    was planned (NOCSPUNPL; smg s102, s105, n10926, n10928).
+  - far data, all levels: `((k | (tu[k] -= g)) & 63) * (d & 15)`: the
+    right of the multiply kept in RL2 while the far element's op= put
+    its address there. Now kept in RL0 first, as for an operand that
+    calls (NOFARRMWRL2; smg s103, n10953).
+  - all levels: `s.l = gu = (int)c`: the explicit cast to c's own type
+    made the byte narrowing load the whole word, the long given 764
+    rather than 252. The cast dropped inside a byte narrowing
+    (NONARNOPCAST; smg s104, n11019).
