@@ -26625,9 +26625,19 @@ fn dup_arms(s: &mut Stmt) {
                         _ => false,
                     }
                 }
+                // (a test reading memory: any store through memory or call
+                // in the arms counts too (NODUPMEM; wrong code before:
+                // `if (p->f) .. else p->f = 2; if (p->f) ..` took the second
+                // else after the first))
+                let mut memt = false;
+                walk_expr(c1, &mut |x| memt |= matches!(x.kind, ExprKind::Deref(_)));
+                let memt = memt && std::env::var("NODUPMEM").is_err();
                 let writes = |s: &Stmt| {
                     let mut w = false;
                     crate::ast::walk_stmt(s, &mut |e| {
+                        if memt && matches!(e.kind, ExprKind::Call(..)) {
+                            w = true;
+                        }
                         if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &e.kind {
                             let mut b = strip_casts(l);
                             while let ExprKind::Member(y, _, _, _) = &b.kind {
@@ -26635,6 +26645,8 @@ fn dup_arms(s: &mut Stmt) {
                             }
                             if let ExprKind::Var(x) = &b.kind {
                                 w |= vars.contains(&vkey(x));
+                            } else if memt {
+                                w = true;
                             }
                         }
                     });

@@ -3408,3 +3408,34 @@ through the copy as `OR @RW1+4, A`).
   reads through the register as it is (NOCSBLD4TWICE; smg s53). Gold
   probe gl168 keeps the index in RW7 and the row in RW2 instead (not
   matched).
+- Fixed wrong code (-O 3 and up): `if (c) A else B; if (c) C else D;`
+  merged when A and B write none of c's variables; a store through a
+  pointer (`p->f = 2`) was not seen as a write, its base not a variable,
+  so `if (p->f) .. else p->f = 2; if (p->f) ..` took the second else.
+  With a test reading memory, any store through memory or call in the
+  arms now counts (NODUPMEM; smg s54).
+- Fixed wrong code (-O 0): `q->f |= 0` / `^= 0` through a pointer in
+  RW0 read the field's value into RW0 first, the store then through the
+  value (stray writes; smg s55). `|= 0` now keeps the value first in
+  RW1, the other bits in RW4, unextended; `^= 0` takes the general
+  order (NOBFORKREG; gold probe gl169 matches, gl166 still does).
+- Large model: a far bitfield's update with the unit's other bits in RW5
+  (R0 needed for the shifts) left RW4 counted as held, so the field's
+  own shift `MOV R0, #n` stopped the compile (internal error); RW4 now
+  left free there (NOFBFR0FREE; struct batch sg s7209, s7226).
+- Large model: `--a[i].m`, m long, reached through a far address
+  register: `DECL @RL2+2`, which the assembler refuses (E4535A); now
+  loaded, stepped by ADDL/SUBL #n, stored, as a word one is (NORLINCL;
+  struct batch sg2 s7347, smg s56).
+- Fixed wrong code (all levels): `g[(k * 3) % 3][2]++` and other op= on
+  an element member whose index keeps a part in a register (a helper's
+  result multiplied): the index was made with RW0, the base, as its
+  scratch, the base lost. Now made past RW0, as gold does (NOELEMRT1;
+  gold probe gl170 matches; smg s57). Found by the new generator
+  mrc-float-kit/arrgen.py (arrays of arrays).
+- Fixed wrong code, large model: an element's index made long by its
+  cast (`g[2][(k * 2) % 5] ^= 20`, int index) had the row's displacement
+  added as a word (`EXTW ; MOVN A, #10 ; ADDW A`), the high word becoming
+  the index; now as a long (NOIXLDISPC; smg s58). The original keeps the
+  displacement in the instruction instead (gold probe gl171, not
+  matched).

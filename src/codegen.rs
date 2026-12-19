@@ -31431,7 +31431,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         self.use_reg(0);
         self.use_reg(1);
         self.load_base(0, &base);
+        // (the index made past RW0, the base (NOELEMRT1; wrong code before:
+        // `g[(k * 3) % 3][2]++`, the index's kept part over the base; gold
+        // probe gl170)
+        let rt1 = std::env::var("NOELEMRT1").is_err();
+        if rt1 {
+            self.rt = 1;
+        }
         self.ev(idx);
+        if rt1 {
+            self.rt = 0;
+        }
         self.emit("MOVW", "RW1, A");
         let addr = |g: &mut Self| {
             g.emit("MOVW", "A, RW0");
@@ -32291,7 +32301,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     // (a long offset (far data): the displacement added as a
                     // long (NOIXLDISP; was MOVN A, #d ; ADDW A, the high word
                     // lost: wrong code, -model LARGE ng2 n150))
-                    if strip_casts(off).ty.size(&self.m) == 4 && std::env::var("NOIXLDISP").is_err() {
+                    // (an int offset made long by its cast likewise: A holds
+                    // the long by then (NOIXLDISPC; wrong code before,
+                    // `g[2][(k * 2) % 5] ^= 20` in the large model))
+                    if (strip_casts(off).ty.size(&self.m) == 4 || off.ty.size(&self.m) == 4 && std::env::var("NOIXLDISPC").is_err()) && std::env::var("NOIXLDISP").is_err() {
                         self.emit("ADDL", &format!("A, #{}", disp));
                     } else {
                         self.emit("MOVN", &format!("A, #{}", disp));
@@ -33654,21 +33667,36 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // (not through a register: the value would take the pointer's
             // register; the other bits first, as below (NOBFORKREG; wrong
             // code before: `q->f ^= 24` at -O 0; gold probe gl166))
-            && !(std::env::var("NOBFORKREG").is_err() && const_of(r) != Some(0) && matches!(f.mem, Mem::Reg(..) | Mem::AtA | Mem::Adb(..) | Mem::RegL(..))) {
+            && !(std::env::var("NOBFORKREG").is_err() && !(const_of(r) == Some(0) && op == Some(BinOp::Or) && matches!(f.mem, Mem::Reg(0, _))) && matches!(f.mem, Mem::Reg(..) | Mem::AtA | Mem::Adb(..) | Mem::RegL(..))) {
             // f |= 0: the field's own value first, then the other bits
             // (-O 0: f |= k so too, k applied to the value (NOBFORK; ext
             // Main.c WDTC_WT |= 3))
             let k = const_of(r).unwrap();
+            // (through RW0: the value in RW1, the other bits in RW4, not
+            // extended (NOBFORKREG; gold probe gl169 f4))
+            let viareg = matches!(f.mem, Mem::Reg(0, _)) && std::env::var("NOBFORKREG").is_err();
             self.field_value(&f, l);
-            let r0 = self.to_reg();
-            self.bump(1);
-            self.load_unit(&f);
-            self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
-            let r1 = self.to_reg();
-            self.unbump(1);
+            let (r0, r1) = if viareg {
+                self.use_reg(1);
+                self.emit("MOVW", "RW1, A");
+                self.load_unit(&f);
+                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.use_reg(4);
+                self.emit("MOVW", "RW4, A");
+                (1, 4)
+            } else {
+                let r0 = self.to_reg();
+                self.bump(1);
+                self.load_unit(&f);
+                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                let r1 = self.to_reg();
+                self.unbump(1);
+                (r0, r1)
+            };
             self.emit("MOVW", &format!("A, RW{}", r0));
             let ins = if op == Some(BinOp::Or) { "ORW" } else { "XORW" };
-            if k == 0 {
+            if k == 0 && viareg {
+            } else if k == 0 {
                 self.emit0(if f.signed { "EXT" } else { "ZEXT" });
             } else if k <= 15 {
                 self.emit("MOVN", &format!("A, #{}", k));
@@ -35699,6 +35727,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         self.rt = 6;
         let tm = self.taken_mask;
         self.taken_mask |= 0x23;
+        // (RW4 left free for R0's shift count, the bits in RW5 (NOFBFR0FREE;
+        // an internal error before, large model `q->f ^= 3`, f at bit 3))
+        let fm = self.free_mask;
+        if ru == 5 && std::env::var("NOFBFR0FREE").is_err() {
+            self.free_mask |= 1 << 4;
+        }
         match op {
             None => {
                 let saved = self.narrow_loads;
@@ -35724,6 +35758,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.emit(bf_opw(o), "A");
             }
         }
+        self.free_mask = fm;
         self.taken_mask = tm;
         self.rt = rt0;
         f.mem = Mem::RegL(0, dt);
@@ -36080,6 +36115,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.load_mem(&m, &ty);
             self.load_const(step as i64, 2, false);
             self.emit(if inc { "ADDW" } else { "SUBW" }, "A");
+            self.store_mem(&m, &ty);
+            return;
+        }
+        // (a long likewise: INCL/DECL take no @RLn+disp (NORLINCL;
+        // assembler error E4535A before, large model `--a[i].m`, m long))
+        if matches!(m, Mem::RegL(..)) && sz == 4 && !x.ty.is_float() && std::env::var("NORLINCL").is_err() {
+            let ty = x.ty.unqual();
+            self.load_mem(&m, &ty);
+            self.emit(if inc { "ADDL" } else { "SUBL" }, &format!("A, #{}", step));
             self.store_mem(&m, &ty);
             return;
         }
