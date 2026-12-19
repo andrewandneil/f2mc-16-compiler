@@ -3333,3 +3333,15 @@ through the copy as `OR @RW1+4, A`).
   statement), not only its own setting's; a float's too, left
   unfolded (NOGUPREVK; ext appLED.c getNoteFrequency, gold probe gl158
   q1-q3; q4, a long local's register, open).
+- Leaf function, two locals, a pointer parameter's stand-in stepped only
+  by `*(p++)` in tests (read from a copy in RW4): placed as a read-only
+  one, RW5 then RW4, the other local RW1 then RW0 (NOPSTLPOST; ext
+  bootloader.c _strlen, gold probe gl160 s1, s2; a statement's
+  `x = *p++` steps in place and stays low, ethernet.c
+  outNE2000againbuf; s3, `*p; p++`, open).
+- Far data: the bank-load check now compares the value a function
+  returns when its code ends before the epilogue (NOBCHKRET). Wrong
+  code before: `gs ^ (*pu | a)` in the large model put `MOV A, #bnksym
+  _gs; MOV ADB, A` between the load of `a` and the load of `*pu`, which
+  moves A's low word to AH for the ORW, so `a` was lost (mixg n9899;
+  runtime test smg s46). Caught now, the banks placed plainly there.

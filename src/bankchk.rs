@@ -625,6 +625,17 @@ fn run(s: &mut St, v: &[Line], mut i: usize, ret: u32, key: Key) -> Stop {
         }
         i += 1;
     }
+    // (the end of the code, the epilogue still to come: the value
+    // returned compared too (NOBCHKRET; wrong code before: a bank load
+    // put between a byte's load and another's, which moves it to AH,
+    // read by the ORW after; mixg n9899 in the large model))
+    if ret > 0 && std::env::var("NOBCHKRET").is_err() {
+        let v = match ret {
+            1 | 2 => s.al,
+            _ => s.long(s.al, s.ah),
+        };
+        s.fx.push(h(("ret", v)));
+    }
     Stop::End
 }
 

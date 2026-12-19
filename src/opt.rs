@@ -12103,12 +12103,45 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let swrv = std::env::var("NOSWRV0").is_err() && gregs.len() == 2 && v.borrow().name.starts_with(".cse") && switch_reads_of(body, k) > 0 && across_call.contains(&k) && live.iter().any(|x| &*x.borrow().name == ".g");
         // (only a pointer stand-in never written: one stepped through
         // goes low (NOPSTLRO; ext _strcmp, strlen, outNE2000againbuf))
-        let pstl = std::env::var("NOPSTLEAF").is_err() && !fl.nodes.iter().any(|n| n.call) && live.len() == 2 && live.iter().any(|x| PSTAND.with(|m| m.borrow().contains(&vkey(x))) && x.borrow().ty.is_ptr() && !across_call.contains(&vkey(x)) && (std::env::var("NOPSTLRO").is_ok() || PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))))) && fl.nodes.iter().any(|n| n.depth >= 1);
+        // (or one stepped only where read through, `*(p++)`, read from a
+        // copy (NOPSTLPOST; ext bootloader.c _strlen, gold probe gl160 s1,
+        // s2; `*p; p++` goes low, s3))
+        let post_only = |x: &VarRef| std::env::var("NOPSTLPOST").is_err() && {
+            let k = vkey(x);
+            let (mut wr, mut pd) = (0usize, 0usize);
+            // (only in tests, where it is read from a copy: not a
+            // statement's `x = *p++` (ext ethernet.c outNE2000againbuf))
+            fn tests<'a>(s: &'a Stmt, out: &mut Vec<&'a Expr>) {
+                match s {
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| tests(x, out)),
+                    Stmt::If(c, a, b, _) => { out.push(c); tests(a, out); if let Some(b) = b { tests(b, out); } }
+                    Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { out.push(c); tests(b, out); }
+                    Stmt::For(_, c, _, b, ..) => { if let Some(c) = c { out.push(c); } tests(b, out); }
+                    Stmt::Switch(_, b, _) => tests(b, out),
+                    _ => {}
+                }
+            }
+            let mut ts: Vec<&Expr> = vec![];
+            tests(body, &mut ts);
+            for t in ts {
+                crate::ast::walk_expr(t, &mut |y| if let ExprKind::Deref(q) = &y.kind {
+                    if matches!(&strip_casts(q).kind, ExprKind::IncDec(true, false, l) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k)) { pd += 1; }
+                });
+            }
+            each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                // (its setting from the parameter not counted)
+                ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k) && matches!(&strip_casts(r).kind, ExprKind::Var(q) if q.borrow().param) => {}
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k) => wr += 1,
+                _ => {}
+            }));
+            pd > 0 && wr == pd
+        };
+        let pstl = std::env::var("NOPSTLEAF").is_err() && !fl.nodes.iter().any(|n| n.call) && live.len() == 2 && live.iter().any(|x| PSTAND.with(|m| m.borrow().contains(&vkey(x))) && x.borrow().ty.is_ptr() && !across_call.contains(&vkey(x)) && (std::env::var("NOPSTLRO").is_ok() || PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))) || post_only(x))) && fl.nodes.iter().any(|n| n.depth >= 1);
         let regs: &[u8] = if mulleaf.contains(&k) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if swrv { &[1, 2, 6, 7] } else { regs };
         // (not one read through at no displacement: `@RWn` is RW0-RW3's
         // (NOPSTLD0; gold probe l78x y2, `f->no = k`))
-        let regs: &[u8] = if pstl && !(std::env::var("NOPSTLD0").is_err() && deref0.contains(&k)) { if PSTAND.with(|m| m.borrow().contains(&k)) { &[5, 4, 2, 1, 0, 6, 7] } else if !v.borrow().name.starts_with('.') { &[1, 0, 2, 6, 7] } else { regs } } else { regs };
+        let regs: &[u8] = if pstl && !(std::env::var("NOPSTLD0").is_err() && deref0.contains(&k) && !post_only(v)) { if PSTAND.with(|m| m.borrow().contains(&k)) { &[5, 4, 2, 1, 0, 6, 7] } else if !v.borrow().name.starts_with('.') { &[1, 0, 2, 6, 7] } else { regs } } else { regs };
         // (a switch's value held for its first compares: RW4/RW5 before RW2)
         // (a local array's kept address held over no more than two nodes:
         // RW7 before RW6)
