@@ -3309,3 +3309,16 @@ through the copy as `OR @RW1+4, A`).
   -O 1) (NOKOPIFRET3; gold probe gl155 q1, ext smtp_client.c
   smtpc_sendbody). Still open in gl155: q2 (a byte local's ZEXT),
   q3 (branch order), q4 (`return 1` in the if; j dropped entirely).
+- -O 4 and -K SIZE: a pointer set to a static's address is put in as
+  the base of a variable index too (`q = &at[0]; for (..) q->hw[i] =
+  ..` -> MOVEA RW4, @RW1+_at); its reads there still weigh for its
+  register, as Softune's allocation shows (NOLCADDRIX4; gold probe
+  gl156 m2, ext arp.c arp_init at -K SIZE; at -O 4 only the ._LINE
+  placement seen at -O 3 is left). gl156 m1 (PDOmGR: RW1 for the
+  destination at -O 4/-K SIZE) is open.
+- -O 4 and -K SIZE: a scratch temporary put in a low local's register
+  that local first sets later, even with a call before that setting and
+  the code's own temporary in that register in the run (both shifted
+  up: RW0's to RW1, RW1's to RW4) (NOTMPVARNC4; ext pdo.c PDOmGR, gold
+  probe gl156 m3; a lone temporary keeps the bar: corpus isr.c
+  tick_isr, lcd.c lcd_send_seg_b).

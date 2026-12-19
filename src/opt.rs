@@ -244,6 +244,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         cond_value_temps(&mut body);
     }
     LC_DONE.with(|m| m.borrow_mut().clear());
+    LC_XW.with(|m| m.borrow_mut().clear());
     LC_LINES.with(|m| m.borrow_mut().clear());
     LC_CONDS.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLCONST").is_err() {
@@ -523,6 +524,8 @@ fn global_dse(body: &mut Stmt) {
 thread_local! {
     /// The locals local_const put constants in place of (emptyhead).
     pub(crate) static LC_DONE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (reads of a pointer put in as an address constant late: their weight, NOLCADDRIX4)
+    pub(crate) static LC_XW: std::cell::RefCell<std::collections::HashMap<VKey, u64>> = Default::default();
     /// The lines of the stores it took the constants from.
     static LC_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// The lines of statements with a ?: it folded (emptyhead).
@@ -833,6 +836,13 @@ fn local_const1(body: &mut Stmt) {
     }
     for (k, c, i, end) in todo {
         let asym = !matches!(c.kind, ExprKind::Const(_));
+        // (-O 4 and -K SIZE: then a second pass putting it in as the base
+        // of a variable index too, those reads still weighed for its register
+        // (NOLCADDRIX4; gold probe gl156 m2, ext arp.c arp_init))
+        let late_ix = asym && std::env::var("NOLCADDRIX4").is_err() && (OPT_LEVEL.with(|l| l.get()) >= 4 || KSIZE_ON.with(|c| c.get()));
+        for pass in 0..(1 + late_ix as usize) {
+        let ixsub = pass == 1;
+        let w0 = if ixsub { lc_wsum(&v[i + 1..end], k) } else { 0 };
         for s in v[i + 1..end].iter_mut() {
             stmt_exprs_mut(s, &mut |e| {
                 walk_mut(e, &mut |x| {
@@ -858,7 +868,9 @@ fn local_const1(body: &mut Stmt) {
                         return false;
                     }
                     // (the base of a variable index kept)
-                    if asym {
+                    // (-O 4 and -K SIZE: put in there too (NOLCADDRIX4;
+                    // gold probe gl156 m2, ext arp.c arp_init))
+                    if asym && !ixsub {
                         if let ExprKind::Bin(BinOp::Add | BinOp::Sub, p, q) = &mut x.kind {
                             let (pp, ix) = if strip_casts(p).ty.is_ptr() || strip_casts(p).ty.is_array() { (p, q) } else { (q, p) };
                             if const_val(strip_casts(ix)).is_none() && mentions(pp, k) {
@@ -932,6 +944,13 @@ fn local_const1(body: &mut Stmt) {
                     })
                 });
             }
+        }
+        if ixsub {
+            let w1 = lc_wsum(&v[i + 1..end], k);
+            if w0 > w1 {
+                LC_XW.with(|m| *m.borrow_mut().entry(k).or_insert(0) += w0 - w1);
+            }
+        }
         }
     }
 }
@@ -1054,6 +1073,25 @@ fn sym_addr0(e: &Expr) -> bool {
 }
 
 /// local_const's address read in a variable index only, the base kept.
+/// k's reads in statements, ten times over per loop level (as the
+/// register weights count them).
+fn lc_wsum(v: &[Stmt], k: VKey) -> u64 {
+    fn go(s: &Stmt, k: VKey, d: u32) -> u64 {
+        let f = 10u64.pow(d.min(6));
+        let n = |e: &Expr| { let mut c = 0u64; crate::ast::walk_expr(e, &mut |y| if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k) { c += 1; }); c };
+        match s {
+            Stmt::Block(v, ..) => v.iter().map(|x| go(x, k, d)).sum(),
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => n(e) * f,
+            Stmt::If(c, a, b, _) => n(c) * f + go(a, k, d) + b.as_ref().map_or(0, |b| go(b, k, d)),
+            Stmt::Switch(c, b, _) => n(c) * f + go(b, k, d),
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => n(c) * f * 10 + go(b, k, d + 1),
+            Stmt::For(i, c, st, b, ..) => i.as_ref().map_or(0, |e| n(e) * f) + (c.as_ref().map_or(0, |e| n(e)) + st.as_ref().map_or(0, |e| n(e))) * f * 10 + go(b, k, d + 1),
+            _ => 0,
+        }
+    }
+    v.iter().map(|s| go(s, k, 0)).sum()
+}
+
 fn false_walk_ix(ix: &mut Expr, k: VKey, c: &Expr) -> bool {
     walk_mut(ix, &mut |x| {
         if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) {
@@ -9844,6 +9882,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             *w.entry(*v).or_insert(0) += f;
         }
     }
+    LC_XW.with(|m| for (k, x) in m.borrow().iter() { if let Some(q) = w.get_mut(k) { *q += x; } });
     // (a post-increment or -decrement used as a value inside && or ||: its
     // old value's copy counted too (NOPOSTVAL; ext D1Ware.c OWReset, gold probe gl78))
     if std::env::var("NOPOSTVAL").is_err() {
@@ -14303,9 +14342,15 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         if std::env::var("NOTMPFIRST").is_err() && w < 4 && !vars.iter().any(|&x| x < 4 && span.get(&Reg::V(x)).map_or(false, |s| s.0 <= sp.1)) {
                             return false;
                         }
+                        // (-O 4 and -K SIZE: neither a bar (NOTMPVARNC4; ext
+                        // pdo.c PDOmGR, gold probe gl156 m3))
+                        let nc4 = std::env::var("NOTMPVARNC4").is_err() && (OPT_LEVEL.with(|l| l.get()) >= 4 || KSIZE_ON.with(|c| c.get()));
                         // (not a register a byte temporary there shares, nor
                         // a low one with a call before the local is set)
-                        if std::env::var("NOTMPVARNC").is_err() && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
+                        // (only where the code's own temporary in that
+                        // register shares the run, both shifted up)
+                        let nc4 = nc4 && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::W(w) && temps.contains(&Reg::W(w)))));
+                        if std::env::var("NOTMPVARNC").is_err() && !nc4 && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
                             return false;
                         }
                         // (only a call on the way to the local: not one in an
@@ -14322,7 +14367,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                 _ => sp.1,
                             }
                         } else { sp.1 };
-                        if std::env::var("NOTMPVARNC").is_err() && w < 4 && body[nc_from..vs.0].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+                        if std::env::var("NOTMPVARNC").is_err() && !nc4 && w < 4 && body[nc_from..vs.0].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
                             return false;
                         }
                         if body[sp.0..vs.0].iter().any(|l| matches!(l, Line::Label(_))) && std::env::var("NOCSBUB").is_ok() || !body[sp.1..vs.0].iter().any(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))) {
