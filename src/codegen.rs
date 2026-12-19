@@ -214,6 +214,8 @@ struct Fn {
     /// ?: temporaries: used so far, and their sizes
     temp_next: usize,
     temp_sizes: Vec<u32>,
+    /// how many of temp_sizes are ?: temporaries (the rest after them)
+    temp_nct: usize,
     /// far copies through helper-computed addresses: the frame below
     /// which their long temporaries lie, and how many; their word
     /// temporary
@@ -5765,6 +5767,7 @@ impl<'a> Gen<'a> {
             copy_temps,
             copy_wtemp,
             temp_sizes: temps.clone(),
+            temp_nct: nct,
             stemp_offs,
             stemp_next: 0,
             ctemp_offs,
@@ -18410,7 +18413,6 @@ impl<'a> Gen<'a> {
         if CONDLA.with(|m| m.borrow().contains(&(e as *const Expr))) {
             eprintln!("INTERNAL: CONDLA temp desync at line {}", e.line);
         }
-        let ctsz_ok = self.level() >= 1;
         let f = self.f.as_mut().unwrap();
         // in reverse order, like the locals
         let k = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
@@ -18433,8 +18435,8 @@ impl<'a> Gen<'a> {
         // pointer, -O 3 unrolled `(a ? 4 : l) | .. - (c ? d : s) * (g ? n :
         // e)`; narrowgen seed 9087))
         let esz = e.ty.size(&self.m).max(2) as u32;
-        if !swap && esz <= 4 && !e.ty.is_float() && ctsz_ok && std::env::var("NOCTSIZE").is_err() && f.temp_next < f.temp_sizes.len() && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != esz {
-            if let Some(j) = (kk + 1..f.temp_sizes.len()).find(|&j| f.temp_sizes[j] == esz) {
+        if !swap && esz <= 4 && !e.ty.is_float() && std::env::var("NOCTSIZE").is_err() && kk < f.temp_nct && f.temp_next < f.temp_nct && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != esz {
+            if let Some(j) = (kk + 1..f.temp_nct).find(|&j| f.temp_sizes[j] == esz) {
                 f.temp_sizes.swap(kk, j);
             }
         }

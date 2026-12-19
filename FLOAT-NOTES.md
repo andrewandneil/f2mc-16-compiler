@@ -3183,3 +3183,14 @@ through the copy as `OR @RW1+4, A`).
   is swapped in (NOCTSIZE; narrowgen seed 9087). Gold probe gl137 (-O 3)
   open: the original hoists more of the unrolled loop into its frame.
   Runtime test smg s30.
+- NOCTSIZE at every level: -O 0 had it too (a long ?: value in the word
+  slot at @RW3+-2, the caller's frame overwritten; narrowgen seed 9185).
+  Only among the ?: temporaries (temp_nct), not the double or pinned ones
+  after them. Runtime test smg s31.
+- Did not assemble (-O 0 seen): a short branch over instructions taken
+  for fewer bytes than they are. Measured with our assembler and sized:
+  `ADD/SUB/AND/OR/XOR ear, A` and the word forms, the family's size
+  (NOSZFAMST; `ADD @RW3+-7, A` 3 bytes, taken for 2); a symbol's
+  displacement as 16 bits (NOSZSYMD16; `MOVEA A, @RW0+_tb` 4, taken for
+  2); a bank prefix before a symbol's address one byte more (NOBNKDSZ;
+  `ADD A, ADB:_g` 5, taken for 2). volgen seed 9142; runtime test smg s32.

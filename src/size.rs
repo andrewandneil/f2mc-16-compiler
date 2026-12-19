@@ -147,6 +147,18 @@ fn sibling(sh: &str) -> Option<u32> {
         if let Some(n) = sibling(&sh.replace("+d8SYM", "+SYM")) {
             return Some(n);
         }
+        // (a symbol's displacement is 16 bits: the +d16 form, or the +d8
+        // one a byte longer, a two-byte short form's general form four
+        // (NOSZSYMD16; measured: MOVEA A, @RW0+_tb four bytes, taken for
+        // two))
+        if std::env::var("NOSZSYMD16").is_err() {
+            if let Some(n) = sibling(&sh.replace("+d8SYM", "+d16")) {
+                return Some(n);
+            }
+            if let Some(n) = sibling(&sh.replace("+d8SYM", "+d8")) {
+                return Some(if n == 2 { 4 } else { n + 1 });
+            }
+        }
     }
     // (a library routine: as a symbol)
     if let Some(r) = sh.strip_prefix("CALLP ") {
@@ -256,6 +268,10 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
                 let k = (0..b.len().saturating_sub(3)).find(|&k| &a[k..k + 3] == "@RW" && (b'4'..=b'7').contains(&b[k + 3]) && b.get(k + 4).map_or(true, |c| *c != b'+'))?;
                 size(op, &format!("{}+0{}", &a[..k + 4], &a[k + 4..]))
             }).map(|n| n + 1)
+        } else if let Some(p) = ["ADB:_", "DTB:_", "SPB:_", "PCB:_"].into_iter().find(|p| args.contains(p)).filter(|_| std::env::var("NOBNKDSZ").is_err()) {
+            // (a bank prefix before a symbol's address: one byte more than
+            // the plain form (NOBNKDSZ; `ADD A, ADB:_g` taken for two))
+            size(op, &args.replacen(&p[..4], "", 1)).map(|n| n + 1)
         } else {
             None
         }
@@ -270,5 +286,17 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
         };
         if std::env::var("NOSZFAM").is_ok() || !args.starts_with("A, ") || args.starts_with("A, #") { return None; }
         rep.iter().filter(|r| **r != op).find_map(|r| sibling(&shape(r, args)).or_else(|| ["DTB:@", "ADB:@", "SPB:@", "PCB:@"].iter().find(|b| args.contains(**b)).and_then(|b| sibling(&shape(r, &args.replace(*b, "@"))).map(|n| n + 1))))
+    }).or_else(|| {
+        // (so too an operation to memory or a register from A, `ADD
+        // @RW3+-7, A`, not measured: the family's form (NOSZFAMST; taken
+        // for two bytes, a short branch over it out of range at -O 0;
+        // volgen seed 9142))
+        let rep: &[&str] = match op {
+            "ADD" | "SUB" | "AND" | "OR" | "XOR" => &["SUB", "ADD", "AND", "OR", "XOR"],
+            "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" => &["SUBW", "ADDW", "ANDW", "ORW", "XORW"],
+            _ => return None,
+        };
+        if std::env::var("NOSZFAMST").is_ok() || !args.ends_with(", A") || args.starts_with("A, ") { return None; }
+        rep.iter().filter(|r| **r != op).find_map(|r| sibling(&shape(r, args)))
     })
 }
