@@ -3237,5 +3237,48 @@ through the copy as `OR @RW1+4, A`).
   address kept in a register, read at the displacement, as for a register
   index (NOFOLDMIDX); in a leaf with one local in RW4, that register RW5
   (NOLEAF1VM); a loop's test counts as in the loop (NOFOLDLTEST). Gold
-  probes gl144 (all match O1/O3/O4), gl145. Open: gl145 b8 labels; gl145
-  O3 (.g address, unrolling).
+  probes gl144 (all match O1/O3/O4), gl145. A loop whose first statement
+  is an if whose arm is a block of two or more ending in a return: no
+  step label taken first, as with one ending in a break (NOPRERET2; gl145
+  b8). Open: gl145 O3 (.g address, unrolling).
+- WRONG CODE fixed (-O 3): a register reloaded into A for a zero test
+  past a bit test's branch, `MOVW RW7, A; BBS g:0, L; MOVW A, RW7; BEQ`:
+  the reload dropped as A unchanged, but BBS sets the zero flag, so BEQ
+  tested the bit. Kept when a conditional branch reads the flags next
+  (NORLBBFLAG; loopgen seed 7015 MEDIUM -O 3, runtime test smg s37).
+- -O 3 labels: an if whose then arm falls out and whose else leaves
+  (returns) numbers its end before the else only outside a loop
+  (NOELASTLOOP; gold probe gl147 e1-e3, e5; ext Terminal.c hextoB; the
+  mod's rpt_send_queued, not in a loop, keeps the rule).
+- Open (-O 3 labels): a switch case holding a loop takes two labels
+  more before the case's own label and two before the exit's (gold probe
+  gl148 h1-h3; h4, no loop, matches; ext opentcp tcp client/server demo
+  event listeners). In the late pass's case numbering, not found yet.
+- Did not assemble (-O 1 up): a byte register local's `e = e ^ k`, k a
+  known constant (`UC f = 56; e = e ^ f`), made the byte form against the
+  word register, `XOR RW1, A`. A byte register local is now computed and
+  stored in all of the byte read-modify-write shortcuts (NORVRMW1;
+  narrowgen seed 9732; runtime tests smg s38, s39).
+- WRONG CODE fixed (-O 1 up): a local set from a plain volatile read
+  and kept in A for its one use next, `x = vg; return (x + 2 + k)`: the
+  store dropped left `vg;`, a read for nothing, which goes to RW0, so the
+  use took A's stale value. The read is now left as a value, into A
+  (NOVOLINA; callgen seed 9742, runtime test smg s40).
+- WRONG CODE fixed (-O 0): `((a ? d : ts[k]) & 63) * ((gs += a) & 15) -
+  ((ts[k] << 3) & (m ? k : a))`, a long: the multiply made its right
+  first and the subtraction kept its left in RL0 over the ?:s, so the ?:
+  temporaries were taken out of their planned order and the long one
+  landed in a word slot at @RW3+-2, over the saved frame pointer (the
+  program ran away). As Softune: a long multiply's left first when it
+  holds a ?: or the right has a side effect (NOMULLFIRST); a long less
+  arithmetic over a ?: spills its left to a planned slot, the right into
+  RL0 (NOCSUBSPL); a load with no ?: is a leaf of that arithmetic
+  (NOCONDARITHLD). Gold probes gl150, gl151 (m6, m7, m9 still differ:
+  a long op= kept in RL2 in a long multiply, a long add over a ?:).
+  narrowgen seed 9703; runtime test smg s41.
+- The same at -O 1 up (n9703 at -O 3, the program ran on past main's
+  return): a long multiply's left first there too (NOMULLFIRST1), and a
+  long + - & | ^ with a ?: on both sides makes its left first, kept in
+  RL0 (NOLCONDBOTH). Softune keeps such ?: values in registers with no
+  temporary at all (gold probes gl150, gl151 at O1/O3): not done.
+  Runtime test smg s42.

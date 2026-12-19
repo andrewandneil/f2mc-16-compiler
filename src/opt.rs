@@ -5031,6 +5031,13 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 }
                 let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                 let bb_between = bitb && pi.map_or(false, |p| out[p + 1..].iter().any(|x| matches!(x, Line::Br(o, _, _) if o.starts_with("BB"))));
+                // (so too past a bit test: its zero flag is the bit's (NORLBBFLAG;
+                // wrong code was: `BBS g:0, L; BEQ16 Lx` tested the bit, not
+                // the register; loopgen seed 7015 MEDIUM -O 3)
+                if bb_between && std::env::var("NORLBBFLAG").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, q, _)) if q.is_empty() && !o.starts_with("BRA")) {
+                    out.push(body[i].clone());
+                    continue;
+                }
                 // (or a zero test of the register just loaded)
                 let zt_between = std::env::var("NORLZT").is_err() && pi.map_or(false, |p| matches!(&out[p], Line::Ins(o, a) if o == "MOVW" && (*a == format!("A, {}", r) || std::env::var("NOZTST").is_err() && !swk && *a == format!("{}, A", r))) && out[p + 1..].iter().any(|x| matches!(x, Line::Br(..))));
                 let prev = if cmp_between || bb_between || zt_between { pi.map(|p| &out[p]) } else { prev };
@@ -8268,6 +8275,23 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     let mut d2 = dead.clone();
     ROW_KEEP.with(|m| for k in m.borrow().iter() { d2.remove(k); });
     for k in &nar_keep { d2.remove(k); }
+    // (a value kept in A from a plain volatile read: the read left as a
+    // value, not a read for nothing, which goes to RW0 (NOVOLINA; wrong code
+    // was: `x = vg; return x + 2` added A's stale value; callgen seed 9742))
+    if std::env::var("NOVOLINA").is_err() {
+        stmt_exprs_mut(body, &mut |e| {
+            if let ExprKind::Assign(None, l, r) = &mut e.kind {
+                if let ExprKind::Var(v) = &strip_casts(l).kind {
+                    let vol = r.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&r.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0);
+                    if in_a.contains(&vkey(v)) && d2.contains(&vkey(v)) && vol && matches!(r.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_)) {
+                        let (ty, line) = (r.ty.clone(), r.line);
+                        let x = (**r).clone();
+                        **r = Expr { kind: ExprKind::Cast(Box::new(x), true), ty, line };
+                    }
+                }
+            }
+        });
+    }
     drop_dead(body, &d2);
     // (a dead local set inside an expression: its value used as it is)
     if std::env::var("NODEADIN").is_err() {
