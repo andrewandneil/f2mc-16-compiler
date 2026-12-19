@@ -3494,3 +3494,21 @@ through the copy as `OR @RW1+4, A`).
   was wrong where the allocator moved the address pair to RL3 and the
   push still named RW4 and RW5: smg s69, arrgen a7651 -K SPEED)
   (NORLVALREN).
+- Fixed wrong code at -O 1 and up (all models): a local aggregate
+  initialised from its constant image (`MOVW RW0, #n ; MOVSI`) counted RW0
+  down to 0 while a kept copy of a parameter was there (`f(int k) { char
+  a[4] = {..}; .. k + k ..}`); RW0 is now saved round the copy for a
+  parameter, or a kept value with no lines known, too (NODECLRW0P; smg
+  s70; localgen, a new generator of local arrays, switches, shifts and
+  division, found it in 15 of 60 programs).
+- Fixed a build failure at -O 4/-K SPEED: a switch with no default whose
+  case breaks were threaded (a lone break's label dropped, later numbers
+  moved down) kept the old name for its label for none, so the jump to
+  it went to a label never placed (E4305L); the name is now moved down
+  with the others (NOTHRND; localgen l7827).
+- Fixed wrong code at -K SPEED: a temporary was given a high local's
+  register where that local was set afresh inside the temporary's own
+  span (the gap rule took the next setting as "after"), so
+  `a[i] / (k % 4 + 1)` lost the element to the inline remainder's local;
+  the setting must now come at or after the span's end (NOSEGGAPIN; smg
+  s71, localgen l7803, l7812, l7823, l7838, l7856).

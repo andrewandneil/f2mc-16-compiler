@@ -452,6 +452,8 @@ pub struct Gen<'a> {
     var_lines: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, (u32, u32)>,
     /// Kept scaled indexes whose symbol was added in place, by line (NOCSBLD4TWICE).
     csb_added: std::collections::HashSet<(*const std::cell::RefCell<crate::ast::Var>, u32)>,
+    /// Label numbers thread_ph dropped (the later ones moved down by one).
+    thr_dropped: Vec<u32>,
     /// The locals set by the plain statements just before this one.
     block_defs: Vec<*const std::cell::RefCell<crate::ast::Var>>,
     loop_defs: Vec<*const std::cell::RefCell<crate::ast::Var>>,
@@ -1016,6 +1018,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             ix_var: None,
             var_lines: Default::default(),
             csb_added: Default::default(),
+            thr_dropped: vec![],
             block_defs: vec![],
             loop_defs: vec![],
             cond_defs: HashMap::new(),
@@ -1659,6 +1662,7 @@ impl<'a> Gen<'a> {
             let k = if aj { (i + 1..self.out.len()).find(|&k| matches!(self.out[k], Line::Label(_))).unwrap_or(self.out.len()) } else { i + 1 };
             self.out.drain(i..k);
             let k: u32 = xe[2..].parse().unwrap();
+            self.thr_dropped.push(k);
             let ren = |t: &mut String, x: &str| {
                 if *t == xe {
                     *t = x.to_string();
@@ -8437,7 +8441,12 @@ impl<'a> Gen<'a> {
                         // used after it: saved round it, as a struct copy
                         // (NODECLRW0; ext init.c setNodeId))
                         let ln = *line;
-                        let save = std::env::var("NODECLRW0").is_err() && self.level() >= 1 && self.reg_vars.iter().any(|(k, r)| *r == 0 && matches!(self.var_lines.get(k), Some((a, u)) if *a < ln && *u > ln));
+                        // (a parameter too, set at entry, and a kept value
+                        // with no lines known (a parameter's copy) (NODECLRW0P;
+                        // wrong code before: `f(int k) { char a[4] = {..};
+                        // .. k + k ..}`, k in RW0 counted down to 0 by the
+                        // copy))
+                        let save = std::env::var("NODECLRW0").is_err() && self.level() >= 1 && self.reg_vars.iter().any(|(k, r)| *r == 0 && match self.var_lines.get(k) { Some((a, u)) => (*a < ln || std::env::var("NODECLRW0P").is_err() && unsafe { &**k }.borrow().param) && *u > ln, None => std::env::var("NODECLRW0P").is_err() });
                         if save {
                             self.emit("MOVW", "A, RW0");
                             self.emit("PUSHW", "A");
@@ -9945,6 +9954,7 @@ impl<'a> Gen<'a> {
                 } else {
                     lnodef
                 };
+                self.thr_dropped.clear();
                 let lbrk = match lbrk {
                     Some(ph) if ph == "L_69998" => {
                         if self.out[own..].iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == ph)) {
@@ -9963,6 +9973,20 @@ impl<'a> Gen<'a> {
                     }
                     l => l,
                 };
+                // (the label for none renumbered as the threading moved the
+                // later labels down (NOTHRND; a build failure before: its
+                // jump renamed, the name here not, the label left out))
+                let lnodef = if std::env::var("NOTHRND").is_err() && !self.thr_dropped.is_empty() {
+                    match lnodef.strip_prefix("L_").and_then(|m| m.parse::<u32>().ok()) {
+                        Some(mut m) if m < 50000 => {
+                            for k in std::mem::take(&mut self.thr_dropped) {
+                                if m > k { m -= 1; }
+                            }
+                            format!("L_{}", m)
+                        }
+                        _ => lnodef,
+                    }
+                } else { lnodef };
                 // (a default of its own, the label for none never jumped to:
                 // not numbered, not placed)
                 let nd_unused = late_nd && !nd_first && std::env::var("NOLATENDU").is_err() && ldef.is_some() && ({

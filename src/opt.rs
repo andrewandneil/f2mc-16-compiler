@@ -14246,6 +14246,13 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 if !matches!(&body[nw], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX") && a.starts_with(&format!("{}, ", tok)) && !a[tok.len()..].contains(&tok)) {
                     return false;
                 }
+                // (set afresh only once the value is done with: not inside
+                // the segment, the value still wanted after (NOSEGGAPIN;
+                // wrong code at -K SPEED: `a[i] / (k % 4 + 1)`, the element
+                // kept in RW5 and the inline remainder's local set there))
+                if nw < sp.1 && std::env::var("NOSEGGAPIN").is_err() {
+                    return false;
+                }
                 if body[sp.0..nw].iter().any(|l| matches!(l, Line::Br(..)) || matches!(l, Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("RET") || o.starts_with("JMP"))) {
                     return false;
                 }
