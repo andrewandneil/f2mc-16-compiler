@@ -3746,3 +3746,24 @@ through the copy as `OR @RW1+4, A`).
     while reducing f11163). Now E4016C "undefined label `x' is used as
     destination" at the function's closing brace, as Softune (NOE4016C;
     gold probe w6).
+- Fixed from narrowgen batch ng14 (seeds 11761-11880):
+  - wrong code, -O 1 and up: `e = gi & (*ps - m); gl = e & 2047;`, e a
+    signed char, m a long: e carried in A to its one reader, its value
+    the store's implicit narrowing; the reader's promotion, another
+    implicit cast, was stripped with it and the long's low word masked.
+    The narrowing of a long is now made explicit (NOSUBNAR; smg s115,
+    n11873). A word's is left: those paths keep it, and made explicit a
+    switch compares the byte by CMP where gold has CMPW (mod
+    cd2_key_map).
+- Fixed from narrowgen batch ng15 (seeds 11881-12000):
+  - wrong code, every level: `(*ps = (SC)(b &= c)) > -1`, b unsigned:
+    the value kept for the compare was b's, zero-extended; the cast to
+    the destination's signedness was not applied (gold: EXT, probe w7).
+    Now extended as the destination on the pointer-store path that
+    keeps the value, and in store_value's byte branch (NOPWRESGN; smg
+    s116, n11957).
+- Fixed from narrowgen batch ng16 (seeds 12001-12120):
+  - wrong code, -O 1 and up: `SC e = -43; UC f; f = e; return f + f`
+    gave -86: the constant carried through a cast of the same size and
+    the other signedness kept its old sign (NOCVRESGN, with NOCVNARROW
+    in const_val; smg s117, n12020).

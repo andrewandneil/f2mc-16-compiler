@@ -25214,7 +25214,17 @@ impl<'a> Gen<'a> {
                     self.ev(x);
                     self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
                 }
-                (None, None) if self.byte_val(r) => self.ev(r),
+                (None, None) if self.byte_val(r) => {
+                    self.ev(r);
+                    // (a cast byte of the other signedness, an assignment's
+                    // or the like: extended as the target (NOPWRESGN))
+                    if std::env::var("NOPWRESGN").is_err() {
+                        if let ExprKind::Cast(x, _) = &r.kind {
+                            let x = x.clone();
+                            self.byte_resign(&x, ty);
+                        }
+                    }
+                }
                 (None, None) => self.ev_narrow(r, ty),
             }
             self.narrow_loads = n;
@@ -29341,6 +29351,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         let again = self.is_simple(r) && !vol && r.ty.size(&self.m) == sz && !matches!(r.kind, ExprKind::Cast(..));
                         let v = if r.ty.size(&self.m) == sz { r.clone() } else { Expr { line: r.line, ty: ty.unqual(), kind: ExprKind::Cast(Box::new(r.clone()), true) } };
                         if sz == 1 && !self.byte_val(&v) { self.ev_narrow(&v, &ty); } else { self.ev(&v); }
+                        // (a byte of the other signedness cast to the
+                        // destination's: extended as the destination
+                        // (NOPWRESGN; wrong code before: `(*ps = (SC)(b &=
+                        // c)) > -1`, b unsigned, compared zero-extended;
+                        // narrowgen n11957; gold EXT)
+                        if sz == 1 && std::env::var("NOPWRESGN").is_err() {
+                            if let ExprKind::Cast(x, _) = &v.kind {
+                                let x = x.clone();
+                                self.byte_resign(&x, &ty);
+                            }
+                        }
                         let k = if again { 0 } else {
                             let k = self.to_reg();
                             if self.level() == 0 || self.reg_only() { self.emit("MOVW", &format!("A, RW{}", k)); }

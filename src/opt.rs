@@ -4224,7 +4224,11 @@ fn const_val(e: &Expr) -> Option<i64> {
         // (a cast to a narrower integer: the value it gives (NOCVNARROW;
         // wrong code before: `UC f; int n = 256; f = n; return n + f`, f
         // read as 256; narrowgen n11254))
-        ExprKind::Cast(x, _) if e.ty.is_integer() && !e.ty.is_ptr() && x.ty.is_integer() && !x.ty.is_ptr() && e.ty.size(&Default::default()) < x.ty.size(&Default::default()) && std::env::var("NOCVNARROW").is_err() => {
+        // (so too one of the same size, the other signedness (NOCVRESGN;
+        // wrong code before: `SC e = -43; UC f; f = e; return f + f`
+        // gave -86; narrowgen n12020))
+        ExprKind::Cast(x, _) if e.ty.is_integer() && !e.ty.is_ptr() && x.ty.is_integer() && !x.ty.is_ptr() && (e.ty.size(&Default::default()) < x.ty.size(&Default::default())
+            || std::env::var("NOCVRESGN").is_err() && e.ty.size(&Default::default()) == x.ty.size(&Default::default()) && e.ty.size(&Default::default()) <= 2 && e.ty.is_signed() != x.ty.is_signed()) && std::env::var("NOCVNARROW").is_err() => {
             let c = const_val(x)?;
             Some(match (e.ty.size(&Default::default()), e.ty.is_signed()) {
                 (1, true) => c as i8 as i64, (1, false) => c as u8 as i64,
@@ -8293,6 +8297,22 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                     let mut v = (**r).clone();
                     if v.ty.size(&Default::default()) != l.ty.size(&Default::default()) || v.ty.is_signed() != l.ty.is_signed() {
                         v = Expr { kind: ExprKind::Cast(Box::new(v), true), ty: l.ty.clone(), line: r.line };
+                    }
+                    // (a store's own narrowing to an integer: made explicit,
+                    // so that a reader's promotion, an implicit cast over
+                    // it, is not stripped together with it (NOSUBNAR; wrong
+                    // code before: `e = gi & (*ps - m); gl = e & 2047;`, e
+                    // a signed char, the long's low word masked; narrowgen
+                    // n11873))
+                    if std::env::var("NOSUBNAR").is_err() && l.ty.is_integer() && {
+                        let c = strip_casts(&v);
+                        // (a long's: a word's narrowing is kept by the
+                        // word paths; made explicit it would be compared
+                        // as a byte in a switch (mod cd2_key_map))
+                        c.ty.is_integer() && c.ty.size(&Default::default()) == 4 && c.ty.size(&Default::default()) > l.ty.size(&Default::default())
+                    } {
+                        let c = strip_casts(&v).clone();
+                        v = Expr { kind: ExprKind::Cast(Box::new(c), false), ty: l.ty.clone(), line: r.line };
                     }
                     subst.insert(k, v);
                     let line = e.line;
