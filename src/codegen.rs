@@ -453,6 +453,8 @@ pub struct Gen<'a> {
     ix_var: Option<u8>,
     /// Optimized: each kept local's first setting line and last reading line.
     var_lines: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, (u32, u32)>,
+    /// each local's first read, by line (a plain store's target not a read)
+    var_first_read: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, u32>,
     /// Kept scaled indexes whose symbol was added in place, by line (NOCSBLD4TWICE).
     csb_added: std::collections::HashSet<(*const std::cell::RefCell<crate::ast::Var>, u32)>,
     /// far data: `sym[i] = call(.. ?: ..)`'s index slot, per statement
@@ -1024,6 +1026,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             far_member_used: false,
             ix_var: None,
             var_lines: Default::default(),
+            var_first_read: Default::default(),
             csb_added: Default::default(),
             fixc_slots: Default::default(),
             thr_dropped: vec![],
@@ -4735,6 +4738,7 @@ impl<'a> Gen<'a> {
             }
             self.in_a_wide = wide;
             self.var_lines = crate::opt::def_use_lines(&body, &flocals, &dead);
+            self.var_first_read = crate::opt::first_read_lines(&body);
             self.csb_added.clear();
             // (a local whose constant was carried past a one-exit switch:
             // still read where the source reads it)
@@ -8631,6 +8635,15 @@ impl<'a> Gen<'a> {
                 // (a constant test: the live arm only, the test's line after
                 // the arm's first branch, or after the arm)
                 let ExprKind::Const(v) = c.kind else { unreachable!() };
+                // (the loop body's first if, its break's label to be numbered
+                // mid-if: not left for the next if, which would name the
+                // label anew past a jump to it (NOLITBRK; a build failure
+                // before: `if (y != K || !(56 >= 83)) break; if (u > 186)
+                // break;`, flowgen f11163))
+                if std::env::var("NOLITBRK").is_err() {
+                    self.brk_mid = false;
+                    self.brk_aft = false;
+                }
                 // (another such if next: this one's line, or the one held
                 // before it, held for that one's (NOLITHOLD; gold probes gl27,
                 // gl28, ext global.c InitProgrammVar))
@@ -12837,6 +12850,18 @@ impl<'a> Gen<'a> {
                     live |= self.var_lines.get(&crate::opt::vkey(v)).map_or(true, |(_, u)| *u > bend || *u == bend && std::env::var("NOREMLIVE").is_err());
                 });
                 live
+            });
+            // (in another loop, the counter read before this one: read
+            // again on that loop's next round (NOREMOUTER; wrong code
+            // before: `do { c += g[i & 7]; for (i = 0; i < 7; i++) { } }
+            // while (...)` at -O 4 left i at 6; flowgen f11210))
+            let nested = !self.f.as_ref().unwrap().conts.is_empty();
+            let live = live || std::env::var("NOREMOUTER").is_err() && nested && step.map_or(false, |st| {
+                let mut r = false;
+                crate::ast::walk_expr(st, &mut |e| if let ExprKind::Var(v) = &e.kind {
+                    r |= self.var_first_read.get(&crate::opt::vkey(v)).map_or(false, |f| *f < cline);
+                });
+                r
             });
             let st = if live { step } else { None };
             self.unr_copy_late(1, &mut |me: &mut Self| {

@@ -7872,6 +7872,28 @@ pub fn def_use_lines(body: &Stmt, locals: &[VarRef], dead: &std::collections::Ha
     m
 }
 
+/// Each local's first read, by line: a plain store's target not counted.
+pub fn first_read_lines(body: &Stmt) -> std::collections::HashMap<VKey, u32> {
+    let mut m: std::collections::HashMap<VKey, u32> = Default::default();
+    each_expr(body, &mut |e| {
+        let mut targets: Vec<*const Expr> = Vec::new();
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(None, l, _) = &x.kind {
+                targets.push(strip_casts(l) as *const Expr);
+            }
+        });
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Var(v) = &x.kind {
+                if !targets.contains(&(x as *const Expr)) {
+                    let en = m.entry(vkey(v)).or_insert(u32::MAX);
+                    *en = (*en).min(x.line);
+                }
+            }
+        });
+    });
+    m
+}
+
 pub fn each_expr(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
     match s {
         Stmt::Expr(e) => f(e),

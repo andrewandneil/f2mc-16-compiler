@@ -3730,3 +3730,19 @@ through the copy as `OR @RW1+4, A`).
     product reads it, whose helper takes the right operand in RL2:
     `m % 1000L` gave m % m. Not RL2 then (NOLPSDIV; smg s112, fltgen
     f10394, COMPACT).
+- Fixed from flowgen batch fl5 (seeds 11161-11280):
+  - assembly failed, -O 1 and up: a loop body's first if decided by a
+    constant (`a || !(56 >= 83)`, NOLITIF) left its break to name the
+    loop's exit, and the next if, taking the mid-if numbering meant for
+    the first, named the exit anew past that jump (an undefined label).
+    The constant if now takes it (NOLITBRK; smg s113, f11163).
+  - wrong code, -O 3 and up: an unrolled counted loop's one copy left
+    over kept its step only when the counter was read after the loop's
+    last line; read before it in an enclosing loop it is read again on
+    that loop's next round. Gold keeps the step (probe w5). Now kept
+    when the loop is nested and the counter is read before it
+    (NOREMOUTER; smg s114, f11210).
+  - a goto to an undefined label was accepted without an error (found
+    while reducing f11163). Now E4016C "undefined label `x' is used as
+    destination" at the function's closing brace, as Softune (NOE4016C;
+    gold probe w6).

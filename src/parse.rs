@@ -1153,6 +1153,34 @@ impl<'a> Parser<'a> {
         let close_line = self.line();
         self.expect("}");
         self.scopes.pop();
+        // (a goto to a label the function does not have: an error at its
+        // closing brace, as FCC907S (NOE4016C))
+        if std::env::var("NOE4016C").is_err() {
+            fn labels(s: &Stmt, gotos: &mut Vec<Rc<str>>, defs: &mut Vec<Rc<str>>) {
+                match s {
+                    Stmt::Goto(n, _) => gotos.push(n.clone()),
+                    Stmt::Label(n, _) => defs.push(n.clone()),
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| labels(x, gotos, defs)),
+                    Stmt::If(_, a, b, _) => {
+                        labels(a, gotos, defs);
+                        if let Some(b) = b { labels(b, gotos, defs); }
+                    }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => labels(b, gotos, defs),
+                    _ => {}
+                }
+            }
+            let (mut gotos, mut defs) = (Vec::new(), Vec::new());
+            labels(&body, &mut gotos, &mut defs);
+            let mut told: Vec<Rc<str>> = Vec::new();
+            for g in gotos {
+                if !defs.contains(&g) && !told.contains(&g) {
+                    let f = self.files.get(self.file() as usize).cloned().unwrap_or_default();
+                    eprintln!("*** {}({}) E4016C: undefined label `{}' is used as destination", f, close_line, g);
+                    self.unit.errors += 1;
+                    told.push(g);
+                }
+            }
+        }
         let func = Func {
             var: v,
             params: std::mem::take(&mut self.params),
