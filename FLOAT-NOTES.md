@@ -3512,3 +3512,20 @@ through the copy as `OR @RW1+4, A`).
   `a[i] / (k % 4 + 1)` lost the element to the inline remainder's local;
   the setting must now come at or after the span's end (NOSEGGAPIN; smg
   s71, localgen l7803, l7812, l7823, l7838, l7856).
+- Fixed wrong code at -O 3 and up: a case whose only statement was dead
+  (`case 1: t = ..; break;`) had its label threaded to the switch's end,
+  and its jump was dropped with it even when the case before fell into it,
+  so that case ran on into the next one; the jump is now kept when the
+  label is reached by falling in (NOTHRFALL; smg s73, localgen l7865).
+- Fixed a build failure at -O 1 and up: `if (!(a && b)) break;` as a
+  loop's last test took the then-after-else rule, whose then label is a
+  placeholder never placed, but the chain under the `!` jumps to it
+  (E4305L L_99999); the rule now also leaves out a chain under `!`
+  (NOTANOTCH; smg s75; flowgen, a new control-flow generator, f8134).
+- Fixed wrong code at -O 3 and up: a rotated while loop whose test holds
+  a ?: took new ?: temporaries for its bottom test, so every later ?: in
+  the function used the next planned slot, of the wrong size (a long over
+  a saved address, and over the saved frame pointer); the bottom test
+  now reuses the entry test's (NOWGTMP; smg s74, flowgen f8137). The
+  original keeps that ?: in no frame slot at all here, so this function
+  still differs from it.

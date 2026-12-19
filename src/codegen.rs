@@ -1638,6 +1638,12 @@ impl<'a> Gen<'a> {
         if after_jump && std::env::var("NOTHRDEAD").is_err() {
             let k = (j + 1..self.out.len()).find(|&k| matches!(self.out[k], Line::Label(_))).unwrap_or(self.out.len());
             self.out.drain(i..k);
+        } else if std::env::var("NOTHRFALL").is_err() && matches!(self.out[..i].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(..))) {
+            // (reached by falling in from the case before: only the label
+            // goes, the jump kept for that case (NOTHRFALL; wrong code at
+            // -O 3: `case 0: a[i] = 0; case 1: t = ..; break; case 2: ..`,
+            // case 1's dead store gone, case 0 ran on into case 2))
+            self.out.remove(i);
         } else {
         self.out.remove(j);
         self.out.remove(i);
@@ -8901,6 +8907,10 @@ impl<'a> Gen<'a> {
                         // gold probe sl s1; ext strlen))
                         || std::env::var("NOTHENAFTF").is_err() && self.ta_last.last().is_some_and(|t| t.is_some()) && self.ta_first.contains(&(s as *const Stmt)))
                     && !matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))
+                    // (nor a chain under a not, its tests jumping to the then
+                    // arm too (NOTANOTCH; a build failure before: the jump
+                    // to L_99999, `if (!(a && b)) break;`))
+                    && !(std::env::var("NOTANOTCH").is_err() && { let mut x = strip_casts(c); while let ExprKind::Un(UnOp::LNot, y) = &x.kind { x = strip_casts(y); } matches!(x.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) })
                     && matches!(&**a, Stmt::Return(..) | Stmt::Break(_));
                 let lthen = if keepj || then_aft { "L_99999".to_string() } else { self.new_label() };
                 // (an else made by moving a store into it: its label given
@@ -11213,6 +11223,11 @@ impl<'a> Gen<'a> {
         } else {
             None
         };
+        // (the test's ?: temporaries: the entry test's again at the bottom
+        // (NOWGTMP; wrong code at -O 3 before: the bottom test took the
+        // next planned slots, a later `acc += c ? a : b` its long in the
+        // address's slot and over the saved frame pointer; flowgen f8137))
+        let guard_tn = if guard.is_some() && std::env::var("NOWGTMP").is_err() { self.f.as_ref().map(|f| f.temp_next) } else { None };
         if let Some(g) = &guard {
             for _ in 0..std::mem::take(&mut self.gandk_owe) {
                 let _ = self.new_label();
@@ -12035,7 +12050,11 @@ impl<'a> Gen<'a> {
                 let n0 = self.label_n;
                 n0_bottom = n0;
                 self.ltest = true;
+                let cur_tn = guard_tn.and_then(|t| self.f.as_mut().map(|f| { let c0 = f.temp_next; f.temp_next = t; c0 }));
                 self.cond_with(c, true, &lbody, &lend);
+                if let (Some(c0), Some(f)) = (cur_tn, self.f.as_mut()) {
+                    f.temp_next = c0;
+                }
                 self.ltest = false;
                 self.pd_loop = false;
                 // (-O 3, late: a guarded loop left by a break, a known-true lead
