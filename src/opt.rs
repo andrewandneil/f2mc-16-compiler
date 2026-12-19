@@ -13336,7 +13336,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             }
             bad
         };
-        if ok && !hlp && !over {
+        // (nor with a line kept in place on RL2, RW4 or RW5, a helper's
+        // operand set there, RL0 moved onto it (NOFARUPFIXD; wrong code
+        // before: `-p / 4.0f`, the negated left moved onto the divisor;
+        // fltgen f9427))
+        let pinned = std::env::var("NOFARUPFIXD").is_err() && (0..body.len()).any(|i| fixed[i] && matches!(&body[i], Line::Ins(_, a) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::L(2) | Reg::W(4) | Reg::W(5)))));
+        if ok && !hlp && !over && !pinned {
             for (i, l) in body.iter_mut().enumerate() {
                 if fixed[i] { continue; }
                 if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
@@ -13976,6 +13981,54 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         }
         temps.retain(|r| !halves.iter().any(|(w, _)| w == r));
     }
+    // (a word of a moved pair written alone elsewhere, but read as the
+    // pair's half after a setting of the pair: those reads the pair's,
+    // moved with it, the rest the word's own (NOPAIRHALFP; wrong code
+    // before: -K SIZE LARGE `fa[k & 3] = cl(x); .. cl(fa[k & 3])`, the
+    // element's bank and offset read from RW7 and RW4 after RL0 went to
+    // RL3; fltgen f9452))
+    let mut phalves: Vec<(Reg, Reg, std::collections::HashSet<usize>)> = vec![];
+    if std::env::var("NOPAIRHALF").is_err() && std::env::var("NOPAIRHALFP").is_err() {
+        for &r in temps.iter() {
+            let Reg::W(k) = r else { continue };
+            let l = Reg::L(k / 2);
+            if !temps.contains(&l) || k >= 4 { continue; }
+            let mut owned: std::collections::HashSet<usize> = Default::default();
+            // (whose value the word holds: the pair's, its own, unknown)
+            let mut st = 0u8;
+            let mut bad = false;
+            for (i, ln) in body.iter().enumerate() {
+                match ln {
+                    Line::Label(_) | Line::Br(..) => st = 0,
+                    Line::Ins(o, a) => {
+                        if fixed[i] { continue; }
+                        let ts = reg_tokens(a);
+                        let has_r = ts.iter().any(|t| t.2 == r);
+                        let has_l = ts.iter().any(|t| t.2 == l);
+                        if ts.iter().any(|t| matches!(t.2, Reg::B(_))) && (has_r || has_l) { bad = true; }
+                        let wn = reg_name(r);
+                        let ln_ = reg_name(l);
+                        let w_alone = has_r && (a.starts_with(&format!("{}, ", wn)) || a == &wn || o.starts_with("XCH") || o.starts_with("POP"));
+                        let l_write = has_l && a.starts_with(&format!("{}, ", ln_)) && o.starts_with("MOV");
+                        if has_r && !w_alone && st == 1 { owned.insert(i); }
+                        if has_r && st == 1 && w_alone { st = 2; }
+                        if l_write { st = 1; } else if w_alone { st = 2; } else if has_l && st != 1 { st = 0; }
+                    }
+                    _ => {}
+                }
+            }
+            // (only when the word is also its own somewhere: else NOPAIRHALF's)
+            let own_too = body.iter().enumerate().any(|(i, ln)| !fixed[i] && !owned.contains(&i) && matches!(ln, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == r)));
+            if !bad && !owned.is_empty() && own_too {
+                let e = span.get_mut(&l).unwrap();
+                for &i in &owned {
+                    e.0 = e.0.min(i);
+                    e.1 = e.1.max(i);
+                }
+                phalves.push((r, l, owned));
+            }
+        }
+    }
     // (a pair set afresh in several places, each setting moved on its own:
     // its halves read in a setting's extent moved with that setting
     // (NOLSEGHALF; wrong code before: mrc-rtl far-cond-store-rl3, strtod's
@@ -13989,6 +14042,14 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             let (Reg::W(k), true) = (*w, *pl == l) else { continue };
             for i in sp.0..=sp.1 {
                 if !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *w)) {
+                    posmap.entry(i).or_default().push((*w, Reg::W(2 * m + (k & 1))));
+                }
+            }
+        }
+        for (w, pl, owned) in &phalves {
+            let (Reg::W(k), true) = (*w, *pl == l) else { continue };
+            for i in sp.0..=sp.1 {
+                if owned.contains(&i) {
                     posmap.entry(i).or_default().push((*w, Reg::W(2 * m + (k & 1))));
                 }
             }
@@ -14027,7 +14088,9 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             matches!(&body[i], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOVEA") && a.starts_with(&format!("{}, ", wn)) && !reg_tokens(&a[wn.len()..]).iter().any(|t| t.2 == w || t.2 == *r))
         };
         let half = |q: Reg| halves.iter().any(|(w, l)| *w == q && *l == *r);
-        let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && (wwrite(i) || matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r || half(t.2))))).collect();
+        let pown = |i: usize| phalves.iter().any(|(_, l, o)| *l == *r && o.contains(&i));
+        let wown = |i: usize| phalves.iter().any(|(w, _, o)| *w == *r && o.contains(&i));
+        let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && !wown(i) && (wwrite(i) || pown(i) || matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r || half(t.2))))).collect();
         let name = reg_name(*r);
         let mut segs: Vec<(usize, usize)> = vec![];
         for &i in &pos {
@@ -14757,7 +14820,11 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     // taken, the call changed it))
                     let xcf = std::env::var("NOXCFRAME").is_err();
                     let crosses = |s: (usize, usize)| xcf && body[(s.0 + 1).min(s.1)..s.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                    // (nor a stretch where its halves are read: those reads
+                    // would stay on the words (NOFTFHALF))
                     let plain = |s: (usize, usize)| (s.0..=s.1).filter(|&i| !fixed[i]).all(|i| match &body[i] {
+                        _ if std::env::var("NOFTFHALF").is_err() && (phalves.iter().any(|(_, pl, o)| pl == r && o.contains(&i))
+                            || matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| halves.iter().any(|(w, pl)| pl == r && *w == t.2)))) => false,
                         Line::Ins(o, a) if reg_tokens(a).iter().any(|t| t.2 == *r) => matches!(r, Reg::L(l) if o == "MOVL" && (*a == format!("RL{}, A", l) || *a == format!("A, RL{}", l))),
                         Line::Br(_, a, _) => !reg_tokens(a).iter().any(|t| t.2 == *r),
                         _ => true,
@@ -14845,7 +14912,16 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             let ps: Vec<usize> = segs.iter().flat_map(|s| s.0..=s.1).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
                             let shape = ps.iter().all(|&i| matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && (*a == format!("{}, A", nm) || *a == format!("A, {}", nm))));
                             let fdef = ps.iter().any(|&i| matches!(&body[i], Line::Ins(_, a) if *a == format!("{}, A", nm)) && i > 0 && matches!(&body[i - 1], Line::Ins(o, a) if o == "CALLP" && (a.starts_with('F') || a.ends_with("TOF"))));
-                            if !ps.is_empty() && shape && (fdef || xcall) {
+                            // (not a pair whose halves are read there: those
+                            // reads would be left on the words (NOFTFHALF;
+                            // wrong code before: -K SIZE LARGE, a far
+                            // element's address held in the frame, its bank
+                            // and offset read from RW1 and RW7; fltgen f10065))
+                            let hread = std::env::var("NOFTFHALF").is_err() && segs.iter().flat_map(|s| s.0..=s.1).any(|i| {
+                                !fixed[i] && (phalves.iter().any(|(_, pl, o)| pl == r && o.contains(&i))
+                                    || matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| halves.iter().any(|(w, pl)| pl == r && *w == t.2))))
+                            });
+                            if !ps.is_empty() && shape && !hread && (fdef || xcall) {
                                 ftemp.push(ps);
                                 continue;
                             }
@@ -15002,6 +15078,26 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         let Reg::W(k) = w else { continue };
         if let Some(Reg::L(m)) = map.get(l).copied() {
             map.insert(*w, Reg::W(2 * m + (k & 1)));
+        }
+    }
+    // (a partial half's reads: where the pair went, or left with the pair
+    // if it stayed; not with the word's own place (NOPHALFMAP; wrong code
+    // before: a pair given a register saved about calls, its bank read from
+    // the word's register; miscgen m8304 LARGE))
+    if std::env::var("NOPHALFMAP").is_err() {
+        for (w, l, owned) in &phalves {
+            let Reg::W(k) = w else { continue };
+            let to = match map.get(l).copied() {
+                Some(Reg::L(m)) => Reg::W(2 * m + (k & 1)),
+                None => *w,
+                Some(_) => continue,
+            };
+            for &i in owned {
+                let e = posmap.entry(i).or_default();
+                if !e.iter().any(|x| x.0 == *w) {
+                    e.push((*w, to));
+                }
+            }
         }
     }
     for v in vars {

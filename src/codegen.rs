@@ -452,6 +452,9 @@ pub struct Gen<'a> {
     var_lines: std::collections::HashMap<*const std::cell::RefCell<crate::ast::Var>, (u32, u32)>,
     /// Kept scaled indexes whose symbol was added in place, by line (NOCSBLD4TWICE).
     csb_added: std::collections::HashSet<(*const std::cell::RefCell<crate::ast::Var>, u32)>,
+    /// far data: `sym[i] = call(.. ?: ..)`'s index slot, per statement
+    /// (NOFIXCOND)
+    fixc_slots: std::collections::HashMap<*const Expr, i32>,
     /// Label numbers thread_ph dropped (the later ones moved down by one).
     thr_dropped: Vec<u32>,
     /// The locals set by the plain statements just before this one.
@@ -1018,6 +1021,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             ix_var: None,
             var_lines: Default::default(),
             csb_added: Default::default(),
+            fixc_slots: Default::default(),
             thr_dropped: vec![],
             block_defs: vec![],
             loop_defs: vec![],
@@ -5308,6 +5312,13 @@ impl<'a> Gen<'a> {
                     self.promoted.clear();
                     self.var_keep = flocals.clone();
                     self.reg_vars = crate::opt::allocate(&body, &flocals, &self.dead_locals);
+                    // (the float values' temporaries, made early, still in
+                    // the body: their frame places (NOFCSEFB; wrong code
+                    // before: a double shared value at @RW3+0, over the
+                    // saved frame link; fltgen f10014))
+                    if std::env::var("NOFCSEFB").is_err() {
+                        self.frame_tmps = crate::fcse::temps();
+                    }
                     break;
                 }
             }
@@ -5440,6 +5451,23 @@ impl<'a> Gen<'a> {
         let nct = temps.len();
         for _ in &dfront {
             temps.push(8);
+        }
+        // (far data: `sym[i] = call(..)` with a ?: in an argument: the
+        // index kept in a frame word below the ?:'s, not in RL0, which the
+        // argument's code takes (NOFIXCOND; wrong code before: fltgen
+        // f9408 LARGE; gold probe g3, g5))
+        self.fixc_slots.clear();
+        if self.m.far_data && std::env::var("NOFIXCOND").is_err() {
+            let mut at: Vec<(*const Expr, usize)> = vec![];
+            crate::ast::walk_stmt(&f.body, &mut |e| {
+                if let (true, ExprKind::Assign(_, _, r)) = (fixc_case(e), &e.kind) {
+                    at.push((r.as_ref() as *const Expr, temps.len()));
+                    temps.push(4);
+                }
+            });
+            for (p, k) in at {
+                self.fixc_slots.insert(p, k as i32);
+            }
         }
         // (-O 0: a pinned pointer's word, at the very top, a float's old
         // value below it (NOPINW))
@@ -5651,6 +5679,11 @@ impl<'a> Gen<'a> {
         for (j, k) in dfront.iter().enumerate() {
             let off: u32 = temps[nct + j..].iter().sum();
             dts[*k].borrow_mut().offset = -(off as i32);
+        }
+        // (so too the far `sym[i] = call(?:)` index words (NOFIXCOND): fixed
+        // now, before the ?: ones may move below the locals)
+        for v in self.fixc_slots.values_mut() {
+            *v = -(temps.get(*v as usize..).map_or(4, |x| x.iter().sum::<u32>()) as i32);
         }
         let big: Vec<Slot> = big.into_iter().chain(dts.into_iter().enumerate().filter(|(k, v)| !dfront.contains(k) && v.borrow().used).map(|(_, v)| Slot::V(v))).collect();
         let (arrays, arrays1): (Vec<Slot>, Vec<Slot>) = arrays.into_iter().partition(|l| ty_of(l).align(&m) >= 2);
@@ -13428,6 +13461,36 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A ?:'s test: inside another condition, `if (x == (a || b ? 1 : 2))`,
+    /// its own test from the root, the outer one's labels kept aside
+    /// (NOCTNEST; wrong code before: the || jumped to the if's then label;
+    /// fltgen f9433).
+    pub(crate) fn cond_fresh(&mut self, c: &Expr, when: bool, target: &str) {
+        if self.cond_depth == 0 && self.cond_other.is_none() || std::env::var("NOCTNEST").is_ok() {
+            self.cond(c, when, target);
+            return;
+        }
+        let co = self.cond_other.take();
+        let d = std::mem::replace(&mut self.cond_depth, 0);
+        let nl = std::mem::take(&mut self.node_label);
+        let ow = std::mem::take(&mut self.owner);
+        let ro = std::mem::take(&mut self.roots);
+        let ex = std::mem::take(&mut self.extra_at);
+        let sc = std::mem::replace(&mut self.spine_child, false);
+        let sd = SPARE_DEFER.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        let rl = RELINED.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        self.cond(c, when, target);
+        self.cond_other = co;
+        self.cond_depth = d;
+        self.node_label = nl;
+        self.owner = ow;
+        self.roots = ro;
+        self.extra_at = ex;
+        self.spine_child = sc;
+        SPARE_DEFER.with(|v| *v.borrow_mut() = sd);
+        RELINED.with(|m| *m.borrow_mut() = rl);
+    }
+
     fn cond(&mut self, e: &Expr, when: bool, target: &str) {
         if self.cond_depth == 0 && float::same_logic(e) && self.level() >= 1 {
             let n = self.out.len();
@@ -17877,7 +17940,11 @@ impl<'a> Gen<'a> {
         // (far data, to a far variable: kept, before the bank load and
         // SWAPW (NOFTOBXF; gold probe c05_rnar s1 -model LARGE))
         let far_sym = self.m.far_data && !self.f16 && std::env::var("NOFTOBXF").is_err() && matches!(m, Mem::Sym(..)) && m.fmt().starts_with("ADB:");
-        if sz == 1 && !far_sym {
+        // (not into a register variable, read whole later (NOFTOBRV; wrong
+        // code before: `c = (unsigned char)(int)p; acc += c;` kept FTOI's
+        // high byte; fltgen f9402))
+        let rv = std::env::var("NOFTOBRV").is_err() && matches!(m, Mem::Rv(_));
+        if sz == 1 && !far_sym && !rv {
             let n = self.out.len();
             if n >= 2 && matches!(&self.out[n - 1], Line::Ins(o, _) if o == "EXT" || o == "ZEXT")
                 && matches!(&self.out[n - 2], Line::Ins(o, a) if o == "CALLP" && matches!(a.as_str(), "FTOI" | "FTOUI" | "DTOI" | "DTOUI"))
@@ -18760,7 +18827,7 @@ impl<'a> Gen<'a> {
                 self.label_n += 1;
             }
             let arm_line = if std::env::var("NOARML2").is_err() { self.arm_line() } else { None };
-            self.cond(c, false, &lelse);
+            self.cond_fresh(c, false, &lelse);
             if let Some(n) = arm_line {
                 self.line(n);
             }
@@ -27831,13 +27898,36 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             self.emit("???", "far sym[i] = call()");
                             return;
                         }
+                        // (the index in its planned frame word, the result
+                        // in RL0, the address in RW4 (NOFIXCOND))
+                        let slot = self.fixc_slots.get(&(r as *const Expr)).copied();
+                        if let (Some(o), true) = (slot, std::ptr::eq(core, r)) {
+                            self.ev(off);
+                            self.emit("MOVL", &format!("{}, A", Mem::Frame(o).fmt()));
+                            self.ev(core);
+                            self.use_reg(0);
+                            self.use_reg(1);
+                            self.emit("MOVL", "RL0, A");
+                            self.emit("MOVL", &format!("A, #{}", sym));
+                            self.emit("ADDL", &format!("A, {}", Mem::Frame(o).fmt()));
+                            self.use_reg(4);
+                            self.emit("MOVW", "RW4, A");
+                            self.emit0("SWAPW");
+                            self.emit("MOV", "ADB, A");
+                            self.emit("MOVL", "A, RL0");
+                            self.emit("MOVL", &format!("ADB:@RW4{}, A", if disp == 0 { String::new() } else { format!("+{}", disp) }));
+                            return;
+                        }
                         // far data: the index in RL0 across the call, the
                         // result in RL2, the address split into ADB and RW0
                         self.ev(off);
                         self.use_reg(0);
                         self.use_reg(1);
                         self.emit("MOVL", "RL0, A");
-                        self.rt = 2;
+                        // (the call's own registers from RW4, past RL0's
+                        // pair (NOFIXRT4; gold probe g6, g9, g11: a far
+                        // element read in an argument through RW4))
+                        self.rt = if std::env::var("NOFIXRT4").is_err() { 4 } else { 2 };
                         self.ev(core);
                         self.rt = 0;
                         self.use_reg(4);
@@ -32973,7 +33063,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // register read whole later (NORVCALLX; wrong code before, master
         // too: `char a; a = f(); g = a;` passed f's high byte on; gold u74
         // zc.c c1-c6, zd.c d3, d5))
-        if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NORVCALLX").is_err() && matches!(&r.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) >= 2 && x.ty.is_integer() && matches!(strip_casts(x).kind, ExprKind::Call(..)) && strip_casts(x).ty.size(&self.m) >= 2) {
+        // (or a float's conversion, FTOI and the like (NORVFTOIX; wrong
+        // code before: `c = (unsigned char)(int)p;` kept FTOI's high byte;
+        // fltgen f9402))
+        let ftoi = |x: &Expr| std::env::var("NORVFTOIX").is_err() && matches!(&x.kind, ExprKind::Cast(y, _) if y.ty.is_float());
+        if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NORVCALLX").is_err() && matches!(&r.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) >= 2 && x.ty.is_integer() && (matches!(strip_casts(x).kind, ExprKind::Call(..)) && strip_casts(x).ty.size(&self.m) >= 2 || ftoi(x))) {
             self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
         }
         self.store_mem(m, ty);
@@ -34021,6 +34115,27 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.emit("AND", &format!("A, #{}", k));
             } else {
                 self.emit("ANDW", &format!("A, #{}", k));
+            }
+        } else if {
+            // (the unit's address in RW4, R0 its low byte: not counted
+            // through R0 (NOBFINSR0; wrong code before, LARGE -O 1:
+            // `aS1[i].b5 ^= 29`, the address in RL2 broken by `MOV R0,
+            // #10`; structgen t10407))
+            let fm = f.mem.fmt();
+            std::env::var("NOBFINSR0").is_err() && (fm.contains("RL2") || fm.contains("RW4")) && (16 - f.w > 3 || rs > 3)
+        } {
+            if rs == 8 {
+                for _ in 0..8 - f.w {
+                    self.emit("LSLW", "A");
+                }
+                self.emit0("ZEXT");
+            } else {
+                for _ in 0..16 - f.w {
+                    self.emit("LSLW", "A");
+                }
+                for _ in 0..rs {
+                    self.emit("LSRW", "A");
+                }
             }
         } else if rs == 8 {
             self.shift_n("LSLW", 16 - f.w);
@@ -35158,7 +35273,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let hl = |e: &Expr, m: &Model| far_indexed(strip_casts(e), m).map_or(false, |(_, i, _)| calls_helper(i));
             let dst_first = hl(l, &self.m) && hl(r, &self.m);
             let mut pre: Vec<Option<(usize, String, i32)>> = vec![None, None];
-            let mut next = 0;
+            // (RL0 holding a value already, a float operation's left: from
+            // RL2 (NOFARIXRT; wrong code before: the left float lost;
+            // fltgen f9457; gold probe f3, f5))
+            let rt0 = self.rt;
+            let mut next = if rt0 == 4 && std::env::var("NOFARIXRT").is_err() { 4 } else { 0 };
+            // (an index scaled by a power of two: kept unscaled, scaled
+            // when the address is made, after the size's push (NOFARIXSC;
+            // gold probe g5, f3, f5))
+            let mut scale: [u32; 2] = [0, 0];
             for (k, e) in if dst_first { [(1, l), (0, r)] } else { [(0, r), (1, l)] } {
                 // (an index scaled by a shift: made in place (NOFARIXPRE;
                 // gold probe l04_fix i1-i4))
@@ -35166,13 +35289,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     continue;
                 }
                 if let Some((sym, idx, d)) = far_indexed(strip_casts(e), &self.m) {
+                    let (idx, sh) = match &strip_casts(idx).kind {
+                        ExprKind::Bin(BinOp::Mul, x, c) if std::env::var("NOFARIXSC").is_err() && const_of(c).map_or(false, |c| c > 1 && c & (c - 1) == 0) => (&**x, const_of(c).unwrap().trailing_zeros()),
+                        ExprKind::Bin(BinOp::Shl, x, c) if std::env::var("NOFARIXSC").is_err() && const_of(c).map_or(false, |c| c > 0 && c < 8) => (&**x, const_of(c).unwrap() as u32),
+                        _ => (idx, 0),
+                    };
                     self.rt = next;
                     self.ev(idx);
-                    self.rt = 0;
+                    self.rt = rt0;
                     self.use_reg(next);
                     self.use_reg(next + 1);
                     self.emit("MOVL", &format!("RL{}, A", next / 2));
                     pre[k] = Some((next / 2, sym, d));
+                    scale[k] = sh;
                     next += 4;
                 }
             }
@@ -35180,6 +35309,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.emit("PUSHW", "A");
             for (i, e) in [r, l].into_iter().enumerate() {
                 let p = pre[i].as_ref().map(|(r, s, d)| (*r, s.as_str(), *d));
+                if let (Some((r, s, d)), true) = (p, scale[i] > 0) {
+                    self.emit("MOVL", &format!("A, RL{}", r));
+                    self.shift_n("LSLL", scale[i]);
+                    self.emit("ADDL", &format!("A, #{}", s));
+                    if d != 0 {
+                        self.emit("ADDL", &format!("A, #{}", d));
+                    }
+                    self.emit("PUSHW", "AH");
+                    self.emit("PUSHW", "A");
+                    continue;
+                }
                 self.far_address(e, p);
                 self.emit("PUSHW", "AH");
                 self.emit("PUSHW", "A");
@@ -38930,6 +39070,26 @@ fn carg_spills(args: &[Expr], m: &Model) -> Option<(usize, Vec<usize>)> {
         return None;
     }
     Some((ci[0], sp))
+}
+
+/// Far data: `sym[i] = call(..)` of a long or a float with a ?: in an
+/// argument (NOFIXCOND).
+fn fixc_case(e: &Expr) -> bool {
+    let m = Model { far_data: true, ..Model::default() };
+    let ExprKind::Assign(None, l, r) = &e.kind else { return false };
+    if l.ty.size(&m) != 4 || r.ty.size(&m) != 4 || !matches!(strip_casts(l).kind, ExprKind::Deref(_)) {
+        return false;
+    }
+    let ExprKind::Call(_, args) = &r.kind else { return false };
+    let mut c = false;
+    for a in args {
+        crate::ast::walk_expr(a, &mut |x| {
+            if matches!(x.kind, ExprKind::Cond(..)) {
+                c = true;
+            }
+        });
+    }
+    c
 }
 
 fn cond_temps(body: &Stmt) -> Vec<u32> {

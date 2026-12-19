@@ -3568,3 +3568,73 @@ through the copy as `OR @RW1+4, A`).
   read of another member of the same element went by `MOVEA RWt, @VWn+sym`
   and added the symbol again; the earlier NOCSBLD4TWICE check now comes
   first (NOCSBADDMV; smg s81, structgen t9037).
+- Fixed wrong code at all levels: a ?: whose test is an || or && chain,
+  inside another condition (`if (gd == (a > 0 || d > 1 ? 10.0 : -0.75))`):
+  the chain took the outer test's pending label (`cond_other`, the if's
+  then label) and jumped there; the ?:'s test now starts from a fresh root
+  with the outer state set aside (NOCTNEST; smg s82, fltgen f9433). Labels
+  and branches now match the original on probes t4, t8-t10. Still open
+  there at -O 0: a double ?: value copied again before FCMPL (the
+  original compares the ?:'s slot itself), and `gi == (c ? 3 : 4)` loads
+  the ?:'s slot first where the original loads gi and compares with it.
+- Fixed wrong code in far-data models: `fa[k & 3] = cl(c ? p : q)`, the
+  element's index kept in RL0 across the call, which the argument's own
+  code also used; as in the original, the index now goes in a frame word
+  planned after the ?:'s (NOFIXCOND), the result in RL0 and the address
+  in RW4; and the call's registers start from RW4 (NOFIXRT4; gold probes
+  g3, g6, g9, g11 match; smg s83, fltgen f9408).
+- Fixed wrong code at -O 1 and up: `c = (unsigned char)(int)p;` (p a
+  float) into a byte register variable kept FTOI's high byte, the register
+  being read whole later; as the original does, it is now extended after
+  the conversion (NORVFTOIX) and the "float converted to a byte, stored:
+  not extended" rule no longer drops that ZEXT for a register (NOFTOBRV;
+  smg s84, fltgen f9402). Still open there: the original folds `d = 1.0;
+  d++;` (a double) to a constant and drops the dead double.
+- Fixed wrong code in far-data models: a double element at a helper-made
+  index (`da[k % 3]`) copied to a frame temporary by MEMCPYFF, inside a
+  float operation whose left was already in RL0 (`-fa[i] + (float)da[k %
+  3]`, `fa[i] * 2.0f + ...`): the copy's index went to RL0 over the left;
+  as in the original it now goes to RL2 then (NOFARIXRT), and an index
+  scaled by a power of two is kept unscaled and scaled after the size's
+  push (NOFARIXSC; gold probes g5, f5 match). smg s85, fltgen f9457. Still
+  open: the original reads a far negated left after such a right (probe
+  f3), and loads a constant right first in `fa[i] * 2.0f` (probe f5).
+- NOFIXCOND's index words are now given their offsets with the dfront
+  doubles, before -O 1's late ?: placement cuts the plan back; they were
+  moved with the ?: ones below the locals, onto a double temporary
+  (wrong code at -O 1, LARGE/COMPACT; smg s86, fltgen f9416).
+- Fixed wrong code at -O 1 in far-data models: NOFARUP (the code's RL0
+  moved up to RL2 when variables hold RW0/RW1) moved a negated float left
+  onto RL2 where NOFRL2FIX had pinned a helper's right operand (`-p /
+  4.0f`, FDIV); it is now skipped when a pinned line uses RL2, RW4 or RW5
+  (NOFARUPFIXD; smg s87, fltgen f9427).
+- Fixed wrong code at -O 1 and up (seen at -K SIZE, LARGE): a pair (RL0)
+  holding a far element's address, its bank and offset read as RW1 and
+  @RW0 after a call, moved to RL3, while RW0 was written alone later in
+  the function: NOPAIRHALF refused RW0 as a half, so RW1 went with the
+  pair (RW7) and RW0's read went with RW0's own later use (RW4). Such a
+  word is now a partial half: its reads after a setting of the pair (and
+  before a write of its own) move with the pair, the rest are its own
+  (NOPAIRHALFP; smg s88, fltgen f9452).
+- Fixed wrong code at -O 1 and up: when register allocation fell back
+  to the plain locals, the shared float values' temporaries (made early,
+  already in the body) got no frame place and were kept at @RW3+0, over
+  the saved frame link (NOFCSEFB; smg s89, fltgen f10014, f10010,
+  f10084, f10092).
+- Fixed wrong code at -K SIZE, LARGE: a pair held in a frame slot across
+  calls (NOFTFRAME) when its halves were read in its extent, those reads
+  left on the words (the bank from RW1, a local there). Such a pair is
+  no longer put in the frame (NOFTFHALF; smg s90, fltgen f10065).
+- fltgen.py: seeds from 10000 add op= on float array elements, through
+  float and double pointers and on struct members, ++/--, and unsigned
+  long, long and unsigned int conversions.
+- Fixed wrong code from NOPAIRHALFP (in a7563d4, never merged): a pair
+  given a frame slot over a call (NOLSPILLSEG's frame stretch, NOFTFRAME)
+  while its partial halves were read there, and the partial halves'
+  reads not renamed with the pair on the final map (NOPHALFMAP). Both
+  frame paths now refuse such a stretch (NOFTFHALF) (smg s92, miscgen
+  m8304 LARGE).
+- Fixed wrong code (all builds, far-data models, -O 1 and up): a bit
+  field stored through @RL2 (or RW4) shifted into place through `MOV R0,
+  #n`, R0 being RW4's low byte, the unit's address broken. Shifted one
+  bit at a time there (NOBFINSR0; smg s91, structgen t10407).

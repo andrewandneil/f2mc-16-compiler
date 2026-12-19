@@ -2614,7 +2614,7 @@ impl<'a> Gen<'a> {
                 // frame link: the program hung (wrong code); elsewhere we
                 // refused it as an unplanned temporary))
                 let was = SNAPOK.with(|k| std::env::var("NOSNAPQT").is_err() && k.replace(false));
-                self.cond(c, false, &else_l);
+                self.cond_fresh(c, false, &else_l);
                 if was {
                     SNAPOK.with(|k| k.set(true));
                 }
