@@ -6866,7 +6866,12 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let then_both = std::env::var("NOPDBOTH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(o, a)) if a == "A" && (std::env::var("NOPDBOTHP").is_ok() || matches!(o.as_str(), "CMPW" | "CMP" | "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "ADD" | "SUB" | "AND" | "OR" | "XOR" | "ADDC" | "SUBC" | "MULUW" | "MULU" | "MULW" | "MUL" | "DIVU" | "DIVUW" | "DIVW" | "DIV" | "XCHW" | "XCH")))
                         // (or a store of the old A, then in AH (NOPDAH; wrong
                         // code before: `*sp = x`, x kept in a register too))
-                        || std::env::var("NOPDAH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(_, a)) if a.contains("AH"));
+                        || std::env::var("NOPDAH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(_, a)) if a.contains("AH"))
+                        // (or a bank set over it, the old A swapped back:
+                        // `MOV A, #bnksym x; MOV ADB, A; SWAPW` (NOPDBANK;
+                        // wrong code before: `tb[1] = x = r * 2`, x kept,
+                        // the far store's value lost; callgen c12103))
+                        || std::env::var("NOPDBANK").is_err() && matches!(next, Some(Line::Ins(o, a)) if o == "MOV" && a.starts_with("A, #bnksym")) && { let mut k = ins.clone(); matches!(k.next(), Some(Line::Ins(o, a)) if o == "MOV" && a.ends_with(", A")) && matches!(k.next(), Some(Line::Ins(o, _)) if o == "SWAPW") };
                     let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')

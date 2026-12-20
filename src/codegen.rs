@@ -27765,6 +27765,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(1);
                 self.emit("MOVL", "RL0, A");
                 self.load_mem(&t, &cond_in(r).ty);
+                // (a byte's cast over the ?: kept: the value narrowed
+                // (NOCSPIXBYTE; wrong code was: `ti[c & 7] = b = (c ? m +
+                // gu : gi)`, b a dead byte, the long's low word stored;
+                // narrowgen n14496))
+                let sr = strip_casts(r);
+                if sz == 2 && std::env::var("NOCSPIXBYTE").is_err() && !std::ptr::eq(sr, cond_in(r)) && sr.ty.is_integer() && sr.ty.size(&self.m) == 1 {
+                    self.emit0(if sr.ty.is_signed() { "EXT" } else { "ZEXT" });
+                }
                 self.store_mem(&Mem::RegL(0, 0), &ty);
                 if want {
                     self.load_mem(&Mem::RegL(0, 0), &ty);

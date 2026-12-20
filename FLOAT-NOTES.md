@@ -3874,3 +3874,16 @@ through the copy as `OR @RW1+4, A`).
     by elem_shared_rmw, so the shared base-in-RW0 form was used and its
     base overwritten by the long operand made in RL0. A cast constant
     index is now a constant there too (NOELEMKC; smg s133, n14162).
+- Fixed from narrowgen batch ng36 (seeds 14401-14520) and callgen batch
+  cg16 (seeds 12001-12120):
+  - wrong code, far data at -O 1 and up: `ti[c & 7] = b = (c ? m + gu :
+    gi)`, b a dead byte, the ?: long: the index spilled, the ?: in its
+    temporary, reloaded and stored without the byte's narrowing (cond_in
+    looks through the cast). Now narrowed after the reload (NOCSPIXBYTE;
+    smg s134, s135, n14496). Not in cond_in itself: the frame plan keys
+    on it (lib _doprnt, _doscan -O 0 moved).
+  - wrong code, far data at -O 1 and up: `tb[1] = x = r * 2`, x kept in
+    RW0: `MOVW A, RW1; MOVW RW0, A` made `MOVW RW0, RW1` though the far
+    store after it (`MOV A, #bnksym _tb; MOV ADB, A; SWAPW`) reads the old
+    A back from AH. param_direct now sees that bank sequence as reading A
+    (NOPDBANK; c12103, shown once NOFARKIX folded the address).
