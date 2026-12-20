@@ -14470,6 +14470,24 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 let over_call = std::env::var("NOCALLSEG").is_err() && sp.1 > sp.0 && body[sp.0 + 1..sp.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
                 let seqw: &[u8] = if over_call { &[0, 1, 7, 6, 2] } else { &[0, 1, 4, 5, 6, 7, 2] };
                 let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)));
+                // (not a word of a deferred long live there, while another
+                // will do: that long is placed later, may find no other
+                // pair and stay (NOSEGDEFER; wrong code before: LARGE -O 4,
+                // an unrolled copy's read address put in RW5 while RL2 held
+                // the store's address, its bank read from RW5 after;
+                // arrgen a10759))
+                if std::env::var("NOSEGDEFER").is_err() && !SEGDEF_OFF.with(|c| c.get()) && !defer.is_empty() {
+                    // (only one with no other pair free over it now: one
+                    // that can move is left to move, as before)
+                    let stuck = |q: &Reg| { let qs = segments(q).unwrap_or(vec![span[q]]); ![0u8, 2, 3].iter().any(|l| Reg::L(*l) != *q && qs.iter().all(|x| free(&held, 2 * l, *x) && free(&held, 2 * l + 1, *x))) };
+                    let dlive = |w: u8| defer.iter().any(|q| words(*q).contains(&w) && segments(q).unwrap_or(vec![span[q]]).iter().any(|x| x.0 <= sp.1 && sp.0 <= x.1) && stuck(q));
+                    if pickw.is_some_and(|w| dlive(*w)) {
+                        if let Some(w2) = seqw.iter().find(|w| !dlive(**w) && (free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)))) {
+                            SEGDEF_FIRED.with(|c| c.set(true));
+                            pickw = Some(w2);
+                        }
+                    }
+                }
                 // (an address read through for a value kept next in a high
                 // local's register: that register (NOSEGINTO))
                 if std::env::var("NOSEGINTO").is_err() && !over_call {
@@ -17965,6 +17983,10 @@ thread_local! {
     /// (its code not of the forms handled: the function made again without it)
     pub static SWSP_FAIL: std::cell::Cell<bool> = std::cell::Cell::new(false);
     pub static SWSP_OFF: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// NOSEGDEFER taken in this function, and off for it (its code
+    /// refused: made again without it)
+    pub static SEGDEF_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static SEGDEF_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// kept scaled indexes put in RW5 beside a kept long row in RL3
     pub static LC3_CSB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// kept long rows put in the frame at -K SIZE beside a kept scaled index

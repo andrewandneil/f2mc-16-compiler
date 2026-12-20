@@ -3781,3 +3781,27 @@ through the copy as `OR @RW1+4, A`).
     extended as its type. A signed one is now sign-extended after the
     step (NOBSTEPSGN; smg s119, n12304). Gold forwards it instead (MOVN
     A, #1; ADDW A; EXT, probe w8): a code difference left.
+- Fixed from arrgen batch ag7 (seeds 10661-10780):
+  - wrong code, far data -O 3 and up: a long temporary deferred to be
+    placed after the word ones (NOLDEFER) was not held while a word
+    temporary's segment chose its register, then found no other pair
+    and stayed: an unrolled copy's read address went to RW5 while RL2
+    held the store's address, its bank read from RW5 after. A word
+    segment now avoids a deferred long's words where that long has no
+    other pair free, if another word will do (NOSEGDEFER; smg s120,
+    a10759). Without the "no other pair" condition two mod functions
+    (adc_band, adc_debounce) and two corpus -O 4 ones were lost.
+- Fixed from narrowgen batch ng22 (seeds 12721-12840):
+  - wrong code, all models -O 1 and up (far data shows it): a long left
+    side spilled while the ?: on its right was evaluated
+    (`((m + s.c) + (g ? e : k)) * ((gs ? gi : b) & *pu)`) took its slot
+    offset before cond_to_temp swapped the planned sizes to fit the ?:
+    (NOCTSIZE), so the long went into the word slot at @RW3+-2, over the
+    saved frame pointer. The swap is now made before the spill's offset
+    is taken, when the left side takes no temporaries of its own
+    (NOSPLSWAP; smg s121, n12793).
+  - NOSEGDEFER's other register can make the code refused (a register
+    set over a live local, NOREGCLASH), which sends the function to the
+    held-argument and then -O 0 retries; mgb m178 LARGE -O 3 went so and
+    ran wrong. A function whose code is refused after NOSEGDEFER fired is
+    now made again with it off first (codegen func_m, SEGDEF_OFF).

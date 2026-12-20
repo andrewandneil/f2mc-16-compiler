@@ -4556,6 +4556,8 @@ impl<'a> Gen<'a> {
         crate::opt::PRIXK_FAIL.with(|c| c.set(None));
         crate::opt::SWSP_OFF.with(|c| c.set(false));
         crate::opt::SWSP_FAIL.with(|c| c.set(false));
+        crate::opt::SEGDEF_FIRED.with(|c| c.set(false));
+        crate::opt::SEGDEF_OFF.with(|c| c.set(false));
         if self.level() < 1 || std::env::var("NOGEVICT").is_ok() {
             self.func_once(f);
             return;
@@ -4567,6 +4569,21 @@ impl<'a> Gen<'a> {
         self.func_once(f);
         let (mut nev, mut npx) = (0, 0);
         loop {
+            // (NOSEGDEFER taken and the code refused (a register set over
+            // a live local): made again without it, before falling back
+            // further (wrong code before: mgb m178 LARGE -O 3 made as at
+            // -O 0))
+            if crate::opt::SEGDEF_FIRED.with(|c| c.replace(false)) && !crate::opt::SEGDEF_OFF.with(|c| c.get()) && self.out[snap.7..].iter().any(|l| matches!(l, Line::Ins(o, _) if o == "???")) {
+                crate::opt::SEGDEF_OFF.with(|c| c.set(true));
+                (self.label_n, self.local_n, self.nls, self.nlab, self.late_ph, self.guard_ph, self.known_loops) = (snap.0, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6);
+                self.out.truncate(snap.7);
+                self.strings.truncate(snap.8);
+                self.templates.truncate(snap.9);
+                self.init_res.truncate(snap.10);
+                self.cinit_res.truncate(snap.11);
+                self.func_once(f);
+                continue;
+            }
             // (unrolled, a temporary with no register: made again rolled)
             if crate::opt::TEMP_CLASH.with(|c| c.replace(false)) && self.unrolled_any && !self.no_unroll {
                 self.no_unroll = true;
@@ -22053,6 +22070,24 @@ impl<'a> Gen<'a> {
             // a computed left side spilled while the ?: is evaluated
             // (its slot after those of what the ?: holds)
             // (the slot after the left side's own temporaries (NOCONDARITH))
+            // (the ?:'s slot made its size first, as cond_to_temp will:
+            // the spill's slot after it then where it will be (NOSPLSWAP;
+            // wrong code before: a long spilled into a word slot at
+            // @RW3+-2, over the saved frame pointer, `((m + s.c) + (g ? e
+            // : k)) * ((gs ? gi : b) & *pu)`; narrowgen n12793))
+            if std::env::var("NOSPLSWAP").is_err() && self.cond_desc == 0 && self.cond_swap == 0 && inner_temps(strip_casts(b)) == 0 && { let mut h = false; crate::ast::walk_expr(a, &mut |y| h |= matches!(y.kind, ExprKind::Cond(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))); !h } {
+                let c = strip_casts(b);
+                if matches!(c.kind, ExprKind::Cond(..)) && !c.ty.is_float() && !CONDLA.with(|m| m.borrow().contains(&(c as *const Expr))) {
+                    let esz = c.ty.size(&self.m).max(2) as u32;
+                    let f = self.f.as_mut().unwrap();
+                    let kk = f.temp_next.min(f.temp_sizes.len().saturating_sub(1));
+                    if esz <= 4 && std::env::var("NOCTSIZE").is_err() && kk < f.temp_nct && f.temp_next < f.temp_nct && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != esz {
+                        if let Some(j) = (kk + 1..f.temp_nct).find(|&j| f.temp_sizes[j] == esz) {
+                            f.temp_sizes.swap(kk, j);
+                        }
+                    }
+                }
+            }
             let sp0 = self.spill_slot_n(1 + inner_temps(strip_casts(b)));
             self.ev(a);
             // (also when the left side used temporaries of its own: the
