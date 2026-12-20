@@ -3995,3 +3995,10 @@ through the copy as `OR @RW1+4, A`).
     arm (cse_iftest): the temporary wrapped the cast to unsigned with
     *ps's own (signed) type, so the test compared signed. The cast is
     now left outside (NOCSEIFSGN; smg s151, n15447).
+- Fixed from narrowgen batch ng45 (seeds 15481-15600):
+  - wrong code at -O 0, far data: `tu[k & 7] ^= (long)d` (byte element,
+    long operand), indexed_rmw's simple-operand path loaded d with MOVL,
+    which overwrites A (the element) instead of pushing it, so XORW A
+    xored d's two halves. A long operand now takes the general path
+    (NOIXRMWL; smg s152, n15590). Gold does the op as a long
+    (MOV A,@RL2; EXTW; XORL A,@RW3+12): an exactness difference left.

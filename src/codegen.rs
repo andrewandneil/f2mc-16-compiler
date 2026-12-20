@@ -32544,7 +32544,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
         } else if let Some(m) = self.mem_operand(r).filter(|_| r.ty.size(&self.m) == 2) {
             self.emit(ins, &format!("A, {}", m.fmt()));
-        } else if bop != BinOp::Sub && self.is_simple(r) {
+        } else if bop != BinOp::Sub && self.is_simple(r) && (r.ty.size(&self.m) <= 2 || std::env::var("NOIXRMWL").is_ok()) {
+            // (a word or byte operand: a long one's MOVL would overwrite
+            // the element in A, not push it (NOIXRMWL; wrong code before:
+            // far `tu[k & 7] ^= (long)d` xored d's two halves; narrowgen
+            // n15590))
             self.ev(r);
             self.emit(ins, "A");
         } else if sz == 2
