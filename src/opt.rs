@@ -6976,7 +6976,13 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     let then_both = std::env::var("NOPDBOTH2").is_err() && matches!(ins2.clone().next(), Some(Line::Ins(o, a)) if a == "A" && matches!(o.as_str(), "CMPW" | "CMP" | "ADDW" | "SUBW" | "ANDW" | "ORW" | "XORW" | "MULUW" | "MULU" | "MULW" | "MUL" | "DIVU" | "DIVUW" | "DIVW" | "DIV"))
                         // (or a store of the old A, then in AH (NOPDAH; wrong
                         // code before: `*sp = x`, x kept in a register too))
-                        || std::env::var("NOPDAH").is_err() && matches!(ins2.clone().next(), Some(Line::Ins(_, a)) if a.contains("AH"));
+                        || std::env::var("NOPDAH").is_err() && matches!(ins2.clone().next(), Some(Line::Ins(_, a)) if a.contains("AH"))
+                        // (or a helper reading AH and AL, MODW and the like
+                        // (NOPDHLPAH; wrong code before: `(k * 3) % 5` of a
+                        // kept product, its load into A made a load into
+                        // RW7, MODW dividing what A held; arrgen a13123
+                        // -K SIZE))
+                        || std::env::var("NOPDHLPAH").is_err() && matches!(ins2.clone().next(), Some(Line::Ins(o, a)) if o.starts_with("CALL") && !a.starts_with('_'));
                     let a_dead = !then_both && match next {
                         Some(Line::Ins(o, a)) => {
                             matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A')
@@ -29422,7 +29428,8 @@ fn a_dead_past<'a>(it: &mut impl Iterator<Item = &'a Line>) -> bool {
                 let load = matches!(o.as_str(), "MOV" | "MOVW" | "MOVL" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with("A, ") && !a[3..].contains('A');
                 // (PUSHW A and the like read A alone (NOPDPUSHA; ext
                 // ethernet.c NE2000Init, gold probe ne))
-                return load && !matches!(it.find(|y| !matches!(y, Line::Dbg(_))), Some(Line::Ins(o2, b)) if b == "A" && (std::env::var("NOPDPUSHA").is_ok() || !matches!(o2.as_str(), "PUSHW" | "PUSH"))
+                let nx = it.find(|y| !matches!(y, Line::Dbg(_)));
+                return load && !matches!(nx, Some(Line::Ins(o2, b)) if b == "A" && (std::env::var("NOPDPUSHA").is_ok() || !matches!(o2.as_str(), "PUSHW" | "PUSH"))
                     // (nor one of one operand (NOPDUNARY; gold probe vo1 b7))
                     && (std::env::var("NOPDUNARY").is_ok() || !matches!(o2.as_str(), "LSRW" | "ASRW" | "LSLW" | "NOTW" | "NEGW" | "SWAP" | "EXT" | "ZEXT" | "EXTW" | "ZEXTW")))
                     || matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('A') && !a.contains(", A");

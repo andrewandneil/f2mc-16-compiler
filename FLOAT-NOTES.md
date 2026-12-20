@@ -4018,3 +4018,9 @@ through the copy as `OR @RW1+4, A`).
     register set between the XORW and its read-back, so NOFNEGFIX did not
     pin it; RL2 renamed RL3 and the XORW left on RW5. The bank lines are
     now passed over (NOFNEGBNK; smg s155, t12958).
+- Fixed from arrgen batch ag27 (seeds 12941-13060):
+  - wrong code at -K SIZE, near data: `g2[2][(k * 3) % 5]--` in a loop,
+    the product kept in a frame slot: param_direct made `MOVW A, @RW3+-2;
+    MOVW RW7, A` one load into RW7, A taken as dead before `MOVN A, #5`,
+    but MODW then divided AH, the A from before. A helper call after
+    the load now counts as reading both (NOPDHLPAH; smg s156, a13123).
