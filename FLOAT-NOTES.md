@@ -4002,3 +4002,13 @@ through the copy as `OR @RW1+4, A`).
     xored d's two halves. A long operand now takes the general path
     (NOIXRMWL; smg s152, n15590). Gold does the op as a long
     (MOV A,@RL2; EXTW; XORL A,@RW3+12): an exactness difference left.
+- Fixed from narrowgen batch ng48 (seeds 15841-15960):
+  - wrong code at -O 1 and up: `b = (int)(f + 200)`, b an unsigned char
+    parameter in a register, f a local constant: lc_fold_word folded
+    f + 200 to 346 but left the casts over it, and the store into the
+    register kept 346. A narrowing cast over a folded constant is now
+    folded too, the value wrapped (NOLCWCAST; smg s153, n15860).
+  - wrong code at -O 1 and up, near data: `b = (int)d`, b an unsigned
+    char parameter in a register, d a long: MOVL left the low word whole
+    in b's register. Extended now, as `b = d` already was (NORVLWX;
+    smg s154, n15855; gold the same, byte for byte).

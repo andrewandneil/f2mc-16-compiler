@@ -1009,6 +1009,34 @@ fn lc_fold_word(e: &mut Expr, cmp: bool) {
         ExprKind::Call(_, args) => args.iter_mut().for_each(|x| lc_fold_word(x, cmp)),
         _ => {}
     }
+    // (a narrowing cast over a constant folded below: folded too, the value
+    // wrapped to its type (NOLCWCAST; wrong code before: `b = (int)(f +
+    // 200)`, b an unsigned char parameter in a register, f a constant: b
+    // held 346; narrowgen n15860, n15855))
+    if std::env::var("NOLCWCAST").is_err() {
+        if let ExprKind::Cast(x, _) = &e.kind {
+            // (every cast inside it widening or keeping the width)
+            let mut y: &Expr = x;
+            let mut wide = true;
+            while let ExprKind::Cast(z, _) = &y.kind {
+                wide &= y.ty.is_integer() && y.ty.size(&Default::default()) >= z.ty.size(&Default::default());
+                y = z;
+            }
+            let sz = e.ty.size(&Default::default());
+            if let (ExprKind::Const(v), true) = (&y.kind, wide && e.ty.is_integer() && !e.ty.is_ptr() && y.ty.is_integer() && sz < y.ty.size(&Default::default())) {
+                let w = match (sz, e.ty.is_signed()) {
+                    (1, true) => *v as i8 as i64,
+                    (1, false) => *v as u8 as i64,
+                    (2, true) => *v as i16 as i64,
+                    (2, false) => *v as u16 as i64,
+                    _ => *v,
+                };
+                let line = e.line;
+                let ty = e.ty.clone();
+                *e = Expr { kind: ExprKind::Const(w), ty, line };
+            }
+        }
+    }
     // (a value's ?: with its test folded: the live arm (NOLCWCOND; gold u86
     // l80d fe))
     if cmp && std::env::var("NOLCWCOND").is_err() {
