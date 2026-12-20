@@ -16201,7 +16201,34 @@ pub fn high_index(body: Vec<Line>, used: &mut Vec<u8>, vars: &std::collections::
                         let labels: Vec<&String> = v[..j].iter().filter_map(|l| if let Line::Label(n) = l { Some(n) } else { None }).collect();
                         !out[st..].iter().any(|l| ment(5, l)) && !v[j..].iter().any(|l| ment(5, l)) && !v[j..].iter().any(|l| matches!(l, Line::Br(_, _, t) if labels.contains(&t)))
                     } { Some(5) } else { None }
-                } else if n != '4' { Some(4) } else { None };
+                } else if n != '4' && {
+                    // (RW4 dead after the store: set before it is read
+                    // (NOHI4LIVE; wrong code was: `p->w = s[j].a = tb[i]`,
+                    // p kept in RW4 by then, the element's address made in
+                    // RW4 over it; callgen c12000))
+                    std::env::var("NOHI4LIVE").is_ok() || {
+                        let mut dead = !vars.contains(&4);
+                        for l in &v[j + 1..] {
+                            match l {
+                                Line::Dbg(_) => continue,
+                                Line::Ins(o, x) => {
+                                    let (d, src) = x.split_once(", ").unwrap_or((x.as_str(), ""));
+                                    let m4 = |y: &str| reg_tokens(y).iter().any(|t| words(t.2).contains(&4));
+                                    if matches!(o.as_str(), "MOVW" | "MOVL" | "MOVEA") && (d == "RW4" || d == "RL2") && !m4(src) {
+                                        dead = true;
+                                        break;
+                                    }
+                                    if m4(x) {
+                                        dead = false;
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        dead
+                    }
+                } { Some(4) } else { None };
                 // (a long or float store too (NOHIMOVL; invalid MOVL
                 // @RW7+_gs, A before: a float member of a row kept over a
                 // helper's call, probe l76y m1))

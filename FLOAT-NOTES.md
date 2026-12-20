@@ -3850,3 +3850,18 @@ through the copy as `OR @RW1+4, A`).
     carried in as `(long)4`, was not taken as a constant, so the address
     was made in A over n. Gold folds it to `ADB:_tu+4`; split_disp now
     takes an integer cast of a constant (NOFARKIX; smg s129, n13861).
+- Fixed from narrowgen batch ng33 (seeds 14041-14160):
+  - wrong code, far data at -O 1 and up: `tu[k & 7] |= (k ? n : (b ^
+    (gl & 255)))`, a byte or word op= a long ?:, made as the long
+    operation with the left spilled, but no slot planned for the spill
+    (narrow_long_in is off in far data): the long spilled at @RW3+-2, over
+    the saved frame pointer. The planner now plans it as near (NOFARLWSP;
+    smg s130, s131, n14154; gold LINK #8 for the same forms, probe y
+    g2-g4).
+- Fixed from callgen batch cg15 (seeds 11881-12000):
+  - wrong code at -O 1 and up, near data: `p->w = s[j].a = tb[i]` with
+    p moved to RW4 by the register renaming: high_index made the element
+    store through RW4 (index in RW6) without asking whether RW4 was free,
+    so p->w went to s[j].w. It now takes RW4 only when RW4 is set before
+    it is read after the store, else falls back to its other forms
+    (NOHI4LIVE; smg s132, c12000).

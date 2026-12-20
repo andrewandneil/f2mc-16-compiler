@@ -39562,6 +39562,14 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             let w = oplong::widened(l, r);
             spill.push((cond_shl(r).unwrap_or(strip_casts(r)) as *const Expr, cond_spill_left(&w, r).unwrap().max(4)));
         }
+        // (far data: so too, made as the long operation (NOFARLWSP; wrong
+        // code was: `tu[k & 7] |= (k ? n : gl & 255)` its long spilled
+        // into a word slot at @RW3+-2, over the saved frame pointer;
+        // narrowgen n14154))
+        ExprKind::Assign(Some(o @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)), l, r) if m.far_data && std::env::var("NOFARLWSP").is_err() && !oplong::narrow_long_in(*o, l, r, &m) && matches!(l.ty.size(&m), 1 | 2) && l.ty.is_integer() && !l.ty.is_ptr() && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) && r.ty.size(&m) == 4 && r.ty.is_integer() && cond_spill_left(&oplong::widened(l, r), r).is_some() => {
+            let w = oplong::widened(l, r);
+            spill.push((cond_shl(r).unwrap_or(strip_casts(r)) as *const Expr, cond_spill_left(&w, r).unwrap().max(4)));
+        }
         ExprKind::Assign(Some(o), l, r) if cond_spill_compound2(*o, l, r).is_some() => {
             spill.push((cond_spill_compound2(*o, l, r).unwrap() as *const Expr, 2));
         }
