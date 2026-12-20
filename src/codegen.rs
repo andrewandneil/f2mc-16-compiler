@@ -8876,7 +8876,13 @@ impl<'a> Gen<'a> {
                 // (right after a label: that label named as this test's own)
                 if std::env::var("NOKTLAB").is_err() {
                     if let Some(Line::Label(p)) = self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(d) if !crate::opt::is_line(&Line::Dbg(d.clone())))).cloned() {
-                        if p.starts_with("L_") {
+                        // (not a label nothing branches to yet, a loop's top
+                        // the branch back to it still to come (NOKTLOOP;
+                        // undefined label before: `while (n-- > 0) { if (gsc
+                        // > -2 || (u == 1039u || gsc != 12)) gi++; }` at -O 3,
+                        // gsc a constant static; flowgen f11766))
+                        let pending = std::env::var("NOKTLOOP").is_err() && !self.out.iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == p));
+                        if p.starts_with("L_") && !pending {
                             for x in self.out.iter_mut() {
                                 match x {
                                     Line::Label(t) | Line::Br(_, _, t) if *t == p => *t = kl[0].clone(),

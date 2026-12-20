@@ -3817,3 +3817,11 @@ through the copy as `OR @RW1+4, A`).
     -O 1 put the value in RW6 over register locals (mix6, 17 wrong).
     Gold keeps it in RW7 (probe w9; the function differs from gold).
     it in RW7 (probe w9; the function differs from gold anyway).
+- Fixed from flowgen batch fl10 (seeds 11761-11880; ng27 n13439 a host
+  artefact):
+  - undefined label, -O 3 and up: an if whose test folds to true
+    (NOIFKLIT; `gsc > -2 || (u == 1039u || gsc != 12)`, gsc a constant
+    static) right after a while loop's top label renamed that label as
+    its own (NOKTLAB), and the loop's branch back, made after, named the
+    old one. The label is now renamed only if something branches to it
+    already (NOKTLOOP; smg s123, f11766).
