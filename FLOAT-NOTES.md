@@ -3929,3 +3929,35 @@ through the copy as `OR @RW1+4, A`).
     the cast the byte cast is explicit (MOVX, the value extended); with
     it the same now (NOPWNOPCAST; smg s141, n14918; gold MOVX, as
     without the cast).
+  - wrong code at -O 3 and up, small data (the program restarted, its
+    frame pointer lost): `((m + *pu) ? m : (UC)k) & 63) * (((gs & 63) *
+    9 | (k ? a : b)) & 15)`: the plan held the word ?:, the long ?:, then
+    the Or's left spill; made, the spill came second and took the long
+    slot, the long ?: left the word slot at @RW3+-2, over the saved RW3.
+    The spill's slot is now swapped for a later planned one of its size,
+    as cond_to_temp does for a ?: (NOSPLFIT; smg s142, n14913).
+- Fixed from fltgen batch ft18 (seeds 11801-11920):
+  - wrong code, small data: `if (gs.f <= ((c && e == 1.0) ? y : x))`,
+    the float compare's left copied to a frame slot before the ?:
+    (fq_left_copy) with no slot planned for it (only + - * / had one):
+    optimized, the copy and the ?: in one slot, the ?: compared with
+    itself; unoptimized, the copy at @RW3+-2 over the saved frame
+    pointer, the program restarting. Planned now as for arithmetic
+    (NOFQCMPPLAN; smg s143, s144, t11917; gold frame the same).
+- Exactness: `x &= 0xFF` on a word variable made as `x = (unsigned
+  char)x`, the byte read zero-extended and stored whole, as the original
+  does (`MOV A, x` / `MOVW x, A` at -O 0, ZEXT optimized; was `MOVW A,
+  #255` / `ANDW x, A`) (NOAND255; found beside t11917; the -O 1 form
+  of `int j = k; j &= 0xFF;` still differs by one line, as it does
+  for the cast written out).
+- Fixed from narrowgen batch ng41 (seeds 15001-15120):
+  - wrong code at -O 1 and up: `e = gu; *pu = (((e + s[k & 3].c) + k) >
+    *pu)`, e a signed char, gu unsigned: e's value put in its place as
+    `(SC)gu`, and the byte operation's path through strip_casts read gu
+    zero-extended (MOV, 250 not -6). Each byte is now read as the
+    outermost byte type over it (NOXBSGN; smg s145, n15052; gold MOVX).
+  - (NOSPLFIT first checked the spill's slot before the left side was
+    made; a left side with ?: temporaries of its own then had the
+    wrong slot swapped, the next ?: overlapping the spill: wrong code
+    at every level in mix6 n9329, caught by the gate. The check is now
+    made after the left side, where the slot is taken; smg s146.)

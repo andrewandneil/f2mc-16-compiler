@@ -22109,6 +22109,23 @@ impl<'a> Gen<'a> {
             }
             let sp0 = self.spill_slot_n(1 + inner_temps(strip_casts(b)));
             self.ev(a);
+            // (the spill's planned slot not its size, the ?:s and the
+            // spill made in another order than planned: a later planned
+            // slot of its size swapped in (NOSPLFIT; wrong code before: a
+            // long ?: then given the word slot at @RW3+-2, over the saved
+            // frame pointer, `((long ?:) & 63) * (((gs & 63) * 9 | (k ? a
+            // : b)) & 15)`, -O 3; narrowgen n14913; after the left side's own
+            // temporaries, as the slot is taken there: mix6 n9329))
+            if std::env::var("NOSPLFIT").is_err() && self.cond_desc == 0 && self.cond_swap == 0 {
+                let asz = a.ty.size(&self.m).max(2) as u32;
+                let f = self.f.as_mut().unwrap();
+                let kk = f.temp_next + 1 + inner_temps(strip_casts(b));
+                if asz <= 4 && kk < f.temp_nct && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != asz {
+                    if let Some(j) = (kk + 1..f.temp_nct).find(|&j| f.temp_sizes[j] == asz) {
+                        f.temp_sizes.swap(kk, j);
+                    }
+                }
+            }
             // (also when the left side used temporaries of its own: the
             // slot after them (NOSPILLAFTER; wrong code: both in one slot,
             // `((m ? 80 : x) >> 3) - (c ? y : c)`; narrowgen, gold probe nv2 a1))
@@ -24559,7 +24576,26 @@ impl<'a> Gen<'a> {
                         } else {
                             (mx, &x.ty, mm, &mo.ty)
                         };
-                        let (ft, st) = (ft.clone(), st.clone());
+                        let (mut ft, mut st) = (ft.clone(), st.clone());
+                        // (each byte read as the outermost byte type over it,
+                        // a cast to the other signedness kept (NOXBSGN; wrong
+                        // code before: `e = gu; (e + s[k].c) ..` with e a
+                        // signed char put in its place, gu read zero-
+                        // extended; narrowgen n15052))
+                        if std::env::var("NOXBSGN").is_err() {
+                            let outer = |g: &Self, e: &Expr| -> Ty {
+                                let mut e = e;
+                                while e.ty.size(&g.m) != 1 {
+                                    if let ExprKind::Cast(y, _) = &e.kind { e = y } else { break }
+                                }
+                                e.ty.clone()
+                            };
+                            let (ox, om) = if xr { (outer(self, b), outer(self, a)) } else { (outer(self, a), outer(self, b)) };
+                            let fix = |t: &mut Ty, o: Ty| if o.is_integer() && t.is_integer() && o.size(&self.m) == 1 && t.size(&self.m) == 1 && o.is_signed() != t.is_signed() { *t = o; };
+                            // (which of first and second is x)
+                            let x_first = in_a || xr || left_first;
+                            if x_first { fix(&mut ft, ox); fix(&mut st, om); } else { fix(&mut ft, om); fix(&mut st, ox); }
+                        }
                         if let (true, Mem::RegL(_, d)) = (in_a, &first) {
                             self.far_read(*d, &ft);
                         } else {
@@ -25871,6 +25907,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     // ------------------------------------------------------------ assignment
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a word kept to its low byte, `x &= 0xFF`, as `x = (unsigned
+        // char)x`: the byte read zero-extended, stored whole (NOAND255;
+        // gold `MOV A, x` / `MOVW x, A` unoptimized, ZEXT optimized))
+        if op == Some(BinOp::And) && const_of(r) == Some(255) && l.ty.is_integer() && l.ty.size(&self.m) == 2 && l.ty.q & crate::ast::Q_VOLATILE == 0
+            && matches!(l.kind, ExprKind::Var(_)) && std::env::var("NOAND255").is_err() {
+            let b = Expr { kind: ExprKind::Cast(Box::new(l.clone()), false), ty: Ty::base(crate::ast::Base::UChar), line: l.line };
+            let v = Expr { kind: ExprKind::Cast(Box::new(b), true), ty: l.ty.unqual(), line: l.line };
+            self.assign(None, l, &v, want);
+            return;
+        }
         let end = self.temps_end_set(op, l, r);
         self.assign_top(op, l, r, want);
         self.temps_sync(end);
@@ -39636,6 +39682,19 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
             v.push(4);
         }
         ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, a, b) | ExprKind::Assign(Some(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), a, b) if float::fq_left_copy(a, b).is_some() => {
+            if crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 {
+                spill.push((float::fq_left_copy(a, b).unwrap() as *const Expr, 4));
+            } else {
+                v.push(4);
+            }
+        }
+        // (a float compare's left copied the same way, optimized: its slot
+        // planned before the ?:'s (NOFQCMPPLAN; wrong code before: `gs.f <=
+        // ((c && d) ? y : x)`, the copy and the ?: in one slot, compared
+        // with itself; fltgen t11917; gold its own slot))
+        // (unoptimized, a spill: planned too, else at @RW3+-2 over the saved
+        // frame pointer)
+        ExprKind::Bin(op, a, b) if is_cmp(*op) && a.ty.is_float() && std::env::var("NOFQCMPPLAN").is_err() && float::fq_left_copy(a, b).is_some() => {
             if crate::opt::OPT_LEVEL.with(|l| l.get()) == 0 {
                 spill.push((float::fq_left_copy(a, b).unwrap() as *const Expr, 4));
             } else {
