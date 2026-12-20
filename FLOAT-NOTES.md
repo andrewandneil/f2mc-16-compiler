@@ -3805,3 +3805,15 @@ through the copy as `OR @RW1+4, A`).
     held-argument and then -O 0 retries; mgb m178 LARGE -O 3 went so and
     ran wrong. A function whose code is refused after NOSEGDEFER fired is
     now made again with it off first (codegen func_m, SEGDEF_OFF).
+- Fixed from narrowgen batch ng23 (seeds 12841-12960; n12863 a host
+  artefact, `(int)d` of a long past 16 bits):
+  - wrong code, far data -O 1 and up: `s.c = *pu = v`, pu loaded into
+    RL2 and the chain's value kept in RW4 over it, then stored through
+    the clobbered RL2. Optimized, a store through RL2 whose value's
+    code sets RW4, RW5 or RL2 first is now refused, so the function is
+    made again by the retries (NORLCHAIN; smg s122, n12943). First tried
+    as the kept value moved past the pair: that broke far data (a RegL
+    marker of 128 gave RW258), sent calls' chains to the retries, and at
+    -O 1 put the value in RW6 over register locals (mix6, 17 wrong).
+    Gold keeps it in RW7 (probe w9; the function differs from gold).
+    it in RW7 (probe w9; the function differs from gold anyway).

@@ -30443,6 +30443,20 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 } else {
                     self.store_to(&m, &ty, r);
                 }
+                // (optimized: the address in RL2 and the value's code
+                // setting RW4 or RW5 before the store through it (a
+                // chain's value kept there): refused, the function made
+                // again (NORLCHAIN; wrong code before, large model: `s.c =
+                // *pu = v`, pu loaded into RL2 and v kept in RW4 over it;
+                // narrowgen n12943))
+                if self.level() >= 1 && matches!(m, Mem::RegL(2, _)) && std::env::var("NORLCHAIN").is_err() {
+                    if let Some(st) = (n_val..self.out.len()).find(|&i| matches!(&self.out[i], Line::Ins(_, a) if a.contains("@RL2"))) {
+                        let sets = (n_val..st).any(|i| matches!(&self.out[i], Line::Ins(o, a) if o.starts_with("MOV") && (a.starts_with("RW4, ") || a.starts_with("RW5, ") || a.starts_with("RL2, "))));
+                        if sets {
+                            self.emit("???", "a chain's value set over its address pair");
+                        }
+                    }
+                }
                 // (an address held whole in RL1 to RL3, the value's own code
                 // setting that pair or a byte of it: the address kept on the
                 // stack about the value (NORLVALPUSH; wrong code before,
