@@ -33459,8 +33459,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let ftoi = |x: &Expr| std::env::var("NORVFTOIX").is_err() && matches!(&x.kind, ExprKind::Cast(y, _) if y.ty.is_float())
             // (or a long through a word cast, `b = (int)d`: MOVL leaves the
             // low word whole (NORVLWX; wrong code before: b read back as
-            // the word; narrowgen n15855; gold probe ZEXT the same)
-            || std::env::var("NORVLWX").is_err() && matches!(&x.kind, ExprKind::Cast(y, _) if x.ty.size(&Model::default()) == 2 && y.ty.is_integer() && !y.ty.is_ptr() && y.ty.size(&Model::default()) == 4 && const_of(y).is_none());
+            // the word; narrowgen n15855; gold probe ZEXT the same); through
+            // a long cast too, `e = (long)d` (NORVLLX; narrowgen n16597)
+            || std::env::var("NORVLWX").is_err() && matches!(&x.kind, ExprKind::Cast(y, _) if (x.ty.size(&Model::default()) == 2 || x.ty.size(&Model::default()) == 4 && x.ty.is_integer() && !x.ty.is_ptr() && std::env::var("NORVLLX").is_err()) && y.ty.is_integer() && !y.ty.is_ptr() && y.ty.size(&Model::default()) == 4 && const_of(y).is_none());
         if sz == 1 && matches!(m, Mem::Rv(_)) && std::env::var("NORVCALLX").is_err() && matches!(&r.kind, ExprKind::Cast(x, _) if x.ty.size(&self.m) >= 2 && x.ty.is_integer() && (matches!(strip_casts(x).kind, ExprKind::Call(..)) && strip_casts(x).ty.size(&self.m) >= 2 || ftoi(x))) {
             self.emit0(if ty.is_signed() { "EXT" } else { "ZEXT" });
         }

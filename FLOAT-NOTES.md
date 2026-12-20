@@ -4024,3 +4024,9 @@ through the copy as `OR @RW1+4, A`).
     MOVW RW7, A` one load into RW7, A taken as dead before `MOVN A, #5`,
     but MODW then divided AH, the A from before. A helper call after
     the load now counts as reading both (NOPDHLPAH; smg s156, a13123).
+- Fixed from narrowgen batch ng54 (seeds 16561-16680):
+  - wrong code at -O 1 and up, near data: `e = (long)d`, e a signed
+    char in a register, d a long: as NORVLWX, through a long cast (a
+    no-op) the MOVL's low word kept whole. Extended now (NORVLLX; smg
+    s157, n16597; gold EXT the same; gold also drops the dead MOVW RW4,
+    the known allocation difference).
