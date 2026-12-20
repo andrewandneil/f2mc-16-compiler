@@ -3887,3 +3887,21 @@ through the copy as `OR @RW1+4, A`).
     store after it (`MOV A, #bnksym _tb; MOV ADB, A; SWAPW`) reads the old
     A back from AH. param_direct now sees that bank sequence as reading A
     (NOPDBANK; c12103, shown once NOFARKIX folded the address).
+- Fixed from arrgen batch ag15 (seeds 11621-11740):
+  - wrong code at -O 3 and up, far data: `MOVW A, RW1; MOVW RW2, A; MOVN
+    A, #3; CALLP MODW` made `MOVW RW2, RW1` by param_direct, MODW then
+    dividing the old A (acc's value) for `i * 3 % 3`. A load into A then
+    a helper call now counts as reading the old A (NOPDHELP; smg s136,
+    a11702).
+- Fixed from callgen batch cg17 (seeds 12121-12240):
+  - wrong code at -O 1 and up, all models: `x = y = tb[i]; return (x +
+    y + k) & 1023;`, x kept in A so the chain folded into the return,
+    y's set and k's last read then in one node: y given k's register.
+    A named local set inside an expression now interferes with every
+    local read after it there (NOINNERNAMED; smg s137, c12214).
+- Fixed from narrowgen batch ng39 (seeds 14761-14880):
+  - wrong code at -O 1 and up, all models: `UC f; f = a; ... (*pu - f)
+    >= a`, a a signed byte parameter: f's reads given a's, read signed.
+    NOSGNCOPY (no copy across byte signedness) exempted parameters,
+    which NOPARAMCP has since made copy candidates; now it covers them
+    (NOSGNCPP; smg s138, n14844).

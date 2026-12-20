@@ -6867,6 +6867,10 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                         // (or a store of the old A, then in AH (NOPDAH; wrong
                         // code before: `*sp = x`, x kept in a register too))
                         || std::env::var("NOPDAH").is_err() && matches!(ins.clone().next(), Some(Line::Ins(_, a)) if a.contains("AH"))
+                        // (or a helper on both, MODW and the like (NOPDHELP;
+                        // wrong code before: `MOVW RW2, RW1; MOVN A, #3;
+                        // CALLP MODW` dividing the old A; arrgen a11702 -O 4))
+                        || std::env::var("NOPDHELP").is_err() && matches!(next, Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX") && a.starts_with("A, ")) && matches!(ins.clone().next(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('_'))
                         // (or a bank set over it, the old A swapped back:
                         // `MOV A, #bnksym x; MOV ADB, A; SWAPW` (NOPDBANK;
                         // wrong code before: `tb[1] = x = r * 2`, x kept,
@@ -7492,7 +7496,10 @@ fn update(e: &Expr, av: &mut Avail, cands: &std::collections::HashSet<VKey>) {
             // probe gl113 q1, q2, ext smtp_client.c smtpc_sendbody))
             let sgn = std::env::var("NOSGNCOPY").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && !v.borrow().name.starts_with('.') && {
                 let c = strip_casts(r);
-                matches!(&c.kind, ExprKind::Var(q) if !q.borrow().name.starts_with('.') && !q.borrow().global && !q.borrow().param) && c.ty.is_integer() && l.ty.is_integer()
+                // (a parameter too, since NOPARAMCP copies them (NOSGNCPP;
+                // wrong code before: `f = a; ... (*pu - f) >= a`, f a byte
+                // unsigned, a signed: a read for f; narrowgen n14844))
+                matches!(&c.kind, ExprKind::Var(q) if !q.borrow().name.starts_with('.') && !q.borrow().global && (!q.borrow().param || std::env::var("NOSGNCPP").is_err())) && c.ty.is_integer() && l.ty.is_integer()
                     && c.ty.size(&Default::default()) == 1 && l.ty.size(&Default::default()) == 1 && c.ty.is_signed() != l.ty.is_signed()
             };
             if cands.contains(&vkey(v)) && !narg && !ptemp && !sgn {
@@ -10413,7 +10420,20 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (or one inside the expression: `acc += (s = .., t = s + 5, s + t)`
             // (NOCOMMAIN; wrong code before: s and t in one register))
             let comma = std::env::var("NOCOMMAINT").is_err() && (matches!(e.kind, ExprKind::Comma(..)) || std::env::var("NOCOMMAIN").is_err() && { let mut c = false; crate::ast::walk_expr(e, &mut |x| c |= matches!(x.kind, ExprKind::Comma(..))); c });
+            // (a named local set inside the expression: live with what it
+            // reads after (NOINNERNAMED; wrong code before: `x = y = tb[i];
+            // return x + y + k`, folded to one statement by x kept in A, y
+            // given k's register; callgen c12214))
+            let named = std::env::var("NOINNERNAMED").is_err();
             for (i, (isdef, d)) in ev.iter().enumerate() {
+                if named && *isdef && n.defs.contains(d) && live.iter().any(|v| vkey(v) == *d && !v.borrow().name.starts_with('.')) {
+                    for (od, o) in &ev[i + 1..] {
+                        if o != d && !*od && live.iter().any(|v| vkey(v) == *o) {
+                            inter.insert((*d, *o));
+                            inter.insert((*o, *d));
+                        }
+                    }
+                }
                 if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
