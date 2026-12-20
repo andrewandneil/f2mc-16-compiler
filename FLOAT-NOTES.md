@@ -3836,3 +3836,11 @@ through the copy as `OR @RW1+4, A`).
     long `op` such a ?: (NOCONDOPL, NOCONDOPX: `x |= (SC)(c ? g : h)`,
     `x = gl | (SC)(c ? g : h)`): kept there too (opt recast_narrow; smg
     s126).
+- Fixed from narrowgen batch ng30 (seeds 13681-13800):
+  - wrong code, all levels and models: a byte set from a word cast of a
+    long, its value used, `(s[k].c = (int)d) > 28` and `gi = (g = (short)
+    d)`: the word kept, not the byte. Gold treats `(byte)(word)long` as
+    `(byte)long`, extending the byte (probes w10, w11 at -O 0 and -O 1,
+    a3, a5; a1, a2, a6-a8 already alike). Now so in assign_in,
+    store_value and ev_narrow (NOLWNAR; smg s127, s128, n13689). An int
+    source needs none: its byte is read with MOVX (a4).

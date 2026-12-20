@@ -25118,6 +25118,21 @@ impl<'a> Gen<'a> {
     }
 
     fn store_value(&mut self, m: &Mem, ty: &Ty, r: &Expr) {
+        // (a byte set from a word cast of a long: as from the long itself,
+        // extended as the byte (NOLWNAR; wrong code before: `(g = (short)d)
+        // > 28` and `gi = (g = (int)d)`, the word kept; gold probe w10/w11
+        // a3, a5; narrowgen n13689))
+        let lw;
+        let r = match &r.kind {
+            ExprKind::Cast(x, _) if std::env::var("NOLWNAR").is_err() && ty.size(&self.m) == 1 && r.ty.size(&self.m) == 1 && r.ty.is_integer() => match &x.kind {
+                ExprKind::Cast(y, _) if x.ty.size(&self.m) == 2 && y.ty.size(&self.m) == 4 && x.ty.is_integer() && y.ty.is_integer() => {
+                    lw = Expr { kind: ExprKind::Cast(y.clone(), false), ty: r.ty.clone(), line: r.line };
+                    &lw
+                }
+                _ => r,
+            },
+            _ => r,
+        };
         // an address constant: kept in a register while stored
         // (-O 1 and up: a symbol's address stored first, made again for
         // the next store instead)
@@ -26449,6 +26464,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn assign_in(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a byte set from a word cast of a long, its value wanted: as from
+        // the long itself (NOLWNAR; see store_value))
+        let lw;
+        let r = match &r.kind {
+            ExprKind::Cast(x, _) if want && op.is_none() && std::env::var("NOLWNAR").is_err() && l.ty.size(&self.m) == 1 && r.ty.size(&self.m) == 1 && r.ty.is_integer() => match &x.kind {
+                ExprKind::Cast(y, _) if x.ty.size(&self.m) == 2 && y.ty.size(&self.m) == 4 && x.ty.is_integer() && y.ty.is_integer() => {
+                    lw = Expr { kind: ExprKind::Cast(y.clone(), false), ty: r.ty.clone(), line: r.line };
+                    &lw
+                }
+                _ => r,
+            },
+            _ => r,
+        };
         // (-O 0: `g.m[i] op= v`, g a global struct, m an array: the struct's
         // address in RW0, the index in RW1, the element's address made
         // twice, RW4 for the store, RW0 for the read, the store at
@@ -34462,6 +34490,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     let imp = Expr { kind: ExprKind::Cast(x.clone(), true), ty: to.clone(), line: r.line };
                     self.ev_narrow(&imp, to);
                     return;
+                }
+            }
+        }
+        // (a word cast of a long: narrowed as the long, extended as the
+        // byte (NOLWNAR; wrong code before: `(g = (short)d) > 28` and `gi =
+        // (g = (int)d)`, the word kept; gold probe w10 a3, a5; narrowgen
+        // n13689))
+        if std::env::var("NOLWNAR").is_err() {
+            if let ExprKind::Cast(x, _) = &r.kind {
+                if r.ty.size(&self.m) == 2 && x.ty.size(&self.m) == 4 && r.ty.is_integer() && x.ty.is_integer() {
+                    r = x.as_ref();
                 }
             }
         }
