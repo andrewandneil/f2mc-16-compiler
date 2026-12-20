@@ -3825,3 +3825,14 @@ through the copy as `OR @RW1+4, A`).
     its own (NOKTLAB), and the loop's branch back, made after, named the
     old one. The label is now renamed only if something branches to it
     already (NOKTLOOP; smg s123, f11766).
+- Fixed from narrowgen batch ng29 (seeds 13561-13680):
+  - wrong code, all models -O 1 and up: a ?: put through a register
+    temporary as a call's one argument (NOCONDARG) or as the return
+    value (NOCONDRET) lost a narrowing cast between them, found by
+    strip_casts: `sink((SC)(c ? gi : n))` and `return (SC)(c ? g : h)`
+    passed and returned the word whole. A cast narrower than the ?: is
+    now kept about the temporary (NOCARGNAR; smg s124, s125, n13569).
+    The same was found by probe for a long `op=` and a long set from a
+    long `op` such a ?: (NOCONDOPL, NOCONDOPX: `x |= (SC)(c ? g : h)`,
+    `x = gl | (SC)(c ? g : h)`): kept there too (opt recast_narrow; smg
+    s126).

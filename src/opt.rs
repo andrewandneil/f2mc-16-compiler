@@ -3333,7 +3333,19 @@ fn cond_temp(s: &mut Stmt) {
             }
             t.line = line;
             let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
-            let rv = if e.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && e.ty.is_signed() == cv.ty.is_signed() { let mut t = t; t.ty = e.ty.clone(); t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: e.ty.clone(), line } };
+            // (a cast narrower than the ?: between them: kept about the
+            // temporary (NOCARGNAR; wrong code before: `return (SC)(c ? g :
+            // h)` returned the word whole))
+            let narrows = { let mut x: &Expr = &*e; let mut n = false; while let ExprKind::Cast(y, _) = &x.kind { n |= x.ty.size(&Default::default()) < cv.ty.size(&Default::default()); x = y; } n };
+            let rv = if narrows && std::env::var("NOCARGNAR").is_err() {
+                fn put(x: &Expr, t: &Expr) -> Expr {
+                    match &x.kind {
+                        ExprKind::Cast(y, i) => Expr { kind: ExprKind::Cast(Box::new(put(y, t)), *i), ty: x.ty.clone(), line: x.line },
+                        _ => t.clone(),
+                    }
+                }
+                put(&*e, &t)
+            } else if e.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && e.ty.is_signed() == cv.ty.is_signed() { let mut t = t; t.ty = e.ty.clone(); t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: e.ty.clone(), line } };
             *s = Stmt::Block(vec![set, Stmt::Return(Some(rv), rl)], line, 0);
         }
         return;
@@ -3354,7 +3366,20 @@ fn cond_temp(s: &mut Stmt) {
                     }
                     t.line = line;
                     let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
-                    let rv = if a.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && a.ty.is_signed() == cv.ty.is_signed() { t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: a.ty.clone(), line } };
+                    // (a cast narrower than the ?: between them, `(SC)(c ? i :
+                    // n)` passed as an int: the casts kept about the
+                    // temporary (NOCARGNAR; wrong code before: the word
+                    // passed whole; narrowgen n13569))
+                    let narrows = { let mut x = a; let mut n = false; while let ExprKind::Cast(y, _) = &x.kind { n |= x.ty.size(&Default::default()) < cv.ty.size(&Default::default()); x = y; } n };
+                    let rv = if narrows && std::env::var("NOCARGNAR").is_err() {
+                        fn put(x: &Expr, t: &Expr) -> Expr {
+                            match &x.kind {
+                                ExprKind::Cast(y, i) => Expr { kind: ExprKind::Cast(Box::new(put(y, t)), *i), ty: x.ty.clone(), line: x.line },
+                                _ => t.clone(),
+                            }
+                        }
+                        put(a, &t)
+                    } else if a.ty.size(&Default::default()) == cv.ty.size(&Default::default()) && a.ty.is_signed() == cv.ty.is_signed() { t } else { Expr { kind: ExprKind::Cast(Box::new(t), true), ty: a.ty.clone(), line } };
                     let mut nargs = args.clone();
                     nargs[ci[0]] = rv;
                     let call = Expr { kind: ExprKind::Call(f.clone(), nargs), ty: e.ty.clone(), line };
@@ -3380,7 +3405,8 @@ fn cond_temp(s: &mut Stmt) {
             }
             t.line = line;
             let set = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line });
-            let rv = Expr { kind: ExprKind::Cast(Box::new(t), true), ty: r.ty.clone(), line };
+            // (a narrowing cast between: kept (NOCARGNAR))
+            let rv = recast_narrow(r, cv, &t).unwrap_or_else(|| Expr { kind: ExprKind::Cast(Box::new(t), true), ty: r.ty.clone(), line });
             let store = Stmt::Expr(Expr { kind: ExprKind::Assign(Some(*op), l.clone(), Box::new(rv)), ty: e.ty.clone(), line });
             *s = Stmt::Block(vec![set, store], line, 0);
         }
@@ -3409,7 +3435,7 @@ fn cond_temp(s: &mut Stmt) {
                 t.line = line;
                 let s1 = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(tx.clone()), x.clone()), ty: x.ty.clone(), line });
                 let s2 = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(cv.clone())), ty: cv.ty.clone(), line: if std::env::var("NOCONDOPXL").is_err() { 0 } else { line } });
-                let rv = Expr { kind: ExprKind::Cast(Box::new(t), true), ty: y.ty.clone(), line };
+                let rv = recast_narrow(y, cv, &t).unwrap_or_else(|| Expr { kind: ExprKind::Cast(Box::new(t), true), ty: y.ty.clone(), line });
                 let nr = Expr { kind: ExprKind::Bin(*op, Box::new(tx), Box::new(rv)), ty: r.ty.clone(), line };
                 let s3 = Stmt::Expr(Expr { kind: ExprKind::Assign(None, l.clone(), Box::new(nr)), ty: e.ty.clone(), line });
                 *s = Stmt::Block(vec![s1, s2, s3], line, 0);
@@ -7153,6 +7179,30 @@ fn strip_casts_mut(e: &mut Expr) -> &mut Expr {
         return strip_casts_mut(x);
     }
     e
+}
+
+/// `x`'s casts kept about `t` (for the ?: `cv` at their bottom), when one
+/// of them is narrower than the ?: (NOCARGNAR); None when none is.
+pub(crate) fn recast_narrow(x: &Expr, cv: &Expr, t: &Expr) -> Option<Expr> {
+    if std::env::var("NOCARGNAR").is_ok() {
+        return None;
+    }
+    let mut y = x;
+    let mut n = false;
+    while let ExprKind::Cast(z, _) = &y.kind {
+        n |= y.ty.size(&Default::default()) < cv.ty.size(&Default::default());
+        y = z;
+    }
+    if !n {
+        return None;
+    }
+    fn put(x: &Expr, t: &Expr) -> Expr {
+        match &x.kind {
+            ExprKind::Cast(y, i) => Expr { kind: ExprKind::Cast(Box::new(put(y, t)), *i), ty: x.ty.clone(), line: x.line },
+            _ => t.clone(),
+        }
+    }
+    Some(put(x, t))
 }
 
 pub(crate) fn strip_casts(e: &Expr) -> &Expr {
