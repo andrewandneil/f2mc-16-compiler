@@ -3120,7 +3120,10 @@ impl<'a> Gen<'a> {
             self.emit("MOVW", &format!("A, #{}", sym));
             let m = self.mem_operand(so).unwrap();
             if so.ty.size(&self.m) == 2 { self.emit("ADDW", &format!("A, {}", m.fmt())); } else { self.ev(off); self.emit("ADDW", "A"); }
-            let k = if keep == "RW0" { 1 } else { 0 };
+            // (a long kept in RL0: past both its words (NOCHAINRL0; wrong
+            // code before: `tb[i] = p->l = r * 2`, the address over the
+            // value's low word; callgen c12668))
+            let k = if keep == "RW0" { 1 } else if keep == "RL0" && std::env::var("NOCHAINRL0").is_err() { 4 } else { 0 };
             self.use_reg(k);
             self.emit("MOVW", &format!("RW{}, A", k));
             k
@@ -3130,7 +3133,12 @@ impl<'a> Gen<'a> {
             self.emit("MOVEA", &format!("RW{}, @RW{}+{}", rt0, rt0, sym));
             rt0
         };
-        self.emit(if long { "MOVL" } else { "MOVW" }, &format!("A, {}", keep));
+        // (the RL0 case's byte or word: its low word read (gold MOVW A, RW0))
+        if late && long && sz <= 2 && keep == "RL0" && std::env::var("NOCHAINRL0").is_err() {
+            self.emit("MOVW", "A, RW0");
+        } else {
+            self.emit(if long { "MOVL" } else { "MOVW" }, &format!("A, {}", keep));
+        }
         if iv && sz == 4 && !long {
             self.emit0(if l2.ty.is_signed() { "EXTW" } else { "ZEXTW" });
         } else if iv && sz < l2.ty.size(&self.m) && sz == 2 {
@@ -38082,10 +38090,20 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     // a far struct: copied from its bank
                     let n = (sz + 1) & !1;
                     let named = self.far_object_parts(a);
+                    let is_named = named.is_some();
+                    // (a named one too: RW0 kept in RW4 over the copy when a
+                    // register local is there (NOFARSARGN; wrong code before:
+                    // `take(tab[(t + 1) & 3])`, t known, k in RW0 then read
+                    // as 10; miscgen m13314; gold the same))
+                    let keep0 = is_named && self.level() >= 1 && self.reg_vars.values().any(|r| *r == 0) && std::env::var("NOFARSARGN").is_err();
                     if let Some((sym, d)) = named {
                         // (the bank pass loads ADB for it)
                         self.emit("\u{1}BANK", &format!("ADB:{}", sym));
                         self.emit("ADDSP", &format!("#-{}", n));
+                        if keep0 {
+                            self.use_reg(4);
+                            self.emit("MOVW", "RW4, RW0");
+                        }
                         self.emit("MOVW", "A, SP");
                         self.emit("MOVW", &format!("A, #{}", fmt_sym_off(&sym, d as i64)));
                     } else {
@@ -38132,6 +38150,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.rw0_count();
                     self.emit("MOVW", &format!("RW0, #{}", sz));
                     self.emit("MOVSI", "SPB, ADB");
+                    if keep0 {
+                        self.emit("MOVW", "RW0, RW4");
+                    }
                     bytes += n;
                     continue;
                 }
@@ -39283,8 +39304,12 @@ fn cond_spill_compound2<'e>(op: BinOp, l: &Expr, r: &'e Expr) -> Option<&'e Expr
 }
 
 fn cond_spill_compound(l: &Expr, r: &Expr) -> bool {
+    // (not a global through its address register, `.g`, put in late, after
+    // the plan saw the global itself: its spills never planned; made as the
+    // global's (NOCSPGADDR, as in cond_spill_left))
+    let ga = std::env::var("NOCSPGADDR").is_err() && matches!(&l.kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g"));
     // (not a float's kept in a pointer word (NOPINW))
-    !(l.ty.is_float() && float::pinw_case(l, r))
+    !ga && !(l.ty.is_float() && float::pinw_case(l, r))
     && matches!(strip_casts(r).kind, ExprKind::Cond(..))
         && (matches!(&l.kind, ExprKind::Deref(p) if matches!(split_disp(p).0.kind, ExprKind::Var(_)) && split_disp(p).0.ty.is_ptr())
             || cond_spill_member(l).is_some() || cond_spill_near(l).is_some())
@@ -39380,6 +39405,13 @@ fn cond_spill_left(a: &Expr, b: &Expr) -> Option<u32> {
     let sa = strip_casts(a);
     // (a ?: on the left is in its own temporary)
     if matches!(sa.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(_, _, _, None) | ExprKind::Cond(..)) {
+        return None;
+    }
+    // (a global through its address register, `.g`, put in late, after the
+    // plan saw the global itself: as the global, no spill (NOCSPGADDR;
+    // wrong code before: `acc += (c ? x : y)`, acc a long, its old value
+    // spilled unplanned over other slots; flowgen f12801))
+    if std::env::var("NOCSPGADDR").is_err() && matches!(&sa.kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")) {
         return None;
     }
     // (doubles: the left in a double temporary of its own (NODQSPILL;

@@ -3968,3 +3968,24 @@ through the copy as `OR @RW1+4, A`).
     (NOT4PRE): `@RW0+_ts` became `@RW4+_ts`, a 16-bit displacement RW4
     cannot take. A line with a displacement past a byte's now keeps
     NOT4PRE off (NOT4PREDISP; n15169).
+- Fixed from miscgen batch mc20 (seeds 13201-13320):
+  - wrong code at -O 1 and up, far data: `take(tab[(t + 1) & 3])` with t
+    known, the far struct argument named (`#LI_2+20`), copied by MOVSI
+    with its count in RW0 while k lived there: k read as 10 after.
+    RW0 is now kept in RW4 over the copy, as NOFARSARG0 does for a
+    computed address (NOFARSARGN; smg s148, m13314; gold `MOVW RW4,
+    RW0` / `MOVW RW0, RW4` the same).
+- Fixed from callgen batch cg21 (seeds 12601-12720):
+  - wrong code at -O 1 and up, small data: `tb[i] = p->l = r * 2`, the
+    chain's long kept in RL0 and tb[i]'s address then made in RW0, over
+    its low word (chain_keep's late byte address). Past RL0 the address
+    is in RW4 and the low word read alone (NOCHAINRL0; smg s149,
+    c12668; gold the same, byte for byte).
+- Fixed from flowgen batch fl18 (seeds 12721-12840):
+  - wrong code at -O 1 and up, small data (memory written through a
+    garbage pointer): `acc += (c ? x : y)` with acc a long reached
+    through the global-address register `.g`, put in after the ?: plan
+    saw acc itself: the compound's spills (old value, address) were
+    unplanned, the long over the address's slot. A `*.g` is now taken
+    as the global it stands for: no compound spill, no left spill
+    (NOCSPGADDR; smg s150, f12801; gold reads acc directly).
