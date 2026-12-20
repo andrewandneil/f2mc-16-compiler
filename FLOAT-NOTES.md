@@ -3961,3 +3961,10 @@ through the copy as `OR @RW1+4, A`).
     wrong slot swapped, the next ?: overlapping the spill: wrong code
     at every level in mix6 n9329, caught by the gate. The check is now
     made after the left side, where the slot is taken; smg s146.)
+- Fixed from narrowgen batch ng42 (seeds 15121-15240):
+  - did not assemble (E4329L), -O 1 and up, small data: a leaf's
+    `(ts[k & 7]-- ^ (b >> 3)) & gs`, the left kept in RW4 (NOLEAFOP4)
+    and its element's pointer in RW0 before the span moved to RW4 too
+    (NOT4PRE): `@RW0+_ts` became `@RW4+_ts`, a 16-bit displacement RW4
+    cannot take. A line with a displacement past a byte's now keeps
+    NOT4PRE off (NOT4PREDISP; n15169).

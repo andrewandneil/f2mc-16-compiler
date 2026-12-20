@@ -7298,7 +7298,17 @@ impl<'a> Gen<'a> {
                 let pre = |i: usize| spans.iter().any(|&(a, _)| a > i && (i + 1..a).all(ins_at) && matches!(body.get(a + 1), Some(Line::Ins(o, x)) if o == "MOVW" && x == "RW4, A"));
                 let first_load = |i: usize| { let mut k = i; while k > 0 && ins_at(k - 1) { k -= 1; } (k..=i).find(|&j| uses_rw0(&body[j])).map_or(false, |j| matches!(&body[j], Line::Ins(o, x) if o == "MOVW" && x.starts_with("RW0, ") && !x[5..].contains("RW0"))) };
                 let hi = |l: &Line| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if x.contains("RW4") || x.contains("RW5") || x.contains("RL2") || x.contains("R0") || x.contains("R1"));
-                let clean = !outs.is_empty() && outs.iter().all(|&i| pre(i) && first_load(i)) && !body.iter().enumerate().any(|(i, l)| !spans.iter().any(|&(a, b)| a <= i && i <= b) && hi(l));
+                // (no line with a displacement RW4 cannot take, a symbol or
+                // past a byte's: @RW0+_ts kept (NOT4PREDISP; did not
+                // assemble before, E4329L; narrowgen n15169))
+                let disp_ok = |i: usize| std::env::var("NOT4PREDISP").is_ok() || match &body[i] {
+                    Line::Ins(_, x) => x.match_indices("@RW0+").all(|(p, m)| {
+                        let d: String = x[p + m.len()..].chars().take_while(|c| *c != ',' && *c != ' ').collect();
+                        d.parse::<i32>().map_or(false, |v| (-128..=127).contains(&v))
+                    }),
+                    _ => true,
+                };
+                let clean = !outs.is_empty() && outs.iter().all(|&i| pre(i) && first_load(i) && disp_ok(i)) && !body.iter().enumerate().any(|(i, l)| !spans.iter().any(|&(a, b)| a <= i && i <= b) && hi(l));
                 if clean {
                     for &i in &outs {
                         if let Line::Ins(_, x) = &mut body[i] {
