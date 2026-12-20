@@ -17840,7 +17840,20 @@ impl<'a> Gen<'a> {
                     }
                 }
                 // *(T *)&x, *(&x + k): a fixed address
-                let (base, disp) = split_disp(p);
+                // (far: a local's constant carried into a long index,
+                // `&x + (long)4`: a fixed address too (NOFARKIX; wrong code
+                // was: the address made in A over a value kept there;
+                // narrowgen n13861, gold folds to ADB:_tu+4))
+                let (base, disp) = match &p.kind {
+                    ExprKind::Bin(BinOp::Add, a, b) if self.m.far_data && std::env::var("NOFARKIX").is_err() && a.ty.is_ptr() && matches!(strip_casts(a).kind, ExprKind::Addr(_)) => match &b.kind {
+                        ExprKind::Cast(x, _) if b.ty.is_integer() && x.ty.is_integer() && b.ty.size(&self.m) == 4 && x.ty.size(&self.m) <= 2 => match x.kind {
+                            ExprKind::Const(v) => (a.as_ref(), if x.ty.is_signed() { if x.ty.size(&self.m) == 1 { v as i8 as i32 } else { v as i16 as i32 } } else if x.ty.size(&self.m) == 1 { v as u8 as i32 } else { v as u16 as i32 }),
+                            _ => split_disp(p),
+                        },
+                        _ => split_disp(p),
+                    },
+                    _ => split_disp(p),
+                };
                 let mut b = base;
                 while let ExprKind::Cast(x, _) = &b.kind {
                     if !x.ty.is_ptr() {
@@ -31650,7 +31663,10 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let ExprKind::Bin(BinOp::Add, base, m) = &p.kind else { return None };
         let ExprKind::Bin(BinOp::Mul, i, k) = &m.kind else { return None };
         let k = const_of(k)?;
-        if const_of(i).is_some() || !(member || k != sz) || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 {
+        // (a cast constant index, far data's `(long)0`, a constant too
+        // (NOELEMKC; wrong code was: the base kept in RW0 over a long
+        // operand made in RL0; narrowgen n14162))
+        if const_of(i).is_some() || std::env::var("NOELEMKC").is_err() && const_of(strip_casts(i)).is_some() || !(member || k != sz) || p.ty.q & Q_FAR != 0 || base.ty.q & Q_FAR != 0 {
             return None;
         }
         if let Some(sym) = self.sym_address(base) {
@@ -40251,24 +40267,7 @@ pub fn split_disp(p: &Expr) -> (&Expr, i32) {
     }
     if let ExprKind::Bin(BinOp::Add, a, b) = &p.kind {
         if a.ty.is_ptr() {
-            // (far: a local's constant carried into a long index, `(long)4`:
-            // a constant too (NOFARKIX; wrong code was: the address made
-            // in A over a value kept there; narrowgen n13861, gold folds
-            // to ADB:_tu+4)
-            let kc = const_of(b).or_else(|| match &b.kind {
-                ExprKind::Cast(x, _) if std::env::var("NOFARKIX").is_err() && b.ty.is_integer() && x.ty.is_integer() && b.ty.size(&Model::default()) == 4 => match x.kind {
-                    ExprKind::Const(v) => Some(match (x.ty.size(&Model::default()), x.ty.is_signed()) {
-                        (1, true) => v as i8 as i64,
-                        (1, false) => v as u8 as i64,
-                        (2, true) => v as i16 as i64,
-                        (2, false) => v as u16 as i64,
-                        _ => v,
-                    }),
-                    _ => None,
-                },
-                _ => None,
-            });
-            if let Some(k) = kc {
+            if let Some(k) = const_of(b) {
                 // (p + k1 + k2, an unrolled `tab[i + c]`: p, displaced by
                 // both (NOSYMNEST; probe l78d m2, l78b v21))
                 if std::env::var("NOSYMNEST").is_err() && !p.ty.is_far_ptr(&Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() }) {

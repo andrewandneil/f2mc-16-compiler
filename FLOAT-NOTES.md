@@ -3848,8 +3848,11 @@ through the copy as `OR @RW1+4, A`).
   - wrong code, far data at -O 1 and up: `n = x & 2047; tu[k & 7] = n`
     with k a constant local: n left in A for the store, but the index,
     carried in as `(long)4`, was not taken as a constant, so the address
-    was made in A over n. Gold folds it to `ADB:_tu+4`; split_disp now
-    takes an integer cast of a constant (NOFARKIX; smg s129, n13861).
+    was made in A over n. Gold folds it to `ADB:_tu+4`; mem_operand now
+    takes `&x + (long)k` as a fixed address (NOFARKIX; smg s129, n13861).
+    First done in split_disp, which reached far more forms (a function
+    leaving its `???` retry for a wrong optimized form, n14162); narrowed
+    to mem_operand after batch ng34.
 - Fixed from narrowgen batch ng33 (seeds 14041-14160):
   - wrong code, far data at -O 1 and up: `tu[k & 7] |= (k ? n : (b ^
     (gl & 255)))`, a byte or word op= a long ?:, made as the long
@@ -3865,3 +3868,9 @@ through the copy as `OR @RW1+4, A`).
     so p->w went to s[j].w. It now takes RW4 only when RW4 is set before
     it is read after the store, else falls back to its other forms
     (NOHI4LIVE; smg s132, c12000).
+- Fixed from narrowgen batch ng34 (seeds 14161-14280):
+  - wrong code, far data at -O 1 and up: `s[k & 3].u |= (UC)(m ^ c)`
+    with k a constant local: the index `(long)0` not taken as a constant
+    by elem_shared_rmw, so the shared base-in-RW0 form was used and its
+    base overwritten by the long operand made in RL0. A cast constant
+    index is now a constant there too (NOELEMKC; smg s133, n14162).
