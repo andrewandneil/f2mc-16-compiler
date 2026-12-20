@@ -3989,3 +3989,9 @@ through the copy as `OR @RW1+4, A`).
     unplanned, the long over the address's slot. A `*.g` is now taken
     as the global it stands for: no compound spill, no left spill
     (NOCSPGADDR; smg s150, f12801; gold reads acc directly).
+- Fixed from narrowgen batch ng44 (seeds 15361-15480):
+  - wrong code at -O 1 and up: `if ((f = *ps) > 47)`, f unsigned, *ps
+    signed, f's store dropped (dead) and *ps kept from the test for the
+    arm (cse_iftest): the temporary wrapped the cast to unsigned with
+    *ps's own (signed) type, so the test compared signed. The cast is
+    now left outside (NOCSEIFSGN; smg s151, n15447).

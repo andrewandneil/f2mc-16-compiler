@@ -26895,7 +26895,12 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: k.ty.unqual(), line: k.line };
             let mut done = false;
             walk_mut(c, &mut |x| {
-                if !done && sx(strip_casts(x)) == key && x.ty.size(&Default::default()) == k.ty.size(&Default::default()) {
+                // (not about a cast to the other signedness: the value
+                // kept as k's own type, the cast left outside (NOCSEIFSGN;
+                // wrong code before: `if ((f = *ps) > 47)`, f unsigned, *ps
+                // signed, compared signed; narrowgen n15447))
+                let sgn_ok = std::env::var("NOCSEIFSGN").is_ok() || !(x.ty.is_integer() && k.ty.is_integer() && x.ty.is_signed() != k.ty.is_signed());
+                if !done && sgn_ok && sx(strip_casts(x)) == key && x.ty.size(&Default::default()) == k.ty.size(&Default::default()) {
                     let line = x.line;
                     *x = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line };
                     done = true;
