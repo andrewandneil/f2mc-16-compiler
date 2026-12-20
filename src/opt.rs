@@ -13415,13 +13415,38 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // seed 1 at -O 1, its RL2 moved to RL3))
             if !matches!(&body[k], Line::Ins(o, a) if o == "CALLP" && (matches!(a.as_str(), "MULL" | "MULUL") || std::env::var("NOFRL2FIX").is_err() && matches!(a.as_str(), "FADD" | "FSUB" | "FMUL" | "FDIV" | "FCMP"))) { continue; }
             let mut j = k;
+            let mut join: Option<String> = None;
             while j > 0 {
                 j -= 1;
                 match &body[j] {
                     Line::Ins(o, a) if o == "MOVL" && a == "RL2, A" => { fixed[j] = true; break; }
                     Line::Ins(_, a) if a.contains("RL2") || a.contains("RW4") || a.contains("RW5") => break,
-                    Line::Label(_) | Line::Br(..) => break,
+                    Line::Label(n) => { join = Some(n.clone()); break; }
+                    Line::Br(..) => break,
                     _ => {}
+                }
+            }
+            // (the call just past a join: the operand set on each way in,
+            // the fall-through and each BRA to it (NOFRL2JOIN; wrong code
+            // before: `(c || d) ? fa[k] / 2.0f : gf / 2.0f` in far data,
+            // one arm's divisor moved to RL3; fltgen t11743))
+            if let (Some(n), true) = (join, std::env::var("NOFRL2JOIN").is_err()) {
+                let lab = (0..k).rev().find(|&i| matches!(&body[i], Line::Label(m) if *m == n)).unwrap_or(0);
+                let mut ends: Vec<usize> = (0..body.len()).filter(|&i| matches!(&body[i], Line::Br(o, _, t) if o == "BRA" && *t == n)).collect();
+                if lab > 0 && !matches!((0..lab).rev().find(|&i| !matches!(&body[i], Line::Dbg(_))).map(|i| &body[i]), Some(Line::Br(o, _, _)) if o == "BRA") {
+                    ends.push(lab);
+                }
+                for e in ends {
+                    let mut j = e;
+                    while j > 0 {
+                        j -= 1;
+                        match &body[j] {
+                            Line::Ins(o, a) if o == "MOVL" && a == "RL2, A" => { fixed[j] = true; break; }
+                            Line::Ins(_, a) if a.contains("RL2") || a.contains("RW4") || a.contains("RW5") => break,
+                            Line::Label(_) | Line::Br(..) => break,
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -14342,8 +14367,25 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             if !matches!(&body[i], Line::Ins(o, a) if o == "MOVL" && a.starts_with("RL2, ")) {
                 continue;
             }
+            // (a join's helper too, its RL2 set on the way in: held to the
+            // BRA or the label (NORL2JOIN; wrong code before: a ?:'s arm
+            // `fa[k] / 2.0f`, its dividend's RL0 moved to RL2 over the
+            // divisor; fltgen t11743))
+            let join_call = |n: &str| -> bool {
+                std::env::var("NORL2JOIN").is_err() && body.iter().position(|l| matches!(l, Line::Label(m) if m == n)).map_or(false, |p| matches!(body[p + 1..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o.starts_with("CALL") && !a.starts_with('_')))
+            };
             for j in i + 1..body.len() {
                 match &body[j] {
+                    Line::Br(o, _, t) if o == "BRA" && join_call(t) => {
+                        held.push((4, (i, j)));
+                        held.push((5, (i, j)));
+                        break;
+                    }
+                    Line::Label(n) if join_call(n) => {
+                        held.push((4, (i, j)));
+                        held.push((5, (i, j)));
+                        break;
+                    }
                     Line::Label(_) | Line::Br(..) => break,
                     Line::Ins(o, a) if o.starts_with("CALL") => {
                         if !a.starts_with('_') {

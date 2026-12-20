@@ -3905,3 +3905,27 @@ through the copy as `OR @RW1+4, A`).
     NOSGNCOPY (no copy across byte signedness) exempted parameters,
     which NOPARAMCP has since made copy candidates; now it covers them
     (NOSGNCPP; smg s138, n14844).
+- Fixed from fltgen batch ft17 (seeds 11681-11800):
+  - wrong code at -O 1 and up: `fa[k & 3] -= (c ? x : gf); x -= (!q ? p
+    : gf);`, float compound assignments: each made as `l = l op r`
+    through assign(), which synced the temporaries to that form's count
+    (its left spilled about the ?:, 2 slots), not the compound's plan
+    (1): a slot passed over, the next ?: then given x's own frame slot.
+    The made form now goes straight to assign_top (NOFOPSYNC; smg s139,
+    t11686).
+- Fixed from fltgen batch ft17:
+  - wrong code at LARGE -O 1 and up: `x = cl(((fa[k & 3] >= 0.0f) ||
+    (gd >= 1.0)) ? (fa[k & 3] / 2.0f) : (gf / 2.0f));`, the ?:'s arms
+    each setting FDIV's divisor in RL2 and branching to a join that
+    calls it: RL2 was held only up to a call in the same straight run,
+    so the far element's RL0 was moved to RL2 over it and the divisor
+    to RL3. RL2 is now held to the BRA or the label of a join whose
+    first line is a helper call (NORL2JOIN; smg s140, t11743).
+- Fixed from narrowgen batch ng40 (seeds 14881-15000):
+  - wrong code at every level, small data: `s[k & 3].w = *ps = ((int)c);`
+    with *ps a signed char: the explicit cast to c's own type under the
+    byte's narrowing sent the value through ev_narrow, which reads only
+    the byte for the store, and s.w got c whole (-196, not 60). Without
+    the cast the byte cast is explicit (MOVX, the value extended); with
+    it the same now (NOPWNOPCAST; smg s141, n14918; gold MOVX, as
+    without the cast).

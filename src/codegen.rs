@@ -27315,7 +27315,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let tmp = Expr { kind: ExprKind::Bin(bop, Box::new(l.clone()), Box::new(r.clone())), ty: l.ty.unqual(), line: l.line };
             // (a float too when its pointer is kept in a word (NOPINW))
             let pin = (l.ty.size(&self.m) == 8 || float::pinw_case(l, r)) && self.pin_lvalue(l, r, false);
-            self.assign(None, l, &tmp, want);
+            // (the temporaries kept as planned for `x op= y`, not as for the
+            // `x = x op y` made of it, its left spilled (NOFOPSYNC; wrong
+            // code before: `fa[k & 3] -= (c ? x : gf)` passed a slot over,
+            // the next ?: then in x's own; fltgen t11686))
+            if std::env::var("NOFOPSYNC").is_err() {
+                self.assign_top(None, l, &tmp, want);
+            } else {
+                self.assign(None, l, &tmp, want);
+            }
             self.unpin_rt(pin);
             return;
         }
@@ -29440,6 +29448,20 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         crate::ast::walk_expr(r, &mut |y| vol |= vacc(y));
                         let again = self.is_simple(r) && !vol && r.ty.size(&self.m) == sz && !matches!(r.kind, ExprKind::Cast(..));
                         let v = if r.ty.size(&self.m) == sz { r.clone() } else { Expr { line: r.line, ty: ty.unqual(), kind: ExprKind::Cast(Box::new(r.clone()), true) } };
+                        // (an explicit cast to the operand's own type under
+                        // the byte's: dropped, the byte cast explicit as
+                        // without it, so the value wanted is the byte's
+                        // (NOPWNOPCAST; wrong code before: `s[k & 3].w = *ps
+                        // = ((int)c)`, s.w given c whole; narrowgen n14918;
+                        // gold MOVX))
+                        let v = match &v.kind {
+                            ExprKind::Cast(y, true) if sz == 1 && std::env::var("NOPWNOPCAST").is_err() => match &y.kind {
+                                ExprKind::Cast(x, false) if y.ty.is_integer() && x.ty.is_integer() && y.ty.size(&self.m) == x.ty.size(&self.m) && y.ty.is_signed() == x.ty.is_signed() && x.ty.size(&self.m) >= 2 =>
+                                    Expr { kind: ExprKind::Cast(x.clone(), false), ty: v.ty.clone(), line: v.line },
+                                _ => v,
+                            },
+                            _ => v,
+                        };
                         if sz == 1 && !self.byte_val(&v) { self.ev_narrow(&v, &ty); } else { self.ev(&v); }
                         // (a byte of the other signedness cast to the
                         // destination's: extended as the destination
