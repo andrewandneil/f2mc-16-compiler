@@ -3844,3 +3844,9 @@ through the copy as `OR @RW1+4, A`).
     a3, a5; a1, a2, a6-a8 already alike). Now so in assign_in,
     store_value and ev_narrow (NOLWNAR; smg s127, s128, n13689). An int
     source needs none: its byte is read with MOVX (a4).
+- Fixed from narrowgen batch ng31 (seeds 13801-13920):
+  - wrong code, far data at -O 1 and up: `n = x & 2047; tu[k & 7] = n`
+    with k a constant local: n left in A for the store, but the index,
+    carried in as `(long)4`, was not taken as a constant, so the address
+    was made in A over n. Gold folds it to `ADB:_tu+4`; split_disp now
+    takes an integer cast of a constant (NOFARKIX; smg s129, n13861).

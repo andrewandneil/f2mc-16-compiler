@@ -40243,7 +40243,24 @@ pub fn split_disp(p: &Expr) -> (&Expr, i32) {
     }
     if let ExprKind::Bin(BinOp::Add, a, b) = &p.kind {
         if a.ty.is_ptr() {
-            if let Some(k) = const_of(b) {
+            // (far: a local's constant carried into a long index, `(long)4`:
+            // a constant too (NOFARKIX; wrong code was: the address made
+            // in A over a value kept there; narrowgen n13861, gold folds
+            // to ADB:_tu+4)
+            let kc = const_of(b).or_else(|| match &b.kind {
+                ExprKind::Cast(x, _) if std::env::var("NOFARKIX").is_err() && b.ty.is_integer() && x.ty.is_integer() && b.ty.size(&Model::default()) == 4 => match x.kind {
+                    ExprKind::Const(v) => Some(match (x.ty.size(&Model::default()), x.ty.is_signed()) {
+                        (1, true) => v as i8 as i64,
+                        (1, false) => v as u8 as i64,
+                        (2, true) => v as i16 as i64,
+                        (2, false) => v as u16 as i64,
+                        _ => v,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(k) = kc {
                 // (p + k1 + k2, an unrolled `tab[i + c]`: p, displaced by
                 // both (NOSYMNEST; probe l78d m2, l78b v21))
                 if std::env::var("NOSYMNEST").is_err() && !p.ty.is_far_ptr(&Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() }) {
