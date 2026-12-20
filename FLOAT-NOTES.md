@@ -4012,3 +4012,9 @@ through the copy as `OR @RW1+4, A`).
     char parameter in a register, d a long: MOVL left the low word whole
     in b's register. Extended now, as `b = d` already was (NORVLWX;
     smg s154, n15855; gold the same, byte for byte).
+- Fixed from fltgen batch ft27 (seeds 12881-13000):
+  - wrong code at -O 1 and -O 3, far data: `gs.f -= 2.0f` (a far
+    struct's float) added: the constant negated in RL2 with the bank
+    register set between the XORW and its read-back, so NOFNEGFIX did not
+    pin it; RL2 renamed RL3 and the XORW left on RW5. The bank lines are
+    now passed over (NOFNEGBNK; smg s155, t12958).

@@ -13508,8 +13508,16 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 }
                 j -= 1;
             }
-            if is(k, "XORW", "RW5, A") && is(k - 1, "MOVW", "A, #32768") && is(j, "MOVL", "RL2, A") && is(k + 1, "MOVL", "A, RL2") {
-                for i in j..=k + 1 {
+            // (far data: a bank register set between, `MOV A, #bnksym x;
+            // MOV ADB, A`: passed over (NOFNEGBNK; wrong code before: RL2
+            // renamed RL3 about it, the XORW left on RW5, so `gs.f -= 2.0f`
+            // added; fltgen t12958 LARGE -O 1))
+            let mut rb = k + 1;
+            while std::env::var("NOFNEGBNK").is_err() && rb + 1 < body.len() && (matches!(&body[rb], Line::Ins(o, a) if o == "MOV" && a.starts_with("A, #bnksym ")) || matches!(&body[rb], Line::Ins(o, a) if o == "MOV" && (a == "ADB, A" || a == "DTB, A")) || matches!(&body[rb], Line::Dbg(_))) {
+                rb += 1;
+            }
+            if is(k, "XORW", "RW5, A") && is(k - 1, "MOVW", "A, #32768") && is(j, "MOVL", "RL2, A") && is(rb, "MOVL", "A, RL2") {
+                for i in j..=rb {
                     fixed[i] = true;
                 }
             }
