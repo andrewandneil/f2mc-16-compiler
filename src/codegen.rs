@@ -21075,9 +21075,23 @@ impl<'a> Gen<'a> {
     fn temps_of(&self, e: Expr) -> Option<usize> {
         let marks = CT_MARKS.with(|c| c.borrow().clone());
         let la = CONDLA.with(|c| c.borrow().clone());
-        let n = cond_temps(&Stmt::Expr(e)).len();
+        let v = cond_temps(&Stmt::Expr(e));
+        let n = v.len();
         CT_MARKS.with(|c| *c.borrow_mut() = marks);
         CONDLA.with(|c| *c.borrow_mut() = la);
+        // (the plan made again here not the function's at this point, the
+        // code seen after constants were put in: no passing over (NOTSYNCSZ;
+        // wrong code before: -O 1 `tu[k & 7] ^= (c ? a : f + a)`, k known,
+        // planned with one slot, made again with two, the return's long ?:
+        // then over the saved frame pointer; narrowgen n18074))
+        if std::env::var("NOTSYNCSZ").is_err() {
+            if let Some(f) = self.f.as_ref() {
+                let t = f.temp_next;
+                if n > 0 && t + n <= f.temp_nct && f.temp_sizes.get(t..t + n).map_or(false, |x| x.iter().zip(v.iter()).any(|(a, b)| *a != 0 && *a != *b)) {
+                    return None;
+                }
+            }
+        }
         self.f.as_ref().map(|f| f.temp_next + n)
     }
 
@@ -22107,12 +22121,26 @@ impl<'a> Gen<'a> {
             // (NOCSPUNPL; wrong code before: `(ts[2] += (v ? b : n)) + k`
             // and `tu[2] -= (g ? x : s.c++)`, the left spilled into the
             // ?:'s own slot; narrowgen n10926, n10928))
-            let unplanned = { let f = self.f.as_ref().unwrap(); f.temp_next + 1 + inner_temps(strip_casts(b)) >= f.temp_sizes.len() };
+            let unplanned0 = { let f = self.f.as_ref().unwrap(); f.temp_next + 1 + inner_temps(strip_casts(b)) >= f.temp_sizes.len() };
+            let unplanned = unplanned0;
+            // (or the slot there another size, none of the word's after it:
+            // another expression's, planned later (NOCSPMISS; wrong code
+            // before: -O 1 `tu[k & 7] ^= (c ? a : f + a)`, k known, the
+            // left spilled into the return's long ?: slot, the return's
+            // longs then over the saved frame pointer; narrowgen n18074))
+            let unplanned = unplanned || std::env::var("NOCSPMISS").is_err() && sz == 2 && self.cond_desc == 0 && self.cond_swap == 0 && {
+                let f = self.f.as_ref().unwrap();
+                let kk = f.temp_next + 1 + inner_temps(strip_casts(b));
+                kk < f.temp_nct && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != 2 && !(kk + 1..f.temp_nct).any(|j| f.temp_sizes[j] == 2)
+            };
             if unplanned && std::env::var("NOCSPUNPL").is_err() && sz == 2 && matches!(strip_casts(b).kind, ExprKind::Cond(..)) && strip_casts(b).ty.size(&self.m) == sz {
                 self.ev(a);
                 self.emit("PUSHW", "A");
                 let t = self.cond_to_temp(strip_casts(b));
-                self.f.as_mut().unwrap().temp_next += 1;
+                // (no slot of its own to pass over when the next is another's)
+                if unplanned0 {
+                    self.f.as_mut().unwrap().temp_next += 1;
+                }
                 self.emit("POPW", "A");
                 let ins = match op { BinOp::Add => "ADDW", BinOp::And => "ANDW", BinOp::Or => "ORW", BinOp::Sub => "SUBW", _ => "XORW" };
                 self.emit(ins, &format!("A, {}", t.fmt()));

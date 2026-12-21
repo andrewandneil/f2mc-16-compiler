@@ -4077,3 +4077,13 @@ through the copy as `OR @RW1+4, A`).
     was kept in RL2: *q got q. The move is skipped when the pointer's
     final register is a word of a long pair the statement uses
     (NOKSPTRL; smg s164, c15212).
+- Fixed from narrowgen batch ng66 (seeds 18001-18120):
+  - wrong code at -O 1 and up, near data: `*ps = (tu[k & 7] ^= (c ? a
+    : f + a))` with k known (4): planned with one ?: slot, but made as
+    `tu[4] ^= ..`, whose plan made again has two; the statement's
+    sync passed over the return's long ?: slot, the return's longs
+    then at @RW3+-2, over the saved frame pointer. The sync is skipped
+    when the plan made again disagrees in size with the function's
+    there (NOTSYNCSZ), and the left of such an unplanned spill is held
+    on the stack, not put in another expression's slot (NOCSPMISS;
+    smg s165, n18074).
