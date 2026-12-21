@@ -4070,3 +4070,10 @@ through the copy as `OR @RW1+4, A`).
     the else path RW7 kept the address. The value is left in the slot
     only when the next run is reached with no label or jump between
     (NOLSPMEMBR; smg s163, a14592).
+- Fixed from callgen batch cg42 (seeds 15121-15240):
+  - wrong code at -K SIZE, near data: `*q = p->l = h = (int)(nl(r) &
+    511)`, the pointer's load moved down to the store (NOKSPTR) and
+    swapped with the value's register, landing in RW4 while the long
+    was kept in RL2: *q got q. The move is skipped when the pointer's
+    final register is a word of a long pair the statement uses
+    (NOKSPTRL; smg s164, c15212).

@@ -8350,7 +8350,21 @@ impl<'a> Gen<'a> {
                                 let stores = sa.starts_with(&format!("@{}", r)) && sa.ends_with(", A");
                                 let k = ins.len();
                                 let used_between = ins[1..k - 1].iter().any(|&j| matches!(&self.out[j], Line::Ins(_, x) if x.contains(&r)));
-                                if ptr_load && stores && k >= 3 && !used_between {
+                                // (the pointer's register, after the swap below,
+                                // not a word of a long pair the statement uses: the
+                                // value kept there (NOKSPTRL; wrong code before:
+                                // -K SIZE `*q = p->l = h = ..`, the long in RL2, q
+                                // loaded into RW4 over its low word; callgen c15212))
+                                let tmp0 = self.out[at..].iter().find_map(|x| match x {
+                                    Line::Ins(o, a) if o == "MOVW" && a.ends_with(", A") && a.len() == 6 && (a.starts_with("RW") || a.starts_with("VW")) => Some(a[..3].to_string()),
+                                    _ => None,
+                                });
+                                let fin = match tmp0.as_ref().filter(|t| ptr_load && **t != r && t.len() >= 2 && t[..2] == r[..2] && std::env::var("NOKSPSWAP").is_err()) { Some(t) => t.clone(), None => r.clone() };
+                                let lclash = ptr_load && std::env::var("NOKSPTRL").is_err() && fin.starts_with("RW") && fin[2..].parse::<u8>().map_or(false, |w| {
+                                    let pl = format!("RL{}", w / 2);
+                                    self.out[at..].iter().any(|x| matches!(x, Line::Ins(_, a) if a.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == pl)))
+                                });
+                                if ptr_load && stores && k >= 3 && !used_between && !lclash {
                                     let before = ins[k - 2];
                                     let l = self.out.remove(f);
                                     self.out.insert(before - 1, l);
