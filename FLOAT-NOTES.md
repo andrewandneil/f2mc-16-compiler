@@ -4056,3 +4056,10 @@ through the copy as `OR @RW1+4, A`).
     read first, before its store. A value that itself stores to a
     variable the next statement reads is no longer carried (NOFWDNEST;
     smg s161, n17088).
+- Fixed from fltgen batch ft37 (seeds 14081-14200):
+  - wrong code at -O 4 and -K SIZE, far data: `fa[i & 3] = cl(y)`,
+    the element's address kept in RL0 over the call, moved to RL3; RW0
+    read as its offset there, but also a word of its own elsewhere, and
+    the word's own split rename (RW4) took that line too, so the store
+    went through the call's result. The word's lines no longer include
+    those owned by the pair (NOPHSEGW; smg s162, t14135).

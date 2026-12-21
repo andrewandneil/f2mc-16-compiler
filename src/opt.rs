@@ -14544,7 +14544,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             if !vars.contains(n) || before_var(r) || after_var(r) {
                 continue;
             }
-            let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
+            // (not the lines where the word is a pair's partial half: those
+            // go with the pair (NOPHSEGW; wrong code before: far -O 4
+            // `fa[i & 3] = cl(y)`, the element's address in RL0 moved to
+            // RL3, its offset read from RW4, where RW0's own value went;
+            // fltgen t14135))
+            let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && !(std::env::var("NOPHSEGW").is_err() && phalves.iter().any(|(w, _, o)| w == r && o.contains(&i))) && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();
             let mut segs: Vec<(usize, usize)> = vec![];
             for &i in &pos {
                 let pure_write = matches!(&body[i], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX" | "MOVEA") && a.starts_with(&format!("RW{}, ", n)) && !reg_tokens(&a[4..]).iter().any(|t| t.2 == *r));
