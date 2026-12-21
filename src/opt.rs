@@ -9125,6 +9125,18 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                 }
                                 // (a compound assignment folded: not carried in A)
                                 let sw_val = std::env::var("NOFOLDKEEP").is_err() && FOLDED.with(|m| m.borrow().contains(&e.line));
+                                // (the value itself a store to another variable the next
+                                // statement reads: not carried, that read made first from
+                                // the old value (NOFWDNEST; wrong code before: `m = b =
+                                // s[k & 3].u; return m + b + e;` b read before the store;
+                                // narrowgen n17088 near -O 1))
+                                let sw_val = sw_val || std::env::var("NOFWDNEST").is_err() && {
+                                    let mut c = false;
+                                    walk_expr(r, &mut |y| if let ExprKind::Assign(_, l2, _) | ExprKind::IncDec(_, _, l2) = &y.kind {
+                                        if let ExprKind::Var(z) = &strip_casts(l2).kind { c |= vkey(z) != key && stmt_mentions(&v[j], vkey(z)); }
+                                    });
+                                    c
+                                };
                                 if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && (x.borrow().ty.size(&Default::default()) <= 2 || std::env::var("NOFWDLONG").is_err() && x.borrow().ty.size(&Default::default()) == 4 && x.borrow().ty.is_integer()) && !tree && !sw_val {
                                     if let Some(u) = stmt_first_leaf(&v[j]).or(if row_keep_w { Some(&**l) } else { None }) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) || row_keep_w {

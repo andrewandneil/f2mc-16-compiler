@@ -4050,3 +4050,9 @@ through the copy as `OR @RW1+4, A`).
     else past the two stores to x, which it read. Statements between
     that write what a moved pure value reads (or memory, or call, when
     it reads memory) now stop the move (NOSINKRD; smg s160, f14337).
+- Fixed from narrowgen batch ng58 (seeds 17041-17160):
+  - wrong code at -O 1 and up, near data: `m = b = s[k & 3].u; return
+    m + b + e;` m's value carried in A into the return, where b was
+    read first, before its store. A value that itself stores to a
+    variable the next statement reads is no longer carried (NOFWDNEST;
+    smg s161, n17088).
