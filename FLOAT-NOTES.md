@@ -4030,3 +4030,10 @@ through the copy as `OR @RW1+4, A`).
     no-op) the MOVL's low word kept whole. Extended now (NORVLLX; smg
     s157, n16597; gold EXT the same; gold also drops the dead MOVW RW4,
     the known allocation difference).
+- Fixed from callgen batch cg32 (seeds 13921-14040):
+  - wrong code at -O 3 and up, far data: `s[j].t[i & 3] = (ti[j] +=
+    nx(r) + nx(i))`, the element address (j * 12 by MULL) renamed from
+    RL2 to RL3 by NORLVALREN, MULL's operand with it: MULL reads RL2
+    unnamed. No rename now when the address code calls such a helper
+    (NORLVALHLP; smg s158, c13956). The function now goes to the retry
+    form (right, not gold's form): open exactness item.

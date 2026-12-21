@@ -30631,7 +30631,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         };
                         let named = |range: std::ops::Range<usize>, ns: &[String]| self.out[range].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| ns.contains(t))));
                         let addr_words = self.out[n_addr..n_val].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| names[1..3].contains(t))));
-                        let alt = if std::env::var("NORLVALREN").is_err() && self.level() >= 1 && !addr_words {
+                        // (not with a helper in the address code reading
+                        // RL2 unnamed, MULL and the like: its operand would
+                        // be renamed away from it (NORLVALHLP; wrong code
+                        // before: `s[j].t[i & 3] = (ti[j] += ..)` far, -O 3,
+                        // j * 12 made by MULL from RL3; callgen c13956))
+                        let hlp2 = std::env::var("NORLVALHLP").is_err() && k == 2 && self.out[n_addr..n_val].iter().any(|l| matches!(l, Line::Ins(o, a) if o.starts_with("CALL") && (matches!(a.as_str(), "MULL" | "MULUL" | "DIVL" | "DIVUL" | "MODL" | "MODUL") || float::reads_rl2(a))));
+                        let alt = if std::env::var("NORLVALREN").is_err() && self.level() >= 1 && !addr_words && !hlp2 {
                             [3u8, 0, 2].into_iter().filter(|p| *p != k).find(|p| { let ns = names_of(*p); !named(n_val..st, &ns) && !named(n_addr..n_val, &ns) && !named(st..self.out.len(), &ns) })
                         } else { None };
                         if let (true, Some(p)) = (hit && st > n_val, alt) {
