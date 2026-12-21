@@ -4093,3 +4093,17 @@ through the copy as `OR @RW1+4, A`).
     (NOFWDVOLB) was vs's, sign-extended, read as f's. A byte set from
     a byte of the other signedness is no longer carried (NOFWDSGNB;
     smg s166, n18425).
+- Fixed from localgen batch lc46 (seeds 15721-15840):
+  - wrong code at -K SPEED, far data: `a0[r][c]` in a frame array, the
+    column's offset, spilled to RL3 over the row's MULL; the product,
+    no pair free either, then spilled to RL3 too, inside it: the spill
+    made the two runs one and saved nothing between. A pair another
+    spill already takes over in that stretch is no longer chosen
+    (NOLSPHELD; smg s167, c15740). (A first version, refusing any pair
+    a temporary placed there held, broke gate set mgd m378 and m386.)
+- Fixed from narrowgen batch ng71 (seeds 18601-18720):
+  - assembly error at -O 1 and up, every model: a long kept in A from
+    the statement before (a call's value, a volatile read) added to a
+    constant: the constant loaded over it and `ADDL A, A` emitted. A
+    long's operand kept in A is no longer taken as a memory operand
+    there (NOLINAOP; smg s168, n18680).

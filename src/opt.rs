@@ -15164,6 +15164,14 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             }),
                             _ => false,
                         });
+                        // (nor one another temporary's spill already takes over
+                        // there: the runs would be made one, nothing saved
+                        // between (NOLSPHELD; wrong code before: -K SPEED far
+                        // `a0[r][c]`, the column's offset spilled to RL3, the
+                        // row's product then too, inside it; localgen c15740))
+                        let lsph = std::env::var("NOLSPHELD").is_err();
+                        let taken = lspill.clone();
+                        let inner_tmp = |l: u8, s: (usize, usize)| inner_tmp(l, s) || lsph && taken.iter().any(|(ss, p)| *p == l && ss.iter().any(|x| x.0 <= s.1 && s.0 <= x.1));
                         let spill_pair = |s: (usize, usize)| [2u8, 3, 0].into_iter().filter(|l| !inner_var1(*l, s) && !inner_tmp(*l, s) && !(*l == 2 && crosses(s))).min_by_key(|l| [2 * *l, 2 * *l + 1].iter().filter(|w| vars.contains(w)).count());
                         // (settings in straight code: each the first pair free
                         // there, the others taken over (NOLSPILLSEG))

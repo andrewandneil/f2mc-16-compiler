@@ -23208,7 +23208,12 @@ impl<'a> Gen<'a> {
                             ExprKind::Cast(x, _) if g.level() == 0 && sa.ty.is_ptr() && x.ty.is_ptr() && x.ty.size(&g.m) == 4 && sa.ty.size(&g.m) == 4 && const_of(b).is_some() && std::env::var("NOCASTPK").is_err() => g.mem_operand(strip_casts(x)),
                             _ => None,
                         };
-                        if let Some(m) = self.mem_operand(a).or_else(|| self.mem_operand(sa).filter(|_| sa.ty.size(&self.m) == 4)).or_else(|| castp(self)) {
+                        // (not one kept in A: the other operand loaded over it
+                        // (NOLINAOP; `ADDL A, A`, an assembly error before:
+                        // `m = g(); return (int)((m + 53 + c) & 1023)`;
+                        // narrowgen n18680))
+                        let not_in_a = |m: &Mem| std::env::var("NOLINAOP").is_ok() || !matches!(m, Mem::InA | Mem::InAx);
+                        if let Some(m) = self.mem_operand(a).filter(not_in_a).or_else(|| self.mem_operand(sa).filter(|_| sa.ty.size(&self.m) == 4).filter(not_in_a)).or_else(|| castp(self)) {
                             // (-O 0: a far pointer variable outside the frame
                             // plus a computed index: the index in RL0 first
                             // (NOFARSYMIX; rtl _heap `_htop + size`))
