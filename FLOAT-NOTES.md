@@ -4087,3 +4087,9 @@ through the copy as `OR @RW1+4, A`).
     there (NOTSYNCSZ), and the left of such an unplanned spill is held
     on the stack, not put in another expression's slot (NOCSPMISS;
     smg s165, n18074).
+- Fixed from narrowgen batch ng69 (seeds 18361-18480):
+  - wrong code at -O 1 and up, every model: `UC f; f = vs; gi = (int)f
+    & 2047;` with vs a volatile signed char: the value carried in A
+    (NOFWDVOLB) was vs's, sign-extended, read as f's. A byte set from
+    a byte of the other signedness is no longer carried (NOFWDSGNB;
+    smg s166, n18425).

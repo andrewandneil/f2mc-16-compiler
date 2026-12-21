@@ -9137,6 +9137,16 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     });
                                     c
                                 };
+                                // (a byte set from a byte of the other signedness: A
+                                // holds the source's extension, not the variable's;
+                                // not carried (NOFWDSGNB; wrong code before: -O 1 `f
+                                // = vs; gi = (int)f & 2047`, UC f from volatile SC
+                                // vs, read sign-extended; narrowgen n18425))
+                                let sw_val = sw_val || std::env::var("NOFWDSGNB").is_err() && {
+                                    let c = strip_casts(r);
+                                    let d: crate::ast::Model = Default::default();
+                                    l.ty.is_integer() && c.ty.is_integer() && l.ty.size(&d) == 1 && c.ty.size(&d) == 1 && l.ty.is_signed() != c.ty.is_signed()
+                                };
                                 if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && (x.borrow().ty.size(&Default::default()) <= 2 || std::env::var("NOFWDLONG").is_err() && x.borrow().ty.size(&Default::default()) == 4 && x.borrow().ty.is_integer()) && !tree && !sw_val {
                                     if let Some(u) = stmt_first_leaf(&v[j]).or(if row_keep_w { Some(&**l) } else { None }) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) || row_keep_w {
