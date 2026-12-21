@@ -15796,7 +15796,13 @@ fn lspill_apply(body: &mut Vec<Line>, reqs: &[(Vec<(usize, usize)>, u8)], base: 
                     // itself, past a call to MODW))
                     let again = (jj + 1..body.len()).take_while(|&q| (std::env::var("NOLSPAGAIN").is_err() || !straight_end(&body[q])) && next.map_or(true, |n| q < n)).any(|q| ment(&body[q], w));
                     let last = !word_live_skip(body, jj + 1, w, &others);
-                    if std::env::var("NOLSPILLMEM").is_err() && plain && (last || next.map_or(false, |n| jj < n && !again)) {
+                    // (the next run reached on every path: no label or jump
+                    // between (NOLSPMEMBR; wrong code before: COMPACT -O 1,
+                    // the next run in an if's arm, its read back skipped on
+                    // the else path, the loop's `i * 3` in RW7 left as an
+                    // address; arrgen a14592))
+                    let reach = |n: usize| std::env::var("NOLSPMEMBR").is_ok() || !body[jj + 1..n].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)));
+                    if std::env::var("NOLSPILLMEM").is_err() && plain && (last || next.map_or(false, |n| jj < n && !again && reach(n))) {
                         if let Line::Ins(_, x) = &body[jj] { rep.push((jj, x.replace(&rw, &mem))); }
                         continue;
                     }

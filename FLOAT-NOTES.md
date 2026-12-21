@@ -4063,3 +4063,10 @@ through the copy as `OR @RW1+4, A`).
     the word's own split rename (RW4) took that line too, so the store
     went through the call's result. The word's lines no longer include
     those owned by the pair (NOPHSEGW; smg s162, t14135).
+- Fixed from arrgen batch ag39 (seeds 14501-14620):
+  - wrong code at -O 1, far data: a long spill around RL3 left the
+    loop's `i * 3` (RW7) in its frame slot after one read, counting on
+    the next run to read it back; that run was in an if's arm, so on
+    the else path RW7 kept the address. The value is left in the slot
+    only when the next run is reached with no label or jump between
+    (NOLSPMEMBR; smg s163, a14592).
