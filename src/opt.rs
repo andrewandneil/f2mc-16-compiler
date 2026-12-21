@@ -12273,6 +12273,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if is_long {
             // (a long: the pair RW0, RW1)
             let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
+            // (set inside an expression, not as the statement itself: a
+            // variable read in the same statement there, its last read
+            // after the set in the code, clashes too (NOLINTRA; wrong code
+            // before: `g = ti[i] = (r ? nx(i) : i)` far, the row i * 2 kept
+            // in RL0 over i in RW0; callgen c14147))
+            let clash = clash || std::env::var("NOLINTRA").is_err() && fl.nodes.iter().any(|n| n.defs.contains(&k) && n.expr.map_or(false, |e| {
+                let e: &Expr = unsafe { &*e };
+                !matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k))
+            }) && out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && *o != k && n.uses.contains(o)));
             // (a pointer parameter's stand-in in RW0/RW1, set on entry: not
             // shared (NOLPSTAND; gold probe gl111 s1, ext bootloader
             // ServiceBootloadCan))
@@ -23642,8 +23651,46 @@ fn sink_to_else(s: &mut Stmt) {
             continue;
         };
         // (constants stored to others between)
+        // (a pure value, not a constant: nothing between writing what it
+        // reads, no memory written or call if it reads memory (NOSINKRD;
+        // wrong code before: `s = .. x ..; x = ..; x = ..; if (u & 1) s =
+        // ..;` s made in the else from the new x; flowgen f14337 -O 3))
+        let (rd_vars, rd_mem): (Vec<VKey>, bool) = match &v[i] {
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Assign(None, _, r0) if const_val(r0).is_none() && std::env::var("NOSINKRD").is_err() => {
+                    let mut vs = vec![];
+                    let mut mem = false;
+                    crate::ast::walk_expr(r0, &mut |y| match &y.kind {
+                        ExprKind::Var(w) => { vs.push(vkey(w)); let b = w.borrow(); mem |= b.global || matches!(b.storage, Storage::Static | Storage::Extern) || b.addr_taken; }
+                        ExprKind::Deref(_) | ExprKind::Member(..) => mem = true,
+                        _ => {}
+                    });
+                    (vs, mem)
+                }
+                _ => (vec![], false),
+            },
+            _ => (vec![], false),
+        };
+        let clobbers = |x: &Stmt| -> bool {
+            if rd_vars.is_empty() && !rd_mem { return false; }
+            let mut bad = false;
+            each_expr(x, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
+                    match &strip_casts(l).kind {
+                        ExprKind::Var(w) => bad |= rd_vars.contains(&vkey(w)) || rd_mem && { let b = w.borrow(); b.global || matches!(b.storage, Storage::Static | Storage::Extern) || b.addr_taken },
+                        _ => bad |= rd_mem,
+                    }
+                }
+                ExprKind::Call(..) => bad |= rd_mem,
+                _ => {}
+            }));
+            bad
+        };
         let mut j = i + 1;
         while j < v.len() {
+            if clobbers(&v[j]) {
+                break;
+            }
             let ok = match &v[j] {
                 Stmt::Expr(e) => match &e.kind {
                     ExprKind::Assign(None, l, r) => {

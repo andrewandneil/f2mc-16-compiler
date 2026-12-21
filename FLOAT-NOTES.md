@@ -4037,3 +4037,16 @@ through the copy as `OR @RW1+4, A`).
     unnamed. No rename now when the address code calls such a helper
     (NORLVALHLP; smg s158, c13956). The function now goes to the retry
     form (right, not gold's form): open exactness item.
+- Fixed from callgen batch cg33 (seeds 14041-14160):
+  - wrong code at -O 1 and up, far data: `g = ti[i] = (r ? nx(i) : i)`,
+    the long row i * 2 (.lc) set inside the expression, before the ?:
+    read i (.cse in RW0), given RL0: the flow saw .cse's last read and
+    .lc's set in one node, no overlap. A long set inside an expression
+    now clashes with a word read in the same statement (NOLINTRA; smg
+    s159, c14147).
+- Fixed from flowgen batch fl31 (seeds 14281-14400):
+  - wrong code at -O 3 and up: `s = <pure value of x>; x = ..; x = ..;
+    if (u & 1) s = ..;` sink_to_else moved the first store into the
+    else past the two stores to x, which it read. Statements between
+    that write what a moved pure value reads (or memory, or call, when
+    it reads memory) now stop the move (NOSINKRD; smg s160, f14337).
