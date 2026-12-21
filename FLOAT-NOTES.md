@@ -4107,3 +4107,11 @@ through the copy as `OR @RW1+4, A`).
     constant: the constant loaded over it and `ADDL A, A` emitted. A
     long's operand kept in A is no longer taken as a memory operand
     there (NOLINAOP; smg s168, n18680).
+- Fixed from narrowgen batch ng73 (seeds 18841-18960):
+  - wrong code at -O 1 and up, every model: `n = (... ^ (tu[k & 7] -=
+    (n ? n : n))) & 2047;` then a statement with two ?:s: the
+    assignment planned one slot, the subtraction's left side spilled
+    into the next statement's first, which then had its two values in
+    one slot at @RW3+-2. A spill past the assignment's planned
+    temporaries is held on the stack, and the subtraction's end kept
+    within the assignment's (NOCSPSETEND; smg s169, n18939).

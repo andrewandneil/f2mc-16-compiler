@@ -337,6 +337,8 @@ pub struct Gen<'a> {
     obj_ptrs: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     pinc_pending: Vec<(String, String, String)>,
     cond_desc: usize,
+    /// where the frame temporaries planned for the assignment being made end
+    set_end: Option<usize>,
     /// a held register is knowingly replaced (by a value derived from it)
     reuse_ok: bool,
     /// registers below `rt` that hold nothing (bit n: RWn)
@@ -968,6 +970,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             obj_ptrs: Default::default(),
             pinc_pending: vec![],
             cond_desc: 0,
+            set_end: None,
             reuse_ok: false,
             free_mask: 0,
             ix_r1: None,
@@ -21134,6 +21137,12 @@ impl<'a> Gen<'a> {
             }
         }
         let end = self.temps_end(op, a, b);
+        // (not past the assignment's own: the spill there held on the
+        // stack (NOCSPSETEND))
+        let end = match (end, self.set_end) {
+            (Some(e), Some(s)) if std::env::var("NOCSPSETEND").is_err() => Some(e.min(s)),
+            _ => end,
+        };
         self.binop_body(op, a, b, ty, whole);
         self.temps_sync(end);
     }
@@ -22132,6 +22141,17 @@ impl<'a> Gen<'a> {
                 let f = self.f.as_ref().unwrap();
                 let kk = f.temp_next + 1 + inner_temps(strip_casts(b));
                 kk < f.temp_nct && f.temp_sizes[kk] != 0 && f.temp_sizes[kk] != 2 && !(kk + 1..f.temp_nct).any(|j| f.temp_sizes[j] == 2)
+            };
+            // (or the slot past those planned for the assignment it is
+            // made in: the next statement's (NOCSPSETEND; wrong code
+            // before: -O 1 `n = (... ^ (tu[k & 7] -= (n ? n : n))) & 2047`,
+            // the left spilled into the next statement's first slot, its
+            // temporaries then one on, two of them in one at @RW3+-2;
+            // narrowgen n18939))
+            let unplanned = unplanned || std::env::var("NOCSPSETEND").is_err() && sz == 2 && self.cond_desc == 0 && self.cond_swap == 0 && {
+                let f = self.f.as_ref().unwrap();
+                let kk = f.temp_next + 1 + inner_temps(strip_casts(b));
+                self.set_end.map_or(false, |e| kk >= e)
             };
             if unplanned && std::env::var("NOCSPUNPL").is_err() && sz == 2 && matches!(strip_casts(b).kind, ExprKind::Cond(..)) && strip_casts(b).ty.size(&self.m) == sz {
                 self.ev(a);
@@ -25983,7 +26003,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             return;
         }
         let end = self.temps_end_set(op, l, r);
+        let prev = std::mem::replace(&mut self.set_end, end);
         self.assign_top(op, l, r, want);
+        self.set_end = prev;
         self.temps_sync(end);
     }
 
