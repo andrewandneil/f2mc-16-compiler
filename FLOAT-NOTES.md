@@ -4137,3 +4137,30 @@ After the merge: ext O1 576, O3 491, O4/KSPEED 471, KSIZE 556 (master
 573/489/469/554); corpus 1659, mod 1626; smg 4056/4056.
 wt-ctl's uncommitted NOBYTESGN fix is not needed: master's byte-sign
 fixes already give the right values (probe bz1, wrong on wt-ctl).
+
+## -O 1 after the wt-ctl merge (2026-12-22)
+
+- A long member of a global structure worked by a run of op=s,
+  `s.t *= 10; s.t += ch;` (ext pop3_client.c pop3c_parselist): the run is
+  one expression, the member stored once, every statement's line before
+  it; a first multiplication (a helper call) has its value kept in a
+  register, the other lines after it, and unrelated statements may come
+  between; `s.t = s.t op x` counts as an op=; only read after, the value
+  is stored at once and read from the register (NOCSGMLOP; gold probes
+  m1, m2 l1-l8, m4 a1-a4).
+- A long `(x | k) op y`, `(x ^ k) op y`: the left first, kept in RL0, as
+  for a shift or an and (NOLOPFIRSTOX; gold probe m5 b1-b5).
+- `x op= k` or `x + k` on a long A holds just after it was stored there:
+  `ADDL A, #k` (NOLADDKA; gold probe m6 n1, n2, n6).
+- A long multiplication of a computed left by a plain right: the left
+  first into RL2 (NOLMULCF; gold probe m8 p1-p8).
+- Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
+  no RL0), n10 (a parameter read twice in the run loaded once into RL0
+  first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
+  `while (c);` in a file with inline assembly anywhere (`#pragma asm` or
+  `__asm`): a bit test's loop has one of its lines moved before the
+  branch, a plain test's two lines fewer and one label number fewer
+  (gold probes wa0-wa2; ext bootloader.c putch_).
+- Most -O 1 misses now differ only in the next function's parameter
+  records (the chunk holds the next function's ._FPARAM block): that
+  function's allocation, the real miss.

@@ -22705,7 +22705,11 @@ impl<'a> Gen<'a> {
                     }
                     // (a value left in A: first too)
                     let held = std::env::var("NOFLMUL").is_err() && matches!(self.mem_operand(strip_casts(core)), Some(Mem::InA));
-                    let (x, y) = if const_of(b).is_some() && (!self.is_simple(core) || held) { (a, b) } else { (b, a) };
+                    // (a computed left by a plain right too: the left first
+                    // (NOLMULCF; gold probe m8 p1, p2, p4, p6-p8))
+                    let bcore = strip_casts(b);
+                    let cf = self.level() >= 1 && std::env::var("NOLMULCF").is_err() && const_of(b).is_none() && matches!(strip_casts(core).kind, ExprKind::Bin(..)) && !has_call(a) && !calls_helper(a) && self.is_simple(bcore) && !matches!(bcore.kind, ExprKind::Bin(..));
+                    let (x, y) = if const_of(b).is_some() && (!self.is_simple(core) || held) || cf { (a, b) } else { (b, a) };
                     // (-O 0: the left first when it holds a ?: or the right
                     // has a side effect: kept in RL0 over a right with a side
                     // effect or touching RL2, else in RL2 (NOMULLFIRST; gold
@@ -23597,6 +23601,15 @@ impl<'a> Gen<'a> {
                         // narrowgen n18680))
                         let not_in_a = |m: &Mem| std::env::var("NOLINAOP").is_ok() || !matches!(m, Mem::InA | Mem::InAx);
                         if let Some(m) = self.mem_operand(a).filter(not_in_a).or_else(|| self.mem_operand(sa).filter(|_| sa.ty.size(&self.m) == 4).filter(not_in_a)).or_else(|| castp(self)) {
+                            // (A holding it, stored there just before, plus a
+                            // constant: added to A (NOLADDKA; gold probe m6
+                            // n1, n2, n6))
+                            if op == BinOp::Add && self.level() >= 1 && std::env::var("NOLADDKA").is_err() && !sa.ty.is_ptr() && !matches!(m, Mem::InA | Mem::InAx) && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, x)) if o == "MOVL" && *x == format!("{}, A", m.fmt())) {
+                                if let Some(k) = const_of(b) {
+                                    self.emit("ADDL", &format!("A, #{}", k as i32));
+                                    return;
+                                }
+                            }
                             // (-O 0: a far pointer variable outside the frame
                             // plus a computed index: the index in RL0 first
                             // (NOFARSYMIX; rtl _heap `_htop + size`))
@@ -32573,6 +32586,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             _ if sz == 4 && k.is_some() => {
                 let k = k.unwrap();
                 match bop {
+                    // (A holding the value, stored there just before: the
+                    // constant added to A (NOLADDKA; gold probe m6 n1, n2))
+                    BinOp::Add if self.level() >= 1 && std::env::var("NOLADDKA").is_err() && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVL" && *a == format!("{}, A", m.fmt())) => {
+                        self.emit("ADDL", &format!("A, #{}", k as i32));
+                    }
                     BinOp::Add => {
                         self.load_const(k, 4, false);
                         self.emit("ADDL", &format!("A, {}", m.fmt()));
@@ -34202,7 +34220,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         if std::env::var("NOLOPFIRST1").is_err() && (self.level() >= 1 || std::env::var("NOLOPFIRST0").is_err()) {
             let m = self.m.clone();
             let mut simple = |x: &Expr| !vacc(x) && self.mem_operand(x).is_some_and(|mm| matches!(mm, Mem::Frame(_) | Mem::Sym(..)));
-            let ExprKind::Bin(BinOp::Shl | BinOp::Shr | BinOp::And, x, k) = &strip_casts(a).kind else { return false };
+            // (or and xor too (NOLOPFIRSTOX; gold probe m5 b1, b2, b5))
+            let ox = std::env::var("NOLOPFIRSTOX").is_err();
+            let (x, k) = match &strip_casts(a).kind {
+                ExprKind::Bin(BinOp::Shl | BinOp::Shr | BinOp::And, x, k) => (x, k),
+                ExprKind::Bin(BinOp::Or | BinOp::Xor, x, k) if ox => (x, k),
+                _ => return false,
+            };
             if const_of(k).is_none() || x.ty.size(&m) != 4 || !x.ty.is_integer() {
                 return false;
             }

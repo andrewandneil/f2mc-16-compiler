@@ -30731,6 +30731,138 @@ pub fn cse_gmem(body: &mut Stmt) -> Vec<VarRef> {
         });
         GM_LONG.with(|c| c.set(false));
     }
+    // (a long member's op= run, `s.t *= 10; s.t += ch;`: the first value
+    // kept in a register, not stored; the next op= from it, stored once,
+    // more of them straight after made one expression, their lines kept;
+    // only read after: stored at once and the reads from the register
+    // (NOCSGMLOP; gold probes m1 m1, m4, m7, m2 l1-l8))
+    if std::env::var("NOCSGMLOP").is_err() {
+        GM_LONG.with(|c| c.set(true));
+        let pure = |e: &Expr, key: &str| -> bool {
+            let mut ok = true;
+            crate::ast::walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)) && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && !x.ty.is_float());
+            let mut n = 0;
+            reads(e, key, &mut n);
+            ok && n == 0
+        };
+        let opok = |o: &BinOp| matches!(o, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor);
+        stmts(body, &mut |s| {
+            let Stmt::Block(v, ..) = s else { return };
+            let mut k = 0;
+            while k < v.len() {
+                // (`s.t = s.t op x` the same (gold probe m2 l3, l6))
+                let as_op = |e: &Expr| -> Option<(BinOp, Expr)> {
+                    match &e.kind {
+                        ExprKind::Assign(Some(op), _, r) => Some((*op, (**r).clone())),
+                        ExprKind::Assign(None, l, r) => match &strip_casts(r).kind {
+                            ExprKind::Bin(op, a, b) if strip_casts(r).ty.size(&Default::default()) == 4 && sx(strip_casts(a)) == sx(strip_casts(l)) && gmem(strip_casts(a)) => Some((*op, (**b).clone())),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                let first = match &v[k] {
+                    Stmt::Expr(e) => match &e.kind {
+                        ExprKind::Assign(_, l, _) if gmem(strip_casts(l)) && strip_casts(l).ty.size(&Default::default()) == 4 && as_op(e).map_or(false, |(op, r)| opok(&op) && pure(&r, &sx(strip_casts(l)))) => Some((sx(strip_casts(l)), strip_casts(l).clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some((key, x0)) = first else { k += 1; continue };
+                let rs = { let mut y = &x0; while let ExprKind::Member(z, ..) = &y.kind { y = z; } matches!(&y.ty.kind, crate::ast::TyKind::Tag(t) if t.borrow().kind == crate::ast::TagKind::Struct) };
+                let is_op = |st: &Stmt| matches!(st, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(_, l, _) if sx(strip_casts(l)) == key) && as_op(e).map_or(false, |(op, r)| opok(&op) && pure(&r, &key)));
+                // (the run: statements between the first and the second
+                // neither reading nor storing the member; the rest of the
+                // op=s straight after one another)
+                let mut chain = vec![k];
+                let mut reads_at = vec![];
+                let mut j = k + 1;
+                while j < v.len() {
+                    match &v[j] {
+                        Stmt::Empty(_) => {}
+                        st if is_op(st) && reads_at.is_empty() => {
+                            if chain.len() >= 2 && chain.last().map_or(false, |&p| (p + 1..j).any(|q| !matches!(v[q], Stmt::Empty(_)))) { break; }
+                            chain.push(j);
+                        }
+                        Stmt::Expr(e2) if chain.len() == 1 && safe(e2, &key, rs) => {
+                            let mut m = 0;
+                            reads(e2, &key, &mut m);
+                            if m > 0 { reads_at.push(j); }
+                        }
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                let tv = mk(&x0, made.len());
+                let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x0.ty.clone(), line: x0.line };
+                let bin = |op: BinOp, a: Expr, b: &Expr| -> Expr {
+                    let b = if b.ty.size(&Default::default()) == 4 { b.clone() } else { Expr { kind: ExprKind::Cast(Box::new(b.clone()), true), ty: x0.ty.clone(), line: b.line } };
+                    { let ln = a.line; Expr { kind: ExprKind::Bin(op, Box::new(a), Box::new(b)), ty: x0.ty.clone(), line: ln } }
+                };
+                let parts = |st: &Stmt| -> (BinOp, Expr, u32) {
+                    let Stmt::Expr(e) = st else { unreachable!() };
+                    let (op, r) = as_op(e).unwrap();
+                    (op, r, e.line)
+                };
+                // (the first no helper's call, a multiplication: no
+                // register, the whole run one expression, every line before
+                // it (gold probe m4 a1, a3); only for a run with nothing
+                // between)
+                let gap = (chain[0] + 1..*chain.last().unwrap()).any(|q| !chain.contains(&q) && !matches!(v[q], Stmt::Empty(_)));
+                if chain.len() >= 2 && parts(&v[chain[0]]).0 != BinOp::Mul {
+                    if !gap {
+                        let mut acc = x0.clone();
+                        let last = *chain.last().unwrap();
+                        for &p in &chain {
+                            let (op, r, ln) = parts(&v[p]);
+                            acc = bin(op, acc, &r);
+                            v[p] = if p != last { Stmt::Empty(if ln != 0 && ln < 0x0100_0000 { ln | crate::ast::EMPTY_STMT } else { 0 }) } else { Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(x0.clone()), Box::new(acc.clone())), ty: x0.ty.clone(), line: ln }) };
+                        }
+                        k = last + 1;
+                    } else {
+                        k += 1;
+                    }
+                    continue;
+                }
+                if chain.len() >= 2 {
+                    let (op0, r0, l0) = parts(&v[chain[0]]);
+                    let val = bin(op0, x0.clone(), &r0);
+                    v[chain[0]] = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(val)), ty: x0.ty.clone(), line: l0 });
+                    let mut acc = tvar.clone();
+                    let last = *chain.last().unwrap();
+                    for &p in &chain[1..] {
+                        let (op, r, ln) = parts(&v[p]);
+                        acc = bin(op, acc, &r);
+                        if p != last {
+                            v[p] = Stmt::Empty(if ln != 0 && ln < 0x0100_0000 { ln | crate::ast::EMPTY_STMT } else { 0 });
+                        } else {
+                            v[p] = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(x0.clone()), Box::new(acc.clone())), ty: x0.ty.clone(), line: ln });
+                        }
+                    }
+                    made.push(tv);
+                    k = last + 1;
+                    continue;
+                }
+                if let Some(&lr) = reads_at.last() {
+                    let (op0, r0, l0) = parts(&v[k]);
+                    let val = bin(op0, x0.clone(), &r0);
+                    let inner = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(val)), ty: x0.ty.clone(), line: l0 };
+                    v[k] = Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(x0.clone()), Box::new(inner)), ty: x0.ty.clone(), line: l0 });
+                    for st in v[k + 1..=lr].iter_mut() {
+                        if let Stmt::Expr(e2) = st {
+                            let tv2 = tvar.clone();
+                            replace(e2, &key, &move |x: &Expr| { let mut t = tv2.clone(); t.line = x.line; t });
+                        }
+                    }
+                    made.push(tv);
+                    k = lr + 1;
+                    continue;
+                }
+                k += 1;
+            }
+        });
+        GM_LONG.with(|c| c.set(false));
+    }
     PM_ON.with(|c| c.set(std::env::var("NOCSEPMEM").is_err()));
     stmts(body, &mut |s| {
         let Stmt::Block(v, ..) = s else { return };
