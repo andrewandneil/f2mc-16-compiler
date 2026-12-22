@@ -4115,3 +4115,25 @@ through the copy as `OR @RW1+4, A`).
     one slot at @RW3+-2. A spill past the assignment's planned
     temporaries is held on the stack, and the subtraction's end kept
     within the assignment's (NOCSPSETEND; smg s169, n18939).
+
+## Merge of wt-ctl (-O 1 ext round, 27 commits from 7a87acd)
+
+Both branches had worked on the same ext functions; where the two made
+the same rule (NOVOIDKLN, NORL3RD, NOPRMWD, NOCMPAVB, NOCALLRVL/NOFPREG,
+NOFWDDW/NODWFWDA, NOPDSHA/NOPDUNARY, NOCSBELSM2/NOCSBIXMV, NOW1LN/
+NOW1NOLN) master's form is kept, wt-ctl's where it was the stricter one
+(NORL3RD with NOR3KEEPA). Losses against master after the merge, fixed:
+- ext bootloader.c get_ch_, every level: wt-ctl's NOIOADDR1O put the
+  value first at -O 1 for any io read; a plain io byte stored as it is
+  keeps the address first (NOIOADDR1OB; gold probe io1 s1-s8).
+- ext tcp.c tcp_close, udp.c udp_getsocket at -K SIZE: wt-ctl's
+  pointer copy for an operation in place (NORMWPCP) now off at -K SIZE,
+  as master's NORMWCOPY (NORMWPCPK).
+- corpus ser9 i2c_read at -O 1 and -K SIZE: a loop's first test known
+  when the locals set before it are word values worked out; a byte or a
+  long one set to anything keeps it unknown (NOOLKEEPSZ; gold probe
+  ol10 r1-r7).
+After the merge: ext O1 576, O3 491, O4/KSPEED 471, KSIZE 556 (master
+573/489/469/554); corpus 1659, mod 1626; smg 4056/4056.
+wt-ctl's uncommitted NOBYTESGN fix is not needed: master's byte-sign
+fixes already give the right values (probe bz1, wrong on wt-ctl).

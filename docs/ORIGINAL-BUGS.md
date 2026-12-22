@@ -130,6 +130,18 @@ int f(unsigned char a) { unsigned char h; h = a; if (g) h++; return h * 2; }
 - **Found:** volgen programs 79, 98 and 122, 2026-12-17. Gold probe wb1 a2-a4
   and a8 shows the original's code; ours is the same.
 
+### 13. A constant `if` as a function's first statement loses the locals' debug symbols (-O 1 and up)
+- **Wrong:** when the first statement of a function body is an `if` whose
+  test is a constant (`if (N < 0) return -1;` with N a macro), whether the
+  test folds true or false, the original writes no `._SYMBOL` line for any
+  of the function's automatic locals. A debugger then cannot show them.
+  Empty statements and empty blocks before the `if` (for example a debug
+  macro that expands to `{};`) do not change this. A constant `if` later in
+  the body does no harm, and -O 0 keeps the symbols.
+- **Right:** each local's symbol as usual.
+- **Ours:** matched (rule NOCIFSYM gives the symbols). Gold probe ds
+  (e1, e3, e5 lose them; e2, e4, e6 keep them) at -O 1; ext tcp.c.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

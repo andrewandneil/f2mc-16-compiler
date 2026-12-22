@@ -1162,7 +1162,7 @@ pub fn legal_sym(v: &mut Vec<Line>) -> Option<usize> {
             continue;
         }
         let (d, r, sym) = (d.to_string(), r.to_string(), sym.to_string());
-        let dead = matches!(v[i + 1..].iter().find(|l| matches!(l, Line::Ins(..) | Line::Br(..) | Line::Label(_))), Some(Line::Ins(o, a)) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVX" | "MOVN" | "MOVL") && a.starts_with("A, "));
+        let dead = matches!(v[i + 1..].iter().find(|l| matches!(l, Line::Ins(..) | Line::Br(..) | Line::Label(_))), Some(Line::Ins(o, a)) if (matches!(o.as_str(), "MOV" | "MOVW" | "MOVX" | "MOVN" | "MOVL") || o == "MOVEA" && std::env::var("NOLSMOVEA").is_err()) && a.starts_with("A, "));
         if !dead {
             v[i] = ins("???", format!("MOVEA {}, @{}+{}", d, r, sym));
             i += 1;
