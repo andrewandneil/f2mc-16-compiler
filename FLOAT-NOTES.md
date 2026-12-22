@@ -4154,6 +4154,19 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   `ADDL A, #k` (NOLADDKA; gold probe m6 n1, n2, n6).
 - A long multiplication of a computed left by a plain right: the left
   first into RL2 (NOLMULCF; gold probe m8 p1-p8).
+- A word parameter's element index in a loop, `g[a]`, its `a * 2`
+  hoisted before the loop like a product by a larger constant (NOLHW2;
+  gold probe r2 h1-h7, h9); such an element a direct operand,
+  `ADDW A, @RW1+_g` (NOLHIXOP; r2 h9).
+- A loop entered at its test, the test a plain word global's read
+  (`while (x)`): the body's first reload of it dropped when it is
+  stored straight away, as for a register (NOLOOPAM; gold probe r8 u2,
+  u5, r7 t6); a byte's is read again (u3).
+- A named pointer never read through (`pSize = &size`, only passed):
+  not weighted up as pointers are (NOPMULNDR; gold probe r9 v1).
+- A named long never shifted and set only from calls' values: RL0 as
+  usual, not sent to the frame by NOLONGRANK (NOLRANKNS; r9 v1; one set
+  from a product stays in the frame, system.c ltoa `comp`).
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

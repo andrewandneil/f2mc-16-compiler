@@ -779,6 +779,16 @@ pub fn retry_fns(hold: std::collections::HashSet<String>, plain: std::collection
 
 pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Model) -> String {
     crate::ast::CUR_MODEL.with(|c| *c.borrow_mut() = m.clone());
+    crate::loopa::PLAIN_WORDS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.clear();
+        for g in &unit.globals {
+            let b = g.borrow();
+            if !b.ty.is_func() && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(m) == 2 && b.ty.q & (Q_VOLATILE | Q_IO) == 0 {
+                s.insert(format!("_{}", b.name));
+            }
+        }
+    });
     PRAGMA_LOCS.with(|l| l.borrow_mut().clear());
     PRAGMA_SECS.with(|p| {
         let mut p = p.borrow_mut();
@@ -18097,6 +18107,20 @@ impl<'a> Gen<'a> {
                 Some(m.offset(*off as i32))
             }
             ExprKind::Deref(p) => {
+                // (-O 1: a word element at a hoisted index kept low: @RWn+sym
+                // (NOLHIXOP; gold probe r2 h9, `g[a] + g[b]` in a loop))
+                if self.level() >= 1 && std::env::var("NOLHIXOP").is_err() && e.ty.size(&self.m) == 2 && !self.obj_far(e) && e.ty.q & Q_VOLATILE == 0 {
+                    if let Some((sym, o, d)) = self.sym_offset(e) {
+                        if let ExprKind::Var(x) = &strip_casts(o).kind {
+                            if &*x.borrow().name == ".lh" {
+                                if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(x)).copied().filter(|r| *r < 4) {
+                                    self.use_reg(r as usize);
+                                    return Some(Mem::Ix(r | 0x80, if d == 0 { sym } else { format!("{}+{}", sym, d) }));
+                                }
+                            }
+                        }
+                    }
+                }
                 // optimized: through a global's address kept in a register
                 {
                     let (gb, gd) = split_disp(p);

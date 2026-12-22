@@ -2232,7 +2232,10 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     }
                 }
             }
-            if k > 2 && (k & (k - 1) != 0 || pw) && e.ty.size(&Default::default()) == 2 {
+            // (-O 1: a word parameter's element index, by two, too (NOLHW2;
+            // gold probe r2 h1-h7, h9))
+            let w2 = k == 2 && OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOLHW2").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if { let b = v.borrow(); b.param && b.ty.size(&Default::default()) == 2 });
+            if (k > 2 && (k & (k - 1) != 0 || pw) || w2) && e.ty.size(&Default::default()) == 2 {
                 if let ExprKind::Var(v) = &strip_casts(a).kind {
                     let b = v.borrow();
                     if !b.addr_taken && !b.ty.is_array() && !b.ty.is_struct() && !b.name.starts_with('.') {
@@ -11751,7 +11754,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (not a parameter's stand-in live across a call (NOPSMULAC; mod
         // i2c_read))
         // (a far pointer: not weighted up (NOFPMUL1; runtime library strpbrk))
-        let fa = |v: &VarRef| !(std::env::var("NOFPMUL1").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&crate::ast::cur_model()) == 4) && !st_only(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v)))) && !(std::env::var("NOPSMULAC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)));
+        // (a named pointer never read through, only passed or copied: not
+        // weighted up (NOPMULNDR; gold probe r9 v1, ext pdo.c sendPDOevent
+        // `pSize = &size`))
+        let no_deref = |v: &VarRef| std::env::var("NOPMULNDR").is_err() && !v.borrow().name.starts_with('.') && {
+            let k = vkey(v);
+            !fl.nodes.iter().any(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| if let ExprKind::Deref(q) = &y.kind { h |= mentions(q, k); }); h }))
+        };
+        let fa = |v: &VarRef| !(std::env::var("NOFPMUL1").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&crate::ast::cur_model()) == 4) && !st_only(v) && !no_deref(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v)))) && !(std::env::var("NOPSMULAC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
         // (a parameter's stand-in live across a call, or in a function with
@@ -12591,7 +12601,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     ExprKind::Assign(Some(BinOp::Shl | BinOp::Shr), l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
                     ExprKind::Bin(BinOp::Shl | BinOp::Shr, l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
                     _ => false }); h })).map(|n| n.depth as i64).max().unwrap_or(-1);
-                matches!(wd, Some(d) if d >= 1 && sd < d) && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
+                // (not one never shifted, set only from calls' values
+                // (NOLRANKNS; gold probe r9 v1, ext pdo.c sendPDOevent
+                // `objDict`; set from a product it stays: system.c ltoa)
+                let call_set = fl.nodes.iter().filter(|n| n.defs.contains(&k)).count() > 0 && fl.nodes.iter().filter(|n| n.defs.contains(&k)).all(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut ok = false; crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k) { ok = matches!(strip_casts(r).kind, ExprKind::Call(..)); } }); ok }));
+                matches!(wd, Some(d) if d >= 1 && sd < d) && !(sd < 0 && call_set && std::env::var("NOLRANKNS").is_err()) && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
                     // (not one never read: RL0 (NOLRANKUNR; gold probe gl59 u5))
                     && !(std::env::var("NOLRANKUNR").is_err() && !fl.nodes.iter().any(|n| n.uses.contains(&k)))
             };
