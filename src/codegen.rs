@@ -17728,8 +17728,15 @@ impl<'a> Gen<'a> {
         // onCANTransmit_0, gold probe gl22 b2, b3))
         if self.level() >= 1 && std::env::var("NOVOLRV").is_err() {
             if let ExprKind::Assign(None, l, r) = &e.kind {
-                if let (ExprKind::Var(_), ExprKind::Var(g)) = (&l.kind, &r.kind) {
-                    let gv = g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0 && r.ty.size(&self.m) == 2 && l.ty.size(&self.m) == 2 && r.ty.is_integer();
+                // (or a member of one, a volatile word in an __io struct
+                // (NOVOLRVM; gold probes p8 t2, t3 b3, b5; ext CAN.c))
+                let root = match &r.kind {
+                    ExprKind::Var(g) => Some((g, g.borrow().ty.q)),
+                    ExprKind::Member(b, _, _, None) if std::env::var("NOVOLRVM").is_err() => match &b.kind { ExprKind::Var(g) => Some((g, g.borrow().ty.q | r.ty.q)), _ => None },
+                    _ => None,
+                };
+                if let (ExprKind::Var(_), Some((_, q))) = (&l.kind, root) {
+                    let gv = q & (Q_VOLATILE | Q_IO) != 0 && r.ty.size(&self.m) == 2 && l.ty.size(&self.m) == 2 && r.ty.is_integer();
                     if gv {
                         if let (Some(Mem::Rv(v)), Some(m @ Mem::Sym(_, _, Space::Near | Space::Io))) = (self.mem_operand(l), self.mem_operand(r)) {
                             self.use_reg(v as usize);

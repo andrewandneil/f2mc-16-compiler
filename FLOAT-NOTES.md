@@ -4227,7 +4227,21 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
 - Open, an inlined copy with a loop in it, inside `for(;;)`: gold's
   labels before the copy are one lower (probes p8 k1-k8; ext MXenZen
   SERv2 main); in a `while` the jump to the copy loop's test is kept as
-  a jump of its own, where we thread it (k9). Not wrong code.
+  a jump of its own, where we thread it (k9). Not wrong code. Also open:
+  an empty loop in a copy whose test is an || (`while (!(a || b));`):
+  gold's exit is the chain's own label, numbered after the loop's four,
+  ours the loop's (p8 r1, r3; outside a copy both agree, r4; ext MXenZen
+  PUL main). And a copy (with an argument) ending in an if: gold's end
+  is the copy's exit, in a for the step's label, outside numbered after
+  the next copy (p8 s1); ours the if's own end.
+- -O 1, a register local set from a volatile word member of a static
+  (an __io struct's): straight into the register, `MOVW RW0, _cl`
+  (NOVOLRVM, NOVOLRV widened; gold probes p8 t3 b3, t2).
+- Open, ext CAN.c onCANTransmit_0/1: `tcr = cl.tcr; cl.tcr &= ~tcr;`
+  gold keeps tcr in A and reads the compound's volatile left side first
+  into a register of its own, as a local (`MOVW RW0, _cl+6; NOTW A;
+  ANDW A, RW0`); with a later `~tcr` the CSE takes the next register
+  (p8 t2, t3 b1, b2, b5). We give tcr a register.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
