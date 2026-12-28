@@ -28276,6 +28276,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let mut st = false;
             crate::ast::walk_expr(r, &mut |y| st |= matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)));
             let far = self.m.far_data;
+            // (far, a chain of stores of a constant, `s[n].a = s[n].b = 0`,
+            // not wanted: the address first as before (NOLVALFK; gold probe
+            // p8 q14 h1, h2, h8; corpus -model LARGE af.c rds_station_clear))
+            let kchain = { let mut y = r; while let ExprKind::Assign(None, _, z) = &strip_casts(y).kind { y = z; } !std::ptr::eq(y, r) && const_of(strip_casts(y)).is_some() };
+            let st = st && !(far && !want && kchain && std::env::var("NOLVALFK").is_err());
             if (far && (want || st) || want && !st && !has_call(r)) && matches!(self.rt, 0 | 2 | 4 | 6) && self.mem_operand(l).is_none() && !(far && far_cst(l, r).is_some()) {
                 let v = if r.ty.size(&self.m) == 4 { r.clone() } else { Expr { line: r.line, ty: l.ty.unqual(), kind: ExprKind::Cast(Box::new(r.clone()), true) } };
                 self.ev(&v);

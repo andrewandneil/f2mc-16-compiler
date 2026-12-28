@@ -7,7 +7,7 @@ every line of it is byte-identical, including debug directives (`._LINE`,
 `._SYMBOL`, …) and label numbers. A file counts as **identical** only when the
 whole file is byte-identical.
 
-Snapshot taken on **17 December 2026**, at the commit this file was last changed in.
+Snapshot taken on **28 December 2026**, at the commit this file was last changed in.
 
 ## Main corpus (target firmware, 35 files, 1659 functions)
 
@@ -57,6 +57,18 @@ stack-frame choices under register pressure, and to common `long`
 values kept across a whole function. One of the six differs only in the next
 function's debug record, which the count gives to the function before it.
 
+## Second corpus (an earlier firmware version, 36 files, 1734 functions)
+
+The decompiled sources of an earlier release of the same firmware, also
+private. They were not used to develop the compiler: they were added on 28
+December 2026, when this compiler matched 1731 of the 1734 functions as it
+stood. The last three came from two small rules: how a bit-field test prints
+its mask, and where a member array's offsets go when it is indexed.
+
+| Options | Files identical | Functions exact |
+|---|---|---|
+| default (`-O 0` equivalent), MEDIUM | 36/36 | 1734/1734 |
+
 ## Public repositories (6 repositories, 171 files)
 
 F2MC-16 C code published on GitHub by others (see the Acknowledgements in the
@@ -64,12 +76,12 @@ README). It is compiled only, never run, and none of it is included here.
 
 | Options | Files identical | Functions exact |
 |---|---|---|
-| `-O 0` | 159/171 | 846/846 (100%) |
-| `-O 1` | 92/171 | 508/780 (65%) |
-| `-O 3` | 89/171 | 438/780 (56%) |
-| `-O 4` | 89/170 | 426/764 (56%) |
-| `-K SIZE` | 92/171 | 497/780 (64%) |
-| `-K SPEED` | 89/170 | 426/764 (56%) |
+| `-O 0` | 160/171 | 846/846 (100%) |
+| `-O 1` | 102/171 | 579/780 (74%) |
+| `-O 3` | 95/171 | 494/780 (63%) |
+| `-O 4` | 95/170 | 471/764 (62%) |
+| `-K SIZE` | 100/171 | 556/780 (71%) |
+| `-K SPEED` | 95/170 | 471/764 (62%) |
 
 The file column ignores only the `._FILE` line, which holds the source's
 path. Earlier snapshots counted files another way, so that column can't be

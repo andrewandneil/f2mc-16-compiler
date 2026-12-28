@@ -4214,6 +4214,12 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   `(x + (&s + k)) + d`, `ADDW A, #_s+1` then `@RW0+2` (NOMEMKFOLD0;
   gold probes p8 q6, q2, q9 at -O 0; rx8 9.55 af.c rds_group_0,
   rds_group_14_ps); `s.u.m[x]` there too as `s.m[x]` (NOMEMB0U).
+- Far data, a chain of long stores of a constant, `s[n].l4 = s[n].l8 = 0`,
+  its value not wanted: the outer address's offset first as before, not
+  the value first (NOLVALFK; gold probe p8 q14 h1, h2, h8; corpus
+  -model LARGE af.c rds_station_clear, lost since NOLVALFIRST on 17
+  December). The other chains there (h3-h7, a variable's or a call's
+  value) still differ either way: open.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
