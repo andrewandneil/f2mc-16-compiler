@@ -12564,6 +12564,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
             continue;
         }
+        // (a long member's running value over calls: RL3 (NOCSGMSTF3; gold
+        // probe s15 q1))
+        if is_long && std::env::var("NOCSGMSTF3").is_err() && CSGM_STF.with(|m| m.borrow().contains(&k)) && fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k)) {
+            let busy = out.iter().any(|(o, q)| (*q == 6 || *q == 7 || longs.contains(o) && *q + 1 == 6) && inter.contains(&(k, *o)));
+            if !busy {
+                out.insert(k, 6);
+                longs.insert(k);
+            }
+            continue;
+        }
         if is_long {
             // (a long: the pair RW0, RW1)
             let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
@@ -30465,6 +30475,11 @@ thread_local! {
     static PM_BASES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
+thread_local! {
+    /// a long member's running value kept over calls (NOCSGMSTF): RL3 first
+    pub static CSGM_STF: std::cell::RefCell<std::collections::HashSet<VKey>> = std::cell::RefCell::new(Default::default());
+}
+
 pub fn cse_gmem(body: &mut Stmt) -> Vec<VarRef> {
     let mut out = vec![];
     if OPT_LEVEL.with(|l| l.get()) < 1 || std::env::var("NOCSEGMEM").is_ok() {
@@ -30750,6 +30765,69 @@ pub fn cse_gmem(body: &mut Stmt) -> Vec<VarRef> {
     // more of them straight after made one expression, their lines kept;
     // only read after: stored at once and the reads from the register
     // (NOCSGMLOP; gold probes m1 m1, m4, m7, m2 l1-l8))
+    // (a long member stored, then op=s straight after whose values call
+    // something: each still stored, the running value kept in a register
+    // and read from there, `s.t = f() << 24; s.t |= f() << 16;`
+    // (NOCSGMSTF; gold probe s15 q1, ext tcp.c process_tcp_in))
+    CSGM_STF.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOCSGMSTF").is_err() {
+        GM_LONG.with(|c| c.set(true));
+        let has_call = |e: &Expr| { let mut h = false; crate::ast::walk_expr(e, &mut |x| h |= matches!(x.kind, ExprKind::Call(..))); h };
+        let clean = |e: &Expr, key: &str| -> bool {
+            let mut ok = true;
+            crate::ast::walk_expr(e, &mut |x| ok &= !matches!(x.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)) && x.ty.q & (Q_VOLATILE | Q_IO) == 0);
+            let mut n = 0;
+            reads(e, key, &mut n);
+            ok && n == 0
+        };
+        stmts(body, &mut |s| {
+            let Stmt::Block(v, ..) = s else { return };
+            let mut k = 0;
+            while k < v.len() {
+                let first = match &v[k] {
+                    Stmt::Expr(e) => match &e.kind {
+                        ExprKind::Assign(None, l, r) if gmem(strip_casts(l)) && strip_casts(l).ty.size(&Default::default()) == 4 && strip_casts(l).ty.is_integer() && clean(r, &sx(strip_casts(l))) => Some((sx(strip_casts(l)), (**l).clone(), (**r).clone(), e.line)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some((key, x0, r0, l0)) = first else { k += 1; continue };
+                let mut chain = vec![];
+                let mut j = k + 1;
+                while j < v.len() {
+                    match &v[j] {
+                        Stmt::Empty(_) => {}
+                        Stmt::Expr(e) => match &e.kind {
+                            ExprKind::Assign(Some(op), l, r) if sx(strip_casts(l)) == key && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && has_call(r) && clean(r, &key) => chain.push((j, *op, (**r).clone(), e.line)),
+                            _ => break,
+                        },
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if chain.is_empty() {
+                    k += 1;
+                    continue;
+                }
+                let tv = mk(&x0, made.len());
+                let ty = x0.ty.clone();
+                let tvar = |ln: u32| Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: ln };
+                let asg = |l: Expr, r: Expr, ln: u32| Expr { kind: ExprKind::Assign(None, Box::new(l), Box::new(r)), ty: ty.clone(), line: ln };
+                let wid = |b: Expr| if b.ty.size(&Default::default()) == 4 { b } else { let ln = b.line; Expr { kind: ExprKind::Cast(Box::new(b), true), ty: ty.clone(), line: ln } };
+                v[k] = Stmt::Expr(asg(x0.clone(), asg(tvar(l0), r0, l0), l0));
+                let last = chain.last().unwrap().0;
+                for (p, op, r, ln) in chain {
+                    let val = Expr { kind: ExprKind::Bin(op, Box::new(tvar(ln)), Box::new(wid(r))), ty: ty.clone(), line: ln };
+                    let val = if p == last { val } else { asg(tvar(ln), val, ln) };
+                    v[p] = Stmt::Expr(asg(x0.clone(), val, ln));
+                }
+                CSGM_STF.with(|m| m.borrow_mut().insert(vkey(&tv)));
+                made.push(tv);
+                k = last + 1;
+            }
+        });
+        GM_LONG.with(|c| c.set(false));
+    }
     if std::env::var("NOCSGMLOP").is_err() {
         GM_LONG.with(|c| c.set(true));
         let pure = |e: &Expr, key: &str| -> bool {

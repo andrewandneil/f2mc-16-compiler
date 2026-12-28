@@ -4167,6 +4167,21 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
 - A named long never shifted and set only from calls' values: RL0 as
   usual, not sent to the frame by NOLONGRANK (NOLRANKNS; r9 v1; one set
   from a product stays in the frame, system.c ltoa `comp`).
+- A stepped loop's body led by an if without an else, another if or
+  switch later, its last a plain statement (`if (h > 8) h = 0; ...
+  switch ...; h++;`): the step's label numbered after the body, not
+  before the second if (NOPRELASTP; gold probes s2 a1-a7, s4 b1-b6; ext
+  tcp.c tcp_poll, the label drift of the functions after it).
+- A chain's extra label for a byte or memory lead (`a && (*p ...)`):
+  when the lead is two chains down, `!a && ((*p && c) || d)`, numbered
+  only after the whole test (NOLEADDEEP; gold probes s8 k3, s11 m4, m5,
+  m7, m8, s5 c2; ext PUL pul.c main; -O 1 only, corpus clk).
+- A long member stored, then op=s straight after whose values call
+  something (`p.seqno = in() << 24; p.seqno |= in() << 16; ...`): each
+  still stored, the running value kept in RL3 over the calls and read
+  from there (NOCSGMSTF, NOCSGMSTF3; gold probe s15 q1, ext tcp.c
+  process_tcp_in); a word member is read again before each call (s13
+  o7).
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

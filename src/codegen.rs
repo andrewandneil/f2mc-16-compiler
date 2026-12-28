@@ -623,6 +623,9 @@ pub struct Gen<'a> {
     in_late: bool,
     fbody_at: usize,
     vol_owe: u32,
+    /// a chain's extra label for a lead two chains down, numbered after
+    /// the whole test (NOLEADDEEP)
+    lead_owe: u32,
     in_do_test: bool,
     vol_ld: usize,
     /// The line there when it was marked (a trial taken back may leave
@@ -925,6 +928,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             in_late: false,
             fbody_at: 0,
             vol_owe: 0,
+            lead_owe: 0,
             in_do_test: false,
             vol_ld: usize::MAX,
             vol_ld_line: String::new(),
@@ -11643,7 +11647,16 @@ impl<'a> Gen<'a> {
             (Some(_), Stmt::Block(v, ..)) if std::env::var("NOPREPOST").is_err() && (self.level() == 1 || self.cfg.kopts.iter().any(|k| k == "SIZE")) => {
                 let mut it = v.iter().filter(|x| !matches!(x, Stmt::Empty(_)));
                 let n_left = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count();
+                let lastx = v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_)));
+                let later_if = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).skip(1).any(|x| matches!(x, Stmt::If(..) | Stmt::Switch(..)));
                 match (it.next(), it.next()) {
+                    // (an if later, the last a plain statement: the step's
+                    // label after the body (NOPRELASTP; gold probes s2 a1,
+                    // a2, a4, a5, a7, s4 b1, b4, b6; ext tcp.c tcp_poll))
+                    (Some(Stmt::If(_, a, None, _)), Some(_)) if std::env::var("NOPRELASTP").is_err() && later_if && matches!(lastx, Some(Stmt::Expr(_))) && !stmt_exits(a) => {
+                        self.label_n -= 1;
+                        (None, None)
+                    }
                     // (the body's last an if with an else: the step's label
                     // after the body, as with no if before (NOPREPOSTEL; ext
                     // util.c putBIN_int, gold probe gl54 l2, l3, gl53 b1))
@@ -13747,9 +13760,11 @@ impl<'a> Gen<'a> {
             let n = self.out.len();
             self.cond_in(e, when, target);
             float::same_logic_cond(&mut self.out, n);
+            if self.cond_depth == 0 { self.label_n += std::mem::take(&mut self.lead_owe); }
             return;
         }
         self.cond_in(e, when, target);
+        if self.cond_depth == 0 { self.label_n += std::mem::take(&mut self.lead_owe); }
     }
 
     fn cond_in(&mut self, e: &Expr, when: bool, target: &str) {
@@ -13906,9 +13921,10 @@ impl<'a> Gen<'a> {
             }
             // the first operand of the second operand
             let mut lead: &Expr = second;
+            let mut lead_depth = 0;
             loop {
                 match &strip_casts(lead).kind {
-                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) => lead = l,
+                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) => { lead = l; lead_depth += 1; }
                     // (a temporary set ahead of the test: the test)
                     ExprKind::Comma(a, r) if std::env::var("NORCOMMA").is_err() && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.'))) => lead = r,
                     ExprKind::Un(UnOp::LNot, l) if matches!(strip_casts(l).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) => lead = l,
@@ -13947,6 +13963,13 @@ impl<'a> Gen<'a> {
             // label (ext sbrk; gold probe x5k))
             let below0 = matches!(&strip_casts(lead).kind, ExprKind::Bin(BinOp::Lt, a, b) if const_of(b) == Some(0) && a.ty.is_integer() && !a.ty.is_signed());
             let byte_op = (self.byte_op(lead) || mem_ref(lead) || lblx || arith_op(lead) && !below0) && !ztest;
+            // (a lead two chains down, `a && ((*p && c) || d)`: no more
+            // till the whole test is made (NOLEADDEEP; gold probes s11
+            // m4, m5, m7, m8, s8 k3; ext PUL pul.c main)
+            // (-O 1 only: at -O 3 and -K SIZE numbered as before (corpus clk))
+            let deep = byte_op && lead_depth >= 2 && self.level() == 1 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOLEADDEEP").is_err();
+            if deep { self.lead_owe += 1; }
+            let byte_op = byte_op && !deep;
             // (-O 3, late: an && over an || holding a chain, the second
             // operand a byte's: its spare numbered first (ORDX))
             let ordx = byte_op && self.in_late && std::env::var("NOORDX").is_err() && matches!(e.kind, ExprKind::Bin(BinOp::LAnd, ..)) && {
