@@ -632,6 +632,7 @@ pub struct Gen<'a> {
     blk_split: Vec<u32>,
     /// the block-full numbers taken in the first pass (NOBLKLATE)
     blk_taken: u32,
+    lz_n: u32,
     in_do_test: bool,
     vol_ld: usize,
     /// The line there when it was marked (a trial taken back may leave
@@ -936,7 +937,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             vol_owe: 0,
             lead_owe: 0,
             blk_split: vec![],
-            blk_taken: 0,
+            blk_taken: 0, lz_n: 0,
             if_end_lab: None,
             in_do_test: false,
             vol_ld: usize::MAX,
@@ -1760,6 +1761,14 @@ impl<'a> Gen<'a> {
         Some(x)
     }
     fn label(&mut self, l: &str) {
+        // (an inlined copy's if: its else and end labels numbered where
+        // placed (NOINLLAZY; gold probes p8 i2, i3, i5, i6, j2, j3, j7, j8;
+        // ext MXenZen mains))
+        if l.starts_with("L_LZ") {
+            let n = self.new_label();
+            self.rename_labels(0, &[(l, n.clone())]);
+            return self.label(&n);
+        }
         if std::env::var("DBGL").is_ok() { eprintln!("emit {}", l); }
         // (a held line: dropped at a label (NOLITDEFER))
         if self.cond_depth == 0 {
@@ -1883,6 +1892,14 @@ impl<'a> Gen<'a> {
             Some(src) => src.get(n as usize - 1).map(|l| l.chars().take(69).collect()).unwrap_or_default(),
             None => format!("{}, line {}", self.inf_name, n),
         }
+    }
+    /// An inlined copy's if label, numbered when placed (NOINLLAZY).
+    fn lz_label(&mut self) -> String {
+        if self.inl_in && !self.in_late && self.level() >= 1 && std::env::var("NOINLLAZY").is_err() {
+            self.lz_n += 1;
+            return format!("L_LZ{}", self.lz_n);
+        }
+        self.new_label()
     }
     fn new_label(&mut self) -> String {
         let n = self.label_n;
@@ -9233,7 +9250,7 @@ impl<'a> Gen<'a> {
                     self.late_ph += 1;
                     (format!("L_{}", LATE_BASE + self.late_ph), Some(e))
                 } else {
-                    (self.new_label(), None)
+                    (self.lz_label(), None)
                 };
                 // (a global member kept from the test: a label more, after
                 // the else's (NOCSGMLBL; gold probe gc5 g1-g3, gc c1))
@@ -9479,7 +9496,7 @@ impl<'a> Gen<'a> {
                             self.brk_ph += 1;
                             format!("L_Q{}", self.brk_ph)
                         }
-                        None => self.new_label(),
+                        None => self.lz_label(),
                     };
                     if lead {
                         for x in self.out.iter_mut() {
@@ -9623,6 +9640,7 @@ impl<'a> Gen<'a> {
                 } else {
                     if !tailc {
                         self.label(&lelse);
+                        let lelse = match self.out.last() { Some(Line::Label(n)) => n.clone(), _ => lelse.clone() };
                         self.if_end_lab = Some((lelse.clone(), self.out.len()));
                         // (the arm never falls through: its end label kept
                         // apart from the next)

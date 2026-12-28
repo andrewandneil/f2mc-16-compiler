@@ -4220,6 +4220,14 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   -model LARGE af.c rds_station_clear, lost since NOLVALFIRST on 17
   December). The other chains there (h3-h7, a variable's or a call's
   value) still differ either way: open.
+- -O 1 and up, an if in an inlined copy: its else and end labels are
+  numbered where they are placed, not when the if starts; the if itself
+  still takes one number at its start (NOINLLAZY; gold probes p8 i1-i6,
+  j2, j3, j7, j8, q15-q19; ext MXenZen DIOv1 main).
+- Open, an inlined copy with a loop in it, inside `for(;;)`: gold's
+  labels before the copy are one lower (probes p8 k1-k8; ext MXenZen
+  SERv2 main); in a `while` the jump to the copy loop's test is kept as
+  a jump of its own, where we thread it (k9). Not wrong code.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
