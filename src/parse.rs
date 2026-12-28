@@ -1747,6 +1747,53 @@ impl<'a> Parser<'a> {
                 };
                 let i = self.scale(i, &pty);
                 if op == Add && !swapped && pty.pointee().map(|t| t.size(&self.o.model)) == Some(1) && !pty.is_far_ptr(&self.o.model) {
+                    // (s.m[x + k], the member's address `&s + d`: x + (&s +
+                    // (d + k)) the same (NOMEMKFOLD; gold probes p8 q6 e3,
+                    // e6, e8, q2 b2, b6; rx8 9.55 af.c rds_group_0; not `x - k`: rx8 9.55
+                    // tuner.c tuner_am_show))
+                    if let ExprKind::Bin(Add, q, d) = &p.kind {
+                        if let (ExprKind::Addr(av), ExprKind::Const(d0), None) = (&q.kind, &d.kind, std::env::var_os("NOMEMKFOLD")) {
+                            let static_var = matches!(&av.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.global || vb.storage == Storage::Static });
+                            if let (true, ExprKind::Bin(Add, x, c)) = (static_var, &i.kind) {
+                                if let ExprKind::Const(k) = c.kind {
+                                    // (-O 0: the member's offset left a displacement,
+                                    // (x + (&s + k)) + d (NOMEMKFOLD0))
+                                    if self.o.o0_memarr && std::env::var_os("NOMEMKFOLD0").is_none() {
+                                        let kc = self.mk(ExprKind::Const(k), Ty::int(), line);
+                                        let sym = self.mk(ExprKind::Bin(Add, q.clone(), Box::new(kc)), pty.clone(), line);
+                                        let s1 = self.mk(ExprKind::Bin(Add, x.clone(), Box::new(sym)), pty.clone(), line);
+                                        let dc = self.mk(ExprKind::Const(*d0), Ty::int(), line);
+                                        return self.mk(ExprKind::Bin(Add, Box::new(s1), Box::new(dc)), pty, line);
+                                    }
+                                    let kc = self.mk(ExprKind::Const(*d0 + k), Ty::int(), line);
+                                    let sym = self.mk(ExprKind::Bin(Add, q.clone(), Box::new(kc)), pty.clone(), line);
+                                    return self.mk(ExprKind::Bin(Add, x.clone(), Box::new(sym)), pty, line);
+                                }
+                            }
+                        }
+                    }
+                    // (-O 0, s.m[x + k] with s static, its address `&s.m`: x +
+                    // (&s.m + k), the member's offset left a displacement
+                    // (NOMEMKFOLD0; gold probes p8 q6 e3, e6, e8 at -O 0; rx8
+                    // 9.55 af.c rds_group_0))
+                    if self.o.o0_memarr && std::env::var_os("NOMEMKFOLD0").is_none() {
+                        if let ExprKind::Addr(av) = &p.kind {
+                            let mut y: &Expr = av;
+                            let mut total = 0i64;
+                            while let ExprKind::Member(bb, _, o2, None) = &y.kind { total += *o2 as i64; y = bb; }
+                            let static_var = !std::ptr::eq(y, &**av) && total > 0 && matches!(&y.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.global || vb.storage == Storage::Static });
+                            if let (true, ExprKind::Bin(Add, x, c)) = (static_var, &i.kind) {
+                                if let ExprKind::Const(k) = c.kind {
+                                    let root = self.mk(ExprKind::Addr(Box::new(y.clone())), pty.clone(), line);
+                                    let kc = self.mk(ExprKind::Const(k), Ty::int(), line);
+                                    let sym = self.mk(ExprKind::Bin(Add, Box::new(root), Box::new(kc)), pty.clone(), line);
+                                    let s1 = self.mk(ExprKind::Bin(Add, x.clone(), Box::new(sym)), pty.clone(), line);
+                                    let dc = self.mk(ExprKind::Const(total), Ty::int(), line);
+                                    return self.mk(ExprKind::Bin(Add, Box::new(s1), Box::new(dc)), pty, line);
+                                }
+                            }
+                        }
+                    }
                     // sym[x + k] -> x + (&sym + k): the constant joins the symbol
                     if let ExprKind::Addr(av) = &p.kind {
                         let static_var = matches!(&av.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.global || vb.storage == Storage::Static });
@@ -2450,6 +2497,26 @@ impl<'a> Parser<'a> {
                         let mut base = (**p).clone();
                         base.ty = ty.clone();
                         return base;
+                    }
+                }
+                // (s.u.m, m at offset 0 in a member at a further offset, s a
+                // variable: the whole chain's offset from s, as for s.m
+                // (NOMEMB0U; gold probes p8 q2 b1, b3, b5, b6, q1 a5; rx8
+                // 9.55 af.c rds_group_0))
+                if let ExprKind::Member(b, _, 0, None) = &e.kind {
+                    if !(self.o.o0_memarr && gsym_member(&e) && !el.is_scalar()) && matches!(b.kind, ExprKind::Member(_, _, _, None)) && std::env::var_os("NOMEMB0U").is_none() {
+                        let mut x: &Expr = b;
+                        let mut total = 0u32;
+                        while let ExprKind::Member(bb, _, o2, None) = &x.kind {
+                            total += *o2;
+                            x = bb;
+                        }
+                        if total > 0 && matches!(x.kind, ExprKind::Var(_)) {
+                            let mut base = self.mk(ExprKind::Addr(Box::new(x.clone())), ty.clone(), line);
+                            base.ty = ty.clone();
+                            let c = self.mk(ExprKind::Const(total as i64), Ty::int(), line);
+                            return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
+                        }
                     }
                 }
                 if let ExprKind::Member(b, _, off, None) = &e.kind {

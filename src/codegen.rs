@@ -623,9 +623,15 @@ pub struct Gen<'a> {
     in_late: bool,
     fbody_at: usize,
     vol_owe: u32,
+    /// an if's end label just placed, no else, and where (NOEMPTYIFLAB)
+    if_end_lab: Option<(String, usize)>,
     /// a chain's extra label for a lead two chains down, numbered after
     /// the whole test (NOLEADDEEP)
     lead_owe: u32,
+    /// the lines whose statement fills Softune's block (NOBLKSPLIT)
+    blk_split: Vec<u32>,
+    /// the block-full numbers taken in the first pass (NOBLKLATE)
+    blk_taken: u32,
     in_do_test: bool,
     vol_ld: usize,
     /// The line there when it was marked (a trial taken back may leave
@@ -929,6 +935,9 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             fbody_at: 0,
             vol_owe: 0,
             lead_owe: 0,
+            blk_split: vec![],
+            blk_taken: 0,
+            if_end_lab: None,
             in_do_test: false,
             vol_ld: usize::MAX,
             vol_ld_line: String::new(),
@@ -3675,6 +3684,11 @@ impl<'a> Gen<'a> {
             out.push_str(&inl_text(&code[pos..], &plan));
             code = out;
         }
+        // (the late pass numbered as if no block had filled in the first
+        // (NOBLKLATE; ext tcp.c tcp_getsocket at -O 3))
+        if !late.is_empty() && std::env::var("NOBLKLATE").is_err() {
+            self.label_n -= std::mem::take(&mut self.blk_taken);
+        }
         if !late.is_empty() {
             // each again, in order; its text replaced (or its late labels
             // numbered)
@@ -4770,6 +4784,15 @@ impl<'a> Gen<'a> {
             crate::opt::OPT_LEVEL.with(|l| l.set(self.level()));
             crate::opt::KSIZE_ON.with(|c| c.set(self.cfg.kopts.iter().any(|k| k == "SIZE")));
             let mut b0 = f.body.clone();
+            // (where Softune's blocks fill, from the source as written
+            // (NOBLKSPLIT))
+            self.blk_split.clear();
+            if matches!(self.level(), 1 | 3) && !self.cfg.kopts.iter().any(|k| k == "SIZE" || k == "SPEED") && std::env::var("NOBLKSPLIT").is_err() {
+                let mut n = 0;
+                blk_splits(&b0, &mut n, &mut self.blk_split);
+                self.blk_split.sort();
+                if std::env::var("DBGNODES").is_ok() && !self.blk_split.is_empty() { eprintln!("SPLITS {:?}", self.blk_split); }
+            }
             // (the original loses the locals' debug symbols when the
             // body's first statement is an if with a constant test, folded
             // away or not (NOCIFSYM; gold probe ds e1, e3, e5; ext tcp.c;
@@ -8020,6 +8043,23 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt_t0(&mut self, s: &Stmt, tail: bool) {
+        // (a long run of plain statements: Softune's block full past 255
+        // tree nodes, a label's number taken (NOBLKSPLIT; gold probes p8
+        // n10-n130, cal c0-c5, d1-d10, r1-r4, ext tcp.c process_tcp_out))
+        if !self.blk_split.is_empty() {
+            let ln = match s {
+                Stmt::Expr(e) => Some(e.line),
+                Stmt::If(_, _, _, l) | Stmt::Return(_, l) | Stmt::Switch(_, _, l) | Stmt::While(_, _, l, ..) | Stmt::DoWhile(_, _, l, _) | Stmt::For(_, _, _, _, l, ..) => Some(*l),
+                _ => None,
+            };
+            if let Some(ln) = ln.filter(|&l| l != 0 && l < 0x0100_0000) {
+                while self.blk_split.first().map_or(false, |&l| l <= ln) {
+                    self.blk_split.remove(0);
+                    self.label_n += 1;
+                    if !self.in_late { self.blk_taken += 1; }
+                }
+            }
+        }
         let cj = if matches!(s, Stmt::Block(..)) { None } else { self.cifjl_skip.take() };
         // (a return on the line too: its own line not given (mod ser9 i2c_start))
         if let (Stmt::Return(_, l), Some(n)) = (s, cj) {
@@ -8680,8 +8720,26 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::If(c, a, b, line) if b.is_none() && stmt_empty(a) && !matches!(c.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && (expr_pure(c) || matches!(c.kind, ExprKind::Call(..))) => {
+                // (an if's end label just before, no code since, the test
+                // pure: named as this one's end, the later number, and this
+                // one's line not given (NOEMPTYIFLAB; gold probe s16 r1-r4,
+                // ext tcp.c process_tcp_in))
+                // (not a test through a pointer, `m->rtr == 0` (gold probe
+                // p8 q12 v1, v2, v7; ext lifegrd.c proceedNMTerror))
+                let ptr_read = { let mut d = false; crate::ast::walk_expr(c, &mut |x| if let ExprKind::Deref(p) = &x.kind { d |= !matches!(strip_casts(p).kind, ExprKind::Addr(_)) && !matches!(&strip_casts(p).kind, ExprKind::Bin(_, a, _) if matches!(strip_casts(a).kind, ExprKind::Addr(_))); }); d };
+                let eil = if self.level() == 1 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOEMPTYIFLAB").is_err() && expr_pure(c) && !ptr_read && std::env::var("NOEMPTYL").is_err() {
+                    match self.if_end_lab.take() {
+                        Some((l, p)) if p <= self.out.len() && self.out[p..].iter().all(|x| matches!(x, Line::Dbg(_))) && matches!(self.out.get(p.wrapping_sub(1)), Some(Line::Label(x)) if *x == l) => Some(l),
+                        _ => None,
+                    }
+                } else { None };
+                if let Some(l) = &eil {
+                    let to = format!("L_{}", self.label_n + 1);
+                    self.rename_labels(0, &[(l.as_str(), to)]);
+                } else {
                 // if (c) {}: nothing but the line (a call made for its effect)
                 self.line(*line);
+                }
                 // (-O 0: the body's written empty statements, each its line
                 // (an empty block none) (NOEMPTYIFL))
                 if self.level() == 0 && std::env::var("NOEMPTYIFL").is_err() {
@@ -9565,6 +9623,7 @@ impl<'a> Gen<'a> {
                 } else {
                     if !tailc {
                         self.label(&lelse);
+                        self.if_end_lab = Some((lelse.clone(), self.out.len()));
                         // (the arm never falls through: its end label kept
                         // apart from the next)
                         // (so too any in a loop left by a return or break
@@ -14266,6 +14325,10 @@ impl<'a> Gen<'a> {
                     self.emit("ANDW", "A");
                 } else if f.bytes == 1 {
                     self.emit("AND", &format!("A, #{}", mask as u8));
+                } else if std::env::var("NOBFTESTU").is_err() {
+                    // (the mask unsigned, `#65520` (NOBFTESTU; gold probe
+                    // p8 q11, rx8 9.55 xcd.c xcd_confirm))
+                    self.emit("ANDW", &format!("A, #{}", mask as u16));
                 } else {
                     self.emit("ANDW", &format!("A, #{}", mask as u16 as i16));
                 }
@@ -43889,4 +43952,81 @@ fn chain_bit2(c: &Expr) -> bool {
         }
     }
     matches!(&x.kind, ExprKind::Member(_, _, _, Some((_, 1))))
+}
+
+/// Softune's tree nodes for a statement (NOBLKSPLIT; gold probes p8 cal):
+/// a constant none, named memory at a fixed place one, a read through a
+/// pointer two, a narrowing cast only over such a read, an argument one
+/// more, `p++` for its value three (a pointer's step), `x++` alone four
+pub(crate) fn nodes_est(e: &Expr, top: bool) -> u32 {
+    fn named(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(_) => true,
+            ExprKind::Member(x, ..) => named(x),
+            ExprKind::Cast(x, _) => named(x),
+            ExprKind::Deref(p) => match &strip_casts(p).kind {
+                ExprKind::Addr(x) => named(x),
+                ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) => matches!(strip_casts(a).kind, ExprKind::Addr(_)) && named_addr(strip_casts(a)) && matches!(strip_casts(b).kind, ExprKind::Const(_)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    fn named_addr(a: &Expr) -> bool { matches!(&a.kind, ExprKind::Addr(x) if named(x)) }
+    fn has_ptr_read(e: &Expr) -> bool {
+        if named(e) { return false; }
+        if matches!(e.kind, ExprKind::Deref(_)) { return true; }
+        let mut h = false;
+        crate::ast::walk_children(e, &mut |x| h |= has_ptr_read(x));
+        h
+    }
+    if named(e) && !matches!(e.kind, ExprKind::Cast(..)) { return 1; }
+    match &e.kind {
+        ExprKind::Const(_) => 0,
+        ExprKind::Addr(x) if named(x) => 1,
+        ExprKind::Cast(x, _) => if has_ptr_read(x) || e.ty.size(&Default::default()) > x.ty.size(&Default::default()) && std::env::var("NOBLKWIDE").is_err() { 1 + nodes_est(x, false) } else { nodes_est(x, false) },
+        ExprKind::Member(x, ..) => nodes_est(x, false),
+        ExprKind::Call(f, a) => 1 + a.iter().map(|x| 1 + nodes_est(match &x.kind { ExprKind::Cast(y, _) if !has_ptr_read(y) => y, _ => x }, false)).sum::<u32>() + if matches!(strip_casts(f).kind, ExprKind::Addr(_)) { 0 } else { nodes_est(f, false) },
+        ExprKind::IncDec(_, _, x) => if top { 3 + 2 * nodes_est(x, false) - 1 } else { 1 + nodes_est(x, false) + u32::from(x.ty.is_ptr()) },
+        ExprKind::Assign(Some(_), l, r) => 2 + 2 * nodes_est(l, false) + nodes_est(r, false),
+        _ => {
+            let mut n = 1;
+            crate::ast::walk_children(e, &mut |x| n += nodes_est(x, false));
+            n
+        }
+    }
+}
+
+/// where Softune's blocks fill (NOBLKSPLIT): the source's plain statements
+/// counted between any two jumps or labels, the line of the one past 255
+fn blk_splits(s: &Stmt, n: &mut u32, out: &mut Vec<u32>) {
+    let jumps = |e: &Expr| { let mut j = false; crate::ast::walk_expr(e, &mut |x| j |= matches!(x.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..))); j };
+    match s {
+        Stmt::Expr(e) => {
+            if jumps(e) {
+                *n = 0;
+                return;
+            }
+            *n += nodes_est(e, true);
+            if *n > 255 {
+                out.push(e.line);
+                *n = 0;
+            }
+        }
+        Stmt::Block(v, ..) => v.iter().for_each(|x| blk_splits(x, n, out)),
+        Stmt::Empty(_) | Stmt::Decl(..) => {}
+        Stmt::If(_, a, b, _) => {
+            *n = 0;
+            blk_splits(a, n, out);
+            *n = 0;
+            if let Some(b) = b { blk_splits(b, n, out); }
+            *n = 0;
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => {
+            *n = 0;
+            blk_splits(b, n, out);
+            *n = 0;
+        }
+        _ => *n = 0,
+    }
 }

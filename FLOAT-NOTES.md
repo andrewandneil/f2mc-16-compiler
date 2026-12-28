@@ -4182,6 +4182,38 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   from there (NOCSGMSTF, NOCSGMSTF3; gold probe s15 q1, ext tcp.c
   process_tcp_in); a word member is read again before each call (s13
   o7).
+- An if whose end label is placed just before an empty if with a pure
+  test (`if (a) { ...; return; } if (b == K) {}`): the label renamed to
+  the empty if's end, the later number, and the empty if's line not
+  given; not when the empty test reads through a pointer (`m->rtr == 0`)
+  (NOEMPTYIFLAB; gold probes p7 s16 r1-r4, p8 q12; ext tcp.c
+  process_tcp_in, lifegrd.c proceedNMTerror). -O 1 only.
+- Softune's basic block holds at most 255 tree nodes: a longer straight
+  run takes a label number at the statement that passes 255, and the
+  count starts again (NOBLKSPLIT). Counted on the source as written
+  (before our passes; a dead `p++` still counts), reset by every jump,
+  label and test (calls do not reset). Costs: a constant 0, named memory
+  at a fixed place 1, a read through a pointer 2, a widening cast 1 (a
+  narrowing one only over a pointer read), an operator 1, a call 1 and
+  each argument 1 more (its own conversion free), `p++` for its value 2,
+  3 for a pointer, `x++` alone 4, `x op= y` 2 + 2x + y. -O 1 and -O 3
+  only: -K SIZE and -O 4 split later, -O 0 never (gold probes p8
+  n10-n130, cal c0-c5, d1-d10, r1-r4, a30-a40; ext tcp.c
+  process_tcp_out). At -O 3 the late pass numbers as if no block had
+  filled in the first (NOBLKLATE; ext tcp.c tcp_getsocket, tcp_poll).
+- `s.u.m[x]`, m at offset 0 inside a member at a further offset: the
+  chain's whole offset from s, as for `s.m[x]` (NOMEMB0U; gold probes p8
+  q2, q1 a5); `s.m[x + k]` with s static: the constant joins the symbol,
+  `x + (&s + (d + k))`, as for a plain array; not `x - k` (NOMEMKFOLD;
+  gold probes p8 q6, q2; rx8 9.55 tuner.c tuner_am_show for `- 1`).
+- A multi-bit field's zero test: the word mask printed unsigned,
+  `ANDW A, #65520` (NOBFTESTU; gold probe p8 q11, rx8 9.55 xcd.c
+  xcd_confirm).
+- -O 0 (the default level, as the rx8 9.55 build): `s.m[x + k]` keeps
+  the member's offset a displacement and adds only k to the symbol,
+  `(x + (&s + k)) + d`, `ADDW A, #_s+1` then `@RW0+2` (NOMEMKFOLD0;
+  gold probes p8 q6, q2, q9 at -O 0; rx8 9.55 af.c rds_group_0,
+  rds_group_14_ps); `s.u.m[x]` there too as `s.m[x]` (NOMEMB0U).
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
