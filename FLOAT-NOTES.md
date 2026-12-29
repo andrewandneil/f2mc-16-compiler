@@ -4287,6 +4287,11 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   sdo.c sendSDO at -K SIZE). Open, ext system.c bufsearch: `position`
   read once into RW4 for `target += position; i = position;`, and the
   jump into the step its own label after the markers.
+- NOGOPASS: `g = X; ..; g op= Y`, g a plain global scalar (a byte
+  pointer too), X and Y pure, X no memory read: `g = X op Y`, the first
+  store gone, its line kept; once only (p8 zj e1-e8, zk f1-f4; kept
+  apart: corpus audio.c audio_set_mid, vol.c vol_adjust, a table read).
+  No ext gain; miscgen 17521-17640 2880/2880.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

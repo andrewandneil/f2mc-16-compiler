@@ -307,6 +307,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     if std::env::var("NOKOPASS").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 {
         const_opassign(&mut body);
     }
+    if std::env::var("NOGOPASS").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 {
+        global_opassign(&mut body);
+    }
     if std::env::var("NOSTOPMERGE").is_err() {
         store_op_merge(&mut body);
     }
@@ -754,6 +757,103 @@ fn const_opassign(body: &mut Stmt) {
         }
         i += 1;
     }
+}
+
+/// `g = X; ...; g op= Y`, g a plain global scalar, nothing between
+/// reading or writing g or calling, nor writing what X reads: the op=
+/// made `g = X op Y`, the first store dropped, its line kept (NOGOPASS;
+/// gold probes p8 zj e1-e8, zk f1-f4; ext system.c bufsearch's `target =
+/// startadr; target += position` as a local's is const_opassign's).
+fn global_opassign(body: &mut Stmt) {
+    fn gvar(e: &Expr) -> Option<VKey> {
+        let ExprKind::Var(w) = &e.kind else { return None };
+        let b = w.borrow();
+        let ok = b.global && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !b.ty.is_array() && !b.ty.is_struct() && !b.ty.is_float()
+            && (b.ty.is_integer() || b.ty.is_ptr() && b.ty.pointee().map_or(false, |t| t.size(&Default::default()) == 1 && !t.is_struct()))
+            && matches!(b.ty.size(&Default::default()), 1 | 2);
+        ok.then(|| vkey(w))
+    }
+    fn pure(e: &Expr) -> bool {
+        let mut ok = true;
+        crate::ast::walk_expr(e, &mut |y| ok &= !matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Builtin(..) | ExprKind::Cond(..) | ExprKind::Comma(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && y.ty.q & (Q_VOLATILE | Q_IO) == 0
+            && !matches!(&y.kind, ExprKind::Var(w) if w.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0 || w.borrow().ty.is_float()));
+        ok
+    }
+    fn go(s: &mut Stmt) {
+        match s {
+            Stmt::Block(v, ..) => {
+                v.iter_mut().for_each(go);
+                let mut i = 0;
+                while i < v.len() {
+                    let hit = (|| {
+                        let Stmt::Expr(e) = &v[i] else { return None };
+                        let ExprKind::Assign(None, l, x) = &e.kind else { return None };
+                        let g = gvar(l)?;
+                        if !pure(x) || mentions(x, g) { return None; }
+                        // (not a value read through memory: both kept (corpus
+                        // audio.c audio_set_mid `lvl = tab[a][b]; lvl += 12`,
+                        // vol.c vol_adjust))
+                        { let mut d = false; crate::ast::walk_expr(x, &mut |y| d |= matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..))); if d { return None; } }
+                        // (what X reads: its locals; any memory read)
+                        let mut xs: Vec<VKey> = vec![];
+                        let mut xmem = false;
+                        crate::ast::walk_expr(x, &mut |y| match &y.kind { ExprKind::Var(w) => { xs.push(vkey(w)); xmem |= w.borrow().global || w.borrow().addr_taken; } ExprKind::Deref(_) => xmem = true, _ => {} });
+                        for m in i + 1..v.len() {
+                            match &v[m] {
+                                Stmt::Empty(_) => continue,
+                                Stmt::Expr(y) => {
+                                    if let ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul)), l2, r2) = &y.kind {
+                                        if gvar(l2) == Some(g) {
+                                            if !pure(r2) || mentions(r2, g) { return None; }
+                                            if l.ty.is_ptr() && !matches!(op, BinOp::Add | BinOp::Sub) { return None; }
+                                            return Some((m, *op, (**r2).clone()));
+                                        }
+                                    }
+                                    if mentions(y, g) { return None; }
+                                    let mut bad = false;
+                                    crate::ast::walk_expr(y, &mut |z| match &z.kind {
+                                        ExprKind::Call(..) | ExprKind::Builtin(..) => bad = true,
+                                        ExprKind::Assign(_, t, _) | ExprKind::IncDec(_, _, t) => {
+                                            match &strip_casts(t).kind {
+                                                ExprKind::Var(w) => bad |= xs.contains(&vkey(w)) || xmem && (w.borrow().global || w.borrow().addr_taken),
+                                                _ => bad |= xmem || true,
+                                            }
+                                        }
+                                        _ => {}
+                                    });
+                                    if bad { return None; }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        None
+                    })();
+                    if let Some((m, op, y)) = hit {
+                        let Stmt::Expr(e) = &v[i] else { unreachable!() };
+                        let ExprKind::Assign(None, l, x) = &e.kind else { unreachable!() };
+                        let (gl, x, ln) = ((**l).clone(), (**x).clone(), e.line);
+                        let Stmt::Expr(e2) = &mut v[m] else { unreachable!() };
+                        let line = e2.line;
+                        let vty = if gl.ty.is_ptr() { gl.ty.clone() } else { y.ty.clone() };
+                        let xc = if !gl.ty.is_ptr() && (x.ty.size(&Default::default()) != vty.size(&Default::default()) || x.ty.is_signed() != vty.is_signed()) { Expr { kind: ExprKind::Cast(Box::new(x), true), ty: vty.clone(), line } } else { x };
+                        let val = Expr { kind: ExprKind::Bin(op, Box::new(xc), Box::new(y)), ty: vty.clone(), line };
+                        let val = if val.ty.size(&Default::default()) != gl.ty.size(&Default::default()) || val.ty.is_signed() != gl.ty.is_signed() && !gl.ty.is_ptr() { Expr { kind: ExprKind::Cast(Box::new(val), true), ty: gl.ty.clone(), line } } else { val };
+                        let ty = e2.ty.clone();
+                        *e2 = Expr { kind: ExprKind::Assign(None, Box::new(gl), Box::new(val)), ty, line };
+                        v[i] = Stmt::Empty(0x4000_0000 | ln);
+                        // (once: the merged store not merged on (gold zk f3))
+                        i = m + 1;
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            Stmt::If(_, a, b, _) => { go(a); if let Some(b) = b { go(b); } }
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => go(b),
+            _ => {}
+        }
+    }
+    go(body);
 }
 
 fn local_const(body: &mut Stmt) {
