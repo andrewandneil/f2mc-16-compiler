@@ -28274,11 +28274,20 @@ thread_local! {
 pub fn is_lh(v: &VarRef) -> bool {
     &*v.borrow().name == ".lh" || LH_MERGED.with(|m| m.borrow().contains(&vkey(v)))
 }
+thread_local! {
+    /// (each kept value's last read line (NOLHCSECP))
+    static LHCP_LAST: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
+}
 pub fn lh_cse_merge(body: &mut Stmt) {
     LH_MERGED.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLHCSE").is_ok() || OPT_LEVEL.with(|l| l.get()) >= 3 {
         return;
     }
+    LHCP_LAST.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Var(v) = &y.kind { if v.borrow().name.starts_with(".cse") { let l = m.entry(vkey(v)).or_insert(0); *l = (*l).max(y.line); } }));
+    });
     fn go(s: &mut Stmt) {
         match s {
             Stmt::Block(v, ..) => v.iter_mut().for_each(go),
@@ -28287,9 +28296,79 @@ pub fn lh_cse_merge(body: &mut Stmt) {
                 if let Some(b) = b { go(b); }
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b),
-            Stmt::For(init, c, st, b, ..) => {
+            Stmt::For(init, c, st, b, _, _, bend) => {
+                let bend = *bend;
                 go(b);
                 let Some(init) = init else { return };
+                // (a hoisted value that is a copy of a kept value set before
+                // the loop and never in it: the kept value read instead, the
+                // copy gone (NOLHCSECP; gold probe p8 zl, ext nmtMaster.c
+                // masterReadNodeState))
+                if std::env::var("NOLHCSECP").is_err() {
+                    let mut pairs: Vec<(VKey, Expr)> = vec![];
+                    fn copies(x: &Expr, out: &mut Vec<(VKey, Expr)>) {
+                        match &x.kind {
+                            ExprKind::Comma(a, b) => { copies(a, out); copies(b, out); }
+                            ExprKind::Assign(None, l, r) => {
+                                if let (ExprKind::Var(lv), ExprKind::Var(rv)) = (&l.kind, &r.kind) {
+                                    if &*lv.borrow().name == ".lh" && rv.borrow().name.starts_with(".cse") && l.ty.size(&Default::default()) == r.ty.size(&Default::default()) {
+                                        out.push((vkey(lv), (**r).clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    copies(init, &mut pairs);
+                    let written_in = |k: VKey, b: &Stmt, c: &Option<Expr>, st: &Option<Expr>| {
+                        let mut w = false;
+                        let mut f = |e: &Expr| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind { w |= matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k); });
+                        for e in [c, st].into_iter().flatten() { f(e); }
+                        each_expr(b, &mut f);
+                        w
+                    };
+                    // (set before the loop, not in its init: corpus af.c
+                    // rds_station_add_af keeps its copy)
+                    let set_in_init = |k: VKey| { let mut w = false; crate::ast::walk_expr(init, &mut |y| if let ExprKind::Assign(_, l, _) = &y.kind { w |= matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k); }); w };
+                    // (nor one read past the loop: corpus af.c
+                    // rds_station_add_af keeps its copy)
+                    let read_after = |k: VKey| LHCP_LAST.with(|m| m.borrow().get(&k).map_or(false, |&l| l > bend));
+                    pairs.retain(|(_, cv)| { let ExprKind::Var(x) = &cv.kind else { return false }; !written_in(vkey(x), b, c, st) && !set_in_init(vkey(x)) && !read_after(vkey(x)) });
+                    if !pairs.is_empty() {
+                        let ks: Vec<VKey> = pairs.iter().map(|p| p.0).collect();
+                        // (the copies dropped from the init: each made the
+                        // constant 0, the comma's other parts kept)
+                        walk_mut(init, &mut |x| {
+                            if let ExprKind::Assign(None, l, _) = &x.kind {
+                                if matches!(&l.kind, ExprKind::Var(v) if ks.contains(&vkey(v))) {
+                                    let (ty, line) = (x.ty.clone(), x.line);
+                                    *x = Expr { kind: ExprKind::Const(0), ty, line };
+                                    return true;
+                                }
+                            }
+                            false
+                        });
+                        fn prune(x: &mut Expr) {
+                            if let ExprKind::Comma(a, b) = &mut x.kind {
+                                prune(a);
+                                prune(b);
+                                if matches!(b.kind, ExprKind::Const(0)) { *x = (**a).clone(); }
+                                else if matches!(a.kind, ExprKind::Const(0)) { *x = (**b).clone(); }
+                            }
+                        }
+                        prune(init);
+                        let mut sub = |e: &mut Expr| walk_mut(e, &mut |y| {
+                            if let ExprKind::Var(v) = &y.kind {
+                                if let Some((_, cv)) = pairs.iter().find(|p| p.0 == vkey(v)) { let l = y.line; *y = cv.clone(); y.line = l; return true; }
+                            }
+                            false
+                        });
+                        for e in [&mut *c, &mut *st].into_iter().flatten() { sub(e); }
+                        stmt_exprs_mut(b, &mut sub);
+                        for (_, cv) in &pairs { if let ExprKind::Var(x) = &cv.kind { LH_MERGED.with(|m| m.borrow_mut().insert(vkey(x))); } }
+                        return;
+                    }
+                }
                 // (the .lh read in the loop: one only)
                 let mut lhs: Vec<VKey> = vec![];
                 let mut see = |e: &Expr| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if &*v.borrow().name == ".lh" && !lhs.contains(&vkey(v)) { lhs.push(vkey(v)); } });

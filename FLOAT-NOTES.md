@@ -4292,6 +4292,11 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   store gone, its line kept; once only (p8 zj e1-e8, zk f1-f4; kept
   apart: corpus audio.c audio_set_mid, vol.c vol_adjust, a table read).
   No ext gain; miscgen 17521-17640 2880/2880.
+- NOLHCSECP: a loop's hoisted `.lh = .cse` copy, the kept value set
+  before the loop (not in its init), never set in it, not read past it:
+  the kept value read instead (p8 zl; ext nmtMaster.c
+  masterReadNodeState left on register order; kept: corpus af.c
+  rds_station_add_af, read after the loop).
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
