@@ -4267,6 +4267,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   `op=` (`~bitmask`'s copy) goes in RW5, RW4 left for the word's read;
   set inside the op=, A is loaded back from RW4 and the register is the
   operand (ext CAN.c configure_msgbox_0/1, p8 y1 c2). Open: y1 c1.
+- NOCVTOSH: `x op= (c ? a : b) << k` (k computed), x a register local:
+  `.ct = x, .ct2 = c ? a : b, x = .ct op (.ct2 << k)`; NOCTDEADO: a .ct
+  set in a node not live with a local whose next event there is its
+  own setting, the .ct not read after (ext NDD21.c Convert_n, p8 z3).
+- Open, ?: values inside expressions (p8 z1, z2 h1-h7; ext NDD22.c
+  DriverNDD): gold -O 1 keeps every one in a register (RW5, RW4 in a
+  leaf; reused once dead; RW6/RW2 with calls), its arms storing it
+  straight when not constants; we use frame slots (cond_to_temp). Gold
+  never has such a frame slot at -O 1 in ext or the corpus.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

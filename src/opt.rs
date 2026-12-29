@@ -10766,8 +10766,26 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let read: std::collections::HashSet<VKey> = fl.nodes.iter().flat_map(|n| n.uses.iter().copied()).collect();
     for (k, n) in fl.nodes.iter().enumerate() {
         let out = &fl.live_out[k];
+        // (a temporary for a ?: set where a live local's next event in the
+        // node is its own setting: not live there (NOCTDEADO; ext NDD21.c
+        // Convert_n `s |= digit(n,i) << (7-i)`, made `.ct = s, .ct = ..,
+        // s = ..`))
+        let ev_o: Vec<(bool, VKey)> = match (n.expr, std::env::var("NOCTDEADO").is_err() && n.defs.iter().any(|d| live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ct"))) {
+            (Some(e), true) => { let mut ev = vec![]; expr_order(unsafe { &*e }, &mut ev); ev }
+            _ => vec![],
+        };
+        let dead_at = |d: &VKey, o: &VKey| -> bool {
+            if ev_o.is_empty() || !live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ct") { return false; }
+            // (d set once in the node; o not read before d's set either way)
+            let ds: Vec<usize> = ev_o.iter().enumerate().filter(|(_, (w, x))| *w && x == d).map(|(i, _)| i).collect();
+            let [di] = ds[..] else { return false };
+            matches!(ev_o[di + 1..].iter().find(|(_, x)| x == o), Some((true, _)))
+        };
         for d in &n.defs {
             for o in out {
+                if dead_at(d, o) {
+                    continue;
+                }
                 if unread_ok && !read.contains(d) && live.iter().any(|v| vkey(v) == *o && v.borrow().name.starts_with(".cse")) && !fl.nodes[..=k].iter().any(|n| n.defs.contains(o)) {
                     continue;
                 }
@@ -10891,8 +10909,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
-                for (_, o) in &ev[i + 1..] {
+                let ctd = std::env::var("NOCTDEADO").is_err() && live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ct");
+                for (j, (_, o)) in ev.iter().enumerate().skip(i + 1) {
                     if o != d {
+                        // (NOCTDEADO: o set next, the temporary not read after)
+                        if ctd && matches!(ev[i + 1..].iter().find(|(_, x)| x == o), Some((true, _))) && !ev[j + 1..].iter().any(|(w, x)| !*w && x == d) && !fl.live_out[k].contains(d) {
+                            continue;
+                        }
                         inter.insert((*d, *o));
                         inter.insert((*o, *d));
                     }
@@ -28255,6 +28278,31 @@ fn cond_value_temps(s: &mut Stmt) {
                         let cv = std::mem::replace(&mut **rhs, t2.clone());
                         let whole = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: Ty::int(), line });
                         *e = comma(set(&t0, old, line), comma(set(&t2, cv, line), whole));
+                        return;
+                    }
+                }
+            }
+        }
+        // (`x op= (c ? a : b) << k`, x a register local: its old value
+        // copied first, then the conditional's, x set from the two
+        // (NOCVTOSH; ext NDD21.c Convert_n `s |= digit(n,i) << (7-i)`)
+        if let (Some(bop @ (BinOp::Or | BinOp::And | BinOp::Xor | BinOp::Add)), true) = (*op, std::env::var("NOCVTOSH").is_err()) {
+            let xl = matches!(&strip_casts(lhs).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !b.name.starts_with('.') && !b.addr_taken && b.ty.q & Q_VOLATILE == 0 && b.ty.is_integer() && b.ty.size(&Default::default()) <= 2 && matches!(b.storage, Storage::Auto | Storage::Register | Storage::None) });
+            if xl {
+                if let ExprKind::Bin(BinOp::Shl | BinOp::Shr, c, k) = &mut strip_casts_mut(rhs).kind {
+                    let pure = { let mut ok = true; walk_expr(k, &mut |y| ok &= !matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..))); ok };
+                    if is_cond(c) && pure && const_val(k).is_none() {
+                        let lx = (**lhs).clone();
+                        let t1 = tmp(&lx.ty, line);
+                        let t2 = tmp(&c.ty, line);
+                        let cv = std::mem::replace(&mut **c, t2.clone());
+                        let r = std::mem::replace(&mut **rhs, Expr { kind: ExprKind::Const(0), ty: Ty::int(), line });
+                        let rty = r.ty.clone();
+                        let lty = lx.ty.clone();
+                        let comb = Expr { kind: ExprKind::Bin(bop, Box::new(Expr { kind: ExprKind::Cast(Box::new(t1.clone()), true), ty: rty.clone(), line }), Box::new(r)), ty: rty.clone(), line };
+                        let comb = Expr { kind: ExprKind::Cast(Box::new(comb), true), ty: lty.clone(), line };
+                        let asg = Expr { kind: ExprKind::Assign(None, Box::new(lx.clone()), Box::new(comb)), ty: lty, line };
+                        *e = comma(set(&t1, lx, line), comma(set(&t2, cv, line), asg));
                         return;
                     }
                 }
