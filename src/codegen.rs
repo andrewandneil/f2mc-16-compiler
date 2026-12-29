@@ -614,6 +614,10 @@ pub struct Gen<'a> {
     case_noline: bool,
     ret_same_e: Option<Expr>,
     loop_first: Option<*const Stmt>,
+    /// (the loops begun so far in the function; the one begun last's count
+    /// before it (NOINNERPRIOR))
+    fn_loops: u32,
+    loop_prior: u32,
     this_loop: Option<*const Stmt>,
     /// the variables set by the inits of the loops being made (NOOUTLV)
     outer_lvs: Vec<*const std::cell::RefCell<crate::ast::Var>>,
@@ -929,6 +933,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             case_noline: false,
             ret_same_e: None,
             loop_first: None,
+            fn_loops: 0,
+            loop_prior: 0,
             this_loop: None,
             outer_lvs: Vec::new(),
             late_ph0: 0,
@@ -4769,6 +4775,7 @@ impl<'a> Gen<'a> {
             self.ctemp_made.clear();
             self.this_loop = None;
             self.loop_first = None;
+            self.fn_loops = 0;
             self.pre_at = None;
             self.cont_tail = None;
             self.end_brk = None;
@@ -10873,6 +10880,8 @@ impl<'a> Gen<'a> {
         Some((occ, st as *const Expr, r, renorm, e as *const Expr))
     }
     fn rotated_loop_in(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
+        self.loop_prior = self.fn_loops;
+        self.fn_loops += 1;
         // (`*p` and `*p` through the same pointer variable)
         fn same_gref(a: &Expr, b: &Expr) -> bool {
             match (&strip_casts(a).kind, &strip_casts(b).kind) {
@@ -11912,6 +11921,12 @@ impl<'a> Gen<'a> {
             self.loop_last.insert(x as *const Stmt);
         }
         self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
+        // (nor one in the function's first loop: entered past its test
+        // (NOINNERPRIOR; gold probes p8 z5 k1, z6 m2-m7, zc v1-v3; ext
+        // D1Ware.c GetDataWare; kept: corpus ser9 i2c_read))
+        if self.loop_prior == 0 && std::env::var("NOINNERPRIOR").is_err() {
+            self.loop_first = None;
+        }
         // (not a loop whose body calls: entered past its test (probes sp l1,
         // pd2; NOINNERCALL))
         if std::env::var("NOINNERCALL").is_err() {

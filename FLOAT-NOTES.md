@@ -4276,6 +4276,11 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   leaf; reused once dead; RW6/RW2 with calls), its arms storing it
   straight when not constants; we use frame slots (cond_to_temp). Gold
   never has such a frame slot at -O 1 in ext or the corpus.
+- NOINNERPRIOR: a known-true loop first in a while's or for(;;)'s body
+  is entered at its test (NOINNERFIRST) only when another loop came
+  before in the function (p8 z5 k1, z6 m2-m7, zc v1-v3; ext D1Ware.c
+  GetDataWare; kept: corpus ser9 i2c_read). Left in those probes:
+  register order of the index and the row (u1, v1, v3, s1).
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
