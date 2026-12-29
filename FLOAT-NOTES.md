@@ -4242,6 +4242,13 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   into a register of its own, as a local (`MOVW RW0, _cl+6; NOTW A;
   ANDW A, RW0`); with a later `~tcr` the CSE takes the next register
   (p8 t2, t3 b1, b2, b5). We give tcr a register.
+- -O 1 and up, a hoisted row read only as `&g + row + i + d`, d a
+  member's offset, the row's product made nowhere else: d added where
+  the row is made (`LSLW A; ... ADDW A, #25`), the addresses without it
+  (NOLHDISP; gold probes p8 u1, u2 h1-h6). Not when the product is also
+  made in an if's test above (NOLHIDX's case; corpus misc.c name_find,
+  af.c). Open: ext D1Ware.c GetDataWare's and p8 u2 h1, h2, h6's
+  register order of the row and the index (byte against word index).
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

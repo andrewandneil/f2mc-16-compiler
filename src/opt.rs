@@ -258,6 +258,9 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         LH_AFTCP.with(|m| m.borrow_mut().clear());
         LH_LW.with(|m| m.borrow_mut().clear());
         loop_hoist(&mut body);
+        if std::env::var("NOLHDISP").is_err() {
+            lh_fold_disp(&mut body);
+        }
         if OPT_LEVEL.with(|l| l.get()) >= 3 && std::env::var("NOLHPCP").is_err() {
             lh_prev_def(&mut body);
         }
@@ -1991,6 +1994,97 @@ fn stmt_clobbers_any(s: &Stmt, v: VKey) -> bool {
 /// loop reading it as the product of the local the global was just set from
 /// (and storing only to locals, calling nothing): the kept value set ahead
 /// of that statement, from the local's product (NOLHPCP; ebus_send)
+/// A hoisted row read only as `&g + row + y + d`, the same d each time,
+/// set by a statement of its own: d added where the row is made, the
+/// addresses without it (NOLHDISP; gold probes p8 u1, u2 h1-h6; ext
+/// D1Ware.c GetDataWare).
+fn lh_fold_disp(body: &mut Stmt) {
+    use std::collections::HashMap;
+    let is_lh = |e: &Expr| matches!(&e.kind, ExprKind::Var(v) if &*v.borrow().name == ".lh");
+    // the shape: Add(Add(Add(Addr(global), lh), y), Const d)
+    fn shape(e: &Expr) -> Option<(VKey, i64)> {
+        let ExprKind::Bin(BinOp::Add, x, k) = &e.kind else { return None };
+        let d = const_val(k)?;
+        let ExprKind::Bin(BinOp::Add, x2, y) = &x.kind else { return None };
+        let ExprKind::Bin(BinOp::Add, g, l) = &x2.kind else { return None };
+        if !matches!(&g.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(gv) if gv.borrow().global)) || const_val(y).is_some() || y.ty.is_ptr() {
+            return None;
+        }
+        let ExprKind::Var(v) = &l.kind else { return None };
+        if &*v.borrow().name != ".lh" || d <= 0 {
+            return None;
+        }
+        Some((vkey(v), d))
+    }
+    // the reads in that shape, every read, and the plain defs
+    let mut shaped: HashMap<VKey, (usize, Option<i64>, bool)> = HashMap::new();
+    let mut all: HashMap<VKey, usize> = HashMap::new();
+    let mut defs: HashMap<VKey, usize> = HashMap::new();
+    let mut plain: HashMap<VKey, usize> = HashMap::new();
+    // (a statement's own, or one of its top commas', a for's set-up too)
+    fn top_def(e: &Expr, plain: &mut HashMap<VKey, usize>) {
+        match &e.kind {
+            ExprKind::Comma(a, b) => { top_def(a, plain); top_def(b, plain); }
+            ExprKind::Assign(None, l, _) => if let ExprKind::Var(v) = &l.kind { if &*v.borrow().name == ".lh" { *plain.entry(vkey(v)).or_default() += 1; } },
+            _ => {}
+        }
+    }
+    each_expr(body, &mut |e| top_def(e, &mut plain));
+    each_expr(body, &mut |e| walk_expr(e, &mut |y| {
+        if let Some((k, d)) = shape(y) {
+            let ent = shaped.entry(k).or_insert((0, Some(d), true));
+            ent.0 += 1;
+            if ent.1 != Some(d) { ent.2 = false; }
+        }
+        match &y.kind {
+            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => if let ExprKind::Var(v) = &l.kind { if is_lh(l) { *defs.entry(vkey(v)).or_default() += 1; } },
+            ExprKind::Var(v) if is_lh(y) => { *all.entry(vkey(v)).or_default() += 1; }
+            _ => {}
+        }
+    }));
+    // (the row's product made elsewhere too, as an if's test above the
+    // loop: kept as it is, the offset with the index (NOLHIDX; corpus
+    // misc.c name_find, af.c))
+    let mut rhs: HashMap<VKey, String> = HashMap::new();
+    each_expr(body, &mut |e| walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if let ExprKind::Var(v) = &l.kind { if is_lh(l) { rhs.insert(vkey(v), sx(r)); } } }));
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    each_expr(body, &mut |e| walk_expr(e, &mut |y| if rhs.values().any(|t| *t == sx(y)) { *seen.entry(sx(y)).or_default() += 1; }));
+    let mut fold: HashMap<VKey, i64> = HashMap::new();
+    for (k, (n, d, same)) in &shaped {
+        if rhs.get(k).map_or(true, |t| seen.get(t).copied().unwrap_or(0) > 1) {
+            continue;
+        }
+        // (each read so shaped; the variable's own Var nodes are the reads and the one def)
+        if *same && defs.get(k) == Some(&1) && plain.get(k) == Some(&1) && all.get(k).copied().unwrap_or(0) == n + 1 {
+            fold.insert(*k, d.unwrap());
+        }
+    }
+    if fold.is_empty() {
+        return;
+    }
+    stmt_exprs_mut(body, &mut |e| walk_mut(e, &mut |y| {
+        if let Some((k, _)) = shape(y) {
+            if fold.contains_key(&k) {
+                let ExprKind::Bin(BinOp::Add, x, _) = std::mem::replace(&mut y.kind, ExprKind::Const(0)) else { unreachable!() };
+                *y = *x;
+                return false;
+            }
+        }
+        if let ExprKind::Assign(None, l, r) = &mut y.kind {
+            if let ExprKind::Var(v) = &l.kind {
+                if let Some(d) = fold.get(&vkey(v)).copied() {
+                    let ty = r.ty.clone();
+                    let line = r.line;
+                    let old = std::mem::replace(&mut **r, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                    **r = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(old), Box::new(Expr { kind: ExprKind::Const(d), ty: ty.clone(), line })), ty, line };
+                    return true;
+                }
+            }
+        }
+        false
+    }));
+}
+
 fn lh_prev_def(s: &mut Stmt) {
     match s {
         Stmt::Block(v, ..) => {
