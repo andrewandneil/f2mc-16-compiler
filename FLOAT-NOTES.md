@@ -4387,3 +4387,21 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   to memory keeps the pushed form for its value (`g2 = c + d`: `MOV A,
   _g3 ; MOV A, _g4 ; ADDW A`, probe leaf3 p_four): the rule is for a
   value left in A or a register.
+- NOLEAFNLPS (ext util.c ctobits; gold probe p8 qh g1-g3): -O 1, a leaf
+  function with one named local: that local, used in a loop, and a
+  conditional's .lv temporary ranked before the parameters' stand-ins
+  (`ctr` RW0, .lv RW1, `str` RW2); a stand-in the function writes
+  (`x <<= 1`) offered RW6, RW7 after the low ones. Not with more named
+  locals (corpus misc.c text_check keeps `p` in RW0, i and kana in the
+  frame) nor for a stand-in only read (af.c rds_station_add_af leaves `v`
+  in the frame). Left open: qh g4 (no named local: .lv RW0, the pointer
+  copied to RW6 for the store, NEGW before the test), qh g5 (`*str++ =
+  c ? '1' : '0'` reads .lv back after setting it).
+- Open: the `for (;;)` top label of a function whose loop calls an
+  inlined body with a loop in it, at -O 1 one number higher than gold
+  (gold probe p8 qd m1; ext MXenZen SERv2 ser.c main). The DMA dump's
+  `sprintf(...); puts(B_Out);` line 166 carries two line records in gold
+  where every like line carries one (ext dma.c DrawDMAStatus): looks
+  like an internal limit in the original. putch_'s wait loop has three
+  line records before its BBC in gold when the file holds the pragma
+  section block (probe p8 bl r2 against r4).

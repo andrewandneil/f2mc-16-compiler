@@ -11977,6 +11977,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         v.extend(MLAST.with(|m| m.borrow().clone()));
         v
     } else { vec![] };
+    // (a leaf function's one named local: NOLEAFNLPS)
+    let leaf_one_named = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).count() == 1;
     let cmp = |a: &(usize, &VarRef), b: &(usize, &VarRef)| -> std::cmp::Ordering {
         {
             let c = |v: &VarRef| lhcp.contains(&vkey(v));
@@ -12407,6 +12409,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let ps = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && v.borrow().ty.size(&Default::default()) == 1;
             if nx(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
             if nx(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
+        }
+        // (in a leaf function, a named local used in a loop before a
+        // parameter's stand-in (NOLEAFNLPS; ext util.c ctobits, gold probe
+        // p8 qh g1-g3, g5))
+        if std::env::var("NOLEAFNLPS").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fl.nodes.iter().any(|n| n.call) && leaf_one_named {
+            let nl = |v: &VarRef| { let b = v.borrow(); let k = vkey(v); (!b.name.starts_with('.') || &*b.name == ".lv") && !b.param && !PSTAND.with(|m| m.borrow().contains(&k)) && b.ty.size(&Default::default()) <= 2 && !b.ty.is_ptr()
+                && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k))) };
+            let ps = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v)));
+            if nl(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
+            if nl(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
         }
         if std::env::var("NOPSLAST").is_err() {
             let nl = |v: &VarRef| !v.borrow().name.starts_with('.') && !across_call.contains(&vkey(v)) && indexing.contains(&vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
@@ -13250,6 +13262,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let regs: &[u8] = match &*v.borrow().name { ".kmt" | ".kms" => &[0, 1, 5, 7, 2, 6], ".kmu" => &[4, 5, 2, 6, 7, 0, 1], _ => regs };
         let regs: &[u8] = if CT_LOW.with(|m| m.borrow().contains(&k)) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if heldcall && regs == &[0, 1, 2, 6, 7] && !v.borrow().name.starts_with('.') { &[0, 1, 2] } else { regs };
+        // (in a leaf function, a parameter's stand-in ranked after a named
+        // local used in a loop: RW6, RW7 after the low ones (NOLEAFNLPS;
+        // gold probe p8 qh g1, ext util.c ctobits `x` in RW6))
+        let regs: &[u8] = if std::env::var("NOLEAFNLPS").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && regs == &[0, 1, 2] && PSTAND.with(|m| m.borrow().contains(&k)) && !PSTAND_RO.with(|m| m.borrow().contains(&k)) && !fl.nodes.iter().any(|n| n.call)
+            && live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).count() == 1
+            && live.iter().any(|x| { let b = x.borrow(); let xk = vkey(x); xk != k && (!b.name.starts_with('.') || &*b.name == ".lv") && !b.param && !PSTAND.with(|m| m.borrow().contains(&xk)) && b.ty.size(&Default::default()) <= 2 && !b.ty.is_ptr()
+                && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&xk) || n.defs.contains(&xk))) }) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOCRMW").is_err() && matches!(&*v.borrow().name, ".ra" | ".rb" | ".rc") { if v.borrow().ty.size(&Default::default()) == 4 { &[0] } else { &[0, 1, 2] } } else { regs };
         // (a long in RL0: the others only in RW0..RW2; not a row index
         // kept over a call, RW7 then RW6)
