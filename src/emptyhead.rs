@@ -143,6 +143,16 @@ pub fn after_empty(out: &mut Vec<Line>, at: usize, to: usize, lit: bool) {
     }
 }
 
+/// Lines set aside for the block's end, as after an instruction.
+pub fn moved(lines: &[String]) -> Line {
+    let mut m = String::from(MARK);
+    for d in lines {
+        m.push('\u{1}');
+        m.push_str(d);
+    }
+    Line::Dbg(m)
+}
+
 /// A constant `if`'s line, given at `at` after its live arm: set aside.
 pub fn set_aside(out: &mut Vec<Line>, at: usize) {
     let mut m = format!("{MARK}{LIT}");

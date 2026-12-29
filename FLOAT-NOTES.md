@@ -4309,6 +4309,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   coloured before the named locals; NOLHSRCADD: an add reads a copied
   value first. Leaf functions (zm h5) not done. arrgen 16301-16420
   2880/2880.
+- NOKTPRELN (NOKTPRESYM): -O 1, an if folded true with no else: the
+  line and symbol records just before it, no code since, dropped (p8 zp
+  s1, s2, s4; not after a label: mod tuner.c tuner_band_next).
+- NODECLRW0ALL: above -O 0, RW0 always saved round a local aggregate's
+  initializer copy (ext gold 5 of 5 at each level; p8 zq, zr).
+  NOKTSWLN: an if folded true after code, dropping a hollow switch's
+  break line: the switch's own line and its first arm's set aside for
+  the block's end (p8 zs t1-t3). Gained ext nsc_api.c NSCDataTransfer.
+  structgen 16661-16780 2880/2880.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

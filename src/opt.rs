@@ -30658,6 +30658,10 @@ pub fn post_step_read(body: &mut Vec<Line>) {
     }
 }
 
+thread_local! {
+    /// A hollow switch's first break line: its own line and its first arm's.
+    pub static SW_HEAD: std::cell::RefCell<std::collections::HashMap<u32, (u32, u32)>> = Default::default();
+}
 /// A switch on a value read without side effects, its arms all empty but
 /// for breaks: gone, only its first break's line left; the empty
 /// statements just before it go too (NOSWEMPTY; gold probe o6/sw, ext
@@ -30685,6 +30689,21 @@ fn empty_switch(s: &mut Stmt) {
             continue;
         }
         let Some(l) = first else { continue };
+        // (its own line and its first arm's, for an if folded true after it
+        // (NOKTSWLN))
+        {
+            fn arm1(s: &Stmt) -> Option<u32> {
+                match s {
+                    Stmt::Block(v, ..) => v.iter().find_map(arm1),
+                    Stmt::Case(_, l) | Stmt::Default(l) => Some(*l),
+                    _ => None,
+                }
+            }
+            if let (Stmt::Switch(_, _, sl), Some(cl)) = (&v[i], arm1(b)) {
+                let sl = *sl;
+                SW_HEAD.with(|m| m.borrow_mut().insert(l, (sl, cl)));
+            }
+        }
         // (made all the same for its labels' numbers, then dropped: SWDROPL)
         if std::env::var("SWDROPL").is_ok() {
             let sw = std::mem::replace(&mut v[i], Stmt::Empty(0));

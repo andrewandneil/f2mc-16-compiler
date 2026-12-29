@@ -8723,6 +8723,10 @@ impl<'a> Gen<'a> {
                         // .. k + k ..}`, k in RW0 counted down to 0 by the
                         // copy))
                         let save = std::env::var("NODECLRW0").is_err() && self.level() >= 1 && self.reg_vars.iter().any(|(k, r)| *r == 0 && match self.var_lines.get(k) { Some((a, u)) => (*a < ln || std::env::var("NODECLRW0P").is_err() && unsafe { &**k }.borrow().param) && *u > ln, None => std::env::var("NODECLRW0P").is_err() });
+                        // (always, above -O 0 (NODECLRW0ALL; ext gold 5 of 5 at
+                        // each level, gold probes p8 zq, zr, ext nsc_api.c
+                        // NSCDataTransfer))
+                        let save = save || std::env::var("NODECLRW0ALL").is_err() && self.level() >= 1;
                         if save {
                             self.emit("MOVW", "A, RW0");
                             self.emit("PUSHW", "A");
@@ -9085,6 +9089,41 @@ impl<'a> Gen<'a> {
                 !gc && matches!(kv(c), Some(v) if v != 0)
             } => {
                 // (the then arm only; the test and its line gone)
+                // (-O 1: the line records just before it, no code since,
+                // gone with it (NOKTPRELN; gold probe p8 zp s1, s2, s4))
+                // (a local's symbol among them too (NOKTPRESYM; p8 zp s4))
+                if std::env::var("NOKTPRELN").is_err() && self.level() == 1 {
+                    let mut i = self.out.len();
+                    while i > 0 && matches!(&self.out[i - 1], Line::Dbg(_)) { i -= 1; }
+                    let sym = std::env::var("NOKTPRESYM").is_err();
+                    // (not past a label: a join's lines kept (mod tuner.c
+                    // tuner_band_next))
+                    let i = if i > 0 && matches!(self.out[i - 1], Line::Label(_)) { self.out.len() } else { i };
+                    // (after an instruction: a hollow switch's own line and
+                    // its first arm's, for its break's line dropped, set aside
+                    // for the block's end (NOKTSWLN; gold probe p8 zs t1-t3,
+                    // ext nsc_api.c NSCDataTransfer))
+                    let after_ins = i > self.fbody_at.min(self.out.len()) && matches!(self.out[i - 1], Line::Ins(..) | Line::Raw(_));
+                    let tail: Vec<Line> = self.out.drain(i..).collect();
+                    let mut aside: Vec<String> = vec![];
+                    for l in tail {
+                        let drop = crate::opt::is_line(&l) || sym && matches!(&l, Line::Dbg(d) if d.starts_with("._SYMBOL") || d.starts_with("._TYPED"));
+                        if drop && after_ins && std::env::var("NOKTSWLN").is_err() && crate::opt::is_line(&l) {
+                            if let Line::Dbg(d) = &l {
+                                let n: Option<u32> = d.rsplit(", ").next().and_then(|x| x.trim().parse().ok());
+                                if let Some((sl, cl)) = n.and_then(|n| crate::opt::SW_HEAD.with(|m| m.borrow().get(&n).copied())) {
+                                    let pre = &d[..d.rfind(", ").unwrap() + 2];
+                                    aside.push(format!("{}{}", pre, sl));
+                                    aside.push(format!("{}{}", pre, cl));
+                                }
+                            }
+                        }
+                        if !drop { self.out.push(l); }
+                    }
+                    if !aside.is_empty() {
+                        self.out.push(crate::emptyhead::moved(&aside));
+                    }
+                }
                 let n: usize = 2;
                 let mut kl = vec![];
                 for _ in 0..n {
