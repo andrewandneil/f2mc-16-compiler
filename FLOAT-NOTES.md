@@ -4455,3 +4455,13 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   - NOCZXCC: `(BYTE)(k & 0xFF)`, folded to `(1)(2)k`, k a register word:
     narrowed as `(BYTE)k`, ZEXT and all (ext Uart.c Send_Pkt; its order
     and gold's CSE of `nLen + 1` over a call left open).
+- NOLHKFOLD (-O 1): a hoisted loop product read only as `&sym + lh + K`,
+  the same K each time, gets K added where it is made (gold probe p8 qv
+  v1, v2; ext CAN.c GetCan0Data/GetCan1Data, `_canm0.dtr[box].bytes[pos]`).
+  Left open: qv v3, a store there (gold: address without the symbol in
+  RW4, the value saved in RW5 over `p++`, the symbol added last); qv v4
+  (`bytes[pos + 1]`, and pos RW0 before the walking pointer).
+- Lead (inline parameters, ext fifo.c fifo_get_free_size and two more;
+  gold probe p8 qu u1-u5): gold gives an inlined function's parameter
+  copy RW5 when its result goes to RW4, and splits the outer parameter's
+  range around the inline (u5: f in RW5 up to the inline, RW1 after).

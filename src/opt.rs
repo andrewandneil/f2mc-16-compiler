@@ -2365,6 +2365,58 @@ fn loop_hoist(s: &mut Stmt) {
         LH_GDEF.with(|m| *m.borrow_mut() = g);
         loop_hoist_x(s, 1);
     }
+    // (-O 1: a hoisted product read only as `&sym + lh + K`, the same K
+    // each time: K added where it is made (NOLHKFOLD; gold probe p8 qv
+    // v1-v3, ext CAN.c GetCan0Data `_canm0.dtr[box].bytes[pos]`))
+    if OPT_LEVEL.with(|l| l.get()) == 1 && std::env::var("NOLHKFOLD").is_err() {
+        lh_kfold(s);
+    }
+}
+
+fn lh_kfold(s: &mut Stmt) {
+    let lhk = |e: &Expr| -> Option<VKey> { if let ExprKind::Var(v) = &strip_casts(e).kind { if &*v.borrow().name == ".lh" { return Some(vkey(v)); } } None };
+    // the pattern: Add(Add(Addr(sym), lh), K)
+    let pat = |e: &Expr| -> Option<(VKey, i64)> {
+        if let ExprKind::Bin(BinOp::Add, a, k) = &e.kind {
+            if let (ExprKind::Bin(BinOp::Add, sa, l), Some(kv)) = (&a.kind, const_val(k)) {
+                if matches!(strip_casts(sa).kind, ExprKind::Addr(_)) && kv != 0 { if let Some(lk) = lhk(l) { return Some((lk, kv)); } }
+            }
+        }
+        None
+    };
+    let mut defs: std::collections::HashMap<VKey, usize> = Default::default();
+    let mut ks: std::collections::HashMap<VKey, Vec<i64>> = Default::default();
+    let mut reads: std::collections::HashMap<VKey, usize> = Default::default();
+    each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+        if let ExprKind::Assign(op, l, r) = &x.kind {
+            if let Some(k) = lhk(l) { *defs.entry(k).or_insert(0) += 1; if op.is_some() || !matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::Mul, ..)) { *defs.entry(k).or_insert(0) += 100; } }
+        }
+        if let Some((k, kv)) = pat(x) { ks.entry(k).or_default().push(kv); }
+        if let Some(k) = lhk(x) { *reads.entry(k).or_insert(0) += 1; }
+    }));
+    for (k, v) in ks.iter() {
+        // (each read the pattern's; the one store counted among the reads)
+        if defs.get(k) != Some(&1) || v.iter().any(|x| *x != v[0]) || reads.get(k).copied().unwrap_or(0) != v.len() + 1 { continue; }
+        let (k, kv) = (*k, v[0]);
+        stmt_exprs_mut(s, &mut |e| walk_mut(e, &mut |x| {
+            if let ExprKind::Assign(None, l, r) = &mut x.kind {
+                if lhk(l) == Some(k) {
+                    let ty = r.ty.clone(); let line = r.line;
+                    let kk = Expr { kind: ExprKind::Const(kv), ty: ty.clone(), line };
+                    let old = std::mem::replace(&mut **r, kk.clone());
+                    **r = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(old), Box::new(kk)), ty, line };
+                    return true;
+                }
+            }
+            if pat(x).map_or(false, |(q, _)| q == k) {
+                let ExprKind::Bin(_, a, _) = &x.kind else { return false };
+                let a = (**a).clone();
+                *x = Expr { line: x.line, ty: x.ty.clone(), kind: a.kind };
+                return true;
+            }
+            false
+        }));
+    }
 }
 
 fn loop_hoist_x(s: &mut Stmt, mode: u8) {
