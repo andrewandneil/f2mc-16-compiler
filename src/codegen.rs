@@ -21472,6 +21472,14 @@ impl<'a> Gen<'a> {
             return;
         }
         if ts == 1 && fs == 2 {
+            // (a register word through a word cast, `(BYTE)(k & 0xFF)` made
+            // `(1)(2)k`: narrowed as the word itself, extended (NOCZXCC;
+            // ext Uart.c Send_Pkt))
+            let x: &Expr = match &x.kind {
+                ExprKind::Cast(y, _) if std::env::var("NOCZXCC").is_err() && self.level() >= 1 && x.ty.is_integer() && !x.ty.is_ptr() && y.ty.is_integer() && !y.ty.is_ptr() && y.ty.size(&self.m) == 2
+                    && matches!(y.kind, ExprKind::Var(_)) && matches!(self.mem_operand(y), Some(Mem::Rv(_)) | None) => y,
+                _ => x,
+            };
             // (-O 0: the whole word loaded (NOO0NARW; gold probe nw2 x1-x6,
             // nw w1-w6; ext tftps.c tftps_sendack))
             // (optimized: but a volatile or I/O word's read whole

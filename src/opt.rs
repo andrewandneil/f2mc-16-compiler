@@ -12002,8 +12002,43 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         v
     } else { vec![] };
     // (a leaf function's one named local: NOLEAFNLPS)
+    // (a written pointer parameter's copy stepped in a loop, in a leaf
+    // function, the named locals all bytes: before them, unless another
+    // named one, not compared, is stepped there as often (NOPSWALK; not
+    // ext system.c strlen, a word counter, nor crc32.c Crc32Sum, a long; gold probes
+    // p8 qs s1-s6, qt t1-t7; ext CAN.c GetCan0Data))
+    let walkp: Option<VKey> = if std::env::var("NOPSWALK").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fl.nodes.iter().any(|n| n.call) {
+        let rmw = |k: VKey| fl.nodes.iter().filter(|n| n.depth >= 1).map(|n| {
+            let Some(e) = n.expr else { return 0 };
+            let e = unsafe { &*e };
+            let mut c = 0;
+            crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                ExprKind::IncDec(_, _, x) | ExprKind::Assign(Some(_), x, _) if matches!(&strip_casts(x).kind, ExprKind::Var(v) if vkey(v) == k) => c += 1,
+                _ => {}
+            });
+            c
+        }).sum::<usize>();
+        let test = |k: VKey| fl.nodes.iter().any(|n| n.expr.map_or(false, |e| {
+            let e = unsafe { &*e };
+            matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r)
+                if [l, r].iter().any(|x| matches!(&strip_casts(x).kind, ExprKind::Var(v) if vkey(v) == k)))
+        }));
+        let cands: Vec<VKey> = live.iter().filter(|x| { let b = x.borrow(); PSTAND.with(|m| m.borrow().contains(&vkey(x))) && !PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 }).map(|x| vkey(x)).collect();
+        if cands.len() == 1 && rmw(cands[0]) >= 1 {
+            let p = cands[0];
+            let rp = rmw(p);
+            let others_ok = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && vkey(x) != p && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).all(|x| x.borrow().ty.size(&Default::default()) == 1 && (test(vkey(x)) || rmw(vkey(x)) < rp));
+            if others_ok { Some(p) } else { None }
+        } else { None }
+    } else { None };
+    if std::env::var("DBGORD").is_ok() { if let Some(p) = walkp { eprintln!("WALKP {:?}", p); } }
     let leaf_one_named = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).count() == 1;
     let cmp = |a: &(usize, &VarRef), b: &(usize, &VarRef)| -> std::cmp::Ordering {
+        if let Some(p) = walkp {
+            let nl = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) };
+            if vkey(a.1) == p && nl(b.1) { return std::cmp::Ordering::Less; }
+            if vkey(b.1) == p && nl(a.1) { return std::cmp::Ordering::Greater; }
+        }
         {
             let c = |v: &VarRef| lhcp.contains(&vkey(v));
             let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
@@ -12574,6 +12609,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         while j > 0 && cmp(&order[j], &order[j - 1]) == std::cmp::Ordering::Less {
             order.swap(j, j - 1);
             j -= 1;
+        }
+    }
+    // (NOPSWALK: the walking pointer's copy before the first named local)
+    if let Some(p) = walkp {
+        let nl = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) };
+        if let (Some(at), Some(first)) = (order.iter().position(|(_, v)| vkey(v) == p), order.iter().position(|(_, v)| nl(v))) {
+            if at > first { let x = order.remove(at); order.insert(first, x); }
         }
     }
     if std::env::var("DBGORD").is_ok() {
@@ -13427,6 +13469,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // beside it: RW4/RW5 first, the low ones left to the address
         // (NOIXGADDR; ext Terminal.c build_cmd))
         let regs: &[u8] = if std::env::var("NOIXGADDR").is_err() && regs == &[0, 1, 2, 6, 7] && indexing.contains(&k) && !across_call.contains(&k) && v.borrow().name.starts_with('~') && live.iter().any(|o| &*o.borrow().name == ".g" && !out.contains_key(&vkey(o)) && inter.contains(&(k, vkey(o)))) { IXGA.with(|m| m.borrow_mut().insert(k)); &[4, 5, 0, 1, 2, 6, 7] } else { regs };
+        // (NOPSWALK: a loop's hoisted address beside it: RW6 and RW7 too)
+        let regs: &[u8] = if walkp.is_some() && &*v.borrow().name == ".lh" && regs == &[0u8, 1, 2] { &[0, 1, 2, 6, 7] } else { regs };
         if std::env::var("DBGREGS").is_ok() { eprintln!("REGS {} id={} {:?} deref0={} idx={} loff={} ac={} else={}", v.borrow().name, u32::MAX - v.borrow().id, regs, deref0.contains(&k), indexing.contains(&k), CSB_LOFF.with(|m| m.borrow().contains(&k)), across_call.contains(&k), CSB_ELSE.with(|m| m.borrow().contains(&k))); }
         // (a kept scaled index beside a kept long row in RL3: RW5 before RW4)
         let lc3 = std::env::var("NOLCRL3").is_err() && &*v.borrow().name == ".csb" && longs.iter().any(|o| out.get(o) == Some(&6) && inter.contains(&(k, *o)));

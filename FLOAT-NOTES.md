@@ -4444,3 +4444,14 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
     loop, when they never share a statement (tcp_mapsocket: soc RW0,
     i RW1, tcpframe RW2; not rds_conv_text `s[i]`, nor misc
     text_check, where the parameter is written).
+- Walking pointers and byte arguments (-O 1):
+  - NOPSWALK: in a leaf function whose named locals are all bytes, a
+    written near pointer parameter's copy stepped in a loop (`*p++`)
+    goes before them (RW0), unless another named local, not compared
+    in a test, is stepped (`++`, `op=`) there as often; a loop's
+    hoisted address beside it may then take RW6 (gold probes p8 qs
+    s1-s6, qt t1-t7; ext CAN.c GetCan0Data; not system.c strlen, a word
+    counter, nor crc32.c, a long).
+  - NOCZXCC: `(BYTE)(k & 0xFF)`, folded to `(1)(2)k`, k a register word:
+    narrowed as `(BYTE)k`, ZEXT and all (ext Uart.c Send_Pkt; its order
+    and gold's CSE of `nLen + 1` over a call left open).
