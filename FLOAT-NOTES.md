@@ -4258,6 +4258,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   tuner_band_next). Open: a known false test after an if testing the
   same thing, gold's first if jumping past both (p8 v3d); ext
   nsc_api.c NSCDataTransfer's RW0 kept across MOVSI.
+- Open, a long set only from a shift in a loop, a word local live
+  across it (ext util.c putBIN_lword, p8 w1 pb, w2 q2-q4): gold keeps
+  it in RL2, the word local in RW0; we give the frame (NOLONGRANK). An
+  exemption alone gives RL0 and moves the word; and gold's ._SYMBOL for
+  it says RW0 (q4) or RW4 (pb), not its register: open.
+- NOIORMW5: a word read only as the value of an io or volatile word's
+  `op=` (`~bitmask`'s copy) goes in RW5, RW4 left for the word's read;
+  set inside the op=, A is loaded back from RW4 and the register is the
+  operand (ext CAN.c configure_msgbox_0/1, p8 y1 c2). Open: y1 c1.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

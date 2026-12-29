@@ -1688,6 +1688,9 @@ thread_local! {
     /// finalize_regs: a local in RW4 (RW5) whose bytes the code uses moved
     /// out of its way (a retry, the first try's registers given twice)
     pub static BYTEBUSY: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// a word put in RW5 for an io or volatile word's `op=` (NOIORMW5):
+    /// RW4 beside it, the code's own, not counted against it
+    pub static IORMW5: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 /// The temporaries the optimizer made (named `.lv`), each once.
@@ -10385,7 +10388,48 @@ thread_local! {
 
 /// (a named local left in the frame: a loop's row-and-index sums ahead of
 /// the named locals, and allocated again (NOCSRSPILL))
+/// Every read of `k` the value of an io or volatile word's `op=`
+/// (`M op= k`, or `M op= (k = x)`), read at least once (NOIORMW5).
+fn iormw_only(fl: &Flow, k: VKey) -> bool {
+    let mut seen = 0usize;
+    let mut bad = false;
+    fn iovol(l: &Expr) -> bool {
+        let mut x = strip_casts(l);
+        let mut q = l.ty.q;
+        while let ExprKind::Member(b, _, _, None) = &x.kind {
+            x = b;
+            q |= x.ty.q;
+        }
+        if let ExprKind::Var(v) = &x.kind { q |= v.borrow().ty.q; }
+        q & (Q_IO | Q_VOLATILE) != 0 && l.ty.size(&Default::default()) == 2
+    }
+    for n in fl.nodes.iter().filter(|n| n.uses.contains(&k)) {
+        let Some(e) = n.expr else { bad = true; continue };
+        let e: &Expr = unsafe { &*e };
+        let mut ok_reads = 0usize;
+        let mut all_reads = 0usize;
+        walk_expr(e, &mut |y| {
+            if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k) { all_reads += 1; }
+            if let ExprKind::Assign(Some(BinOp::And | BinOp::Or | BinOp::Xor), l, r) = &y.kind {
+                if iovol(l) {
+                    match &strip_casts(r).kind {
+                        ExprKind::Var(w) if vkey(w) == k => ok_reads += 1,
+                        ExprKind::Assign(None, t, _) if matches!(&strip_casts(t).kind, ExprKind::Var(w) if vkey(w) == k) => {}
+                        _ => {}
+                    }
+                }
+            }
+        });
+        // (the set inside the op= is not a read; the defs' own Var nodes)
+        let set_in = { let mut c = 0usize; walk_expr(e, &mut |y| if let ExprKind::Assign(None, t, _) = &y.kind { if matches!(&strip_casts(t).kind, ExprKind::Var(w) if vkey(w) == k) { c += 1; } }); c };
+        if all_reads != ok_reads + set_in { bad = true; }
+        seen += ok_reads;
+    }
+    !bad && seen > 0
+}
+
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
+    IORMW5.with(|c| c.set(false));
     CSET_FR.with(|m| m.borrow_mut().clear());
     let r = allocate_w0(body, locals, dead, given, gregs);
     // (a leaf function's test value sharing RW4/RW5 with another local:
@@ -13027,6 +13071,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (the scaled indexes made with a row's member temporaries:
         // RW4/RW5 first)
         let regs: &[u8] = if std::env::var("NOFLDREGS").is_err() && FLD_S.with(|m| m.borrow().contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
+        // (a word read only as the value of an io or volatile word's
+        // `op=`, set there or before: RW4 left for that word's read
+        // (NOIORMW5; gold probe p8 y1 c2, ext CAN.c configure_msgbox_0))
+        let io5: Vec<u8>;
+        // (a calling function's too, the word not kept over a call: RW5
+        // first (ext CAN.c configure_msgbox_0))
+        let io5_nc = std::env::var("NOIORMW5NC").is_err() && regs.first() == Some(&0) && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k));
+        let io5_on = std::env::var("NOIORMW5").is_err() && (regs.first() == Some(&4) || io5_nc) && v.borrow().ty.size(&Default::default()) == 2 && iormw_only(&fl, k);
+        let regs: &[u8] = if io5_on {
+            io5 = [5u8].into_iter().chain(regs.iter().copied().filter(|r| *r != 4 && *r != 5)).chain([4]).collect();
+            &io5
+        } else { regs };
         // (a named local added to a hoisted product in a block's kept sum,
         // not an index itself: RW1 first (NOLHC1))
         let regs: &[u8] = if std::env::var("NOLHC1").is_err() && regs.first() == Some(&0) && !v.borrow().name.starts_with('.') && !indexing.contains(&k) && lhadd.contains(&k) { &[1, 0, 2, 6, 7] } else { regs };
@@ -13135,6 +13191,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let kmx = v.borrow().name.starts_with(".km");
             if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && (inter.contains(&(k, *o)) || kmx && !unsafe { &**o }.borrow().name.starts_with(".km")) && Some(*o) != didx) {
                 out.insert(k, *r);
+                if io5_on && *r == 5 { IORMW5.with(|c| c.set(true)); }
                 break;
             }
         }
@@ -14359,6 +14416,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         // code's RW4 moved to RW0 left a shift by R0: caught, made in the
         // frame; gold probe gl3 a2-a5))
         let busy = busy || BYTEBUSY.with(|c| c.get()) && !hi && temps.iter().any(|r| matches!(r, Reg::B(b) if 4 + b / 2 == v));
+        // (RW5 for an io word's `op=`, the code's RW4 its read: kept
+        // (NOIORMW5), unless RW5 itself or RL2 is the code's too)
+        let busy = busy && !(v == 5 && !hi && IORMW5.with(|c| c.get()) && match (refs.first(), refs.last()) {
+            (Some(&a), Some(&b)) => !body[a..=b].iter().any(|l| matches!(l, Line::Ins(_, x) | Line::Br(_, x, _) if reg_tokens(x).iter().any(|t| !matches!(t.2, Reg::V(_)) && words(t.2).contains(&5)))),
+            _ => false,
+        });
         if std::env::var("DBGCSB").is_ok() {
             eprintln!("fin v={} hi={} busy={} indexes={}", v, hi, busy, indexes);
         }

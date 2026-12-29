@@ -31776,7 +31776,18 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         });
                         if (io_l || vol_l) && sz == 2 && (matches!(bop, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add) || vol_l && bop == BinOp::Sub) && const_of(r).is_none() && !self.is_simple(r) && matches!(m, Mem::Sym(..)) && self.rt <= 1 && std::env::var("NOIORMW").is_err() {
                             // (optimized: in RW4 (NOVOLRMW4))
-                            let mut r4 = self.level() >= 1 && !has_call(r) && self.pend & 0x30 == 0 && self.taken_mask & (1 << 4) == 0 && !self.reg_vars.values().any(|&x| (2..=5).contains(&(x as u32))) && std::env::var("NOVOLRMW4").is_err();
+                            // (a register local in RW5 only, the value's own
+                            // (NOIORMW5): RW4 free still)
+                            let r5only = std::env::var("NOIORMW5").is_err() && {
+                                let mut ks: Vec<u8> = self.reg_vars.values().copied().filter(|&x| (4..=5).contains(&(x as u32))).collect();
+                                ks.sort();
+                                ks == [5] && match &strip_casts(r).kind {
+                                    ExprKind::Var(v) => self.reg_vars.get(&Rc::as_ptr(v)) == Some(&5),
+                                    ExprKind::Assign(None, t, _) => matches!(&strip_casts(t).kind, ExprKind::Var(v) if self.reg_vars.get(&Rc::as_ptr(v)) == Some(&5)),
+                                    _ => false,
+                                }
+                            };
+                            let mut r4 = self.level() >= 1 && !has_call(r) && self.pend & 0x30 == 0 && self.taken_mask & (1 << 4) == 0 && (r5only || !self.reg_vars.values().any(|&x| (2..=5).contains(&(x as u32)))) && std::env::var("NOVOLRMW4").is_err();
                             if r4 {
                                 // (taken back if the value needs RW4 itself)
                                 let n0 = self.out.len();
@@ -31806,6 +31817,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             if bop == BinOp::Sub {
                                 self.emit("SUBW", &format!("A, RW{}", t));
                                 self.emit("NEGW", "A");
+                            } else if let (true, ExprKind::Assign(None, tv, _)) = (std::env::var("NOIORMW5").is_err() && matches!(&strip_casts(r).kind, ExprKind::Assign(None, tv, _) if matches!(&strip_casts(tv).kind, ExprKind::Var(v) if self.reg_vars.contains_key(&Rc::as_ptr(v)))), &strip_casts(r).kind) {
+                                // (the value set into its register: the word
+                                // read back into A, the register its operand)
+                                let op = self.mem_operand(strip_casts(tv)).map(|m| m.fmt()).unwrap_or_default();
+                                self.emit("MOVW", &format!("A, RW{}", t));
+                                self.emit(rmw_ins(bop, 2), &format!("A, {}", op));
                             } else {
                                 self.emit(rmw_ins(bop, 2), &format!("A, RW{}", t));
                             }
