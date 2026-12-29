@@ -4281,6 +4281,12 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   before in the function (p8 z5 k1, z6 m2-m7, zc v1-v3; ext D1Ware.c
   GetDataWare; kept: corpus ser9 i2c_read). Left in those probes:
   register order of the index and the row (u1, v1, v3, s1).
+- NOSJRET: -O 1, a loop body's last if/else whose then-arm ends in an
+  if without an else that leaves (`if (k) return x;`): no step join, its
+  end label kept, the step's markers after it (p8 ze x2, zd w4; ext
+  sdo.c sendSDO at -K SIZE). Open, ext system.c bufsearch: `position`
+  read once into RW4 for `target += position; i = position;`, and the
+  jump into the step its own label after the markers.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

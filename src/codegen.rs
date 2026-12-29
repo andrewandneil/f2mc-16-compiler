@@ -12133,6 +12133,15 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         let step_join = std::env::var("NOSTEPJOIN").is_err() && !cont_used && step.is_some() && matches!(sj_last, Some(Stmt::If(_, a, e, _)) if e.is_some() || std::env::var("NOSJNE").is_err() && self.in_late && stmt_falls(a));
+        // (-O 1: not one whose then-arm ends in an if without an else that
+        // leaves (`if (k) return x;`): its end kept apart (NOSJRET; gold
+        // probe p8 ze x2, zd w4; ext system.c bufsearch))
+        let sj_ret = |a: &Stmt| {
+            let last = match a { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), x => Some(x) };
+            matches!(last, Some(Stmt::If(_, t, None, _)) if !stmt_falls(t))
+        };
+        let sjr = std::env::var("NOSJRET").is_err() && !self.loops_late() && step_join && !cont_used && matches!(sj_last, Some(Stmt::If(_, a, Some(_), _)) if sj_ret(a));
+        let step_join = step_join && !sjr;
         if step_join {
             // (not the body's own top label: an if that made no code (`if
             // (b) { }`) leaves that one last, and the jump back needs it;
@@ -12351,7 +12360,10 @@ impl<'a> Gen<'a> {
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
                 inf_step = c.is_none() && self.level() >= 1 && !self.loops_late() && std::env::var("NOINFSTEP").is_err();
-                if !o3_skip && !inf_step && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(outstep && std::env::var("NOOSNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && ends_open_if(body) && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first && !(std::env::var("NOSKOPIF").is_err() && !self.loops_late() && ends_open_if(body)) || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !ends_open_if(body))) {
+                // (the step join left out for an arm ending in a leaving if
+                // (NOSJRET): the markers made, as for an open body's)
+                let eob = ends_open_if(body) && !sjr;
+                if !o3_skip && !inf_step && !(step_join && std::env::var("NOSTEPNOM").is_err()) && !(outstep && std::env::var("NOOSNOM").is_err()) && !(brk_first && std::env::var("NOBFM").is_err() && eob && matches!(body, Stmt::Block(v, ..) if v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2)) && (skip_first && !(std::env::var("NOSKOPIF").is_err() && !self.loops_late() && eob) || std::env::var("NOENTM").is_err() && (std::env::var("NOENTMB").is_ok() || !eob)) {
                     if !nb_if {
                         self.line(bend);
                     }
