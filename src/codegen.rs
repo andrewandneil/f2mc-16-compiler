@@ -11484,7 +11484,21 @@ impl<'a> Gen<'a> {
             _ => None,
         });
         let outer_lv = std::env::var("NOOUTLV").is_err() && self.level() >= 1 && glv.is_some_and(|v| self.outer_lvs.contains(&v));
-        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && !inner_first && !outer_lv && ginit.map_or(false, |i| first_test_passes(i, c.unwrap()));
+        // (-O 1, a hoisted value set as a plain copy of a kept value in the
+        // init, set beside the loop: entered at its test (NOLHCPBRA; gold
+        // probe p8 zm h1-h5; corpus af.c rds_station_add_af, set in an
+        // outer block, not))
+        let lh_copy = std::env::var("NOLHCPBRA").is_err() && !self.loops_late() && init.map_or(false, |i| {
+            let mut hit = false;
+            let mut x: &Expr = i;
+            loop {
+                let (a, y) = match &x.kind { ExprKind::Comma(a, b) => (Some(&**a), &**b), _ => (None, x) };
+                hit |= matches!(&y.kind, ExprKind::Assign(None, l, r) if matches!((&l.kind, &r.kind), (ExprKind::Var(t), ExprKind::Var(u)) if crate::opt::is_lh(t) && u.borrow().name.starts_with(".cse") && crate::opt::is_lh_sibcopy(t)));
+                match a { Some(a) => x = a, None => break }
+            }
+            hit
+        });
+        let skip_first = always || o3_skip || !other_live && blk_first && !tail && !nested && !inner_first && !outer_lv && !lh_copy && ginit.map_or(false, |i| first_test_passes(i, c.unwrap()));
         // (-O 3, entered at the body: its label the loop's first)
         let (lend, mut lbody) = if o3_skip && guard_names.is_none() && std::env::var("NOO3LB").is_err() { (lbody, lend) } else { (lend, lbody) };
         if me_stmt.is_some_and(|p| self.loop_brk.contains(&p)) {
@@ -25634,7 +25648,8 @@ impl<'a> Gen<'a> {
                 // (a loop's hoisted row offset on the left: read first, the
                 // other side added (worked out before it when not a plain
                 // operand))
-                if op == BinOp::Add && sz <= 2 && std::env::var("NOLHADD").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if crate::opt::is_lh(v)) {
+                // (or a kept value copied to one (NOLHSRCADD; gold probe p8 zm h1))
+                if op == BinOp::Add && sz <= 2 && std::env::var("NOLHADD").is_err() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if crate::opt::is_lh(v) || crate::opt::is_lh_src(v)) {
                     let sb = strip_casts(b);
                     if let Some(mb) = self.mem_operand(sb).filter(|m| sb.ty.size(&self.m) == 2 || matches!(m, Mem::Rv(_)) && !sb.ty.is_signed()) {
                         self.ev(a);

@@ -1791,6 +1791,9 @@ thread_local! {
     /// a word put in RW5 for an io or volatile word's `op=` (NOIORMW5):
     /// RW4 beside it, the code's own, not counted against it
     pub static IORMW5: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// a kept value copied to a loop's hoisted value put in RW4 (NOCSELH45)
+    pub static CSELH4: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    pub static CSELH5: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 /// The temporaries the optimizer made (named `.lv`), each once.
@@ -10530,6 +10533,8 @@ fn iormw_only(fl: &Flow, k: VKey) -> bool {
 
 pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     IORMW5.with(|c| c.set(false));
+    CSELH4.with(|c| c.set(false));
+    CSELH5.with(|c| c.set(false));
     CSET_FR.with(|m| m.borrow_mut().clear());
     let r = allocate_w0(body, locals, dead, given, gregs);
     // (a leaf function's test value sharing RW4/RW5 with another local:
@@ -11863,7 +11868,41 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let set_before = |i: usize| v.borrow().param || (0..i).any(|j| fl.nodes[j].defs.contains(&k));
         (0..fl.nodes.len()).filter(|&i| fl.nodes[i].call && uncond[i] && fl.live_out[i].contains(&k) && (fl.nodes[i].uses.contains(&k) && fl.nodes[i].defs.contains(&k) || !fl.nodes[i].defs.contains(&k) && set_before(i))).count()
     };
+    // (-O 1, a loop's hoisted value set as a copy of a kept value: before
+    // the named locals (NOLHCPFIRST; gold probe p8 zm h1-h5))
+    let lhcp: Vec<VKey> = if std::env::var("NOLHCPFIRST").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && fl.nodes.iter().any(|n| n.call) {
+        // (the last such set in each loop's init only: the others after
+        // (gold probe p8 zm h1, h3, h4))
+        fn go(s: &Stmt, v: &mut Vec<VKey>) {
+            match s {
+                Stmt::Block(x, ..) => x.iter().for_each(|y| go(y, v)),
+                Stmt::If(_, a, b, _) => { go(a, v); if let Some(b) = b { go(b, v); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, v),
+                Stmt::For(i, _, _, b, ..) => {
+                    if let Some(i) = i {
+                        let mut last = None;
+                        crate::ast::walk_expr(i, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if let (ExprKind::Var(t), ExprKind::Var(u)) = (&l.kind, &r.kind) { if is_lh(t) && u.borrow().name.starts_with(".cse") { last = Some(vkey(t)); } } });
+                        v.extend(last);
+                    }
+                    go(b, v);
+                }
+                _ => {}
+            }
+        }
+        let mut v = vec![];
+        go(body, &mut v);
+        // (and each loop's last value read in place of its copy (gold
+        // probe p8 zl, ext nmtMaster.c masterReadNodeState))
+        v.extend(MLAST.with(|m| m.borrow().clone()));
+        v
+    } else { vec![] };
     let cmp = |a: &(usize, &VarRef), b: &(usize, &VarRef)| -> std::cmp::Ordering {
+        {
+            let c = |v: &VarRef| lhcp.contains(&vkey(v));
+            let nl = |v: &VarRef| !v.borrow().name.starts_with('.');
+            if c(a.1) && nl(b.1) { return std::cmp::Ordering::Less; }
+            if c(b.1) && nl(a.1) { return std::cmp::Ordering::Greater; }
+        }
         // (a kept global member after a kept global's address (NOCSGMLAST;
         // gold probe gc3 e1))
         if std::env::var("NOCSGMLAST").is_err() {
@@ -13225,6 +13264,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if lc3 { LC3_CSB.with(|m| m.borrow_mut().insert(k)); }
         let regs: &[u8] = if lc3 { regs_v = regs.iter().map(|r| match r { 4 => 5, 5 => 4, x => *x }).collect(); &regs_v } else { regs };
         // (a global's product kept within one statement: RW4/RW5 first (NOCSG45))
+        // (-O 1, a kept value read in no loop, not across a call, copied to
+        // a loop's hoisted value: RW4 or RW5 first (NOCSELH45; gold probe
+        // p8 zm h1-h5))
+        let cselh = std::env::var("NOCSELH45").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && v.borrow().name.starts_with(".cse") && !across_call.contains(&k) && fl.nodes.iter().any(|n| n.call)
+            && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
+            && { let mut hit = false; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { hit |= matches!((&l.kind, &r.kind), (ExprKind::Var(t), ExprKind::Var(u)) if is_lh(t) && vkey(u) == k); })); hit };
+        let regs: &[u8] = if cselh { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err() && !(0..fl.nodes.len()).any(|i| fl.live_out[i].contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         // (a block's kept scaled index: barred from RW4..RW7 only by a long
         // in RL0 or one live where it is (NOCSBL012))
@@ -13315,6 +13361,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && (inter.contains(&(k, *o)) || kmx && !unsafe { &**o }.borrow().name.starts_with(".km")) && Some(*o) != didx) {
                 out.insert(k, *r);
                 if io5_on && *r == 5 { IORMW5.with(|c| c.set(true)); }
+                if cselh && *r == 4 { CSELH4.with(|c| c.set(true)); }
+                if cselh && *r == 5 { CSELH5.with(|c| c.set(true)); }
                 break;
             }
         }
@@ -14274,6 +14322,8 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     let mut vars = vars.clone();
     let mut vmap: std::collections::HashMap<u8, u8> = Default::default();
     let mut keep4: Option<(Vec<Reg>, u8)> = None;
+    // (keep4's move only within these lines (NOCSELH45))
+    let mut keep4_rng: Option<(usize, usize)> = None;
     let temp_words: std::collections::HashSet<u8> = temps.iter().flat_map(|r| words(*r)).collect();
     // (a leaf whose RW4 holds a short local then another set
     // afresh in straight code, the code's own RW4 used only after: the
@@ -14673,6 +14723,23 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             vmap.insert(4, 5);
             continue;
         }
+        // (RW4's kept value copied to a loop's hoisted value: kept, the
+        // code's one temporary moved to RW5 (NOCSELH45; gold probe p8 zm))
+        let to45 = [5u8, 6, 7].into_iter().find(|w| !vars.contains(w) && !temp_words.contains(w));
+        // (RW5's too, the temporary already moved off it within RW4's)
+        if v == 5 && !hi && keep4_rng.is_some() && CSELH5.with(|c| c.get()) {
+            continue;
+        }
+        if busy && !indexes && v == 4 && !hi && CSELH4.with(|c| c.get()) && to45.is_some() && keep4.is_none() {
+            // (RW4's bytes the code's before the value is set (a shift by R0): left)
+            let others: Vec<Reg> = temps.iter().copied().filter(|r| !matches!(r, Reg::V(_) | Reg::B(0) | Reg::B(1))).collect();
+            if others.len() == 1 && matches!(others[0], Reg::W(t) if Some(t) != to45) {
+                let ix: Vec<usize> = (0..body.len()).filter(|&i| matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(4)))).collect();
+                keep4_rng = ix.first().zip(ix.last()).map(|(a, b)| (*a, *b));
+                keep4 = Some((others, to45.unwrap()));
+                continue;
+            }
+        }
         // (a leaf function's only local in RW4, a scaled index: its one
         // temporary moved to RW5; scaled by a shift too (NOLEAF1VSH; gold
         // probe ra5, ra6, ext InitTimerService))
@@ -14870,7 +14937,8 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         temps = temps.into_iter().map(|r| match r { Reg::W(0) => Reg::W(1), Reg::W(1) => Reg::W(4), r => r }).collect();
     }
     if let Some((rs, to)) = &keep4 {
-        for l in body.iter_mut() {
+        for (li, l) in body.iter_mut().enumerate() {
+            if keep4_rng.is_some_and(|(a, b)| li < a || li > b) { continue; }
             if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
                 let toks = reg_tokens(a);
                 if toks.iter().any(|t| rs.contains(&t.2)) {
@@ -14890,7 +14958,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 }
             }
         }
-        temps.retain(|r| !rs.contains(r));
+        if keep4_rng.is_none() { temps.retain(|r| !rs.contains(r)); }
         temps.push(Reg::W(*to));
     }
     let vars = &vars;
@@ -28277,9 +28345,14 @@ pub fn is_lh(v: &VarRef) -> bool {
 thread_local! {
     /// (each kept value's last read line (NOLHCSECP))
     static LHCP_LAST: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
+    /// (the kept values set by the statements of the block being walked)
+    static LHCP_SIBS: std::cell::RefCell<Vec<VKey>> = Default::default();
 }
 pub fn lh_cse_merge(body: &mut Stmt) {
     LH_MERGED.with(|m| m.borrow_mut().clear());
+    LH_SRC.with(|m| m.borrow_mut().clear());
+    LH_SIBSRC.with(|m| m.borrow_mut().clear());
+    MLAST.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLHCSE").is_ok() || OPT_LEVEL.with(|l| l.get()) >= 3 {
         return;
     }
@@ -28290,13 +28363,26 @@ pub fn lh_cse_merge(body: &mut Stmt) {
     });
     fn go(s: &mut Stmt) {
         match s {
-            Stmt::Block(v, ..) => v.iter_mut().for_each(go),
+            Stmt::Block(v, ..) => {
+                let mut sib: Vec<VKey> = vec![];
+                for x in v.iter() {
+                    if let Stmt::Expr(e) = x { crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) = &y.kind { if let ExprKind::Var(w) = &l.kind { if w.borrow().name.starts_with(".cse") { sib.push(vkey(w)); } } }); }
+                }
+                let old = LHCP_SIBS.with(|m| std::mem::replace(&mut *m.borrow_mut(), sib.clone()));
+                for x in v.iter_mut() { LHCP_SIBS.with(|m| *m.borrow_mut() = sib.clone()); go(x); }
+                LHCP_SIBS.with(|m| *m.borrow_mut() = old);
+            }
             Stmt::If(_, a, b, _) => {
                 go(a);
                 if let Some(b) = b { go(b); }
             }
             Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b),
             Stmt::For(init, c, st, b, _, _, bend) => {
+                let sibs = LHCP_SIBS.with(|m| m.borrow().clone());
+                // (copies of a value set beside the loop (NOLHCPBRA))
+                if let Some(i) = init.as_ref() {
+                    crate::ast::walk_expr(i, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if let (ExprKind::Var(t), ExprKind::Var(u)) = (&l.kind, &r.kind) { if &*t.borrow().name == ".lh" && sibs.contains(&vkey(u)) { LH_SIBSRC.with(|m| m.borrow_mut().insert(vkey(t))); } } });
+                }
                 let bend = *bend;
                 go(b);
                 let Some(init) = init else { return };
@@ -28333,7 +28419,10 @@ pub fn lh_cse_merge(body: &mut Stmt) {
                     // (nor one read past the loop: corpus af.c
                     // rds_station_add_af keeps its copy)
                     let read_after = |k: VKey| LHCP_LAST.with(|m| m.borrow().get(&k).map_or(false, |&l| l > bend));
-                    pairs.retain(|(_, cv)| { let ExprKind::Var(x) = &cv.kind else { return false }; !written_in(vkey(x), b, c, st) && !set_in_init(vkey(x)) && !read_after(vkey(x)) });
+                    pairs.retain(|(_, cv)| { let ExprKind::Var(x) = &cv.kind else { return false }; !written_in(vkey(x), b, c, st) && !set_in_init(vkey(x)) && !read_after(vkey(x))
+                        // (set in an enclosing block, not beside the loop: p8 zm
+                        // h1-h5 keep their copies)
+                        && !sibs.contains(&vkey(x)) });
                     if !pairs.is_empty() {
                         let ks: Vec<VKey> = pairs.iter().map(|p| p.0).collect();
                         // (the copies dropped from the init: each made the
@@ -28366,6 +28455,7 @@ pub fn lh_cse_merge(body: &mut Stmt) {
                         for e in [&mut *c, &mut *st].into_iter().flatten() { sub(e); }
                         stmt_exprs_mut(b, &mut sub);
                         for (_, cv) in &pairs { if let ExprKind::Var(x) = &cv.kind { LH_MERGED.with(|m| m.borrow_mut().insert(vkey(x))); } }
+                        if let Some(ExprKind::Var(x)) = pairs.last().map(|p| &p.1.kind) { MLAST.with(|m| m.borrow_mut().push(vkey(x))); }
                         return;
                     }
                 }
@@ -28406,6 +28496,25 @@ pub fn lh_cse_merge(body: &mut Stmt) {
         }
     }
     go(body);
+    // (the kept values still copied to a loop's hoisted value (NOLHSRCADD))
+    LH_SRC.with(|m| {
+        let mut m = m.borrow_mut();
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if let (ExprKind::Var(t), ExprKind::Var(u)) = (&l.kind, &r.kind) { if &*t.borrow().name == ".lh" && u.borrow().name.starts_with(".cse") { m.insert(vkey(u)); } } }));
+    });
+}
+thread_local! {
+    pub static LH_SRC: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    pub static LH_SIBSRC: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (each loop's last kept value read in place of its copy (NOLHCPFIRST))
+    pub static MLAST: std::cell::RefCell<Vec<VKey>> = Default::default();
+}
+/// A loop's hoisted value copied from a value set beside the loop (NOLHCPBRA).
+pub fn is_lh_sibcopy(v: &VarRef) -> bool {
+    LH_SIBSRC.with(|m| m.borrow().contains(&vkey(v)))
+}
+/// A kept value copied to a loop's hoisted value (NOLHSRCADD).
+pub fn is_lh_src(v: &VarRef) -> bool {
+    std::env::var("NOLHSRCADD").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && LH_SRC.with(|m| m.borrow().contains(&vkey(v)))
 }
 
 /// -O 1: a ?: whose value a statement stores: kept in a temporary (a

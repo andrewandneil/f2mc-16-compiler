@@ -4297,6 +4297,18 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   the kept value read instead (p8 zl; ext nmtMaster.c
   masterReadNodeState left on register order; kept: corpus af.c
   rds_station_add_af, read after the loop).
+- Loop copies of kept values (gold probes p8 zl, zm h1-h4; ext
+  nmtMaster.c masterReadNodeState both copies gained):
+  NOLHCSECP now also needs the value set in an enclosing block, not
+  beside the loop (zm keeps its copies); NOLHCPBRA: a loop whose init
+  copies a value set beside it entered at its test (corpus af.c
+  rds_station_add_af, set further out, not); NOCSELH45: with calls, a
+  copied value read in no loop takes RW4/RW5, the code's one temporary
+  within its lines moved to the first free of RW5-RW7; NOLHCPFIRST: with
+  calls, each loop's last copy (or last value read in place of its copy)
+  coloured before the named locals; NOLHSRCADD: an add reads a copied
+  value first. Leaf functions (zm h5) not done. arrgen 16301-16420
+  2880/2880.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
