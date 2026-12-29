@@ -4866,17 +4866,32 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             && body[k..].iter().enumerate().any(|(q, x)| matches!(x, Line::Br(_, _, u) if body[..i].iter().any(|y| matches!(y, Line::Label(n) if n == u))) && !at.map_or(false, |p| p > i && p <= k + q))
                             && at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_) | Line::Ins(..))));
                         if std::env::var("DBGINV").is_ok() { eprintln!("INV {:?} kept={} lab_next={} inloop={} back={} retk={} cur={:?} next={:?}", &body[i..(j + 3).min(body.len())], kept, lab_next, inloop, back, retk, cur, next); }
+                        // (a second break to a label an earlier one reached,
+                        // its line repeated there: this break's line kept as
+                        // well (NOINVBRK2; gold probe p8 qn n3))
+                        let brk2 = std::env::var("NOINVBRK2").is_err() && kept && inloop && !back && !retk && !lab_next && matches!(next, Some(x) if is_line(x))
+                            && out.iter().any(|y| matches!(y, Line::Br(_, _, u) if u == l2));
+                        // (the last of a run of continues to a label past
+                        // the code, that code going back to the loop's top:
+                        // its line kept (NOINVCONTL; ext tcp.c tcp_mapsocket))
+                        let contl = std::env::var("NOINVCONTL").is_err() && !kept && !inloop && !back && !retk && !lab_next && at.map_or(false, |p| p > k
+                            && !body[k + 1..p].iter().any(|y| matches!(y, Line::Br(_, _, u) if u == l2))
+                            && matches!(body[p + 1..].iter().find(|y| matches!(y, Line::Br(..) | Line::Ins(..)) && !matches!(y, Line::Ins(..))), Some(_))
+                            && body[p + 1..].iter().find_map(|y| match y { Line::Br(b, _, t) if b.starts_with('B') || b.starts_with("CB") => Some(body[..i].iter().any(|z| matches!(z, Line::Label(n) if n == t))), Line::Ins(o, _) if o.starts_with("RET") || o.starts_with("JMP") => Some(false), _ => None }) == Some(true))
+                            && matches!(out.iter().rev().filter(|y| matches!(y, Line::Br(..)) || matches!(y, Line::Label(n) if out.iter().chain(body[i..].iter()).any(|z| matches!(z, Line::Br(_, _, u) if u == n)))).nth(1), Some(Line::Br(_, _, u)) if u == l2);
+                        let next_l = |l: &Line| next == Some(l) || brk2 && is_line(l) || contl && is_line(l) && cur.as_ref() != Some(l);
                         for l in &body[i + 1..k] {
+                            let next_eq = next_l(l);
                             // (not a return's jump out within a loop's body (NOINVLABL))
                             let to_exit = at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_) | Line::Ins(..))));
                             if lab_next && !(inloop && to_exit && next != Some(l) && std::env::var("NOINVLABL").is_err()) && !(retk && cur.as_ref() == Some(l)) {
                                 break;
                             }
-                            if next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) || retk && cur.as_ref() == Some(l) {
+                            if next_eq || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) || retk && cur.as_ref() == Some(l) {
                                 // (kept only for the target's repeat: gone if
                                 // the branch turns out far)
-                                let rk = retk && cur.as_ref() == Some(l) && !(next == Some(l) || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l));
-                                if std::env::var("NOFARLINE").is_err() && (next == Some(l) || rk) && !(back && cur.as_ref() != Some(l)) && !(std::env::var("NOFLINLOOP").is_err() && inloop && cur.as_ref() != Some(l)) {
+                                let rk = retk && cur.as_ref() == Some(l) && !(next_eq || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l));
+                                if std::env::var("NOFARLINE").is_err() && (next_eq || rk) && !(back && cur.as_ref() != Some(l)) && !(std::env::var("NOFLINLOOP").is_err() && inloop && cur.as_ref() != Some(l)) {
                                     out.push(Line::Dbg("\u{0}fline".into()));
                                 }
                                 out.push(l.clone());
@@ -12053,6 +12068,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let nlw = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v)) };
         if ppl(a.1) && nlw(b.1) { return std::cmp::Ordering::Greater; }
         if ppl(b.1) && nlw(a.1) { return std::cmp::Ordering::Less; }
+        // (in a leaf function with loops: after a named byte local used
+        // in a loop, neither live across a call (NOPPLBYTE; ext tcp.c
+        // tcp_mapsocket: soc RW0, i RW1, tcpframe RW2))
+        if std::env::var("NOPPLBYTE").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fl.nodes.iter().any(|n| n.call) && fl.nodes.iter().any(|n| n.depth >= 1) {
+            let pp = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && v.borrow().ty.is_ptr() && v.borrow().ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v));
+            let nb = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 1 && !across_call.contains(&vkey(v)) }
+                && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
+            // (never read together: not the pointer's index (rds_conv_text `s[i]`))
+            let apart = |x: &VarRef, y: &VarRef| !fl.nodes.iter().any(|n| (n.uses.contains(&vkey(x)) || n.defs.contains(&vkey(x))) && (n.uses.contains(&vkey(y)) || n.defs.contains(&vkey(y))));
+            if pp(a.1) && nb(b.1) && apart(a.1, b.1) { return std::cmp::Ordering::Greater; }
+            if pp(b.1) && nb(a.1) && apart(a.1, b.1) { return std::cmp::Ordering::Less; }
+        }
         // (and after an integer parameter's copy of the same weight
         // (NOPPAFTI; gold u39 q.c, 152 functions `f->m = k; ...`))
         let pin = |v: &VarRef| { let b = v.borrow(); PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v)) };

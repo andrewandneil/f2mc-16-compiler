@@ -4432,3 +4432,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
     the double cast, so the register got the whole word. Now looks
     through a word-to-word cast (gold probe p8 qp g4-g6: MOV A, @RW3+8;
     MOVX when signed). Left open: qp g8, gold keeps b in the frame.
+- Lines and order in loops leaving early (-O 1):
+  - NOINVBRK2: a second `if (c) break;` to the break label an earlier
+    one reached keeps its own line after the inverted branch (gold
+    probe p8 qn n3).
+  - NOINVCONTL: the last of a run of `if (c) continue;` keeps its line
+    after the inverted branch; the earlier ones drop theirs (ext tcp.c
+    tcp_mapsocket, both loops).
+  - NOPPLBYTE: in a leaf function with loops, a read-only near pointer
+    parameter's register copy ranks after a named byte local used in a
+    loop, when they never share a statement (tcp_mapsocket: soc RW0,
+    i RW1, tcpframe RW2; not rds_conv_text `s[i]`, nor misc
+    text_check, where the parameter is written).
