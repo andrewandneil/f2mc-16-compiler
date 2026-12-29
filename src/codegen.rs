@@ -8801,7 +8801,11 @@ impl<'a> Gen<'a> {
                 if bef && *line != crate::opt::NOLINE {
                     self.line(*line);
                 }
+                // (its else an if: an else's if still (NOKTLABLN))
+                let ei = self.else_if;
+                if pos { self.else_if = ei.max(1); }
                 self.stmt(b.as_ref().unwrap());
+                self.else_if = ei;
                 if !bef && !first && *line != crate::opt::NOLINE {
                     self.line(*line);
                     if last && matches!(self.out.last(), Some(Line::Dbg(_))) {
@@ -9029,8 +9033,12 @@ impl<'a> Gen<'a> {
             Stmt::If(c, a, _b, _line) if std::env::var("NOIFKLIT").is_err() && self.level() >= 1 && {
                 // (a test constant as written, or by a local's constant: not a
                 // global's value read as one)
+                // (a local's value carried past an if, two constants
+                // compared then: folded too (NOIFKLOC; gold probes p8 v1-v4;
+                // ext nsc_api.c NSCDataTransfer))
                 let k = |x: &Expr| matches!(x.kind, ExprKind::Const(_));
-                let gc = match &c.kind {
+                let lk = crate::opt::LOCK_IF.with(|m| m.borrow().contains(_line));
+                let gc = !lk && match &c.kind {
                     ExprKind::Bin(BinOp::Eq | BinOp::Ne, x, y) => k(x) && k(y),
                     ExprKind::Un(UnOp::LNot, x) => k(x),
                     _ => false,
@@ -9077,13 +9085,32 @@ impl<'a> Gen<'a> {
                 }
                 // (right after a label: that label named as this test's own)
                 if std::env::var("NOKTLAB").is_err() {
-                    if let Some(Line::Label(p)) = self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(d) if !crate::opt::is_line(&Line::Dbg(d.clone())))).cloned() {
+                    // (past line markers too (NOKTLABLN; gold probe p8 v2 x2,
+                    // a switch's closing line after its labels))
+                    // (not an else's if, the line its dead test's (corpus
+                    // tuner.c tuner_band_next))
+                    let lnok = std::env::var("NOKTLABLN").is_err() && self.else_if == 0;
+                    if let Some(Line::Label(p)) = self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(d) if lnok || !crate::opt::is_line(&Line::Dbg(d.clone())))).cloned() {
                         // (not a label nothing branches to yet, a loop's top
                         // the branch back to it still to come (NOKTLOOP;
                         // undefined label before: `while (n-- > 0) { if (gsc
                         // > -2 || (u == 1039u || gsc != 12)) gi++; }` at -O 3,
                         // gsc a constant static; flowgen f11766))
-                        let pending = std::env::var("NOKTLOOP").is_err() && !self.out.iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == p));
+                        // (labels together at the spot: one branched to
+                        // already, the spot reached (NOKTLABSET; gold probe p8
+                        // v2 x2, a switch's labels))
+                        let mut here: Vec<String> = vec![];
+                        if std::env::var("NOKTLABSET").is_err() {
+                            for l in self.out.iter().rev() {
+                                match l {
+                                    Line::Label(t) => here.push(t.clone()),
+                                    Line::Dbg(d) if lnok || !crate::opt::is_line(&Line::Dbg(d.clone())) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                        if here.is_empty() { here.push(p.clone()); }
+                        let pending = std::env::var("NOKTLOOP").is_err() && !self.out.iter().any(|l| matches!(l, Line::Br(_, _, t) if here.contains(t)));
                         if p.starts_with("L_") && !pending {
                             for x in self.out.iter_mut() {
                                 match x {

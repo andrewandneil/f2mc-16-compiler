@@ -286,8 +286,23 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     LC_XW.with(|m| m.borrow_mut().clear());
     LC_LINES.with(|m| m.borrow_mut().clear());
     LC_CONDS.with(|m| m.borrow_mut().clear());
+    LOCK_IF.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLCONST").is_err() {
+        // (ifs whose test reads a local: those local_const makes two
+        // constants compared noted (NOIFKLOC))
+        let kcmp = |c: &Expr| { let k = |x: &Expr| matches!(x.kind, ExprKind::Const(_)); match &c.kind { ExprKind::Bin(BinOp::Eq | BinOp::Ne, x, y) => k(x) && k(y), ExprKind::Un(UnOp::LNot, x) => k(x), _ => false } };
+        let mut pre: std::collections::HashSet<u32> = Default::default();
+        stmts_ref(&body, &mut |x| if let Stmt::If(c, _, _, l) = x {
+            let mut h = false;
+            walk_expr(c, &mut |y| h |= matches!(&y.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) }));
+            if h && !kcmp(c) { pre.insert(*l); }
+        });
         local_const(&mut body);
+        if std::env::var("NOIFKLOC").is_err() {
+            stmts_ref(&body, &mut |x| if let Stmt::If(c, _, _, l) = x {
+                if pre.contains(l) && kcmp(c) { LOCK_IF.with(|m| m.borrow_mut().insert(*l)); }
+            });
+        }
     }
     if std::env::var("NOKOPASS").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 {
         const_opassign(&mut body);
@@ -7964,8 +7979,15 @@ fn propagate(s: &mut Stmt, av: &mut Avail, cands: &std::collections::HashSet<VKe
                 av.crossed = av.map.iter().filter(|x| x.2.is_empty() && !x.3 && const_val(&x.1).is_some()).map(|x| (x.0, av_crossed_line(&before, x.0).unwrap_or(x.1.line))).collect();
             }
         }
-        Stmt::If(c, a, b, _) => {
+        Stmt::If(c, a, b, ifl) => {
+            let had = { let mut h = false; walk_expr(c, &mut |y| h |= matches!(&y.kind, ExprKind::Var(v) if av.get(vkey(v)).is_some())); h };
             subst(c, av);
+            if had && std::env::var("NOIFKLOC").is_err() {
+                let k = |x: &Expr| matches!(x.kind, ExprKind::Const(_));
+                if match &c.kind { ExprKind::Bin(BinOp::Eq | BinOp::Ne, x, y) => k(x) && k(y), ExprKind::Un(UnOp::LNot, x) => k(x), _ => false } {
+                    LOCK_IF.with(|m| m.borrow_mut().insert(*ifl));
+                }
+            }
             kill_written(c, av);
             let before = av.crossed.clone();
             // (a local's constant value, the local set in neither arm:
@@ -8370,6 +8392,9 @@ thread_local! {
     pub static ROW_KEEP: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// globals read again in a local's place through a conversion
     pub static CONV_G: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// ifs whose test a local's known value made constant: their lines
+    /// (NOIFKLOC)
+    pub static LOCK_IF: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// (-O 1) a local's constant carried past an if: the line setting it
     static CROSS_K: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
 }

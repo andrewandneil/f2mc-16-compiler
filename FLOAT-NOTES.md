@@ -4249,6 +4249,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   made in an if's test above (NOLHIDX's case; corpus misc.c name_find,
   af.c). Open: ext D1Ware.c GetDataWare's and p8 u2 h1, h2, h6's
   register order of the row and the index (byte against word index).
+- -O 1 and up, an if's test made two constants compared by a local's
+  known value (local_const, carried past an if or a switch): folded as a
+  literal test is, its labels still taken, the label just before named
+  as its own (NOIFKLOC; gold probes p8 v1-v4). That rename looks past a
+  switch's closing line (NOKTLABLN) and at all the labels at the spot
+  (NOKTLABSET), but not for an else's if (corpus tuner.c
+  tuner_band_next). Open: a known false test after an if testing the
+  same thing, gold's first if jumping past both (p8 v3d); ext
+  nsc_api.c NSCDataTransfer's RW0 kept across MOVSI.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty
