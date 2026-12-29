@@ -4318,6 +4318,13 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   break line: the switch's own line and its first arm's set aside for
   the block's end (p8 zs t1-t3). Gained ext nsc_api.c NSCDataTransfer.
   structgen 16661-16780 2880/2880.
+- NOVOLRVMN: a register local set from an io word reached through a
+  member of a member (`_canl0.bvalr.word`): straight into the register.
+  NOCNIO4: -O 1, a kept complement read by an io word's `op=` and later
+  too, no call across it: RW4 first, the code's temporary within its
+  lines moved to the lowest free register (p8 zt u1, u2; ext CAN.c
+  onCANTransmit_0/1 gained). Open: zt u3, a word read once kept in A
+  across the direct load.
 - Open leads: m7 n7 (`s.t *= ch; s.t += 10`: the product carried in A,
   no RL0), n10 (a parameter read twice in the run loaded once into RL0
   first), m6 n8 (`gl = a; gl += 10` made `gl = a + 10`); an empty

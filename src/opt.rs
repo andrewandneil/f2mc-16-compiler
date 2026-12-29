@@ -1794,6 +1794,7 @@ thread_local! {
     /// a kept value copied to a loop's hoisted value put in RW4 (NOCSELH45)
     pub static CSELH4: std::cell::Cell<bool> = std::cell::Cell::new(false);
     pub static CSELH5: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    pub static CNIO4: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 /// The temporaries the optimizer made (named `.lv`), each once.
@@ -10493,6 +10494,34 @@ thread_local! {
 /// the named locals, and allocated again (NOCSRSPILL))
 /// Every read of `k` the value of an io or volatile word's `op=`
 /// (`M op= k`, or `M op= (k = x)`), read at least once (NOIORMW5).
+/// Some read of k the right side of an io or volatile word's And/Or/Xor
+/// `op=` (NOCNIO4).
+fn iormw_any(fl: &Flow, k: VKey) -> bool {
+    fn iovol(l: &Expr) -> bool {
+        let mut x = strip_casts(l);
+        let mut q = l.ty.q;
+        while let ExprKind::Member(b, _, _, None) = &x.kind {
+            x = b;
+            q |= x.ty.q;
+        }
+        if let ExprKind::Var(v) = &x.kind { q |= v.borrow().ty.q; }
+        q & (Q_IO | Q_VOLATILE) != 0 && l.ty.size(&Default::default()) == 2
+    }
+    let mut hit = false;
+    for n in fl.nodes.iter().filter(|n| n.uses.contains(&k) || n.defs.contains(&k)) {
+        let Some(e) = n.expr else { continue };
+        let e: &Expr = unsafe { &*e };
+        walk_expr(e, &mut |y| if let ExprKind::Assign(Some(BinOp::And | BinOp::Or | BinOp::Xor), l, r) = &y.kind {
+            hit |= iovol(l) && match &strip_casts(r).kind {
+                ExprKind::Var(w) => vkey(w) == k,
+                ExprKind::Assign(None, t, _) => matches!(&strip_casts(t).kind, ExprKind::Var(w) if vkey(w) == k),
+                _ => false,
+            };
+        });
+    }
+    hit
+}
+
 fn iormw_only(fl: &Flow, k: VKey) -> bool {
     let mut seen = 0usize;
     let mut bad = false;
@@ -10535,6 +10564,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
     IORMW5.with(|c| c.set(false));
     CSELH4.with(|c| c.set(false));
     CSELH5.with(|c| c.set(false));
+    CNIO4.with(|c| c.set(false));
     CSET_FR.with(|m| m.borrow_mut().clear());
     let r = allocate_w0(body, locals, dead, given, gregs);
     // (a leaf function's test value sharing RW4/RW5 with another local:
@@ -13271,6 +13301,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
             && { let mut hit = false; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { hit |= matches!((&l.kind, &r.kind), (ExprKind::Var(t), ExprKind::Var(u)) if is_lh(t) && vkey(u) == k); })); hit };
         let regs: &[u8] = if cselh { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
+        // (-O 1, a kept complement read by an io word's `op=` and later
+        // too, not across a call: RW4 first, the code's temporary within
+        // its lines moved to the lowest free (NOCNIO4; gold probe p8 zt u1,
+        // ext CAN.c onCANTransmit_0))
+        let cnio = std::env::var("NOCNIO4").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*v.borrow().name == ".cn" && !across_call.contains(&k) && iormw_any(&fl, k) && !iormw_only(&fl, k);
+        let regs: &[u8] = if cnio { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err() && !(0..fl.nodes.len()).any(|i| fl.live_out[i].contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         // (a block's kept scaled index: barred from RW4..RW7 only by a long
         // in RL0 or one live where it is (NOCSBL012))
@@ -13362,6 +13398,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 out.insert(k, *r);
                 if io5_on && *r == 5 { IORMW5.with(|c| c.set(true)); }
                 if cselh && *r == 4 { CSELH4.with(|c| c.set(true)); }
+                if cnio && *r == 4 { CSELH4.with(|c| c.set(true)); CNIO4.with(|c| c.set(true)); }
                 if cselh && *r == 5 { CSELH5.with(|c| c.set(true)); }
                 break;
             }
@@ -14725,7 +14762,8 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         }
         // (RW4's kept value copied to a loop's hoisted value: kept, the
         // code's one temporary moved to RW5 (NOCSELH45; gold probe p8 zm))
-        let to45 = [5u8, 6, 7].into_iter().find(|w| !vars.contains(w) && !temp_words.contains(w));
+        let lowto: &[u8] = if CNIO4.with(|c| c.get()) { &[0, 1, 2, 6, 7] } else { &[5, 6, 7] };
+        let to45 = lowto.iter().copied().find(|w| !vars.contains(w) && !temp_words.contains(w));
         // (RW5's too, the temporary already moved off it within RW4's)
         if v == 5 && !hi && keep4_rng.is_some() && CSELH5.with(|c| c.get()) {
             continue;

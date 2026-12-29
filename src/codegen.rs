@@ -17839,7 +17839,18 @@ impl<'a> Gen<'a> {
                 // (NOVOLRVM; gold probes p8 t2, t3 b3, b5; ext CAN.c))
                 let root = match &r.kind {
                     ExprKind::Var(g) => Some((g, g.borrow().ty.q)),
-                    ExprKind::Member(b, _, _, None) if std::env::var("NOVOLRVM").is_err() => match &b.kind { ExprKind::Var(g) => Some((g, g.borrow().ty.q | r.ty.q)), _ => None },
+                    // (a member of a member too (NOVOLRVMN; gold probe p8 zt,
+                    // ext CAN.c onCANTransmit_0's `BVALR0`))
+                    ExprKind::Member(b, _, _, None) if std::env::var("NOVOLRVM").is_err() => {
+                        let mut b: &Expr = b;
+                        let mut q = r.ty.q;
+                        while let ExprKind::Member(c, _, _, None) = &b.kind {
+                            if std::env::var("NOVOLRVMN").is_ok() { break; }
+                            q |= b.ty.q;
+                            b = c;
+                        }
+                        match &b.kind { ExprKind::Var(g) => Some((g, g.borrow().ty.q | q)), _ => None }
+                    }
                     _ => None,
                 };
                 if let (ExprKind::Var(_), Some((_, q))) = (&l.kind, root) {
