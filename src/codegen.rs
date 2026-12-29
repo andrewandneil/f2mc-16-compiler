@@ -436,6 +436,8 @@ pub struct Gen<'a> {
     rv_narrow_reg: Option<u8>,
     /// (a long's explicit narrowing stored as a byte: not extended (NOLNARST))
     byte_dest: bool,
+    // (a byte store's value to memory: no NOBYTEADDT)
+    badd_skip: *const Expr,
     o0_wnarrow: bool,
     /// (a far struct's member offset for the element address being made)
     far_member_off: Option<i32>,
@@ -1069,6 +1071,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             rv_narrow: false,
             rv_narrow_reg: None,
             byte_dest: false,
+            badd_skip: std::ptr::null(),
             o0_wnarrow: false,
             far_member_off: None,
             far_member_used: false,
@@ -1554,6 +1557,10 @@ impl<'a> Gen<'a> {
         if std::env::var("TRAP0").map_or(false, |t| t == op) { eprintln!("{}", std::backtrace::Backtrace::force_capture()); }
         // (a byte's plain load extends it already: no ZEXT after (NOAXZB))
         if op == "ZEXT" && std::env::var("NOAXZB").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOV" && a.starts_with("A, ") && !a[3..].starts_with('#') && !a[3..].starts_with('R') && !a[3..].starts_with('V')) {
+            return;
+        }
+        // (nor after a byte added from memory (NOADDZB; gold probe p8 zw w3))
+        if op == "ZEXT" && std::env::var("NOADDZB").is_err() && self.level() >= 1 && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "ADD" && a.starts_with("A, ") && !a[3..].starts_with('#') && !a[3..].starts_with('R') && !a[3..].starts_with('V')) {
             return;
         }
         if op == "ZEXTW" && HI16AT.with(|c| c.get() == self.out.len()) && matches!(self.out.last(), Some(Line::Ins(o, _)) if o == "ZEXTW") {
@@ -16423,7 +16430,10 @@ impl<'a> Gen<'a> {
                 // (or any byte element read through a computed address (NOCMPRVD;
                 // af_demote_freq at -K SIZE))
                 let el_d = std::env::var("NOCMPRVD").is_err() && !has_call(a) && matches!(strip_casts(a).kind, ExprKind::Deref(_)) && strip_casts(a).ty.size(&self.m) == 1;
-                if let Some(m) = rv(self, b).filter(|_| self.is_simple(a) || far_el(self, a) || ix_el || ix_el2 || el_d) {
+                // (or a register local set within, `(l = l + b) < b` (NOCMPRVASG;
+                // gold probe p8 zw w1, ext ip.c ip_checksum))
+                let asg = self.level() >= 1 && std::env::var("NOCMPRVASG").is_err() && !has_call(a) && matches!(&strip_casts(a).kind, ExprKind::Assign(None, l, _) if matches!(l.kind, ExprKind::Var(_)) && matches!(self.mem_operand(l), Some(Mem::Rv(_))));
+                if let Some(m) = rv(self, b).filter(|_| self.is_simple(a) || far_el(self, a) || ix_el || ix_el2 || el_d || asg) {
                     self.ev(a);
                     self.emit("CMPW", &format!("A, {}", m.fmt()));
                     self.br(branch_op(op, uns), target);
@@ -19173,6 +19183,24 @@ impl<'a> Gen<'a> {
                 self.address_of(x)
             }
             ExprKind::Cast(x, implicit) => {
+                // (optimized: two unsigned bytes added, made a byte, the
+                // right in memory: the left, ADD A, the right (NOBYTEADDT;
+                // gold probe p8 zx x1-x3, zw w3))
+                if self.level() >= 1 && sz == 1 && std::env::var("NOBYTEADDT").is_err() && e.ty.is_integer() && !std::ptr::eq(e, self.badd_skip) {
+                    if let ExprKind::Bin(BinOp::Add, a, b) = &x.kind {
+                        let (sa, ba) = byte_source(a);
+                        let (sb, bb) = byte_source(b);
+                        if ba && bb && !sa.ty.is_signed() && !sb.ty.is_signed() && sa.ty.q & Q_VOLATILE == 0 && sb.ty.q & Q_VOLATILE == 0 && matches!(sb.kind, ExprKind::Var(_)) && const_of(a).is_none()
+                            // (the left not a register local (zw w3's `l + b`))
+                            && !matches!(self.mem_operand(sa), Some(Mem::Rv(_))) {
+                            if let Some(m) = self.mem_operand(sb).filter(|m| matches!(m, Mem::Frame(_) | Mem::Sym(_, _, Space::Near))) {
+                                self.ev(sa);
+                                self.emit("ADD", &format!("A, {}", m.fmt()));
+                                return;
+                            }
+                        }
+                    }
+                }
                 let bdest = std::mem::take(&mut self.byte_dest);
                 // (-O 0, a byte stored through a pointer made after the value:
                 // a word in memory narrowed read whole (NOO0NARW8; ext udp.c
@@ -23432,6 +23460,11 @@ impl<'a> Gen<'a> {
                                     // (optimized: a call's byte value too
                                     // (NOSHL8CALL; gold probe gl132 m1, m8,
                                     // ext ethernet.c NE2000ReceiveFrame))
+                                    // (optimized: a byte register local (NOSHL8RV;
+                                    // ext ip.c ip_checksum, gold probe p8 zv))
+                                    } else if !z && self.level() >= 1 && std::env::var("NOSHL8RV").is_err() && matches!(sa.kind, ExprKind::Var(_)) && sa.ty.size(&self.m) == 1 && sa.ty.is_integer() && matches!(self.mem_operand(sa), Some(Mem::Rv(_))) && matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "MOVW" && (x.starts_with("A, RW") || x.starts_with("A, VW"))) {
+                                        self.n_emit += 1;
+                                        self.out.push(Line::Ins("ZEXT".into(), String::new()));
                                     } else if !z && std::env::var("NOSHL8CALL").is_err() && matches!(sa.kind, ExprKind::Call(..)) && sa.ty.size(&self.m) == 1 && sa.ty.is_integer() && !matches!(self.out.last(), Some(Line::Ins(o, _)) if o == "ZEXT") {
                                         self.emit0("ZEXT");
                                     }
@@ -25884,6 +25917,19 @@ impl<'a> Gen<'a> {
                     self.emit(&format!("{}W", ins), &format!("A, {}", mb.fmt()));
                     return;
                 }
+                // (optimized: two unsigned bytes added, the right a register
+                // local: the register the operand (NOBYTEADDRV; gold probe
+                // p8 zw w1, ext ip.c ip_checksum))
+                if self.level() >= 1 && op == BinOp::Add && std::env::var("NOBYTEADDRV").is_err() && {
+                    let (sa, ba) = byte_source(a);
+                    let (sb, bb) = byte_source(b);
+                    ba && bb && !sa.ty.is_signed() && !sb.ty.is_signed() && matches!(sb.kind, ExprKind::Var(_)) && matches!(self.mem_operand(sb), Some(Mem::Rv(_)))
+                } {
+                    let mb = self.mem_operand(byte_source(b).0).unwrap();
+                    self.ev(a);
+                    self.emit("ADDW", &format!("A, {}", mb.fmt()));
+                    return;
+                }
                 self.ev(a);
                 self.ev(b);
                 self.emit(&format!("{}W", ins), "A");
@@ -26704,9 +26750,29 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.assign(None, l, &v, want);
             return;
         }
+        // (optimized: a register word plus a register word put back in the
+        // first, its value wanted: added in place, then read (NOASGRMWV;
+        // gold probe p8 zw w2))
+        if want && op.is_none() && self.level() >= 1 && std::env::var("NOASGRMWV").is_err() && l.ty.size(&self.m) == 2 && l.ty.is_integer()
+            && matches!(l.kind, ExprKind::Var(_)) && matches!(self.mem_operand(l), Some(Mem::Rv(_)))
+            && matches!(&strip_casts(r).kind, ExprKind::Bin(BinOp::Add, a, b) if strip_casts(a).ty.size(&self.m) == 2 && strip_casts(b).ty.size(&self.m) == 2
+                && matches!((&strip_casts(a).kind, &l.kind), (ExprKind::Var(x), ExprKind::Var(y)) if Rc::ptr_eq(x, y))
+                && matches!(strip_casts(b).kind, ExprKind::Var(_)) && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_))) && !std::ptr::eq(strip_casts(a), strip_casts(b))
+                && !matches!((&strip_casts(a).kind, &strip_casts(b).kind), (ExprKind::Var(x), ExprKind::Var(y)) if Rc::ptr_eq(x, y)))
+        {
+            self.assign(None, l, r, false);
+            let m = self.mem_operand(l).unwrap();
+            self.emit("MOVW", &format!("A, {}", m.fmt()));
+            return;
+        }
         let end = self.temps_end_set(op, l, r);
         let prev = std::mem::replace(&mut self.set_end, end);
+        // (a byte stored to memory: its value's byte sum left to the
+        // store's own rules (gold probe leaf3 p_four `g2 = c + d`))
+        let bs = if op.is_none() && l.ty.size(&self.m) == 1 && !matches!(self.mem_operand(l), Some(Mem::Rv(_))) { r as *const Expr } else { std::ptr::null() };
+        let bs0 = std::mem::replace(&mut self.badd_skip, bs);
         self.assign_top(op, l, r, want);
+        self.badd_skip = bs0;
         self.set_end = prev;
         self.temps_sync(end);
     }

@@ -4335,3 +4335,55 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
 - Most -O 1 misses now differ only in the next function's parameter
   records (the chunk holds the next function's ._FPARAM block): that
   function's allocation, the real miss.
+- gl133 closed (ext ip.c ip_checksum; gold probes p8 zv, zw w1-w3, zx
+  x1-x3, zz y1-y3). -O 1 and up:
+  - NOBYTEADDT: two unsigned bytes added and made a byte, the right a
+    byte in the frame or near memory, the left not a register local:
+    `MOV A, x ; ADD A, y`.
+  - NOADDZB: no ZEXT straight after such a byte `ADD A, mem` (A is
+    already zero-extended, as after a byte load: NOAXZB).
+  - NOBYTEADDRV: two unsigned bytes added, the right a register local:
+    `ADDW A, RWn` (not pushed and added from the stack).
+  - NOCMPRVASG: a compare against a register local whose other side is
+    an assignment to a register local, `(l = l + b) < b`: `CMPW A, RWn`.
+  - NOASGRMWV: `l = l + b` with both register words and the value
+    wanted: added in place (`MOVW A, RWb ; ADDW RWl, A`), then read.
+  - NOFWDDEADDEF: `l = x; l = l + b; return l;` the first set, dead,
+    not counted as a set of l, so l stays in A (gold: no register).
+    Only when the next statement returns l itself (`return l + b`
+    keeps l in a register: zx x2, zw w3).
+  - NOSHL8RV: `(U16)b << 8` with b a byte register local: ZEXT before
+    the SWAP (a register byte is zero-extended all the same, so not
+    wrong code).
+  - NOROPUB: an unsigned byte that is an integer operation's right
+    operand is not put in RW1 first by NOOPRW1 (gold RW2), unless it is
+    read within an address's arithmetic (an index: ext nmtMaster.c
+    initCANopenMaster keeps its j in RW1). Signed bytes stay in (corpus
+    md_scroll).
+  - Left open: ip_checksum still misses in the ext set only because its
+    chunk holds ip_checksum_buf's parameter records. ip_checksum_buf
+    itself: gold keeps the long temp in RL0, dat in the frame, buf in
+    RW2 read as `MOV A, DTB:@RW2` (ours buf in RW0, dat in RW1, temp in
+    the frame).
+- Named longs in registers at -O 1 (ext util.c putBIN_lword, fifo.c
+  fifo_pull_uint32_nocheck; gold probes p8 qe, qf):
+  - NOLRANKRL2: a long NOLONGRANK keeps out of RL0, never shifted,
+    multiplied, divided or op='d itself and live over no call: RL2.
+  - NOLLEAFRL3: in a leaf function, a long RL0 is taken from by a word
+    it meets: RL3.
+  - NOLSHCNTA: a register count copied into RW4 for a long's shift
+    (`1UL << (n - 1)`), the value loaded after: kept through A
+    (`MOVW A, RW0 ; MOVW RW4, A`), not merged into `MOVW RW4, RW0`
+    (a word shift's count, copied after the value is loaded, is merged
+    in gold too).
+  - Left open: fifo_pull_uint32_nocheck's parameter stand-in (gold
+    RW1, the mask .cse in RW4; ours the stand-in in RW2, the .cse in
+    RW1). Gold also gives a long RL0 over words in StrHexToLong (no
+    calls; i and the parameter in the frame).
+- NOBYTEADDT fixes found by the gate (eb96481): `ADD A, SYM` was missing
+  from sizes.tsv (2 bytes assumed, 4 real), so a backward CBNE was
+  taken as in range and FASM907 refused it (fl2 f8272 MEDIUM -O 1 up:
+  E4541A Value out of range); now 4, as ADDW A, SYM. And a byte stored
+  to memory keeps the pushed form for its value (`g2 = c + d`: `MOV A,
+  _g3 ; MOV A, _g4 ; ADDW A`, probe leaf3 p_four): the rule is for a
+  value left in A or a register.
