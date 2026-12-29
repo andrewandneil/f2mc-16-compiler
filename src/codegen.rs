@@ -10102,7 +10102,9 @@ impl<'a> Gen<'a> {
                 // (the do's closing line again, when a label some jump
                 // reaches comes next: settled at the function's end
                 // (NODOWL; gold probe dw2 e4, e5))
-                if self.level() >= 1 && std::env::var("NODOWL").is_err() {
+                // (not for `while (1)`: the loop's BRA back, nothing tested
+                // (NODOWLK; gold probe p8 qj j1, j2, ext uart.c receive_line))
+                if self.level() >= 1 && std::env::var("NODOWL").is_err() && !(std::env::var("NODOWLK").is_err() && self.level() == 1 && const_of(strip_casts(c)).map_or(false, |k| k != 0)) {
                     let mark = if self.dbg_on { "" } else { "\u{0}" };
                     self.out.push(Line::Dbg(format!("\u{0}dowl{}._LINE\t0, {}", mark, wline)));
                 }
@@ -19364,6 +19366,17 @@ impl<'a> Gen<'a> {
                 }
                 let _ = s;
             }
+            // (optimized: a symbol's address plus a register index, byte
+            // elements: MOVEA A, @RWn+sym (NOPADDRV; gold probe p8 qj j1,
+            // ext uart.c receive_line `line_buffer + i`))
+            ExprKind::Bin(BinOp::Add, a, b) if self.level() == 1 && std::env::var("NOPADDRV").is_err() && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.m)
+                && self.sym_address(a).is_some() && strip_casts(b).ty.size(&self.m) == 2 && !strip_casts(b).ty.is_ptr()
+                && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_))) && matches!(&strip_casts(b).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) => {
+                let sym = self.sym_address(a).unwrap();
+                let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(b)) else { unreachable!() };
+                self.use_reg(r as usize);
+                self.emit("MOVEA", &format!("A, @{}+{}", Mem::Rv(r).fmt(), fmt_sym_off(&sym, 0)));
+            }
             ExprKind::Bin(op, a, b) => self.binop(*op, a, b, &e.ty, e),
             ExprKind::Cond(c, a, b) if CONDLA.with(|m| m.borrow().contains(&(e as *const Expr))) => {
                 // (optimized, a long: each arm's value left in A (NOCONDLA;
@@ -27864,6 +27877,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         if op.is_none() && !want {
             // (a narrowed variable: only its low part read)
             if let (Some(Mem::Rv(n)), ExprKind::Cast(x, _)) = (self.mem_operand(l), &r.kind) {
+                // (through a word's cast to a word, `b = (int)c`: the word's
+                // byte read all the same (NORVCASTW; wrong code before: the
+                // register given the whole word, read back so; narrowgen
+                // n19848; gold probe p8 qp g4-g6))
+                let x: &Expr = match &x.kind {
+                    ExprKind::Cast(y, _) if std::env::var("NORVCASTW").is_err() && x.ty.is_integer() && !x.ty.is_ptr() && x.ty.size(&self.m) == 2 && y.ty.is_integer() && !y.ty.is_ptr() && y.ty.size(&self.m) == 2 && matches!(y.kind, ExprKind::Var(_)) => y,
+                    _ => x,
+                };
                 let volm = std::env::var("NOVOLNARRV").is_err() && matches!(x.kind, ExprKind::Member(_, _, _, None)) && x.ty.size(&self.m) == 2 && x.ty.is_integer() && x.ty.q & (crate::ast::Q_VOLATILE | crate::ast::Q_IO) != 0 && matches!(self.mem_operand(x), Some(Mem::Sym(..)));
                 if r.ty.size(&self.m) < x.ty.size(&self.m) && r.ty.size(&self.m) == 1 && (matches!(x.kind, ExprKind::Var(_)) || volm) {
                     if let Some(m) = self.mem_operand(x).filter(|m| !matches!(m, Mem::Rv(_) | Mem::InA | Mem::InAx)) {

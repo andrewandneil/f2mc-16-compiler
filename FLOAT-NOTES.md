@@ -4405,3 +4405,30 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   like an internal limit in the original. putch_'s wait loop has three
   line records before its BBC in gold when the file holds the pragma
   section block (probe p8 bl r2 against r4).
+- receive_line forms (ext uart.c; gold probe p8 qj j1-j3, qk k1), -O 1:
+  - NODEADIXNAMED: a named local's register as a dead index is stored
+    through `@RWn+sym` as it is, not made the address with MOVEA first
+    (`line_buffer[i] = '\0'` after the loop).
+  - NOT4IDXST: a post-increment's copy in RW4 made the address of a
+    store, the value one plain load: `MOVW A, #sym ; ADDW RW4, A` in
+    place of the MOVEA (RW4 has no +d16 form; gold keeps RW4, not RW2).
+  - NODOWLK: `do ... while (1)`: no second closing line before the
+    break's label (NODOWL is for a tested condition).
+  - NOACFIRSTB: a named word local kept over a call ranks before a
+    named byte local set from a call's value, both used in a loop (gold
+    probe p8 qn n1, n2, n4; i RW0, ch RW1).
+  - NOPADDRV: `sym + i`, i a named register word, byte elements: MOVEA
+    A, @RWn+sym (not for a CSE'd `.` index: af rds_station_clear).
+  - Left open: qn n3 (two ifs breaking) has an extra `._LINE` at the
+    loop's closing line.
+- Wrong code fixed (callgen c16732, narrowgen n19848; both on master
+  983f4c1 too, found by this round's batches):
+  - NOVOLINAN: `x = gb = vg; return x...`, x kept in A and dead, the
+    store became a statement and lost its ZEXT: x was vg whole. The
+    narrowing store's widened value is now kept as a value (the
+    NOVOLINA path). Gold: MOVW A, _vg; ZEXT; MOVW RW4, A; MOV _gb, A.
+  - NORVCASTW: `b = (int)c`, b a byte register parameter, c a word:
+    the narrowed-variable path wanted a Var under the cast and missed
+    the double cast, so the register got the whole word. Now looks
+    through a word-to-word cast (gold probe p8 qp g4-g6: MOV A, @RW3+8;
+    MOVX when signed). Left open: qp g8, gold keeps b in the frame.

@@ -7075,7 +7075,11 @@ fn dead_index_movea(mut body: Vec<Line>) -> Vec<Line> {
                     _ => {}
                 }
             }
-            if dead {
+            // (not a named local's register: stored through @RWn+sym as it
+            // is (NODEADIXNAMED; gold probe p8 qj j1-j3, qk k1; ext uart.c
+            // receive_line `line_buffer[i] = '\0'`))
+            let named = std::env::var("NODEADIXNAMED").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && body.iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with("._SYMBOL") && d.ends_with(&format!("R, \"{}\"", r))));
+            if dead && !named {
                 let Line::Ins(o2, _) = body[i].clone() else { unreachable!() };
                 body[i] = Line::Ins(o2, format!("@{}, A", r));
                 body.insert(i - 1, Line::Ins("MOVEA".into(), format!("{}, @{}+{}", r, r, sym)));
@@ -9012,7 +9016,12 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
             if let ExprKind::Assign(None, l, r) = &mut e.kind {
                 if let ExprKind::Var(v) = &strip_casts(l).kind {
                     let vol = r.ty.q & (Q_VOLATILE | Q_IO) != 0 || matches!(&r.kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) != 0);
-                    if in_a.contains(&vkey(v)) && d2.contains(&vkey(v)) && vol && matches!(r.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_)) {
+                    // (or a narrowing store's value, widened: `x = gb = vg`,
+                    // its extension lost as a statement (NOVOLINAN; wrong
+                    // code before: x the whole word; callgen c16732))
+                    let d: crate::ast::Model = Default::default();
+                    let nasg = std::env::var("NOVOLINAN").is_err() && matches!(&strip_casts(r).kind, ExprKind::Assign(..)) && strip_casts(r).ty.is_integer() && r.ty.is_integer() && strip_casts(r).ty.size(&d) < r.ty.size(&d);
+                    if in_a.contains(&vkey(v)) && d2.contains(&vkey(v)) && (vol && matches!(r.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_)) || nasg) {
                         let (ty, line) = (r.ty.clone(), r.line);
                         let x = (**r).clone();
                         **r = Expr { kind: ExprKind::Cast(Box::new(x), true), ty, line };
@@ -12410,6 +12419,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if nx(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
             if nx(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
         }
+        // (a named word local kept over a call before a named byte one not,
+        // both used in a loop (NOACFIRSTB; gold probe p8 qn n1-n4, qj j1,
+        // ext uart.c receive_line: i RW0, ch RW1))
+        if std::env::var("NOACFIRSTB").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+            let named = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !b.ty.is_ptr()
+                && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))) };
+            let wa = |v: &VarRef| named(v) && v.borrow().ty.size(&Default::default()) == 2 && across_call.contains(&vkey(v));
+            // (the byte set from a call's value)
+            let bn = |v: &VarRef| named(v) && v.borrow().ty.size(&Default::default()) == 1 && !across_call.contains(&vkey(v))
+                && fl.nodes.iter().any(|n| n.defs.contains(&vkey(v)) && n.call);
+            if wa(a.1) && bn(b.1) { return std::cmp::Ordering::Less; }
+            if wa(b.1) && bn(a.1) { return std::cmp::Ordering::Greater; }
+        }
         // (in a leaf function, a named local used in a loop before a
         // parameter's stand-in (NOLEAFNLPS; ext util.c ctobits, gold probe
         // p8 qh g1-g3, g5))
@@ -14749,6 +14771,26 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             ]);
             let fx = fixed[refs[1]];
             fixed.splice(refs[1]..=refs[1], [fx, fx, fx]);
+            continue;
+        }
+        // (so too a copy made an address for a store through it, the value
+        // one plain load: the symbol added in place of the MOVEA, `MOVW A,
+        // #sym ; ADDW RW4, A` (NOT4IDXST; gold probe p8 qj j1, j2, ext
+        // uart.c receive_line `line_buffer[i++] = ch`))
+        if v == 4 && indexes && !hi && refs.len() == 3 && std::env::var("NOT4IDXST").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && vars.contains(&0) && vars.contains(&1)
+            && matches!(&body[refs[0]], Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW4, VW"))
+            && matches!(&body[refs[1]], Line::Ins(o, a) if o == "MOVEA" && a.strip_prefix("VW4, @VW4+").is_some_and(|x| x.starts_with('_') && !x.contains(['+', '-', ':', ','])))
+            && refs[2] == refs[1] + 2
+            && matches!(&body[refs[1] + 1], Line::Ins(o, a) if matches!(o.as_str(), "MOV" | "MOVW" | "MOVN") && a.starts_with("A, ") && !a[3..].contains('A'))
+            && matches!(&body[refs[2]], Line::Ins(o, a) if (o == "MOV" || o == "MOVW") && a == "@VW4, A")
+            && !body[refs[0] + 1..refs[2]].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)) || matches!(l, Line::Ins(o, _) if o.starts_with("CALL")))
+        {
+            let Line::Ins(_, a) = body[refs[1]].clone() else { unreachable!() };
+            let sym = a.strip_prefix("VW4, @VW4+").unwrap().to_string();
+            let at = refs[1];
+            let fx = fixed[at];
+            body.splice(at..=at, [Line::Ins("MOVW".into(), format!("A, #{}", sym)), Line::Ins("ADDW".into(), "VW4, A".into())]);
+            fixed.splice(at..=at, [fx, fx]);
             continue;
         }
         // (RW4 busy, RW5 free: the code's temporary moved to RW5 instead)
