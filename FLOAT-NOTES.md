@@ -4709,3 +4709,13 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   i5). 9.67 isr_v11 down to the compound `|=` at a volatile index: the
   right's volatile variable read into the next register once the left
   index is made (qfp j2-j4, j6); the union member form j1 differs again.
+- NOLLTOPBRA (-O 1 up): a jump back to a loop's top, a line between
+  it and the label it falls into (`for (;;) { while (..); .. }`): to
+  the top itself, not threaded (gold probe p8 qfu u1, u2). Open, the
+  inlined forms (ext pul.c, ser.c main, label-only): a `for (;;)`
+  round an inlined body starting with a loop numbers its label after
+  the body's (qfu u3, qft t6); an inlined `if ((a && b) || c)` numbers
+  its true label after the && one (qfu u4). Open too: -O 1, an if arm
+  falling to the end closed by two `__asm` lines: the last one's line
+  again before the label; a loop body so: that line, not the test's
+  (qfr b1, qfs s2, s4, s6; rare: none in the corpora).

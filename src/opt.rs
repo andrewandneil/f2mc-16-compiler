@@ -6528,6 +6528,11 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                 && matches!(&body_prev[i.saturating_sub(1)], Line::Ins(p, a) if matches!(p.as_str(), "ORW" | "ADDW" | "XORW" | "ANDW") && a.starts_with("A, RW"));
             if kept {
             } else if fld_and2[i] && map_nb.contains_key(t.as_str()) {
+            // (a jump back to a loop's top, a line between it and the
+            // label it falls into: to the top itself (NOLLTOPBRA; gold
+            // probe p8 qfu u1-u3; ext pul.c, ser.c main `for (;;)` a loop
+            // first)
+            } else if o == "BRA" && std::env::var("NOLLTOPBRA").is_err() && ll_top.contains(t.as_str()) && *t == t0 && body_prev[..i].iter().any(|x| matches!(x, Line::Label(n) if *n == t0)) {
             } else if o == "BRA" || llc && !o.starts_with("BB") && (!field_at[i] || fvar || fcomb) && !field_cmp[i] && map_ll.contains_key(t.as_str()) && !(ll_top.contains(t.as_str()) && *t == t0) {
                 if let Some(m) = map_ll.get(t) {
                     *t = resolve_nb(m);
