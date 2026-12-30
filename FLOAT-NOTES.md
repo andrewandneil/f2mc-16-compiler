@@ -4501,3 +4501,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
 - Lead: SendFifoCanMsg (ext can.c): gold makes no stand-in for the byte
   parameter nCAN (read about eight times, compared, used as an index) and
   gives pM RW2; ours makes one. Probe qb1 k1-k6 does not reproduce it.
+- NOLRMULSH (-O 1): a named long multiplied by a power of two counts as
+  shifted for NOLONGRANK, so keeps RL0 (ext global.c StrHexToLong_R
+  `sum = sum * 16`).
+- NOPPLBIDX (-O 1): NOPPLBYTE also when the byte local and the pointer
+  parameter share a statement, provided the byte is never the pointer's
+  index and outweighs it (StrHexToLong_R `c = inputStr[i]`; corpus rds.c
+  rds_conv_text keeps the pointer first, c weighs 20 to its 211).
+- NOFARLPNEG: NOSUBNEG (a word less a constant, made long: ADDW #-k) only
+  for a far element's index inside a loop; elsewhere SUBW as written
+  (gold probes p8 qb3, qb4, qb5; corpus lcd.c, mod lcd.c lcd_init_cg
+  `p[i - 1]` through a far pointer variable).
+- Lead: qb5 p1-p3, p6: gold `ADDL A, #_t1` where ours goes through RL2.

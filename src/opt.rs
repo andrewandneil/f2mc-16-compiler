@@ -12260,8 +12260,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
             // (never read together: not the pointer's index (rds_conv_text `s[i]`))
             let apart = |x: &VarRef, y: &VarRef| !fl.nodes.iter().any(|n| (n.uses.contains(&vkey(x)) || n.defs.contains(&vkey(x))) && (n.uses.contains(&vkey(y)) || n.defs.contains(&vkey(y))));
-            if pp(a.1) && nb(b.1) && apart(a.1, b.1) { return std::cmp::Ordering::Greater; }
-            if pp(b.1) && nb(a.1) && apart(a.1, b.1) { return std::cmp::Ordering::Less; }
+            // (or read together but never in the pointer's address: a value
+            // read through it, not its index (NOPPLBIDX; ext global.c
+            // StrHexToLong_R `c = inputStr[i]`))
+            let idx_of = |p: &VarRef, x: &VarRef| { let (pk, xk) = (vkey(p), vkey(x)); let mut hit = false; for n in &fl.nodes { if let Some(e) = n.expr { crate::ast::walk_expr(unsafe { &*e }, &mut |y| if let ExprKind::Deref(q) = &y.kind {
+                let (mut hp, mut hx) = (false, false); crate::ast::walk_expr(q, &mut |z| if let ExprKind::Var(w) = &z.kind { hp |= vkey(w) == pk; hx |= vkey(w) == xk; }); hit |= hp && hx; }); } } hit };
+            let sep = |p: &VarRef, x: &VarRef| apart(p, x) || std::env::var("NOPPLBIDX").is_err() && !idx_of(p, x) && w.get(&vkey(x)).copied().unwrap_or(0) > w.get(&vkey(p)).copied().unwrap_or(0);
+            if pp(a.1) && nb(b.1) && sep(a.1, b.1) { return std::cmp::Ordering::Greater; }
+            if pp(b.1) && nb(a.1) && sep(b.1, a.1) { return std::cmp::Ordering::Less; }
         }
         // (and after an integer parameter's copy of the same weight
         // (NOPPAFTI; gold u39 q.c, 152 functions `f->m = k; ...`))
@@ -13268,6 +13274,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 let sd = fl.nodes.iter().filter(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= match &y.kind {
                     ExprKind::Assign(Some(BinOp::Shl | BinOp::Shr), l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
                     ExprKind::Bin(BinOp::Shl | BinOp::Shr, l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
+                    // (so too a product by a power of two, made as a shift
+                    // (NOLRMULSH; ext global.c StrHexToLong_R `sum = sum * 16`))
+                    ExprKind::Assign(Some(BinOp::Mul), l, r) | ExprKind::Bin(BinOp::Mul, l, r) if std::env::var("NOLRMULSH").is_err() && matches!(const_val(r), Some(c) if c > 1 && c & (c - 1) == 0) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
                     _ => false }); h })).map(|n| n.depth as i64).max().unwrap_or(-1);
                 // (not one never shifted, set only from calls' values
                 // (NOLRANKNS; gold probe r9 v1, ext pdo.c sendPDOevent

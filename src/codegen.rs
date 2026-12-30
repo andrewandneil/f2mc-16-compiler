@@ -683,6 +683,7 @@ pub struct Gen<'a> {
     unr_tn: HashMap<(u32, u32), usize>,
     /// if arms in loops that never fall through (NOFOLDEXIT)
     exit_arms: std::collections::HashSet<*const Stmt>,
+    far_loop_sub: std::collections::HashSet<*const Expr>,
     /// the loop depth at which each arm being made was entered
     exit_at: Vec<usize>,
     /// (an unrolled copy without its step: its closing line owed too)
@@ -972,6 +973,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             unr_n: 0,
             unr_tn: HashMap::new(),
             exit_arms: Default::default(),
+            far_loop_sub: Default::default(),
             exit_at: vec![],
             unr_defer_bend: false,
             in_do_body: false,
@@ -5077,6 +5079,7 @@ impl<'a> Gen<'a> {
                 crate::opt::IXGA_R.with(|m| m.borrow_mut().clear());
                 self.unr_tn.clear();
                 self.exit_arms.clear();
+                self.far_loop_sub.clear();
                 crate::opt::PSTAND_RO.with(|m| m.borrow_mut().clear());
                 // (a pointer wider in this model than the optimizer sizes
                 // it (a code pointer, medium model): left in the frame
@@ -6202,6 +6205,35 @@ impl<'a> Gen<'a> {
         CLOSE_TAIL.with(|c| c.set(false));
         self.ret_same = self.level() >= 1 && std::env::var("NORETSAME").is_err() && ret_same_local(&f.body);
         self.fn_last = match &f.body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(std::ptr::null(), |x| x as *const Stmt), x => x as *const Stmt };
+        // (a far element's index less a constant in a loop: the
+        // constant's negative added (NOFARLPNEG; gold probe p8 qb5 p1-p6,
+        // lcd.c lcd_glyphs_digits; elsewhere SUBW as written, qb3, qb4))
+        self.far_loop_sub.clear();
+        {
+            fn loops(s: &Stmt, m: &Model, inl: bool, out: &mut std::collections::HashSet<*const Expr>) {
+                let lp = inl || matches!(s, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..));
+                if lp && matches!(s, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..)) {
+                    crate::opt::each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |y| {
+                        let mut ix = vec![];
+                        if let Some((_, i, _)) = far_indexed(y, m) { ix.push(i); }
+                        // (so too a far pointer variable's (mod lcd.c lcd_init_cg `p[i - 1]`))
+                        if let ExprKind::Bin(BinOp::Add, a, i) = &y.kind { if a.ty.is_far_ptr(m) { ix.push(&**i); } }
+                        for i in ix { crate::ast::walk_expr(i, &mut |z| if matches!(z.kind, ExprKind::Bin(BinOp::Sub, ..)) { out.insert(z as *const Expr); }); }
+                    }));
+                    return;
+                }
+                match s {
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| loops(x, m, inl, out)),
+                    Stmt::If(_, a, b, _) => { loops(a, m, inl, out); if let Some(b) = b { loops(b, m, inl, out); } }
+                    Stmt::Switch(_, b, ..) => loops(b, m, inl, out),
+                    _ => {}
+                }
+            }
+            let m = self.m.clone();
+            let mut set = Default::default();
+            loops(&f.body, &m, false, &mut set);
+            self.far_loop_sub = set;
+        }
         crate::emptyhead::start(self.out.len());
         self.stmt_t(&f.body, true);
         if std::env::var("DBGIE").is_ok() { for l in self.out.iter().rev().take(6) { eprintln!("TAIL {:?}", l); } }
@@ -21573,7 +21605,8 @@ impl<'a> Gen<'a> {
         }
         // (optimized: a word less a constant, made long: the constant's
         // negative added)
-        if ts == 4 && fs == 2 && from.is_signed() && (1..4).contains(&self.level()) && std::env::var("NOSUBNEG").is_err() {
+        if ts == 4 && fs == 2 && from.is_signed() && (1..4).contains(&self.level()) && std::env::var("NOSUBNEG").is_err()
+            && (std::env::var("NOFARLPNEG").is_ok() || self.far_loop_sub.contains(&(x as *const Expr))) {
             if let ExprKind::Bin(BinOp::Sub, a, k) = &x.kind {
                 // (not an unsigned byte's in memory: SUBW, as written (NOSUBNEGU))
                 let ub = std::env::var("NOSUBNEGU").is_err() && { let sa = strip_casts(a); sa.ty.size(&self.m) == 1 && !sa.ty.is_signed() && !matches!(self.mem_operand(sa), Some(Mem::Rv(_))) };
