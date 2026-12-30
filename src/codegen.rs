@@ -18810,6 +18810,25 @@ impl<'a> Gen<'a> {
         if is_atemp(e) {
             return;
         }
+        // (-O 0, a constant near pointer plus a computed index: the index
+        // first, the base added after, an immediate past the direct page,
+        // else through AH (NOKBASEIX; gold probe p8 qfb e5, e6, e11; corpus
+        // 9.67 candrv.c can_tx_start))
+        if self.level() == 0 && std::env::var("NOKBASEIX").is_err() && e.ty.is_ptr() && e.ty.size(&self.m) == 2 {
+            if let ExprKind::Bin(BinOp::Add, a, b) = &e.kind {
+                if let Some(k) = const_of(strip_casts(a)).filter(|_| a.ty.is_ptr() && b.ty.is_integer() && const_of(b).is_none() && !has_call(b) && b.ty.size(&self.m) == 2) {
+                    self.ev(b);
+                    let k = k as u16;
+                    if k >= 256 {
+                        self.emit("ADDW", &format!("A, #{}", k));
+                    } else {
+                        self.load_const(k as i64, 2, false);
+                        self.emit("ADDW", "A");
+                    }
+                    return;
+                }
+            }
+        }
         if let Some(r) = self.step_merged(e) {
             self.emit("MOVW", &format!("A, VW{}", r));
             return;
@@ -20887,6 +20906,12 @@ impl<'a> Gen<'a> {
                 match &nb {
                     Some(b) => self.ev(b),
                     None => self.ev(base),
+                }
+                // (-O 0, a constant base: its displacement added in A
+                // (NOKADDR0; gold probe p8 qf9 c4, qfa d9))
+                if self.level() == 0 && nb.is_none() && disp != 0 && const_of(strip_casts(base)).is_some() && !base.ty.is_far_ptr(&self.m) && std::env::var("NOKADDR0").is_err() {
+                    self.kaddr0_disp(disp as i64);
+                    return Mem::AtA;
                 }
                 let disp = self.fold_disp(disp);
                 if disp == 0 {
@@ -23480,6 +23505,38 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
+                    }
+                    // (-O 0, a dividend itself a remainder: first, the
+                    // remainder left in its register, the divisor in the next
+                    // (NOMODDIV; corpus 9.67 can.c info_draw_value
+                    // `v % 1000 / 100`))
+                    if self.level() == 0 && pre.is_none() && std::env::var("NOMODDIV").is_err() && !has_call(a) && !has_call(b)
+                        && matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::Mod, ..)) && strip_casts(a).ty.size(&self.m) == 2 && !strip_casts(a).ty.is_signed() && a.ty.size(&self.m) == 2 {
+                        let r = self.rt;
+                        self.ev(a);
+                        if matches!(self.out.last(), Some(Line::Ins(o, x)) if o == "MOVW" && *x == format!("A, RW{}", r)) {
+                            self.out.pop();
+                            self.bump(1);
+                            let r1 = self.rt;
+                            self.use_reg(r1);
+                            match const_of(b) {
+                                Some(k) if (k as u16) > 255 => self.emit("MOVW", &format!("RW{}, #{}", r1, k as u16)),
+                                _ => {
+                                    self.ev(b);
+                                    self.emit("MOVW", &format!("RW{}, A", r1));
+                                }
+                            }
+                            self.unbump(1);
+                            self.emit("MOVW", &format!("A, RW{}", r));
+                            self.emit0("ZEXTW");
+                            self.emit("DIVUW", &format!("A, RW{}", r1));
+                            if op == BinOp::Mod {
+                                self.emit("MOVW", &format!("A, RW{}", r1));
+                            }
+                            return;
+                        }
+                        self.emit("???", "remainder not in its register");
+                        return;
                     }
                     // (a dividend that calls: first, kept in a register, the
                     // divisor in the next, moved over it (NODIVCALL; rtl
@@ -30483,6 +30540,36 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 if let Some(pb) = pv {
                     // (a constant address: the value, then the address,
                     // MOV(W) @AL, AH (NOKADDRST; gold probe c02_misc f6))
+                    // (-O 0: only an address past the direct page, not
+                    // displaced; else the address worked out, base then
+                    // displacement, into RW0, the value, stored through it
+                    // (NOKADDR0; gold probe p8 qf9 c1-c7, qfa d1-d8; corpus
+                    // 9.67 candrv.c can_init_obj))
+                    if let (Some(k), true) = (self.level() == 0 && sz <= 2 && !pb.ty.is_far_ptr(&self.m) && std::env::var("NOKADDRST").is_err() && std::env::var("NOKADDR0").is_err() && self.rt == 0 && !want).then_some(()).and(const_of(strip_casts(pb)).filter(|k| disp != 0 || *k < 256)).map_or((None, false), |k| (Some(k), true)) {
+                        self.load_const(k, 2, false);
+                        if disp != 0 {
+                            self.kaddr0_disp(disp as i64);
+                        }
+                        self.use_reg(0);
+                        self.emit("MOVW", "RW0, A");
+                        // (a constant past MOVN's (a byte's) or a byte's (a
+                        // word's) range: an immediate (gold probe p8 qfb e8, e9))
+                        if let Some(c) = const_of(r).filter(|_| std::env::var("NOKADDR0K").is_err()) {
+                            if sz == 2 && (c as u16) > 255 {
+                                self.emit("MOVW", &format!("@RW0, #{}", c as u16));
+                                return;
+                            }
+                            if sz == 1 && (c as u8) > 15 {
+                                self.emit("MOV", &format!("@RW0, #{}", c as u8));
+                                return;
+                            }
+                        }
+                        self.rt = 1;
+                        if sz == 1 { self.ev_narrow(r, &ty); } else { self.ev(r); }
+                        self.rt = 0;
+                        self.store_mem(&Mem::Reg(0, 0), &ty);
+                        return;
+                    }
                     if let (Some(k), true) = (const_of(strip_casts(pb)), sz <= 2 && !pb.ty.is_far_ptr(&self.m) && std::env::var("NOKADDRST").is_err()) {
                         self.ev(r);
                         self.emit("MOVW", &format!("A, #{}", (k + disp as i64) as u16));
@@ -32345,6 +32432,29 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             self.store_mem(&m, &ty);
                             return;
                         }
+                    }
+                    // (-O 0, a volatile word through a register and a value
+                    // worked out: the old value read first into the next
+                    // register (NOVOLRMW1; gold probe p8 qfc f1-f5, f7, f10;
+                    // corpus 9.67 candrv.c can_tx_start))
+                    if self.level() == 0 && sz == 2 && l.ty.q & Q_VOLATILE != 0 && matches!(bop, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add) && matches!(m, Mem::Reg(_, 0))
+                        && const_of(r).is_none() && !(self.mem_operand(strip_casts(r)).is_some() && strip_casts(r).ty.size(&self.m) == 2 && matches!(strip_casts(r).kind, ExprKind::Var(_)))
+                        && !has_call(r) && std::env::var("NOVOLRMW1").is_err()
+                    {
+                        let Mem::Reg(br, _) = m else { unreachable!() };
+                        let saved = self.rt;
+                        let t = self.rt.max(next_reg(br as usize));
+                        self.use_reg(t);
+                        self.emit("MOVW", &format!("RW{}, {}", t, m.fmt()));
+                        self.rt = next_reg(t);
+                        let tm = self.taken_mask;
+                        self.taken_mask |= 1 << t;
+                        self.ev(r);
+                        self.taken_mask = tm;
+                        self.rt = saved;
+                        self.emit(rmw_ins(bop, 2).trim_end_matches(char::is_whitespace), &format!("A, RW{}", t));
+                        self.store_mem(&m, &ty);
+                        return;
                     }
                     if let Some(k) = const_of(r) {
                         let sgn = ty.is_signed() && r.ty.is_signed();
@@ -34331,6 +34441,16 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
         }
         match self.address_operand(l) {
+            // (-O 0, a constant address past the direct page: straight into
+            // the register (NOKADDR0; gold probe p8 qfb e2, e10))
+            Mem::AtA if self.level() == 0 && std::env::var("NOKADDR0").is_err() && matches!(&l.kind, ExprKind::Deref(p) if const_of(strip_casts(p)).is_some_and(|k| (256..=0xffff).contains(&k)) && !p.ty.is_far_ptr(&self.m))
+                && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, #") && a[4..].parse::<u32>().is_ok()) => {
+                let Some(Line::Ins(_, a)) = self.out.pop() else { unreachable!() };
+                let r = self.rt;
+                self.use_reg(r);
+                self.emit("MOVW", &format!("RW{}, {}", r, &a[3..]));
+                Mem::Reg(r as u8, 0)
+            }
             Mem::AtA => {
                 let r = self.to_reg();
                 Mem::Reg(r as u8, 0)
@@ -34757,6 +34877,18 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             xs && matches!(&b.kind, ExprKind::Cast(y, _) if y.ty.size(&m) < 4 && y.ty.is_integer() && simple(strip_casts(y)))
         } else {
             false
+        }
+    }
+
+    /// (-O 0, NOKADDR0) a constant address's displacement added in A:
+    /// MOVN's range through AH, else an immediate (corpus 9.67 candrv.c
+    /// `ADDW A, #16`)
+    fn kaddr0_disp(&mut self, d: i64) {
+        if (0..=15).contains(&d) {
+            self.emit("MOVN", &format!("A, #{}", d));
+            self.emit("ADDW", "A");
+        } else {
+            self.emit("ADDW", &format!("A, #{}", d));
         }
     }
 

@@ -4661,3 +4661,16 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   base names). cannm nm_timers: `if (NM_IS(f) && --x == 0)` takes one
   label more in gold (drift in nm_states). can info_draw_value; candrv
   (11 functions).
+- 9.67, -O 0 (gold probes p8 qf9 c1-c7, qfa d1-d9, qfb e1-e11, qfc
+  f1-f10; candrv.c): NOMODDIV (`v % 1000 / 100`: the remainder left in
+  its register, the divisor in the next); NOKADDR0 (a store through a
+  constant address below 256 or displaced: the address worked out, the
+  displacement `MOVN A, #d; ADDW A` or `ADDW A, #d` past 15, into RW0,
+  the value, a constant past MOVN's (byte) or a byte's (word) range as an
+  immediate; reads the same through @A; a compound op's address past the
+  direct page `MOVW RW0, #k`); NOKBASEIX (constant base plus a computed
+  index: the index first, then `ADDW A, #k`, or `MOV A, #k; ADDW A` below
+  256); NOVOLRMW1 (a compound op on a volatile word through a register,
+  the value worked out: the old value read into the next register first).
+  Behaviour test csh4. Open: `g = (unsigned int)(vu16 *)0x3A00` through A
+  (parser folds the casts away; qfb e7, candrv isr_v11/v12).
