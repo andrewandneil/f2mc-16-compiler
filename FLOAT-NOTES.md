@@ -4494,3 +4494,10 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   applied between two far pointers (a parameter's stand-in and a named
   one); their weights decide (ext bootloader.c erase). At -O 3 and above
   gold keeps the old order (RamRead/write), so -O 1 only.
+- NODEADIXMV (-O 1): `MOVEA RWt, @VWr+sym` into a scratch, used once
+  through @RWt, with VWr (a temporary, not a named local) dead after: made
+  in VWr itself (gold probe p8 qb1 k3, `ti[v] = 3` after two reads of
+  `ti[v]`). No ext change.
+- Lead: SendFifoCanMsg (ext can.c): gold makes no stand-in for the byte
+  parameter nCAN (read about eight times, compared, used as an index) and
+  gives pM RW2; ours makes one. Probe qb1 k1-k6 does not reproduce it.

@@ -7095,6 +7095,59 @@ fn dead_index_any(mut body: Vec<Line>) -> Vec<Line> {
 }
 
 fn dead_index_movea(mut body: Vec<Line>) -> Vec<Line> {
+    // (-O 1: an address made from a dead index register into a scratch,
+    // `MOVEA RWt, @VWr+sym`, then used once through @RWt: made in VWr
+    // itself (NODEADIXMV; gold probe p8 qb1 k3 `ti[v] = 3`))
+    if std::env::var("NODEADIXMV").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        let ment = |a: &str, r: &str| { let mut k = 0; while let Some(p) = a[k..].find(r) { let e = k + p + r.len(); if !a[e..].starts_with(|c: char| c.is_ascii_digit()) { return true; } k = e; } false };
+        let mut i = 0;
+        while i < body.len() {
+            let hit = match &body[i] {
+                Line::Ins(o, a) if o == "MOVEA" && a.starts_with("RW") => {
+                    let (t, src) = a.split_once(", ").unwrap();
+                    src.strip_prefix('@').and_then(|x| x.split_once('+')).filter(|(r, sym)| r.starts_with("VW") && sym.starts_with('_') && !sym.contains('+')).map(|(r, _)| (t.to_string(), r.to_string()))
+                }
+                _ => None,
+            };
+            if let Some((t, r)) = hit {
+                let named = body.iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with("._SYMBOL") && d.ends_with(&format!("R, \"{}\"", r))));
+                // the one use through @t within the next lines, nothing else of t or r between
+                let mut use_at = None;
+                for j in i + 1..(i + 4).min(body.len()) {
+                    match &body[j] {
+                        Line::Ins(_, a) if a.contains(&format!("@{}", t)) && !ment(&a.replace(&format!("@{}", t), ""), &t) && !ment(a, &r) => { use_at = Some(j); break; }
+                        Line::Ins(_, a) if ment(a, &t) || ment(a, &r) => break,
+                        Line::Ins(..) | Line::Dbg(_) => {}
+                        _ => break,
+                    }
+                }
+                // after it: neither t nor r read before set again, or the end
+                let after_ok = use_at.map_or(false, |j| {
+                    for l in &body[j + 1..] {
+                        match l {
+                            Line::Ins(o, a) => {
+                                for x in [&t, &r] {
+                                    if a.starts_with(&format!("{}, ", x)) && matches!(o.as_str(), "MOVW" | "MOVN" | "MOV" | "MOVEA") && !ment(&a[x.len() + 2..], x) { continue; }
+                                }
+                                if ment(a, &t) || ment(a, &r) { return false; }
+                                if o.starts_with("RET") { return true; }
+                            }
+                            Line::Label(_) | Line::Br(..) => return false,
+                            _ => {}
+                        }
+                    }
+                    true
+                });
+                if !named && after_ok {
+                    let j = use_at.unwrap();
+                    let Line::Ins(o, a) = body[i].clone() else { unreachable!() };
+                    body[i] = Line::Ins(o, a.replacen(&format!("{}, ", t), &format!("{}, ", r), 1));
+                    if let Line::Ins(o2, a2) = body[j].clone() { body[j] = Line::Ins(o2, a2.replace(&format!("@{}", t), &format!("@{}", r))); }
+                }
+            }
+            i += 1;
+        }
+    }
     let mentions = |a: &str, r: &str| {
         let mut k = 0;
         while let Some(p) = a[k..].find(r) {
