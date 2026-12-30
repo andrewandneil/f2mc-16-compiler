@@ -5578,6 +5578,7 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 // gl132 m1, m2))
                 let mut nx = body[i + 1..].iter().filter(|x| !matches!(x, Line::Dbg(_)));
                 let regcall = std::env::var("NORLMEMREG").is_err() && a.starts_with("A, _") && matches!(nx.next(), Some(Line::Ins(o, p)) if o == "MOVW" && (p.starts_with("RW") || p.starts_with("VW")) && p.ends_with(", A") && p[2..p.len() - 3].parse::<u32>().is_ok()) && matches!(nx.next(), Some(Line::Ins(o, p)) if o == "CALLP" || o == "CALL" || std::env::var("NORLMEMREGA").is_err() && matches!(o.as_str(), "MOVN" | "MOV" | "MOVW" | "MOVX") && p.starts_with("A, #"));
+                let vol = vol || crate::codegen::vol_sym(src);
                 if !vol && !regcall && matches!(prev, Some(Line::Ins(o, p)) if o == "MOVW" && *p == format!("{}, A", src)) && !crate::codegen::freload_for_conv(&body[i + 1..])
                     // (not the second of two loads of it, nor one whose AH is
                     // then used, both halves the value (NORLMEM2; memgen m17:
@@ -5947,6 +5948,7 @@ fn reuse_stored_byte(body: Vec<Line>) -> Vec<Line> {
                     let prev = out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
                     // (not a volatile loop variable's first test (NOVOLFTP; gold probe vl f3))
                     let vol = std::env::var("NOVOLFTP").is_err() && out.iter().rev().take_while(|x| matches!(x, Line::Dbg(_))).any(|x| matches!(x, Line::Dbg(d) if d == "\u{0}volrd"));
+                    let vol = vol || crate::codegen::vol_sym(x);
                     if !vol && !x.starts_with('#') && !x.starts_with("R") && matches!(prev, Some(Line::Ins(o, p)) if o == "MOV" && *p == format!("{}, A", x)) && !(x.starts_with('_') && crate::codegen::freload_for_conv(&body[i + 1..])) {
                         out.push(Line::Ins(if o1 == "MOV" { "ZEXT" } else { "EXT" }.into(), String::new()));
                         // (through a pointer, then masked for a test: the word masked)
@@ -25839,7 +25841,18 @@ pub fn cse_postdec_test(body: &mut Stmt) -> Vec<VarRef> {
     }
     fn walk(s: &mut Stmt, out: &mut Vec<VarRef>) {
         match s {
-            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| walk(x, out)),
+            // (a while whose entry test's step is folded, the value before
+            // it known: no temporary, the test `MOVW A, n; DECW n; NEGW A`
+            // (NOGSTEPK; gold probe ag7_h2, ext Timer.c InitTimerService))
+            Stmt::Block(v, ..) => for k in 0..v.len() {
+                if std::env::var("NOGSTEPK").is_err() && crate::codegen::gstep_passes(v, k) {
+                    if let Stmt::While(_, b, ..) = &mut v[k] {
+                        walk(b, out);
+                    }
+                    continue;
+                }
+                walk(&mut v[k], out);
+            },
             Stmt::If(_, a, b, _) => {
                 walk(a, out);
                 if let Some(b) = b {
@@ -31451,8 +31464,18 @@ pub fn disp8_legal(mut body: Vec<Line>) -> Vec<Line> {
             let rw = format!("RW{}, A", n);
             // the register's setting, nothing but plain instructions between
             let mut p = None;
+            // (or `MOVEA RWn, @RWm+sym`: the displacement added to the
+            // symbol (NODISP8MV; invalid `ADD @RW4+252, A` before:
+            // `gb.big[i + 250] += 7` after a volatile struct's element,
+            // csh6 t2, -O 1))
+            let mva = format!("RW{}, @RW", n);
+            let mut mv = None;
             for k in (0..j).rev() {
                 match &body[k] {
+                    Line::Ins(o, a) if o == "MOVEA" && a.starts_with(&mva) && std::env::var("NODISP8MV").is_err() && {
+                        let src = &a[mva.len() - 3..];
+                        src.len() > 5 && src.as_bytes()[3].is_ascii_digit() && src.as_bytes()[4] == b'+' && src[5..].starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && !ment(n, src)
+                    } => { mv = Some(k); break; }
                     // (or the last thing added to it from A: `ADDW RWn, A`)
                     Line::Ins(o, a) if (o == "MOVW" || o == "ADDW") && *a == rw => { p = Some(k); break; }
                     Line::Ins(_, a) if ment(n, a) => break,
@@ -31473,8 +31496,10 @@ pub fn disp8_legal(mut body: Vec<Line>) -> Vec<Line> {
                 true
             });
             // no later mention of the register before it is set again
+            // (a `MOVEA RWn, src` not reading RWn sets it again too (NODISP8MV))
+            let reset = |o: &str, a: &str| o == "MOVW" && a == rw || o == "MOVEA" && a.starts_with(&format!("RW{}, ", n)) && !ment(n, &a[5..]) && std::env::var("NODISP8MV").is_err();
             let later_ok = (j + 1..body.len()).find_map(|k| match &body[k] {
-                Line::Ins(o, a) if o == "MOVW" && *a == rw => Some(true),
+                Line::Ins(o, a) if reset(o, a) => Some(true),
                 Line::Ins(_, a) | Line::Br(_, a, _) if ment(n, a) => Some(false),
                 Line::Label(_) => Some(!body[k + 1..].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if ment(n, a)))),
                 _ => None,
@@ -31491,7 +31516,7 @@ pub fn disp8_legal(mut body: Vec<Line>) -> Vec<Line> {
                         if seen[k] { continue 'w; }
                         seen[k] = true;
                         match &body[k] {
-                            Line::Ins(o, a) if o == "MOVW" && *a == rw => continue 'w,
+                            Line::Ins(o, a) if reset(o, a) => continue 'w,
                             Line::Ins(o, _) if matches!(o.as_str(), "RETP" | "RET" | "RETI") => continue 'w,
                             Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("JMP") => { ok = false; break 'w; }
                             Line::Ins(_, a) if ment(n, a) => { ok = false; break 'w; }
@@ -31508,7 +31533,14 @@ pub fn disp8_legal(mut body: Vec<Line>) -> Vec<Line> {
                 }
                 ok
             };
-            if let (Some(p), true, true) = (p, a_ok, later_ok) {
+            if let (Some(p), true) = (mv, later_ok) {
+                if let Line::Ins(_, a) = &mut body[p] {
+                    *a = if d < 0 { format!("{}{}", a, d) } else { format!("{}+{}", a, d) };
+                }
+                if let Line::Ins(_, a) = &mut body[j] {
+                    *a = format!("{}@RW{}{}", &a[..i], n, &a[end..]);
+                }
+            } else if let (Some(p), true, true) = (p, a_ok, later_ok) {
                 if let Line::Ins(_, a) = &mut body[j] {
                     *a = format!("{}@RW{}{}", &a[..i], n, &a[end..]);
                 }

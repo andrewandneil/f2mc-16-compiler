@@ -4801,3 +4801,73 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   arm: gold drops the break's line where we keep it (ag6_h, ag6_j) but
   keeps it in a loop when the arm ends in a return (ag6_i f3, ext tcp.c
   tcp_poll).
+- NOGMXB (-O 0): `g.m[i] op= r`, m a byte array past g's start, as
+  NOGMIX2's word: g's address in RW0, the index in RW1 (a word index in
+  memory `MOVW RW1, _w`; a constant in the index added to it, NOGMBIK),
+  the element's address into RW4 and again into RW0, read `@RW0+d`,
+  stored `@RW4+d` (past +127 through RW3); a right side worked out in A
+  alone (tried, then taken back) made before the element is read, `-`
+  then `SUBW A; NEGW A`; a volatile variable read first into RW4, the
+  store through RW5 (a volatile word narrowed to a byte read whole and
+  narrowed where used, NOGMBNAR); a variable shift's count via RW1 into
+  RW4, store through RW5; a statement x++/x-- and a byte division (DIVW,
+  MODW) read at `@RW4+d`, stored at `@RW0+d`; an element of a volatile
+  struct (its type not marked so) likewise, a constant or A-alone right
+  side only (NOGMBVOL). NOGMXW: the same form for a word past the start
+  where NOGMIX2 does not apply (`ORW A, @RW0+d`, `MULUW A, @RW0+d`,
+  shifts, a volatile byte or narrowed word read first). NOESVOL:
+  `vs[i].b[1] op= k`, vs an array of volatile structs: read at RW4's
+  address, stored at RW0's. NOIXNARV: `sym[i] op= (unsigned char)vw`,
+  the volatile word read whole first, `MOVW A, RWn; ZEXT` where used
+  (gold probes pa3 ag3_b b12, ag3_c, ag3_d d12, d13, ag3_f f3-f9, ag3_j
+  k5; pa5 ag5_a-ag5_g, ag5_k). Open: a call on the right (pa5 ag5_a a24,
+  ag5_b b24); a volatile struct's element with a volatile right side
+  (pa3 ag3_c c13, the NOVOLIXGEN form past offset 0); a float member
+  array (ag3_d d5); a member array of a nested struct (pa5 ag5_g g5).
+  -O 1 differs on the same shapes and is not done: gold makes a member
+  array's element `sym[i + d]` (`MOVEA RW1, @RW0+_g`, the displacement
+  added to the index, `ADDW A, #d` past 15) where ours folds it into the
+  symbol and works on memory (`OR @RW0, A`, `DEC @RW0`); the optimized
+  path is chosen before indexed_rmw (pa5 ag5_q q14, q17-q20, q30, ag5_p
+  p4); plain `ba[um] op= k` at -O 1 also differs in a file without a
+  kept index (ag5_p p1, p6, p8).
+- NODISP8MV (every level, wrong output): `@RWn+d` from RW4 up takes a
+  byte's displacement only; a larger one after `MOVEA RWn, @RWm+sym` is
+  added to the MOVEA's symbol, and a later `MOVEA RWn, ...` not reading
+  RWn counts as setting it again (disp8_legal knew only `MOVW RWn, A`).
+  Before: `ADD @RW4+252, A`, which the assembler refuses ("value out of
+  range"): `gb.big[i + 250] += 7` next to a volatile struct's element at
+  -O 1, found by the csh6 behaviour test. Gold's own form here is the
+  `sym[i + d]` one (agent probe c6b f1-f6), still open.
+- NOSAMEBODY (-O 3 up, not -K SIZE): `while (1)` made as `for (;;)`
+  now hands on the body itself, not a copy, so the maps keyed by its
+  statements still find them (wrong code before: a switch in the loop
+  lost its case labels, `BEQ` with no target and every arm dropped; pa7
+  ag7_a, ag7_b; ext opentcp demo main). NOGSTEPK (-O 3 up): a while
+  whose test steps a plain local set to a constant earlier in the block
+  (`cnt = 6; while (cnt--)`, `t = 0; ... while (a && t++ < 0xFFFF &&
+  b)`): in the entry test the step becomes the stepped value's setting
+  (`MOVN A, #5; MOVW RW0, A`), its comparison known to pass; when it is
+  the test's first operand the setting before is dropped, its line kept;
+  a later operand gets the line a step would. A byte counter so folded
+  keeps no `.pd` copy (NOPDTMP), the bottom test `MOVW A, n; DECW n;
+  NEGW A` (ag7_f, ag7_g, ag7_h1-h12; ext Timer.c InitTimerService,
+  add_timer, del_timer in both alex262 trees exact, CANx_SendMessage(_R)
+  six to label-only). NOVOLRL (every optimised level): a volatile
+  global read just after it was stored is read again, as gold does
+  (wrong code before: `vv = 2; if (vv == 1)` compared the 2; ag7_w f,
+  h, k, ag7_v h). Open: `--cnt` tests (a DWBNZ loop, ag7_h3); a fold
+  past an earlier operand whose variable is not read after the loop
+  drops the setting in gold (ag7_g b4); a first test known to fail drops
+  the whole loop (ag7_g b6); a counted while unrolled whole (ag7_g b1).
+  Triage of the -O 3 ext misses (pa7 o3only_cls.txt): of 282, 142 code
+  misses also miss at -O 1; of the -O 3-only ones about 41 mixed, 33
+  label-only (drift from an earlier function), 16 line records only, 8
+  a loop of unknown count unrolled by 16 (`MOV A, #16; CMPL`, fwait2,
+  Div10, ip_checksum_buf), 7 register or frame names only, 12 this fold.
+- NOSHCLASH (far data, every level, wrong code): `g.w[i] >>= n` (and
+  `<<=`), the element's address in RL0: the count was put in "the
+  register after the address's", which for RL0 fell back to RW0, the
+  address's own low word, so the element was read and stored through a
+  wrong address (csh6 t2, COMPACT and LARGE; master too). Now as gold:
+  the element read, then `MOVW RW4, n`, the shift by R0.
