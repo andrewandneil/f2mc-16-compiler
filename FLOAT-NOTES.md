@@ -4695,3 +4695,17 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
 - NOPIXSE (-O 0): `p[i++]`, p in the frame or a global, the index
   stepping something: p into the next register first, the index after,
   added from registers (gold probe p8 qfi m1-m6, qff k7).
+- NOVOLSEXT: a volatile unsigned byte made signed: MOV, then EXT (qfl
+  e1, e3, e7; either level).
+- NOVOLCMPD (-O 0): a comparison whose right is a volatile word through
+  a computed address: that word read first into a register, `MOVW RWn,
+  @RWn+d` (qfj c1, c3, c5, c7). NOVOLCMPIX: the left a volatile variable
+  or a near array at one: the variable into RW0 first, the element read
+  `@RW0+_sym` after (qfk d1-d4; open: d5, d6, d7).
+- NOVOLAF (-O 0): call arguments kept only for a volatile read: only the
+  volatile variable read first (any where a later argument reads one;
+  otherwise only a word variable, an element read, or a byte array's
+  index), the rest in its turn (qfm g1-g7, qfn h1-h8, qfo i1-i9; open
+  i5). 9.67 isr_v11 down to the compound `|=` at a volatile index: the
+  right's volatile variable read into the next register once the left
+  index is made (qfp j2-j4, j6); the union member form j1 differs again.

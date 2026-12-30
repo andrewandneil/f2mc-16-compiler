@@ -295,6 +295,10 @@ pub struct Gen<'a> {
     pend_ptr: Option<(*const Expr, Mem)>,
     pend_ptr_reg: Option<usize>,
     arg_split: Vec<(usize, usize, Expr, bool, BinOp, Option<Result<*const Expr, usize>>)>,
+    /// -O 0, a byte element of a near array at a volatile index read
+    /// first into a register: (its place, the register, the array, signed)
+    /// (NOVOLAF)
+    vol_elem: Vec<(usize, usize, String, bool)>,
     /// the INIT section's lines (initialized variables)
     init_res: Vec<String>,
     /// far sections begun: 1 CONST, 2 DCONST, 4 DATA, 8 INIT
@@ -877,6 +881,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             bf_reuse: None,
             ctemp_made: vec![],
             arg_split: vec![],
+            vol_elem: vec![],
             symk_split: false,
             volw_guard: std::ptr::null(),
             long_ctx: false,
@@ -17282,6 +17287,75 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // (-O 0, the right a volatile word through a computed address, the
+        // left computed: the word read first into a register (NOVOLCMPD;
+        // gold probe p8 qfj c1, c3, c5, c7; corpus 9.67 candrv.c isr_v11))
+        if self.level() == 0 && !self.m.far_data && std::env::var("NOVOLCMPD").is_err() && (!self.is_simple(a) || matches!(strip_casts(a).kind, ExprKind::Var(_)) && strip_casts(a).ty.q & Q_VOLATILE != 0 && std::env::var("NOVOLCMPIX").is_err()) && !has_call(a) && !calls_helper(a) && a.ty.is_integer() && a.ty.size(&self.m) <= 2 && !has_call(b) && !calls_helper(b) {
+            let sb = strip_casts(b);
+            let mut va = false;
+            crate::ast::walk_expr(a, &mut |y| va |= y.ty.q & (Q_VOLATILE | Q_IO) != 0);
+            let mut se = false;
+            crate::ast::walk_expr(b, &mut |x| se |= matches!(x.kind, ExprKind::IncDec(..) | ExprKind::Assign(..)));
+            // (the left a volatile variable, or a near array indexed by
+            // one: the variable first, into a register, the element read
+            // at it after (NOVOLCMPIX; gold probe p8 qfk d1-d4, d7))
+            let vix: Option<(Option<(String, Ty)>, Expr)> = if va && std::env::var("NOVOLCMPIX").is_err() {
+                let vv = |g: &mut Self, x: &Expr| { let x = strip_casts(x); matches!(x.kind, ExprKind::Var(_)) && x.ty.q & Q_VOLATILE != 0 && x.ty.is_integer() && x.ty.size(&g.m) <= 2 && matches!(g.mem_operand(x), Some(Mem::Sym(_, _, Space::Near) | Mem::Frame(_))) };
+                let sa = strip_casts(a);
+                if vv(self, sa) { Some((None, sa.clone())) }
+                else if let Some((IxBase::Sym(sym), off, 0)) = self.ix_base(sa) {
+                    // (a word element's offset scaled: the index under it)
+                    let ix = if sa.ty.size(&self.m) == 2 { match &strip_casts(off).kind { ExprKind::Bin(BinOp::Mul, x, k) if const_of(k) == Some(2) => &**x, ExprKind::Bin(BinOp::Shl, x, k) if const_of(k) == Some(1) => &**x, _ => off } } else { off };
+                    let ok = (sa.ty.size(&self.m) == 1 || !std::ptr::eq(ix, off)) && vv(self, ix) && sa.ty.is_integer() && sa.ty.size(&self.m) <= 2 && sa.ty.q & Q_VOLATILE == 0;
+                    ok.then(|| (Some((sym.to_string(), sa.ty.clone())), ix.clone()))
+                } else { None }
+            } else { None };
+            if (!va || vix.is_some()) && !se && matches!(sb.kind, ExprKind::Deref(_)) && sb.ty.q & Q_VOLATILE != 0 && sb.ty.is_integer() && sb.ty.size(&self.m) == 2 && b.ty.size(&self.m) == 2 && self.mem_operand(sb).is_none() {
+                let r0 = self.rt;
+                if let Some((_, v)) = &vix {
+                    self.ev(v);
+                    self.use_reg(r0);
+                    self.emit("MOVW", &format!("RW{}, A", r0));
+                    self.bump(1);
+                }
+                let r = self.rt;
+                let at = self.out.len();
+                self.ev(b);
+                let n = self.out.len();
+                let disp = if n >= at + 2 { match (&self.out[n - 2], &self.out[n - 1]) {
+                    (Line::Ins(o1, x1), Line::Ins(o2, x2)) if o1 == "MOVW" && o2 == "MOVW" && x1.starts_with("RW") && x1.ends_with(", A") && x2.starts_with(&format!("A, @{}+", &x1[..x1.len() - 3])) => Some(x2[3 + x1.len() - 3 + 2..].to_string()),
+                    _ => None,
+                } } else { None };
+                self.use_reg(r);
+                if let Some(d) = disp {
+                    self.out.truncate(n - 2);
+                    self.emit("MOVW", &format!("RW{}, A", r));
+                    self.emit("MOVW", &format!("RW{}, @RW{}+{}", r, r, d));
+                } else {
+                    self.emit("MOVW", &format!("RW{}, A", r));
+                }
+                self.bump(1);
+                match &vix {
+                    None => self.ev(a),
+                    Some((None, _)) => self.emit("MOVW", &format!("A, RW{}", r0)),
+                    Some((Some((sym, ety)), _)) => {
+                        if ety.size(&self.m) == 1 {
+                            self.emit(if ety.is_signed() { "MOVX" } else { "MOV" }, &format!("A, @RW{}+{}", r0, sym));
+                        } else {
+                            self.emit("MOVW", &format!("A, RW{}", r0));
+                            self.emit("LSLW", "A");
+                            self.emit("ADDW", &format!("A, #{}", sym));
+                            self.emit("MOVW", "A, @A");
+                        }
+                    }
+                }
+                self.unbump(1);
+                if vix.is_some() { self.unbump(1); }
+                self.emit("CMPW", &format!("A, RW{}", r));
+                self.br(branch_op(op, uns), target);
+                return;
+            }
+        }
         // (optimized, a computed value against a word through a pointer in
         // memory: the value, then the pointer into a register (RW4 in a
         // function calling nothing with no register variables), the word
@@ -21596,6 +21670,13 @@ impl<'a> Gen<'a> {
                     Some(m @ Mem::Rv(_)) if std::env::var("NORVRETYPE").is_err() => {
                         self.load_mem(&m, from);
                         self.emit0(if from.is_signed() { "EXT" } else { "ZEXT" });
+                    }
+                    // (a volatile unsigned byte made signed: read as itself,
+                    // then extended (NOVOLSEXT; gold probe p8 qfl e1, e3, e7,
+                    // either level; corpus 9.67 candrv.c isr_v11))
+                    Some(m) if y.ty.q & Q_VOLATILE != 0 && y.ty.size(&self.m) == 1 && from.size(&self.m) == 1 && from.is_signed() && !y.ty.is_signed() && y.ty.is_integer() && !matches!(m, Mem::Reg(..)) && std::env::var("NOVOLSEXT").is_err() => {
+                        self.load_mem(&m, &y.ty);
+                        self.emit0("EXT");
                     }
                     Some(m) => self.load_mem(&m, from),
                     // (an element or member: read at its address as the cast type)
@@ -38877,6 +38958,56 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 Some(c) => c + 1,
                 None => 0,
             };
+            // (-O 0, arguments kept only for a volatile read: only the
+            // volatile variable read first, the rest in the argument's
+            // turn; where no later argument reads one, only a word
+            // variable, an element read, or a byte array's index (NOVOLAF;
+            // gold probes p8 qfm g1-g7, qfn h1-h8, qfo i1-i9; corpus 9.67
+            // candrv.c isr_v11 memcpy(can_rx_data[m], .., can_rx_len[m])))
+            // modes: 0 deferred, 1 whole, 2 the variable then an operation,
+            // 3 the variable then a byte element, 4 then a word element
+            let vleaf: Option<Vec<(u8, Option<Expr>, Option<(String, Ty)>)>> = (|| {
+                if self.level() != 0 || self.m.far_data || saved == 0 || std::env::var("NOVOLAF").is_ok() || io2 { return None; }
+                if args.iter().any(|a| crate::codegen::has_call(a) || calls_helper(a) || a.ty.is_struct() || a.ty.is_float() || a.ty.size(&self.m) > 2) { return None; }
+                let mut se = false;
+                for a in args.iter() { crate::ast::walk_expr(a, &mut |x| se |= matches!(x.kind, ExprKind::IncDec(..) | ExprKind::Assign(..))); }
+                if se { return None; }
+                let volr = |a: &Expr| { let mut c = false; crate::ast::walk_expr(a, &mut |x| c |= x.ty.q & Q_VOLATILE != 0 && x.ty.is_scalar() && matches!(x.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_))); c };
+                let vvar = |g: &mut Self, x: &Expr| { let x = strip_casts(x); matches!(x.kind, ExprKind::Var(_)) && x.ty.q & Q_VOLATILE != 0 && x.ty.is_integer() && x.ty.size(&g.m) <= 2 && matches!(g.mem_operand(x), Some(Mem::Sym(_, _, Space::Near) | Mem::Frame(_))) };
+                let vol: Vec<bool> = args.iter().map(|a| volr(a)).collect();
+                let mut plan = vec![];
+                let mut last_h = None;
+                for (i, a) in args.iter().enumerate() {
+                    if !vol[i] { plan.push((0u8, None, None)); continue; }
+                    let later = vol[i + 1..].iter().any(|&v| v);
+                    let sa = strip_casts(a);
+                    let whole = sa.ty.q & Q_VOLATILE != 0 && matches!(sa.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_));
+                    let (mode, leaf, el) = if whole {
+                        let byte_var = matches!(sa.kind, ExprKind::Var(_)) && sa.ty.size(&self.m) == 1;
+                        (if byte_var && !later { 0 } else { 1 }, None, None)
+                    } else if let ExprKind::Bin(op, l, k) = &sa.kind {
+                        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) || const_of(k).is_none() || !vvar(self, l) || sa.ty.size(&self.m) != 2 { return None; }
+                        let w = strip_casts(l).ty.size(&self.m) == 2;
+                        (if w || later { 2 } else { 0 }, Some((**l).clone()), None)
+                    } else if let Some((IxBase::Sym(sym), off, 0)) = self.ix_base(sa) {
+                        if sa.ty.q & Q_VOLATILE != 0 || !sa.ty.is_integer() && !sa.ty.is_ptr() { return None; }
+                        let esz = sa.ty.size(&self.m);
+                        let ix: &Expr = if esz == 2 { match &strip_casts(off).kind { ExprKind::Bin(BinOp::Mul, x, k) if const_of(k) == Some(2) => &**x, ExprKind::Bin(BinOp::Shl, x, k) if const_of(k) == Some(1) => &**x, _ => return None } } else if esz == 1 { off } else { return None };
+                        if !vvar(self, ix) { return None; }
+                        if esz == 1 { (3, Some(ix.clone()), Some((sym.to_string(), sa.ty.clone()))) }
+                        else { (if later { 4 } else { 0 }, Some(ix.clone()), None) }
+                    } else { return None };
+                    if mode != 0 { last_h = Some(i); }
+                    plan.push((mode, leaf, el));
+                }
+                // (none read first: all in their turn)
+                let Some(lh) = last_h else { return Some(vec![]) };
+                // (the last argument pushed at once)
+                let sv = if lh + 1 == args.len() { lh } else { lh + 1 };
+                plan.truncate(sv);
+                Some(plan)
+            })();
+            let saved = match &vleaf { Some(p) => p.len(), None => saved };
             let saved_raw = saved;
             // (a word call's value widened to a long: kept as the word, in a
             // register, widened when pushed (NOARGWIDEN; gold probe ca a5))
@@ -38978,7 +39109,56 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 }).count()
             };
             let aseq = aseq && [0usize, 1, 4, 5, 7, 2].iter().filter(|q| !held.contains(q)).count() >= need;
-            for a in &args[..saved] {
+            for (ai, a) in args[..saved].iter().enumerate() {
+                if let Some(p) = &vleaf {
+                    match &p[ai] {
+                        (0, _, _) => {
+                            regs.push((usize::MAX, None));
+                            kargs.push(a);
+                            continue;
+                        }
+                        (m @ (2 | 3 | 4), Some(leaf), el) => {
+                            let r = self.rt;
+                            let sl = strip_casts(leaf);
+                            match self.mem_operand(sl) {
+                                Some(mm) if sl.ty.size(&self.m) == 2 => {
+                                    self.use_reg(r);
+                                    self.emit("MOVW", &format!("RW{}, {}", r, mm.fmt()));
+                                }
+                                _ => {
+                                    self.ev(leaf);
+                                    self.use_reg(r);
+                                    self.emit("MOVW", &format!("RW{}, A", r));
+                                }
+                            }
+                            if *m == 3 {
+                                let (sym, ety) = el.clone().unwrap();
+                                self.vol_elem.push((regs.len(), r, sym, ety.is_signed()));
+                            } else {
+                                let mut rest2 = (*a).clone();
+                                let mut once = false;
+                                crate::opt::walk_mut(&mut rest2, &mut |y| {
+                                    if once { return true; }
+                                    let sy = strip_casts(y);
+                                    if matches!(sy.kind, ExprKind::Var(_)) && sy.ty.q & Q_VOLATILE != 0 {
+                                        let ln = y.line;
+                                        let t = y.ty.clone();
+                                        *y = crate::opt::atemp(&t);
+                                        y.line = ln;
+                                        once = true;
+                                        return true;
+                                    }
+                                    false
+                                });
+                                self.arg_split.push((regs.len(), r, rest2, false, BinOp::Add, None));
+                            }
+                            regs.push((r, None));
+                            self.bump(1);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if aseq {
                     let used: Vec<usize> = regs.iter().map(|x| x.0).collect();
                     if let Some(&q) = [0usize, 1, 4, 5, 7, 2].iter().find(|&&q| !held.contains(&q) && !used.contains(&q)) {
@@ -39777,6 +39957,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     bytes += 2;
                     continue;
                 }
+                if let Some(k) = self.vol_elem.iter().position(|s| s.1 == r && s.0 == ri_left) {
+                    let (_, rx, sym, sg) = self.vol_elem.remove(k);
+                    self.emit(if sg { "MOVX" } else { "MOV" }, &format!("A, @RW{}+{}", rx, sym));
+                    self.emit("PUSHW", "A");
+                    bytes += 2;
+                    continue;
+                }
                 if let Some(k) = self.arg_split.iter().position(|s| s.1 == r && s.0 == ri_left) {
                     let (_, rx, rest, trivial, op, lm) = self.arg_split.remove(k);
                     let ins = match op { BinOp::Or => "ORW", BinOp::And => "ANDW", BinOp::Xor => "XORW", _ => "ADDW" };
@@ -39821,6 +40008,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 bytes += 2;
             }
             self.arg_split.clear();
+            self.vol_elem.clear();
             self.rt = rt0;
             if let Some(t) = self.ctemp(e) {
                 // the result's temporary
