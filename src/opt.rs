@@ -9488,7 +9488,11 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                                     // added: one sum (NOFOLDB; ext ethernet.c
                                     // NE2000DMAInit_position, gold probe gl17))
                                     || std::env::var("NOFOLDB").is_err() && matches!(op, BinOp::Add) && l1.ty.size(&Default::default()) == 2 && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if matches!(&r1.kind, ExprKind::Cast(y, _) if y.ty.size(&Default::default()) == 1 && y.ty.is_integer() && !y.ty.is_signed() && matches!(&y.kind, ExprKind::Cast(z, _) if z.ty.size(&Default::default()) >= 2 && const_val(z).is_none()))) && matches!(&strip_casts(c).kind, ExprKind::Var(g) if g.borrow().ty.q & (Q_VOLATILE | Q_IO) == 0) && pure_read(c) && !matches!(&l1.kind, ExprKind::Var(a) if mentions(c, vkey(a))))
-                                && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub)
+                                && (matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub)
+                                    // (so too a left shift by a constant (NOFOLDSHL; gold
+                                    // probe p8 qc8 b1, b6, ext ip.c ip_checksum_buf
+                                    // `dat = *buf++; dat <<= 8;`))
+                                    || *op == BinOp::Shl && const_val(c).is_some() && OPT_LEVEL.with(|l| l.get()) == 1 && std::env::var("NOFOLDSHL").is_err())
                                 && l1.ty.is_integer() && l1.ty.size(&Default::default()) <= 2
                                 // (not a volatile read: kept apart (NOFOLDVOL; ext CAN.c
                                 // onCANTransmit_0, gold probe gl22 b2, b3))
@@ -9510,7 +9514,8 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                             a = Expr { kind: ExprKind::Cast(Box::new(a), true), ty: bt.clone(), line: e2.line };
                         }
                         let mut c = *c;
-                        if c.ty.size(&Default::default()) != bt.size(&Default::default()) || c.ty.is_signed() != bt.is_signed() {
+                        // (a shift's count as it is)
+                        if op != BinOp::Shl && (c.ty.size(&Default::default()) != bt.size(&Default::default()) || c.ty.is_signed() != bt.is_signed()) {
                             c = Expr { kind: ExprKind::Cast(Box::new(c), true), ty: bt.clone(), line: e2.line };
                         }
                         // (a constant first, the value second: the value, then the constant)
@@ -12601,7 +12606,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if std::env::var("NOGU2").is_err() {
             let uses = |v: &VarRef| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count();
             let g1 = live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 && live.iter().filter(|x| !x.borrow().name.starts_with('.')).count() == 1 && fl.nodes.iter().any(|n| n.call);
-            let pr = |g: &VarRef, l: &VarRef| g1 && &*g.borrow().name == ".g" && !l.borrow().name.starts_with('.') && uses(l) != 2 && l.borrow().ty.size(&Default::default()) == 1;
+            // (read twice, once as a call's argument: the address first all
+            // the same (NOGU2ARG; gold probe p8 qc5 i5-i7, qc3 i1, i2; ext
+            // uart.c irq_uart0_rx `IRQ_RX0(ch)`))
+            let argd = |v: &VarRef| std::env::var("NOGU2ARG").is_err() && { let k = vkey(v); fl.nodes.iter().any(|n| n.uses.contains(&k) && n.expr.map_or(false, |e| { let mut h = false; crate::ast::walk_expr(unsafe { &*e }, &mut |x| if let ExprKind::Call(_, args) = &x.kind { h |= args.iter().any(|a| matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == k)); }); h })) };
+            let pr = |g: &VarRef, l: &VarRef| g1 && &*g.borrow().name == ".g" && !l.borrow().name.starts_with('.') && (uses(l) != 2 || argd(l)) && l.borrow().ty.size(&Default::default()) == 1;
             if pr(a.1, b.1) { return std::cmp::Ordering::Less; }
             if pr(b.1, a.1) { return std::cmp::Ordering::Greater; }
         }
@@ -13286,7 +13295,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // register, are all outside the deepest loop a named word
             // local is used in, it used in a loop: the frame (NOLONGRANK))
             let clash1 = clash;
-            let clash = clash || std::env::var("NOLONGRANK").is_err() && !(fptr && std::env::var("NOFPRANK").is_err()) && !v.borrow().name.starts_with('.') && {
+            // (not in a function with calls, the long live over none
+            // (NOLRANKCALL; gold probe p8 qc7 a1 vs a2, ext ip.c
+            // ip_checksum_buf))
+            let lrcall = std::env::var("NOLRANKCALL").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && fl.nodes.iter().any(|n| n.call) && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k) && !n.defs.contains(&k))
+                // (a running sum in the loop, `temp += dat` (not util.c
+                // putBIN_lword's shifted bit))
+                && fl.nodes.iter().any(|n| n.depth >= 1 && n.expr.map_or(false, |e| matches!(&unsafe { &*e }.kind, ExprKind::Assign(Some(BinOp::Add), l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k))));
+            let clash = clash || std::env::var("NOLONGRANK").is_err() && !lrcall && !(fptr && std::env::var("NOFPRANK").is_err()) && !v.borrow().name.starts_with('.') && {
                 let wd = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && vkey(x) != k && b.ty.size(&Default::default()) <= 2 && !b.ty.is_array() })
                     .flat_map(|x| { let xk = vkey(x); fl.nodes.iter().filter(move |n| n.uses.contains(&xk) || n.defs.contains(&xk)).map(|n| n.depth as i64) }).max();
                 let sd = fl.nodes.iter().filter(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= match &y.kind {
@@ -15985,6 +16001,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         }
                         let Some(&vs) = span.get(&Reg::V(w)) else { return false };
                         if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if (o == "MOVW" || o == "MOVEA" && std::env::var("NOUBMOVEA").is_err()) && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
+                            return false;
+                        }
+                        // (not a low local's live over a call (NOTMPVARAC; gold
+                        // probe p8 qc6 j5, qc5 i5, ext uart.c irq_uart0_rx: the
+                        // bit test's temporary RW4, not ch's RW1))
+                        if std::env::var("NOTMPVARAC").is_err() && w < 4 && body[vs.0..=vs.1.min(body.len() - 1)].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
                             return false;
                         }
                         // (before any low local is set: not a low local's (NOTMPFIRST))

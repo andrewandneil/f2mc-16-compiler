@@ -4529,3 +4529,24 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   rewrite `*((p + x) + k)` gets the code right but not the registers
   (codegen's scratch RW4 moves both locals out); no ext change, so not
   kept (patch in scratch lpreassoc.patch).
+- NOGU2ARG (-O 1): NOGU2's exception (the only byte local read twice
+  keeps its place before the only kept global address) not when one read
+  is a call's argument (gold probes p8 qc3, qc5 i5-i7; ext uart.c
+  irq_uart0_rx `IRQ_RX0(ch)`; corpus vol_msg, lcd_flash keep the local).
+- NOTMPVARAC: a code temporary is not put in a low local's register
+  before that local is set when the local lives over a call (gold probes
+  p8 qc6 j5, qc5 i5; ext irq_uart0_rx's bit test temporary RW4). One
+  function at every optimised level.
+- Leads: qc5 i7 (`MOVW A, #LI; MOVW RW0, A` before a BBC, gold MOVW RW0,
+  #LI); qb7 r4.
+- NOLRANKCALL (-O 1): NOLONGRANK not applied in a function with calls
+  to a long live over none of them (its own setting call aside) that is a
+  running sum in the loop, `temp += dat` (gold probe p8 qc7 a1 against a2;
+  ext ip.c ip_checksum). Without the running-sum condition it lost util.c
+  putBIN_lword.
+- NOFOLDSHL (-O 1): `x = e; x <<= k;` merged as `x = e << k` like the
+  other constant ops, the count left uncast (gold probes p8 qc8 b1, b5,
+  b6, qc9). Open: qc7 a1, the source `*buf++` and x in the frame: gold
+  keeps the two statements, the store dropped, A carried with a ZEXT.
+- Ext loss checks now against a fresh master baseline (TAG m1), not w2:
+  w2 hid the loss of a function gained earlier in the round.
