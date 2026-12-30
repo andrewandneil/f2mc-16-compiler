@@ -182,7 +182,7 @@ pub fn file_vol(unit: &crate::parse::Unit) {
 }
 
 /// Read by a pointer's value, not from an object named.
-fn by_pointer(e: &Expr) -> bool {
+pub fn by_pointer(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Member(b, ..) => by_pointer(b),
         ExprKind::Var(_) => false,
@@ -198,6 +198,11 @@ fn by_pointer(e: &Expr) -> bool {
         }
         _ => true,
     }
+}
+
+/// (PTR_VOL: what is read through a pointer may be a volatile object's)
+pub fn ptr_vol() -> bool {
+    PTR_VOL.with(|c| c.get())
 }
 
 fn cand(x: &Expr) -> bool {

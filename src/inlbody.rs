@@ -38,6 +38,8 @@ pub struct Copy {
     pub cond: bool,
     /// its value follows it (one return, at its end)
     pub value: bool,
+    /// a copy put in for a statement `f();`: the call's line (NOINLCALLN)
+    pub bare_line: u32,
 }
 
 thread_local! {
@@ -126,6 +128,13 @@ pub fn as_copy(s: &mut Stmt, from: &VarRef) {
     renumber(s);
     if let Stmt::Block(_, _, st) = s {
         *st = INL_BLOCK + new_copy(Copy { from: Rc::as_ptr(from) as usize, sets: false, bump: false, ..Default::default() });
+    }
+}
+
+/// A copy put in for a statement `f();`: the call's line (NOINLCALLN).
+pub fn set_bare_line(s: &Stmt, line: u32) {
+    if let Some(n) = copy_of(s) {
+        COPIES.with(|v| v.borrow_mut()[n as usize].bare_line = line);
     }
 }
 

@@ -142,6 +142,25 @@ int f(unsigned char a) { unsigned char h; h = a; if (g) h++; return h * 2; }
 - **Ours:** matched (rule NOCIFSYM gives the symbols). Gold probe ds
   (e1, e3, e5 lose them; e2, e4, e6 keep them) at -O 1; ext tcp.c.
 
+### 14. An unrolled down-counting `while` stops when the counter wraps (-O 3 and up)
+
+```c
+unsigned int x = 5;
+while (x > 0) { x -= 2; g++; }
+```
+
+- **Wrong:** at -O 3 the original unrolls such a loop. It works out the
+  trip count first, `(x + S - 1 - k) / S` for `while (x > k) x -= S;`, and
+  runs that many trips. With an unsigned counter whose steps jump over the
+  bound (`x` odd, step 2, bound 0), the C loop wraps past 0 to 65535 and
+  never ends; the original runs it 3 times and stops. A signed counter near
+  32767 overflows in `x + c` (undefined in C, so not a bug as such).
+- **Right:** the loop as written (here, endless). Unroll only when the
+  steps cannot pass the bound, or test the counter itself.
+- **Ours:** matched (rule NOSUBUNR, -O 3 only; the original folds the
+  steps differently from -O 4 up). Found by the -O 3 unrolling work,
+  2026-12-31; probe pa9 ag9_o.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

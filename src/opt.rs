@@ -1937,6 +1937,8 @@ thread_local! {
 thread_local! {
     /// the line markers made for empty statements
     pub static EMPTY_LINES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// the line markers made for breaks (NOBRKSIDE)
+    pub static BRK_LINES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
 thread_local! {
@@ -3916,7 +3918,11 @@ fn cond_temp(s: &mut Stmt) {
             // (the store's pointer first, in a register of its own (NOLOGTMPP);
             // -K SIZE, a member's: last, just before the store (NOLOGTMPK))
             let ks = KSIZE_ON.with(|c| c.get());
-            if std::env::var("NOLOGTMPP").is_err() && (!ks || std::env::var("NOLOGTMPK").is_err() && matches!(l2.kind, ExprKind::Member(..))) {
+            // (-K SIZE, a bit-field member's: none, the store through the
+            // pointer as it is and its value then tested from A (NOBFLQK;
+            // gold probes ag11_bf1, bf2 f1/f5, bf3 f1/f8, ext appLED))
+            let ks_bf = ks && std::env::var("NOBFLQK").is_err() && is_bitfield(&l2);
+            if std::env::var("NOLOGTMPP").is_err() && !ks_bf && (!ks || std::env::var("NOLOGTMPK").is_err() && matches!(l2.kind, ExprKind::Member(..))) {
                 fn base(x: &mut Expr) -> Option<&mut Expr> {
                     match &mut x.kind {
                         ExprKind::Member(y, ..) if matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..)) => base(y),
@@ -5050,6 +5056,32 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             && matches!(body[p + 1..].iter().find(|y| matches!(y, Line::Br(..) | Line::Ins(..)) && !matches!(y, Line::Ins(..))), Some(_))
                             && body[p + 1..].iter().find_map(|y| match y { Line::Br(b, _, t) if b.starts_with('B') || b.starts_with("CB") => Some(body[..i].iter().any(|z| matches!(z, Line::Label(n) if n == t))), Line::Ins(o, _) if o.starts_with("RET") || o.starts_with("JMP") => Some(false), _ => None }) == Some(true))
                             && matches!(out.iter().rev().filter(|y| matches!(y, Line::Br(..)) || matches!(y, Line::Label(n) if out.iter().chain(body[i..].iter()).any(|z| matches!(z, Line::Br(_, _, u) if u == n)))).nth(1), Some(Line::Br(_, _, u)) if u == l2);
+                        // (`if (c) break;`, the break's line alone jumped over,
+                        // forward: its line kept just when one side stays in
+                        // the innermost loop around it and the other leaves
+                        // it (a switch's break whose arm returns, a loop's
+                        // break whose code goes on round); dropped when both
+                        // stay or both leave, as in a switch outside any loop
+                        // (NOBRKSIDE; gold probes pa10 ag10_a, ag10_b, ag10_h,
+                        // ag10_i, ag10_j; ext tcp.c tcp_poll))
+                        let brkside = if std::env::var("NOBRKSIDE").is_err() && at.is_some_and(|p| p > k) && {
+                            let ls: Vec<&Line> = body[i + 1..k].iter().filter(|l| is_line(l)).collect();
+                            ls.len() == 1 && body[i + 1..k].iter().all(is_line) && matches!(ls[0], Line::Dbg(d) if BRK_LINES.with(|s| s.borrow().contains(d)))
+                        } {
+                            let p = at.unwrap();
+                            let pos = |n: &str| body[..i].iter().position(|y| matches!(y, Line::Label(m) if m == n));
+                            let lp = body.iter().enumerate().skip(k + 1).filter_map(|(q, x)| match x { Line::Br(_, _, u) => pos(u).map(|_| q), _ => None }).min();
+                            let tin = lp.is_some_and(|q| p <= q);
+                            let fin = lp.is_some_and(|q| reaches(&body, k + 1, q));
+                            Some(tin != fin)
+                        } else { None };
+                        if let Some(keep) = brkside {
+                            if keep {
+                                out.extend(body[i + 1..k].iter().cloned());
+                            }
+                            i = k + 1;
+                            continue;
+                        }
                         let next_l = |l: &Line| next == Some(l) || brk2 && is_line(l) || contl && is_line(l) && cur.as_ref() != Some(l);
                         for l in &body[i + 1..k] {
                             let next_eq = next_l(l);
@@ -5124,7 +5156,11 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
             // loop's, merges its lines as usual (NODUPEXIT2; gold probe wl4
             // k1-k4))
             let ex = std::env::var("NODUPEXIT").is_err() && matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(..))) && matches!(out.last(), Some(x) if is_line(x))
-                && !(exit_kept && std::env::var("NODUPEXIT2").is_err());
+                && !(exit_kept && std::env::var("NODUPEXIT2").is_err()
+                    // (but an endless loop's, its jump back next: kept too
+                    // (NODUPEXFR; gold probes pa4 ag4_m f2, f8, ag4_m3 f3, f5
+                    // `for (;;) { while (c) h(); }`))
+                    && !(std::env::var("NODUPEXFR").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_) | Line::Label(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty())));
             exit_kept |= ex;
             dropped = !ex;
             continue;
@@ -6050,6 +6086,9 @@ fn cross_jump_x(mut body: Vec<Line>, only_bra: bool) -> Vec<Line> {
                         Line::Dbg(d) if d == "\u{0}entry" && std::env::var("NOXJENTRY").is_err() && matches!(body[..k].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(_, a)) if a.starts_with('V'))
                             // (only those before it (mod ebus bus_send at -K SIZE))
                             && body[..k].iter().all(|l| match l { Line::Ins(o, a) => o.starts_with("MOV") && (a.starts_with("A, @RW3+") || a.starts_with('V') && a.ends_with(", A")), Line::Dbg(_) => true, _ => false }) => break,
+                        // (nor back into the code before an inlined copy
+                        // (NOXJINL))
+                        Line::Dbg(d) if d == "\u{0}inlb" => break,
                         Line::Dbg(_) => continue,
                         Line::Ins(o, _) if !o.starts_with('.') && !matches!(o.as_str(), "RETP" | "RET" | "RETI" | "JMP" | "JMPP") => v.push(k),
                         _ => break,
@@ -6320,7 +6359,9 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                 // probe lblret t4, rtl atoi))
                 let mut k = i;
                 while k > 0 && matches!(body[k - 1], Line::Dbg(_) | Line::Label(_)) { k -= 1; }
-                k > 0 && match &body[k - 1] {
+                // (the function's start too (NOTHRFALL0; gold probe pa4
+                // ag4_m f1, f2, f5, f7, f8 `for (;;) { while (c) h(); }`))
+                k == 0 && std::env::var("NOTHRFALL0").is_err() || k > 0 && match &body[k - 1] {
                     Line::Br(o, _, _) => o != "BRA",
                     Line::Ins(o, _) => !matches!(o.as_str(), "RET" | "RETP" | "RETI" | "JMP" | "JMPP"),
                     _ => true,
@@ -23450,7 +23491,9 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     let mut unr_x: std::collections::HashSet<*const Expr> = Default::default();
     if std::env::var("NOGUNR").is_err() {
         stmts_ref(pre, &mut |y| if let Stmt::For(init, _, _, b, ..) = y {
-            if crate::codegen::unr_of(init.as_ref()).map_or(false, |(_, p)| p.n == -2) {
+            // (an unrolled while's too (NOGWUNR; gold probe pa9 ag9_j w0,
+            // ag9_i w1))
+            if crate::codegen::unr_of(init.as_ref()).map_or(false, |(_, p)| p.n == -2 || p.n == -1 && std::env::var("NOGWUNR").is_err()) {
                 each_expr(b, &mut |e| { unr_x.insert(e as *const Expr); });
             }
         });
@@ -28001,7 +28044,11 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         // same way, the test anything plain (NOCSEIFW; gold probes rv, rw;
         // ext Timer.c ReloadTimer0))
         let wm = |f: &Expr| then && std::env::var("NOCSEIFW").is_err() && !is_bitfield(f) && matches!(f.kind, ExprKind::Member(..) | ExprKind::Deref(_))
-            && f.ty.is_integer() && matches!(f.ty.size(&Model::default()), 2 | 4) && (f.ty.size(&Model::default()) == 2 || std::env::var("NOCSEIFWL").is_err()) && f.ty.q & (Q_VOLATILE | Q_IO) == 0;
+            && f.ty.is_integer() && matches!(f.ty.size(&Model::default()), 2 | 4) && (f.ty.size(&Model::default()) == 2 || std::env::var("NOCSEIFWL").is_err()) && f.ty.q & (Q_VOLATILE | Q_IO) == 0
+            // (not one read through a pointer where any pointer may point
+            // to a volatile object (NOIFPVOL; gold probes pa10 tm/ag10_x,
+            // ag10_z0-z5, ag10_w1; ext Timer.c TimerService))
+            && !(std::env::var("NOIFPVOL").is_err() && crate::avail::ptr_vol() && crate::avail::by_pointer(f));
         let f = match &strip_casts(c).kind {
             ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r) => {
                 let f = strip_casts(l).clone();
@@ -30733,8 +30780,10 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
             Stmt::Expr(e) => {
                 if let Some(i) = find(e) {
                     done[i] = true;
+                    let line = e.line;
                     *s = cands[i].1.clone();
                     crate::inlbody::as_copy(s, &cands[i].0);
+                    crate::inlbody::set_bare_line(s, line);
                 }
             }
             Stmt::Block(v, ..) => v.iter_mut().for_each(|x| rep(x, find, cands, done)),
@@ -32483,3 +32532,181 @@ fn ac_kids_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
+
+/// An element of a global array at a computed index, `*(&g + i * k ...)`,
+/// a word or a near pointer, read in an if's test and read again in its
+/// arms before any store or call: its value kept from the test in a
+/// temporary (so its scaled index is not made twice). Gold keeps the
+/// value, any store (a global's or through a pointer) or call making it
+/// read again (NOELVAL; gold probes pa10 ag10_d, ag10_e, ag10_g f1, f2,
+/// ag6_f; ext Timer.c TimerService).
+pub fn cse_elemval(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOELVAL").is_ok() {
+        return out;
+    }
+    fn index_ok(p: &Expr, gl: &mut usize, lo: &mut usize) -> bool {
+        match &p.kind {
+            ExprKind::Const(_) => true,
+            ExprKind::Cast(x, _) => index_ok(x, gl, lo),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl, a, b) => index_ok(a, gl, lo) && index_ok(b, gl, lo),
+            ExprKind::Var(v) => {
+                let b = v.borrow();
+                if b.global || !matches!(b.storage, Storage::Auto | Storage::Register) || b.addr_taken || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || !b.ty.is_integer() {
+                    return false;
+                }
+                *lo += 1;
+                true
+            }
+            ExprKind::Addr(x) => match &x.kind {
+                ExprKind::Var(v) => {
+                    let b = v.borrow();
+                    if !(b.global || matches!(b.storage, Storage::Extern | Storage::Static)) || b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) != 0 {
+                        return false;
+                    }
+                    *gl += 1;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    fn elem(e: &Expr) -> bool {
+        let ExprKind::Deref(p) = &e.kind else { return false };
+        if e.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) != 0 || e.ty.size(&Default::default()) != 2 || !(e.ty.is_integer() || e.ty.is_ptr()) {
+            return false;
+        }
+        let (mut gl, mut lo) = (0, 0);
+        index_ok(p, &mut gl, &mut lo) && gl == 1 && lo >= 1
+    }
+    fn impure(e: &Expr) -> bool {
+        let mut bad = false;
+        crate::ast::walk_expr(e, &mut |y| if matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Builtin(..)) { bad = true; });
+        bad
+    }
+    // (the element's reads in e, not under an address taken)
+    fn replace(e: &mut Expr, key: &str, t: &Expr, n: &mut usize) {
+        walk_mut(e, &mut |y| {
+            if matches!(y.kind, ExprKind::Addr(_)) {
+                return true;
+            }
+            if sx(y) == key {
+                let line = y.line;
+                *y = t.clone();
+                y.line = line;
+                *n += 1;
+                return true;
+            }
+            false
+        });
+    }
+    fn stores(e: &Expr) -> usize {
+        let mut k = 0;
+        crate::ast::walk_expr(e, &mut |y| if matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)) { k += 1; });
+        k
+    }
+    fn calls(e: &Expr) -> bool {
+        let mut c = false;
+        crate::ast::walk_expr(e, &mut |y| if matches!(y.kind, ExprKind::Call(..) | ExprKind::Builtin(..)) { c = true; });
+        c
+    }
+    // (the element itself stored, or a variable of its index)
+    fn stores_key(e: &Expr, key: &str) -> bool {
+        let mut c = false;
+        crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &y.kind {
+            if sx(l) == key || matches!(&strip_casts(l).kind, ExprKind::Var(v) if key.contains(&sx(&Expr { kind: ExprKind::Var(v.clone()), ty: l.ty.clone(), line: 0 }))) {
+                c = true;
+            }
+        });
+        c
+    }
+    // (true: the value still known after s)
+    fn region(s: &mut Stmt, key: &str, t: &Expr, n: &mut usize) -> bool {
+        match s {
+            Stmt::Block(v, ..) => {
+                for x in v.iter_mut() {
+                    if !region(x, key, t, n) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Stmt::Expr(e) => {
+                let k = stores(e);
+                if calls(e) || stores_key(e, key) || k > 1 {
+                    return false;
+                }
+                replace(e, key, t, n);
+                k == 0
+            }
+            Stmt::If(c, a, b, _) => {
+                if impure(c) {
+                    return false;
+                }
+                replace(c, key, t, n);
+                region(a, key, t, n);
+                if let Some(b) = b {
+                    region(b, key, t, n);
+                }
+                false
+            }
+            Stmt::Empty(_) => true,
+            _ => false,
+        }
+    }
+    fn try_if(c: &mut Expr, a: &mut Stmt, b: &mut Option<Box<Stmt>>, out: &mut Vec<VarRef>) {
+        if impure(c) {
+            return;
+        }
+        let e = match &strip_casts(c).kind {
+            _ if elem(strip_casts(c)) => strip_casts(c).clone(),
+            ExprKind::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) if elem(strip_casts(l)) && const_val(strip_casts(r)).is_some() => strip_casts(l).clone(),
+            ExprKind::Un(UnOp::Not, x) if elem(strip_casts(x)) => strip_casts(x).clone(),
+            _ => return,
+        };
+        let key = sx(&e);
+        let ty = e.ty.unqual();
+        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var { name: ".cev".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: e.line };
+        let (mut a2, mut b2) = (a.clone(), b.clone());
+        let mut n = 0;
+        region(&mut a2, &key, &tvar, &mut n);
+        if let Some(b2) = b2.as_mut() {
+            region(b2, &key, &tvar, &mut n);
+        }
+        if n == 0 {
+            return;
+        }
+        let mut set = false;
+        walk_mut(c, &mut |y| {
+            if !set && sx(y) == key {
+                let line = y.line;
+                let yty = y.ty.clone();
+                *y = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(y.clone())), ty: yty, line };
+                set = true;
+                return true;
+            }
+            false
+        });
+        *a = a2;
+        *b = b2;
+        out.push(tv);
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out)),
+            Stmt::If(c, a, b, _) => {
+                try_if(c, a, b, out);
+                go(a, out);
+                if let Some(b) = b {
+                    go(b, out);
+                }
+            }
+            Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            _ => {}
+        }
+    }
+    go(body, &mut out);
+    out
+}

@@ -4756,6 +4756,47 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   copy (ag1_h f7: gold jumps to the copy's exit, and numbers one label
   fewer in the body); `while (ia) { d9(); } d9();` (ag1_c f9) and a
   copy ending in an if followed by another copy (ag1_c fa, p8 s1).
+- -O 1 up, inlined copies, more as gold numbers and marks them (gold
+  probes pa4 ag4_*, pa1 ag1_c fa, ag1_e f5-f8, ag1_h f5, f7, f8, ag1_i
+  f1-f3, f6, f7, p8 qfu u3, qft t6, s1 m2, k4-k9, r1-r3, q19 m1).
+  General, not only copies: a loop's entry jump at the function's start
+  is not threaded, `for (;;) { while (c) h(); }` keeps its top label
+  (NOTHRFALL0); an endless loop's continue label after an inner loop's
+  exit, its jump back next, keeps the line on both sides (NODUPEXFR).
+  Copies: the closing line past an endless loop's jump back only for a
+  copy ending in a plain statement, not a loop or an if-else (NOIELOOP),
+  a do-while's in place (NOINLCLDO); in a while's or a for-with-test's
+  body the closing line in place (NOIEWHILE), a do-while's past its test
+  (NOIEDO), and the body's label not aliased into the copy (NOINLWALIAS);
+  a void copy with no arguments set has its call's line once code comes
+  before it: at its start if it holds a loop, past the test's first jump
+  not going on to more of the test if it holds an if, at its end if
+  straight (past an endless loop's jump back with its closing line), and
+  a while ending in such a copy has no closing line before its test
+  (NOINLCALLN, NOINLCALLW; not first in the function or in an endless
+  loop's body); a jump's merged tail not back past a copy's start
+  (NOXJINL; `h(); copy();`, the copy `while (c) h();`); an endless loop
+  whose body starts with a copy starting with an empty-bodied while:
+  the while's line and entry jump gone, the top the while's body label,
+  the jump back to its test, the line twice past the test's first jump
+  once; with a do: the top the do's label, its line gone (NOINLFTOP); a
+  loop last in a copy left by a break: the break to the copy's exit, the
+  labels after it one lower (NOINLBRKX); otherwise a loop's break label
+  in a copy numbered after its exit (NOINLBRKL); the label before a copy
+  with no loop reached by jumps from before it (`d(); d();`): the copy's
+  highest label, that one the copy's first (NOINLJLAST); a copy's if
+  whose || chain's own label is taken by an && in it: the then label
+  numbered after the leads (NOINLORAND). Still open: `(a && b) || c` in
+  a copy after a while (ag1_c f9: gold numbers it from base+2, then
+  before lead); a copy starting with an empty-bodied while followed by
+  more in `for (;;)` (ag1_i f5: its closing line past the jump back);
+  `for (;;) { while (c); }` and `for (;;) { do h(); while (c); }`, plain
+  or inlined (ag1_i f4, pa4 ag4_dd): gold drops the test, both ways
+  going to the top; a copy in a for with a step (pa4 ag4_w f5, ag4_wm
+  f6); a copy ending in a switch in `for (;;)` (ag4_ie f8); a switch's
+  break in a copy's loop (ag4_bk2 f5); `(a && b) || (c && d)` in a copy
+  missing a line (ag4_ao f4); `for (;;) { h(); copy(); }` with the copy a
+  while left by a break, a line short (ag4_xm f2).
 - NOIXVOLPRE (-O 0): `sym[i] op= r` (and `p[i]`, a frame array's), r
   reading volatile variables: each read first into a register of its
   own once the index is made, before the element's address (MOVEA into
@@ -4871,3 +4912,129 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   address's own low word, so the element was read and stored through a
   wrong address (csh6 t2, COMPACT and LARGE; master too). Now as gold:
   the element read, then `MOVW RW4, n`, the shift by R0.
+- NOINLCALLP (-O 1 up): NOINLCALLN's "code comes before the copy" needs
+  a statement's marked line before it, not only the entry's global
+  address loads (`MOVW RW0, _pTBTCount` ahead of main's `init();`):
+  ext MXenZen pul.c, adc.c, tbt.c main exact again at -O 1 and -K SIZE
+  (lost with NOINLCALLN alone); pa4 probes unchanged (153 exact).
+- -O 1 up, `sym[i] op= r` at a global's array (gold probes pa5 ag5_q,
+  ag5_p; pa8 ag8_c, ag8_d, ag8_f, ag8_h, ag8_k, ag8_m; -O 3 and -K SIZE
+  checked too). NOIXDO1: a member array's element, any displacement, a
+  word's too, as `sym[i + d]` (the displacement added to the index, `ADDW
+  A, #d` past 15), not at an index in a register nor in a loop (gold works
+  on memory there); NOIXBINCD: a byte's postfix x++/x-- so too; NOSOKADD:
+  `i + (&g.m + k)` read as `sym[i + d]`; NOIXKFOLD: `(i + k) * s` as `i * s`
+  displaced by k * s; NOIXSUBB: a byte less a byte variable `MOV A, _v;
+  SUBW A`. NOIXTWICE: a byte array's element at a plain variable's index
+  (global or frame, not a register): the address summed twice (`MOV A,
+  _i; ADDW A, #_ba`, a word index `MOVW A, #_ba; ADDW A, _i`), once kept
+  in RW0, the element read `MOV A, @A`, stored `@RW0`; also in loops,
+  where a member array's (displacement up to 127) is kept in RW4 and read
+  through RW5 at the displacement, and a constant subtracted is added
+  negated (`ADDW A, #-k`; not at -K SIZE at a word index); a constant
+  multiplier through RW1, a variable count through RW4, a volatile
+  variable read first into RW0. NOIXVOL1: a member array's element less
+  or combined with a volatile variable: the index into RW5, the variable
+  into RW1, the address summed twice from RW5, kept in RW4. NOIXCALL1: a
+  call the right side: the element kept in RW1, the call's value in RW4,
+  the address `MOVEA RW0, @RW0+sym` after it. Open: `ba[i] op= gf()` and
+  `/=`, `%=` at a plain index (ag8_d d20, d24, ag8_f f19); a volatile
+  right side at offset 0, the allocator's RW4 for RW0 (d19); a register
+  index in a loop (ag8_c c4-c6); `w[i] = w[i] + k` (c18); a global's
+  address hoisted into RW0 in a loop where gold reads it plainly (ag8_h
+  h9, ag8_m m3).
+- NOBFLQK (-K SIZE): a logical value (`&&`, `||`) stored to a bit-field
+  member through a pointer: no `.lq` copy of the pointer at all (not the
+  late copy of NOLOGTMPK, which stays for other members); the store is
+  made through the pointer's own register, and a following test of the
+  same field reuses the stored byte from A (`ZEXT`). Gold probes pa11
+  ag11_bf1, ag11_bf2 f1/f5, ag11_bf3 f1/f8; ext appLED LED_POS_1..5 now
+  exact at -K SIZE. Left: the register order of `.lv` against the
+  pointer parameter (RW0/RW1, RW4/RW5) in several of the same probes, an
+  allocator choice.
+- NOBCSOK (-O 1 up, wrong code since NOSOKADD): byte_call_store, a byte
+  element stored from a call: (a) its `i + k` split took the address's
+  own `&g.m + k` for the index, so `tb[i + 1] = nb(r)` lost `i`
+  (`MOVW A, #_tb+1`, then `@RW0+_tb`); a pointer operand is no index now;
+  (b) in its one-register form the displacement is in the index already,
+  as the store has it, but the read added it again (`s[0].t[i & 3] ^=
+  nx(r)` read at `_s+8`). Found by the gate's cg set (c48, c97, c165,
+  -O 1 and -O 3); 72/72 right after.
+- NOUNRLONG (-O 3 up, not -K SIZE): `for (i = a; i < n; i++)` with a
+  long counter and bound unrolled as the word one (eight copies while
+  eight are left, entered with sixteen, the rest one at a time): the
+  counter's `SUBL A, #8` compared in A (`CMPL A, #8`; BNC, BGE signed),
+  the remainder's step `DECL`, the counter stepped in each copy (no
+  `i + j`), a start past 0 as `n + -a` made whole (`MOVX A, #-5; EXTW`;
+  wrong code before the fix in the first try: `n + 0xFFFB`). NOSUBUNR
+  (-O 3 only; from -O 4 gold sums the copies' steps): a while counting
+  a word or long down by a constant step, `while (v > k)` or `v >= k`
+  with `v -= S` or `v--` anywhere in the body's own statements, v read
+  nowhere else: the count worked out first, `(v + S - 1 - k') / S`
+  (k' = k for `>`, k - 1 for `>=`; the constant wrapped to v's size, a
+  long's first; LSRW/LSRL for a power of two unsigned, DIVUW, DIVW,
+  DIVUL otherwise). Gold uses this count even where the C loop wraps (an
+  unsigned v and S > k' + 1, e.g. `while (x > 0) x -= 2;` with x odd runs
+  once, not for ever; a signed v near its top overflows the sum): ours
+  the same. NOGWUNR: an unrolled while's statements weigh nine for the
+  globals kept in registers, as a for's. NOUNRPINC: a near pointer
+  stepped by `p++` once in the body (not under a condition, nowhere else)
+  read at `@RWn+o` in the copies, stepped once after them (`MOVW A, #16;
+  ADDW RW2, A`); stepped twice, left as it is (gold does). NOWSUM (-O 3):
+  an unrolled while's `t += e` (t a word or long local read nowhere else,
+  e calling nothing) split into seven partial sums as a for's. NODIVFIRST
+  (every level): an unsigned word division or remainder whose dividend
+  is worked out (not a variable, nothing called) makes it first; a plain
+  divisor then read into the next register, A kept, else the dividend
+  kept there and the divisor in the one after (gold probe pa9 ag9_k2 at
+  -O 0 and -O 1). Gold probes pa9 ag9_a, ag9_c, ag9_f, ag9_i, ag9_m,
+  ag9_n, ag9_o, ag9_p; ext fwait2, wait_, CRC exact at -O 3, -O 4, -K
+  SPEED, OstatokDiv10's code exact at -O 3. Open: the remaining diffs of
+  these loops are register choices (.g against a local, RW0/RW1 swapped;
+  a leaf's RW4/RW5; a parameter left in the frame where gold takes RW6;
+  Div10's x promoted where gold keeps it in the frame, its ._FPARAM; the
+  partial sums placed before a framed named local); `i <= n`, a for
+  counting down, a variable start, `while (i < n)` up, an empty body and
+  a char counter are not unrolled; at -O 4 gold folds the copies' steps
+  (`SUBW RW1, #80`, `ADDW _g, #8`); gold drops a store repeated in every
+  copy (`gc = 1`); a long index into a byte array adds `p` first (also
+  at -O 1); a for calling in its body is made again rolled when a
+  temporary finds no register (NOTCLASH; pa9 ag9_b h2), and
+  HighDensSequentialRead's (an if/else calling) is not planned at all
+  (cause not found, ag9_b h1).
+- NOBRKSIDE (every optimised level): `if (c) break;`, the branch
+  inverted over the break's jump: the break's `._LINE` is kept after
+  the branch just when one side stays in the innermost loop around it
+  and the other leaves it (a switch's break whose arm then returns, a
+  loop's break whose code goes on round); dropped when both stay or
+  both leave, so always in a switch outside any loop, whether the test
+  is a call or not and however the arm ends (pa10 ag10_a, ag10_b,
+  ag10_h, ag10_i, ag10_j; ext tcp.c tcp_poll's three line records,
+  GetPak_Uart in both alex262 trees closer). Left: gold drops a global's
+  store that a later one overwrites with no call between (`h = 1;
+  break; ... } h = 7;`, then the empty if's test too; ag10_b s4, s7,
+  s9); a `case 2: ...; break;` last arm with code after the switch
+  (ag10_a fN*); a loop break before a return (ag10_b s11).
+- NOELVAL (-O 1 up): an element of a global array at a computed
+  index (`tm[i]`, `st.timers[i]`), a word or near pointer, read in an
+  if's test and read again in its arms before any store or call: its
+  value kept from the test in a temporary (`.cev`), so the scaled index
+  is no longer made twice (gold `ADDW A, #_tm; MOVW A, @A` once). Gold
+  forgets the value at any store (a global's, through a pointer, the
+  element's own) or call: `g = *tm[i]; h = *tm[i]` reads it again; a
+  nested if's test and arms still see it (pa10 ag10_d p5, p12, ag10_e
+  q1-q6, ag10_g f2, f7, ag10_n n4, n6). NOIFPVOL: NOCSEIFW's kept value
+  (`if (*p > 0) (*p)--;`, the step from the value read) not for a read
+  through a pointer when PTR_VOL holds (a non-static volatile or `__io`
+  object declared anywhere in the file, before or after, used or not;
+  avail's rule): gold then `DECW @RW0` (pa10 tm/ag10_x, ag10_z0-z5,
+  ag10_w1). Ext Timer.c TimerService (both alex262 trees) now differs
+  from gold in the allocator's register order only (i RW0 where gold
+  has RW1). Left: the allocator's order of `.cev` against the index
+  and the kept `*E` (ag10_e q3, q5, ag10_g f1; ag10_f f1-f4 also `.cev`
+  in RW2, `DTB:@RW2`, where gold keeps RW2 for the value); `if (ia[i] >
+  0) ia[i]--;` gold steps the kept value, `SUBW; MOVW @RW1+_ia, A`
+  (ag10_d p3); the stored-through-reloaded form `MOVN A, #1; MOVW A,
+  @RW0+_tm; MOVW @AL, AH` (ag10_d p1, p4, p8); a plain statement pair
+  with no if, `g = tm[i]; h = tm[i]` (gold no kept index, `MOVW A,
+  #_tm; ADDW A, RW4` each, ag10_d p7).
