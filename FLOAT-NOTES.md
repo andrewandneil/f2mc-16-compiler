@@ -4674,3 +4674,9 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   the value worked out: the old value read into the next register first).
   Behaviour test csh4. Open: `g = (unsigned int)(vu16 *)0x3A00` through A
   (parser folds the casts away; qfb e7, candrv isr_v11/v12).
+- NOLOGASGLBL: the second operand of && or || setting a word (an
+  assignment, ++/--; optimized, a prefix one only; not the optimizer's
+  temporaries, which lost the whole 10.01 corpus at -O 1) spends a label
+  number (gold probes p8 qfd g1-g10, qfe h1-h16 at -O 0 and -O 1; 9.67
+  cannm.c nm_timers). Open (qfe at -O 1): the line again before such an
+  operand made DWBNZ or INCW; `(w = w - 1) == 0` not made DWBNZ.

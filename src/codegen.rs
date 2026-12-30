@@ -13571,6 +13571,27 @@ impl<'a> Gen<'a> {
     /// (the test as it stood before words read again were kept: the labels
     /// are numbered by it (NOAVREACH; gold probes m21b h3-h5))
     fn reach(&mut self, b: &Expr) {
+        // (the second of && or || setting a word: a label number spent
+        // (NOLOGASGLBL; gold probes p8 qfd g1, g7, qfe h3-h15, a byte's not
+        // (h11), nor an if's test alone (h1); corpus 9.67 cannm.c
+        // nm_timers))
+        // (optimized: not a post-increment's (gold probe qfe h5 at -O 1))
+        if std::env::var("NOLOGASGLBL").is_err() {
+            let mut w = false;
+            let o0 = self.level() == 0;
+            // (the source's own: not a temporary of the optimizer's)
+            crate::ast::walk_expr(b, &mut |x| {
+                let l = match &x.kind {
+                    ExprKind::Assign(_, l, _) => Some(l),
+                    ExprKind::IncDec(_, pre, l) if o0 || *pre => Some(l),
+                    _ => None,
+                };
+                if let Some(l) = l { w |= l.ty.size(&self.m) == 2 && !matches!(&strip_casts(l).kind, ExprKind::Var(v) if v.borrow().name.starts_with('.')); }
+            });
+            if w {
+                self.label_n += 1;
+            }
+        }
         if let (Some(&r), true) = (self.roots.last(), std::env::var("NOAVREACH").is_err()) {
             let root = unsafe { &*r };
             fn at<'e>(e: &'e Expr, n: &mut Vec<&'e Expr>) {
