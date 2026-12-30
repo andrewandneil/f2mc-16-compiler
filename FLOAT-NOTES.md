@@ -4644,3 +4644,20 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   (gold e1, e4, h4; e3, only read: not).
 - Open: qf4 n3/n5 `p = (int *)ub` by A (gold `MOVW RW0, #_ub`); qe9 e3
   (16), qf3 m5 (19): a pointer set to a constant only read in the loop.
+- 9.67 reference (the third corpus, private; gold
+  rebuilt with V30L10: the decomp's build/ held V30L13 output). -O 0,
+  start 1860/1875, 60/66 files. Bit-field stores (both levels):
+  NOBFINV32 (a word field's clear mask printed as `~mask` in a long:
+  `#-65535`), NOBFRS0 (a field to bit 15: `MOV R0, #0; LSRW A, R0` kept,
+  R0 then taken), NOBFSWAP8 (an 8-bit field placed from a word just
+  read: `MOV A, mem; SWAP`), NOBFBYTEW (a whole byte of a plain int field:
+  value, byte store; constant through A; I/O or volatile: as NOBFBYTE)
+  (gold probe p8 qf7 b1-b7; cansig sig_speed). NOCASTADDRRV: `p = (int
+  *)ub` straight into the register (qf4 n3, n5).
+- 9.67 open: `._FILE` order breaks reverse-inclusion in rpt.c (stddef.h
+  last; deterministic, the name `rpt.c` alone does it: any other name
+  normal) and timer.c (the temp name first; that one run's temp name);
+  a hash of the names, not found (sum/djb2/sdbm/elf mod 2-4096, full and
+  base names). cannm nm_timers: `if (NM_IS(f) && --x == 0)` takes one
+  label more in gold (drift in nm_states). can info_draw_value; candrv
+  (11 functions).

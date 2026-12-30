@@ -28058,6 +28058,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     }
                 }
             }
+            // (through a cast of one pointer to another its size: the same
+            // (NOCASTADDRRV; gold probe p8 qf4 n3, n5 `p = (int *)ub`))
+            let r = match &r.kind {
+                ExprKind::Cast(y, _) if std::env::var("NOCASTADDRRV").is_err() && r.ty.is_ptr() && y.ty.is_ptr() && r.ty.size(&self.m) == y.ty.size(&self.m) && matches!(y.kind, ExprKind::Addr(_)) => &**y,
+                _ => r,
+            };
             if let (Some(Mem::Rv(n)), ExprKind::Addr(x)) = (self.mem_operand(l), &r.kind) {
                 if let Some(Mem::Frame(o)) = self.mem_operand(x) {
                     self.use_reg(n as usize);
@@ -35026,6 +35032,23 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         let fmt_k = |k: i64| -> String {
             if f.bytes == 1 { format!("{}", k as u8) } else { format!("{}", k as i16) }
         };
+        // (a word's clearing mask as the original has it, `~mask` in a long:
+        // past bit 15 negative, `#-65535` for `~0xfffe` (NOBFINV32; gold
+        // probe p8 qf7 b1, b3, b7; corpus 9.67 cansig.c sig_speed))
+        let inv32 = f.bytes == 2 && std::env::var("NOBFINV32").is_err();
+        let inv_txt = if inv32 { format!("{}", !mask) } else { fmt_k(inv) };
+        // (a whole byte of an int field: the value, its byte stored; a
+        // constant through A (NOBFBYTEW; gold probe p8 qf7 b5); not an I/O
+        // one's, `MOV mem, #k` (ext MB90F591 CAN.c setup_can0))
+        if op.is_none() && f.w == 8 && f.bo == 0 && f.bytes == 1 && l.ty.size(&self.m) == 2 && l.ty.q & (Q_VOLATILE | Q_IO) == 0 && { let mut q = 0; crate::ast::walk_expr(l, &mut |x| if let ExprKind::Var(v) = &x.kind { q |= v.borrow().ty.q; }); q & (Q_VOLATILE | Q_IO) == 0 } && matches!(f.mem, Mem::Sym(..)) && std::env::var("NOBFBYTEW").is_err() && !has_call(r) {
+            if let Some(k) = const_of(r) {
+                self.load_const(k & 0xff, 1, false);
+            } else {
+                self.ev(r);
+            }
+            self.emit("MOV", &format!("{}, A", f.mem.fmt()));
+            return;
+        }
         if op.is_none() {
             if let Some(k) = const_of(r) {
                 let v = k & ((1i64 << f.w) - 1);
@@ -35049,6 +35072,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     }
                     return;
                 }
+                if v == 0 && inv32 && (mask & 0x8000 != 0 || inv == 0x8000) {
+                    self.emit("MOVW", &format!("A, #{}", !mask));
+                    self.emit(&format!("AND{}", b), &format!("{}, A", f.mem.fmt()));
+                    return;
+                }
                 if v == 0 {
                     self.load_const(inv, 2, false);
                     self.emit(&format!("AND{}", b), &format!("{}, A", f.mem.fmt()));
@@ -35060,7 +35088,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     return;
                 }
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 let sv = v << f.bo;
                 if (0..=15).contains(&sv) {
                     self.emit("MOVN", &format!("A, #{}", sv));
@@ -35156,7 +35184,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(1);
                 self.emit("MOVL", "RL0, A");
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 self.use_reg(4);
                 self.emit("MOVW", "RW4, A");
                 self.emit("MOVL", "A, RL0");
@@ -35177,7 +35205,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(1);
                 self.emit("MOVL", "RL0, A");
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 // RW4 is R0's word: the other bits in RW5 (F2MC-16F: no
                 // R0 for the shift)
                 let k = if self.f16 { 4 } else { 5 };
@@ -35227,7 +35255,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.use_reg(7);
                         self.emit("MOVL", "RL3, A");
                         self.load_unit(&f);
-                        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                        self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                         self.use_reg(2);
                         self.emit("MOVW", "RW2, A");
                         self.taken_mask = tm;
@@ -35259,7 +35287,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.use_reg(7);
                         self.emit("MOVL", "RL3, A");
                         self.load_unit(&f);
-                        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                        self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                         self.emit("MOVW", &format!("@RW3+{}, A", ws));
                         self.emit("MOVL", &format!("A, @RW3+{}", ls));
                         self.emit("ADDL", "A, RL3");
@@ -35283,7 +35311,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     self.rt = 0;
                     self.emit("MOVL", "RL2, A");
                     self.load_unit(&f);
-                    self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                    self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                     self.use_reg(7);
                     self.emit("MOVW", "RW7, A");
                     self.emit("MOVL", "A, RL0");
@@ -35318,7 +35346,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.emit("MOVL", "RL2, A");
                         self.emit("MOVL", &format!("{}, A", fm.fmt()));
                         self.load_unit(&f);
-                        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                        self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                         self.use_reg(7);
                         self.emit("MOVW", "RW7, A");
                         self.emit("MOVL", "A, RL2");
@@ -35337,7 +35365,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // (RW0 or RW1 holding a variable: the unit first, then the index)
             if kept.is_none() && self.level() >= 1 && std::env::var("NOFBF3").is_err() && self.reg_vars.values().any(|r| *r <= 1) && self.is_simple(strip_casts(idx)) && !calls_helper(idx) {
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 self.use_reg(4);
                 self.emit("MOVW", "RW4, A");
                 let tm = self.taken_mask;
@@ -35371,7 +35399,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let bfrow = matches!(&strip_casts(idx).kind, ExprKind::Assign(None, v, _) if matches!(&strip_casts(v).kind, ExprKind::Var(x) if crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(x)))));
             let uw = if bfrow && kept.as_deref() == Some("RL2") { if self.reg_vars.values().any(|r| *r == 1) { 7 } else { 1 } } else { 4 };
             self.load_unit(&f);
-            self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+            self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
             self.use_reg(uw);
             self.emit("MOVW", &format!("RW{}, A", uw));
             if bfrow && kept.is_some() {
@@ -35420,7 +35448,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(0);
                 self.emit("MOVW", "RW0, A");
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 self.use_reg(1);
                 self.emit("MOVW", "RW1, A");
                 self.emit("MOVW", "A, RW0");
@@ -35438,7 +35466,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(1);
                 self.emit("MOVL", "RL0, A");
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 let rs = 16 - f.w - f.bo;
                 let needs_r0 = f.bo != 0 && (16 - f.w > 3 || rs != 8 && rs > 3)
                     || rest.map_or(false, |(_, x)| {
@@ -35502,7 +35530,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(1);
                 self.emit("MOVW", "RW1, A");
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 self.use_reg(4);
                 self.emit("MOVW", "RW4, A");
                 (1, 4)
@@ -35510,7 +35538,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 let r0 = self.to_reg();
                 self.bump(1);
                 self.load_unit(&f);
-                self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+                self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
                 let r1 = self.to_reg();
                 self.unbump(1);
                 (r0, r1)
@@ -35540,13 +35568,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             let k = const_of(r).unwrap();
             // (RW4 and RW5 in a leaf, unless R0's shift needs them)
             let rs = 16i32 - f.w as i32 - f.bo as i32;
-            let needs_r0 = f.bo != 0 && (16 - f.w > 3 || rs != 8 && rs > 3);
+            let needs_r0 = f.bo != 0 && (16 - f.w > 3 || rs != 8 && rs > 3 || rs == 0 && std::env::var("NOBFRS0").is_err());
             let (r0, r1) = if self.fn_leaf && self.reg_vars.is_empty() && !needs_r0 { (4usize, 5usize) } else { (0, 1) };
             self.field_value(&f, l);
             self.use_reg(r0);
             self.emit("MOVW", &format!("RW{}, A", r0));
             self.load_unit(&f);
-            self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+            self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
             self.use_reg(r1);
             self.emit("MOVW", &format!("RW{}, A", r1));
             self.emit("MOVW", &format!("A, RW{}", r0));
@@ -35569,11 +35597,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             return;
         }
         self.load_unit(&f);
-        self.emit(&format!("AND{}", b), &format!("A, #{}", fmt_k(inv)));
+        self.emit(&format!("AND{}", b), &format!("A, #{}", inv_txt));
         // the other bits kept in the next free register (optimized, a
         // function calling nothing: RW4, unless R0's shift needs it)
         let rs = 16i32 - f.w as i32 - f.bo as i32;
-        let needs_r0 = f.bo != 0 && (16 - f.w > 3 || rs != 8 && rs > 3);
+        let needs_r0 = f.bo != 0 && (16 - f.w > 3 || rs != 8 && rs > 3 || rs == 0 && std::env::var("NOBFRS0").is_err());
         let ob = match f.mem {
             Mem::Reg(r, _) => next_reg(r as usize),
             // (a far unit through a long register: the register after it
@@ -35720,7 +35748,26 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.emit0("SWAP");
             self.emit0("ZEXT");
         } else {
-            self.shift_n("LSLW", 16 - f.w);
+            // (a byte-wide field: a word just read, its byte read alone and
+            // swapped (NOBFSWAP8; gold probe p8 qf7 b4))
+            let sw = 16 - f.w == 8 && std::env::var("NOBFSWAP8").is_err() && match self.out.last() {
+                Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, ") && !a.starts_with("A, #") && !a[3..].starts_with("RW") && !a[3..].starts_with('@') && !a.contains("RW") => true,
+                _ => false,
+            };
+            if sw {
+                let Some(Line::Ins(_, a)) = self.out.pop() else { unreachable!() };
+                self.emit("MOV", &a);
+                self.emit0("SWAP");
+            } else {
+                self.shift_n("LSLW", 16 - f.w);
+            }
+            // (a field to the top of the word: the right shift kept, by
+            // nothing (NOBFRS0; gold probe p8 qf7 b1, b3; corpus 9.67
+            // cansig.c sig_speed))
+            if rs == 0 && std::env::var("NOBFRS0").is_err() {
+                self.emit("MOV", "R0, #0");
+                self.emit("LSRW", "A, R0");
+            }
             self.shift_n("LSRW", rs);
         }
     }
