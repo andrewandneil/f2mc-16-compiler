@@ -4715,7 +4715,7 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   inlined forms (ext pul.c, ser.c main, label-only): a `for (;;)`
   round an inlined body starting with a loop numbers its label after
   the body's (qfu u3, qft t6); an inlined `if ((a && b) || c)` numbers
-  its true label after the && one (qfu u4). Open too: -O 1, an if arm
+  its true label after the && one (qfu u4; since NOINLORT, below). Open too: -O 1, an if arm
   falling to the end closed by two `__asm` lines: the last one's line
   again before the label; a loop body so: that line, not the test's
   (qfr b1, qfs s2, s4, s6; rare: none in the corpora).
@@ -4739,3 +4739,44 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   seen while probing: ag2_a f6 (MOVEA RW4, @RW1+_tab where we add
   through RW7), ag2_a f9 (gold drops a store through a pointer to a
   dying local), ag2_f f4 (three nested int counters kept in registers).
+- -O 1 up, labels in an inlined copy, numbered more as gold places them
+  (gold probes pa1 ag1_a-ag1_e, ag1_h, qfu u4, qft t6; ext MXenZen PUL
+  pul.c and SERv2 ser.c main now exact, DIOv2 closer): an if whose test
+  is an || has its then label numbered once the test is made, in the
+  place of the chain's spare (NOINLORT; qfu u4); a while or for's exit
+  numbered where placed, at its end (NOINLLEND), and its test's label
+  (and the unused one after it) after its body's labels (NOINLWTEST); a
+  do-while's exit numbered where placed (NOINLDOEND); a lead two chains
+  down takes its spare as any, not owed to the end (NOINLDEEP); the
+  label before a copy holding a loop, `for (;;) { copy(); }`, is the
+  copy's base+1, not base+2 (NOINLTOPLP). Still open: a copy starting
+  with a loop inside `for (;;)` or `while` (pa1 ag1_i f1-f6, qfu u3, qft
+  t6: gold's loop label is the copy loop's test label, placed after its
+  first line; the line markers differ too); a break out of a loop in a
+  copy (ag1_h f7: gold jumps to the copy's exit, and numbers one label
+  fewer in the body); `while (ia) { d9(); } d9();` (ag1_c f9) and a
+  copy ending in an if followed by another copy (ag1_c fa, p8 s1).
+- NOIXVOLPRE (-O 0): `sym[i] op= r` (and `p[i]`, a frame array's), r
+  reading volatile variables: each read first into a register of its
+  own once the index is made, before the element's address (MOVEA into
+  the register after); a variable whole or a right operand the
+  operation's register, one indexing a byte array the element read
+  `@RWn+_sym` (RW4 up: `MOVW A, #_sym; ADDW A, RWn; MOV A, @A`); a
+  register read for the last time takes the next value kept (p8 qfp
+  j2-j6, pa3 ag3_a, ag3_b). NOVOLIXGEN: a volatile element (a plain
+  array's, or a volatile global's member array's, its type not marked
+  so) with any + & | ^ operand: the element read into a register, the
+  operand's volatile reads after, the address made again, the operand
+  worked out, the element's register the operation's (ag3_c;
+  NOIXVOLUN, an element so under ~ or -, c14; 9.67
+  candrv.c isr_v11, now 1875/1875). NOMARRPTR: a global's member array
+  at offset 0, `g.m[i] op= v`: g's address held like a pointer (qfp
+  j1, ag3_b, ag3_d). NOGMXA0: NOGMIX2's word at offset 0 read `MOVW
+  A, @A`; NOGMXK: a constant past 15 the immediate; NOGMXV: past
+  offset 0, a volatile word read first into RW4, stored through RW5
+  (ag3_e, ag3_f). NOIXSXLD (every level): a signed byte element read
+  MOVX in `sc[i] op= v` (wrong code before: `>>=`, `/=` worked on the
+  byte zero-extended; ag3_h, ag3_i, ag3_g). Open: a narrowing cast on
+  the right (`(unsigned char)vw`, ag3_b b12); a byte member array past
+  offset 0 (ag3_c c13, ag3_d d12, d13, ag3_f f3-f9); a float member
+  array (ag3_d d5); `vs[i].b[1] |= 4` (ag3_j k5).
