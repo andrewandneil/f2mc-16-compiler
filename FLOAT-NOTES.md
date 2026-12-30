@@ -4692,3 +4692,6 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   the parser, stored through A (qfb e7). 9.67 now 1874/1875 (open:
   candrv isr_v11 orderings; the
   `._FILE` order in rpt.c, timer.c).
+- NOPIXSE (-O 0): `p[i++]`, p in the frame or a global, the index
+  stepping something: p into the next register first, the index after,
+  added from registers (gold probe p8 qfi m1-m6, qff k7).

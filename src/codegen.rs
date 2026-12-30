@@ -25128,6 +25128,30 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                // (-O 0, a pointer in memory, an index stepping something:
+                // the pointer first, into the next register, the index in
+                // the one after (NOPIXSE; gold probe p8 qfi m1-m6, qff k7))
+                if self.level() == 0 && a.ty.is_ptr() && !a.ty.is_far_ptr(&self.m) && !self.m.far_data && op == BinOp::Add && const_of(b).is_none() && !has_call(b) && std::env::var("NOPIXSE").is_err()
+                    && matches!(self.mem_operand(a), Some(Mem::Frame(_) | Mem::Sym(..)))
+                    && { let mut se = false; crate::ast::walk_expr(b, &mut |x| se |= matches!(x.kind, ExprKind::IncDec(..))); se }
+                {
+                    let m = self.mem_operand(a).unwrap();
+                    let p = self.rt;
+                    self.use_reg(p);
+                    self.emit("MOVW", &format!("RW{}, {}", p, m.fmt()));
+                    self.bump(1);
+                    self.ev(b);
+                    self.unbump(1);
+                    let back = match self.out.last() { Some(Line::Ins(o, x)) if o == "MOVW" && x.starts_with("A, RW") && x[5..].parse::<usize>().is_ok() => Some(x[3..].to_string()), _ => None };
+                    if let Some(r) = back {
+                        self.out.pop();
+                        self.emit("MOVW", &format!("A, RW{}", p));
+                        self.emit("ADDW", &format!("A, {}", r));
+                    } else {
+                        self.emit("ADDW", &format!("A, RW{}", p));
+                    }
+                    return;
+                }
                 // (not a far pointer: added as a long (NOFPADDW; gold probe rb_far pa))
                 if a.ty.is_ptr() && op == BinOp::Add && const_of(b).is_none() && !(a.ty.is_far_ptr(&self.m) && std::env::var("NOFPADDW").is_err()) {
                     // a word index in memory: the pointer first
