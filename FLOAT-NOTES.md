@@ -4550,3 +4550,39 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   keeps the two statements, the store dropped, A carried with a ZEXT.
 - Ext loss checks now against a fresh master baseline (TAG m1), not w2:
   w2 hid the loss of a function gained earlier in the round.
+- NOLPSTWO (-O 1): a long parameter's stand-in that meets two or more
+  narrower stand-ins weighing as much gets no register pair: RW0 and RW1
+  go to them (gold probes p8 qd2 k2-k4; with one, qd3 l1-l5, the long has
+  RL0). No ext change. Open: qd2 k1 and ext bootloader.c CAN_buffer_ (three
+  bytes, a word and the long: gold gives only the bytes, RW2 RW1 RW0, and
+  the word not RW6), qd4 m2-m4 (stand-in tie order: m3/m4 bytes before
+  the word; m2 `c, n, b, a`).
+- Lead: sbrk (ext dynamicmem.c): gold keeps `brk_siz + size` (a static
+  plus a parameter) as a block CSE over an `||` and for `brk_siz += size`
+  (gold probe p8 qd1 e1-e5).
+- Quirk: DrawDMAStatus (ext dma.c) has `._LINE 166` twice before the
+  puts of line 166 only; the ten blocks around it are alike. Not chased.
+- NOADDRCSE (-O 1, cse_addrval): a static or global array whose address
+  is only ever passed about (no element reached through it), taken two to
+  four times, the first time in a statement of the body's top level and
+  not under && || ?: : kept in a temporary set at that first use, `MOVW
+  A, #sym; MOVW RW0, A; PUSHW A` (gold probes p8 qd6 r1-r8). Five and up
+  are cse_globals' (kept from entry); a first use in an if's test is kept
+  from entry too (qd5 q1, q3, open). No ext change; corpus bus_poll and
+  cl_send, ext DrawUartReg, CRC, arp_init lost before those limits.
+- Open (qd5 q2, ext bootloader.c parse_cmd): gold indexes `cs[i]` through
+  the symbol (`@RW1+LI_1`) when i is in a register and keeps the address
+  only for its passed uses, set late; ours keeps it from entry and indexes
+  through it.
+- Wrong code fixed (NOFPRHSCALL): large model -O 1, `*q++ = call(...)`
+  with q a far pointer in the frame and the value from a call: q was
+  stepped first, its old value kept in RL2 over the call and the store
+  made through RL0. Found by the gate's cg set (c83 f0) once NOLPSTWO
+  left q in the frame. NOFPRHS1's form now takes a call on the right too:
+  the value first, kept in RW4, q into RL3, the store, q stepped in the
+  frame (gold probe p8 qe1 f0, run with run2L.py, the large model).
+- NOPINCSTW (-O 1): `*p++ = v`, p a word pointer in a register: the store
+  through p, then `MOVN A, #2; ADDW RWp, A` (gold probes p8 qd8 t1-t8).
+  Open (qd7): copy loops of far pointers set from constants; gold keeps
+  `BRA` to the test for a constant first trip there and orders i, dst,
+  src.

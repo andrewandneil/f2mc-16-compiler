@@ -13289,6 +13289,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 // before: COMPACT -O 1, `m % 1000L` with m in RL2 gave
                 // m % m; fltgen f10394))
                 && !(std::env::var("NOLPSDIV").is_err() && fl.nodes.iter().any(|n| n.uses.contains(&k) && n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= matches!(&y.kind, ExprKind::Bin(BinOp::Div | BinOp::Mod | BinOp::Mul, _, _)) && y.ty.size(&Default::default()) == 4 && !y.ty.is_float()); h })));
+            // (-O 1: a long parameter's stand-in met by two narrower stand-ins
+            // weighing as much: RW0 and RW1 theirs, the long none (NOLPSTWO;
+            // gold probe p8 qd2 k1-k4, qd3 l1 with one; ext bootloader.c
+            // CAN_buffer_))
+            let clash = clash || std::env::var("NOLPSTWO").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && PSTAND.with(|m| m.borrow().contains(&k)) && {
+                let wk = w.get(&k).copied().unwrap_or(0);
+                live.iter().filter(|x| { let xk = vkey(x); xk != k && PSTAND.with(|m| m.borrow().contains(&xk)) && x.borrow().ty.size(&Default::default()) <= 2 && w.get(&xk).copied().unwrap_or(0) >= wk && inter.contains(&(k, xk)) }).count() >= 2
+            };
             let clash0 = clash;
             let clash = clash || lps;
             // (a named long whose shifts, the uses needing it in a
@@ -32163,5 +32171,118 @@ pub fn byte_values(unit: &mut crate::parse::Unit) {
         if let crate::ast::TopItem::Func(f) = it {
             st(&mut f.body);
         }
+    }
+}
+
+/// -O 1 (NOADDRCSE): a static or global array's address taken
+/// as a value (not an element's base) twice or more, the first time
+/// unconditionally: kept in a temporary set at that first use (gold probe
+/// p8 qd6 r1-r8), when nothing else reaches its elements and it is taken
+/// two to four times (five and up: kept from entry by cse_globals). Not a
+/// first use in an if's test (qd5 q1, q3: from entry there).
+pub fn cse_addrval(body: &mut Stmt) -> Vec<VarRef> {
+    fn addr_g(e: &Expr) -> Option<VKey> {
+        if let ExprKind::Addr(x) = &e.kind {
+            if let ExprKind::Var(v) = &x.kind {
+                let b = v.borrow();
+                if (b.global || matches!(b.storage, Storage::Static | Storage::Extern)) && b.ty.is_array() && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 {
+                    return Some(vkey(v));
+                }
+            }
+        }
+        None
+    }
+    // value uses: not under pointer arithmetic
+    fn count(e: &Expr, m: &mut std::collections::HashMap<VKey, usize>) {
+        if let Some(k) = addr_g(e) { *m.entry(k).or_default() += 1; return; }
+        match &e.kind {
+            ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
+                for x in [a, b] { if addr_g(x).is_none() { count(x, m); } }
+            }
+            ExprKind::Member(..) | ExprKind::Deref(_) if { let mut base = false; if let ExprKind::Deref(q) | ExprKind::Member(q, ..) = &e.kind { base = addr_g(q).is_some(); } base } => {}
+            _ => ac_kids(e, &mut |c| count(c, m)),
+        }
+    }
+    let mut m: std::collections::HashMap<VKey, usize> = Default::default();
+    each_expr(body, &mut |e| count(e, &mut m));
+    let mut out = vec![];
+    let ks: Vec<VKey> = { let mut v: Vec<_> = m.iter().filter(|(_, n)| (2..5).contains(*n)).map(|(k, _)| *k).collect(); v.sort(); v };
+    for k in ks {
+        // (only an address passed about: no element of it reached)
+        let mut elem = false;
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Deref(q) | ExprKind::Member(q, ..) => { crate::ast::walk_expr(q, &mut |y| if addr_g(y) == Some(k) { elem = true; }); }
+            _ => {}
+        }));
+        if elem { continue; }
+        // the first use: in a top-level statement of the body, not under && || ?:
+        let Stmt::Block(v, ..) = body else { return out };
+        let mut first_ok = None;
+        'f: for (i, st) in v.iter().enumerate() {
+            let e = match st { Stmt::Expr(e) | Stmt::Return(Some(e), _) => e, _ => {
+                let mut h = false; each_expr(st, &mut |e| { let mut mm = Default::default(); count(e, &mut mm); h |= mm.contains_key(&k); }); if h { break 'f; } continue } };
+            let mut mm = Default::default(); count(e, &mut mm);
+            if mm.contains_key(&k) {
+                // not conditional within it
+                let mut cond = false;
+                crate::ast::walk_expr(e, &mut |x| if let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, _, r) | ExprKind::Cond(_, r, _) = &x.kind { let mut m2 = Default::default(); count(r, &mut m2); cond |= m2.contains_key(&k); });
+                if !cond { first_ok = Some(i); }
+                break;
+            }
+            // (a statement around it with the use in its arms: not first)
+            if let Stmt::If(..) = st { let mut h = false; each_expr(st, &mut |e| { let mut mm = Default::default(); count(e, &mut mm); h |= mm.contains_key(&k); }); if h { break; } }
+        }
+        let Some(_) = first_ok else { continue };
+        let gv = { let mut found = None; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Addr(y) = &x.kind { if let ExprKind::Var(v) = &y.kind { if vkey(v) == k && found.is_none() { found = Some(x.clone()); } } })); found.unwrap() };
+        let pty = gv.ty.clone();
+        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            name: ".ac".into(), ty: pty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
+            offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
+            ord: 0, referenced: true, implicit: false, implicit_read: 0,
+        }));
+        let mut first = true;
+        fn repl(e: &mut Expr, k: VKey, tv: &VarRef, first: &mut bool) {
+            if addr_g(e) == Some(k) {
+                let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: e.ty.clone(), line: e.line };
+                if *first {
+                    *first = false;
+                    *e = Expr { kind: ExprKind::Assign(None, Box::new(tvar), Box::new(e.clone())), ty: e.ty.clone(), line: e.line };
+                } else {
+                    *e = tvar;
+                }
+                return;
+            }
+            match &mut e.kind {
+                ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
+                    for x in [a, b] { if addr_g(x).is_none() { repl(x, k, tv, first); } }
+                }
+                ExprKind::Deref(q) | ExprKind::Member(q, ..) if addr_g(q).is_some() => {}
+                _ => ac_kids_mut(e, &mut |c| repl(c, k, tv, first)),
+            }
+        }
+        stmt_exprs_mut(body, &mut |e| repl(e, k, &tv, &mut first));
+        out.push(tv);
+    }
+    out
+}
+
+fn ac_kids(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    match &e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { f(a); f(b); }
+        ExprKind::Cond(a, b, c) => { f(a); f(b); f(c); }
+        ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => f(x),
+        ExprKind::Call(g, args) => { f(g); args.iter().for_each(|a| f(a)); }
+        ExprKind::Builtin(_, args) => args.iter().for_each(|a| f(a)),
+        _ => {}
+    }
+}
+fn ac_kids_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    match &mut e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { f(a); f(b); }
+        ExprKind::Cond(a, b, c) => { f(a); f(b); f(c); }
+        ExprKind::Un(_, x) | ExprKind::IncDec(_, _, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Addr(x) | ExprKind::Member(x, ..) => f(x),
+        ExprKind::Call(g, args) => { f(g); args.iter_mut().for_each(|a| f(a)); }
+        ExprKind::Builtin(_, args) => args.iter_mut().for_each(|a| f(a)),
+        _ => {}
     }
 }

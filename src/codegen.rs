@@ -5011,6 +5011,9 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_iflrow(&mut b2));
                     tmps.extend(crate::opt::cse_rowidx(&mut b2));
                     tmps.extend(crate::opt::cse_stepidx(&mut b2));
+                    if self.level() == 1 && std::env::var("NOADDRCSE").is_err() {
+                        tmps.extend(crate::opt::cse_addrval(&mut b2));
+                    }
                     if self.loops_late() { tmps.extend(crate::opt::cse_stepinc(&mut b2)); }
                     if self.loops_late() { tmps.extend(crate::opt::cse_postdec_test(&mut b2)); }
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
@@ -17990,6 +17993,15 @@ impl<'a> Gen<'a> {
                                 self.emit(if *inc { "INCW" } else { "DECW" }, &Mem::Rv(reg).fmt());
                                 return;
                             }
+                            // (a word pointer likewise, stepped by two after
+                            // the store (NOPINCSTW; gold probe p8 qd8 t1, t6))
+                            if !uses && *inc && self.level() == 1 && std::env::var("NOPINCSTW").is_err() && l.ty.size(&self.m) == 2 && x.ty.pointee().map(|t| t.size(&self.m)) == Some(2) && !x.ty.is_far_ptr(&self.m) && l.ty.q & Q_VOLATILE == 0 && !has_call(r) && !calls_helper(r) {
+                                let st = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Deref(x.clone()), ty: l.ty.clone(), line: l.line }), r.clone()), ty: e.ty.clone(), line: e.line };
+                                self.effect(&st);
+                                self.emit("MOVN", "A, #2");
+                                self.emit("ADDW", &format!("{}, A", Mem::Rv(reg).fmt()));
+                                return;
+                            }
                         }
                     }
                 }
@@ -27120,6 +27132,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // frame: the value first, kept in RW4, then d read into RL3, the
         // store, d stepped in memory (NOFPRHS1; gold probe farrmwo1 p5, p6,
         // rtl memcpy))
+        // (a call on the right likewise (NOFPRHSCALL; was d stepped first,
+        // its old value kept in RL2 over the call and stored through RL0:
+        // wrong code, behaviour set cg c83 large -O 1, gold probe p8 qe1 f0))
         if op.is_none() && !want && self.level() >= 1 && self.m.far_data && !self.f16 && self.rt == 0 && std::env::var("NOFPRHS1").is_err() {
             if let ExprKind::Deref(p) = &l.kind {
                 if let ExprKind::IncDec(inc, false, x) = &p.kind {
@@ -27128,7 +27143,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                     let refs_x = { let mut h = false; if let ExprKind::Var(xv) = &x.kind { crate::ast::walk_expr(r, &mut |y| h |= matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(w, xv))); } h };
                     let mut deref = false;
                     crate::ast::walk_expr(r, &mut |y| deref |= matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..)));
-                    if let (Some(xm @ Mem::Frame(_)), true) = (xm, matches!(x.kind, ExprKind::Var(_)) && x.ty.is_far_ptr(&self.m) && (sz == 1 || sz == 2) && l.ty.q & Q_VOLATILE == 0 && !refs_x && deref && !has_call(r) && !calls_helper(r) && const_of(r).is_none() && !l.ty.is_float() && (*inc || x.ty.pointee().map(|t| t.size(&self.m)) == Some(1))) {
+                    if let (Some(xm @ Mem::Frame(_)), true) = (xm, matches!(x.kind, ExprKind::Var(_)) && x.ty.is_far_ptr(&self.m) && (sz == 1 || sz == 2) && l.ty.q & Q_VOLATILE == 0 && !refs_x && (deref && !has_call(r) && !calls_helper(r) || has_call(r) && !r.ty.is_float() && !r.ty.is_struct() && std::env::var("NOFPRHSCALL").is_err()) && const_of(r).is_none() && !l.ty.is_float() && (*inc || x.ty.pointee().map(|t| t.size(&self.m)) == Some(1))) {
                         let step = x.ty.pointee().map(|t| t.size(&self.m)).unwrap_or(1) as i64;
                         // (`*s++`, s a far pointer in a register, stepped by
                         // more than one: read through s, the step after the
