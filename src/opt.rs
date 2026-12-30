@@ -8765,6 +8765,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     COPY_DEAD.with(|m| m.borrow_mut().clear());
     COPY_LINES.with(|m| m.borrow_mut().clear());
     FOLDED.with(|m| m.borrow_mut().clear());
+    CARRY_SHL.with(|m| m.borrow_mut().clear());
     if std::env::var("NOCMPDFOLD").is_err() {
         fold_compound(body, &cands);
     }
@@ -9557,6 +9558,9 @@ fn each_assign_var(e: &Expr, defs: &mut std::collections::HashMap<VKey, usize>) 
 
 thread_local! {
     static FOLDED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+    /// (NOCARRYSHL: the lines of `d = *p++;` whose value is carried in A to
+    /// `d <<= 8;` next)
+    pub static CARRY_SHL: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
 }
 
 /// `x = r; x op= k;`: one store, `x = r op k`, at the second statement.
@@ -9605,7 +9609,10 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                                     // (so too a left shift by a constant (NOFOLDSHL; gold
                                     // probe p8 qc8 b1, b6, ext ip.c ip_checksum_buf
                                     // `dat = *buf++; dat <<= 8;`))
-                                    || *op == BinOp::Shl && const_val(c).is_some() && OPT_LEVEL.with(|l| l.get()) == 1 && std::env::var("NOFOLDSHL").is_err())
+                                    // (not a value with a side of its own, `*p++`: the
+                                    // value carried in A, the shift on the next line
+                                    // (NOFOLDSHLSE; gold probe p8 qe8 c2, c7))
+                                    || *op == BinOp::Shl && const_val(c).is_some() && OPT_LEVEL.with(|l| l.get()) == 1 && std::env::var("NOFOLDSHL").is_err() && !(std::env::var("NOFOLDSHLSE").is_err() && matches!(&e1.kind, ExprKind::Assign(None, _, r1) if side_effects(r1))))
                                 && l1.ty.is_integer() && l1.ty.size(&Default::default()) <= 2
                                 // (not a volatile read: kept apart (NOFOLDVOL; ext CAN.c
                                 // onCANTransmit_0, gold probe gl22 b2, b3))
@@ -9614,6 +9621,21 @@ fn fold_compound(s: &mut Stmt, cands: &std::collections::HashSet<VKey>) {
                         },
                         _ => false,
                     };
+                    // (a word set from `*p++` of a byte, p kept, then `<<= 8` on
+                    // a line of its own: the value carried in A, the shift on its
+                    // line `ZEXT; SWAP` (NOCARRYSHL; gold probe p8 qe8 c2, c7, ext
+                    // ip.c ip_checksum_buf))
+                    if !hit && k + 1 < v.len() && OPT_LEVEL.with(|l| l.get()) >= 1 && std::env::var("NOCARRYSHL").is_err() {
+                        if let (Stmt::Expr(e1), Stmt::Expr(e2)) = (&v[k], &v[k + 1]) {
+                            if let (ExprKind::Assign(None, l1, r1), ExprKind::Assign(Some(BinOp::Shl), l2, c)) = (&e1.kind, &e2.kind) {
+                                let same = matches!((&l1.kind, &l2.kind), (ExprKind::Var(a), ExprKind::Var(b)) if vkey(a) == vkey(b) && cands.contains(&vkey(a)));
+                                let byte_pinc = matches!(&strip_casts(r1).kind, ExprKind::Deref(p) if matches!(&p.kind, ExprKind::IncDec(true, false, x) if matches!(strip_casts(x).kind, ExprKind::Var(_))) && strip_casts(r1).ty.size(&Default::default()) == 1 && !strip_casts(r1).ty.is_signed() && strip_casts(r1).ty.q & Q_VOLATILE == 0);
+                                if same && byte_pinc && const_val(c) == Some(8) && l1.ty.size(&Default::default()) == 2 && e1.line != e2.line {
+                                    CARRY_SHL.with(|m| m.borrow_mut().insert(e1.line));
+                                }
+                            }
+                        }
+                    }
                     if hit {
                         let (Stmt::Expr(e1), Stmt::Expr(e2)) = (v[k].clone(), v[k + 1].clone()) else { unreachable!() };
                         let (ExprKind::Assign(None, l1, r1), ExprKind::Assign(Some(op), _, c)) = (e1.kind, e2.kind) else { unreachable!() };

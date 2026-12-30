@@ -324,6 +324,8 @@ pub struct Gen<'a> {
     /// the next ?: temporary after its one inner ?:'s
     cond_swap: usize,
     pinc_defer: bool,
+    /// (NOCARRYSHL: the local whose byte value A carries to its `<<= 8`)
+    carry_shl: Option<crate::opt::VKey>,
     loop_do: Vec<bool>,
     ta_last: Vec<Option<*const Stmt>>,
     ta_step: Vec<bool>,
@@ -1009,6 +1011,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             t4p_used: false,
             cond_swap: 0,
             pinc_defer: false,
+            carry_shl: None,
             loop_do: vec![],
             ta_last: vec![],
             ta_step: vec![],
@@ -17975,8 +17978,32 @@ impl<'a> Gen<'a> {
     }
 
     fn effect_body(&mut self, e: &Expr) {
+        // (NOCARRYSHL: `d = *p++;` carried in A, `d <<= 8;` from it; first
+        // of all, so that nothing else takes the statement)
+        if let Some(ck) = self.carry_shl.take() {
+            if let ExprKind::Assign(Some(BinOp::Shl), l, _) = &e.kind {
+                if let (ExprKind::Var(v), Some(m)) = (&l.kind, self.mem_operand(l)) {
+                    if crate::opt::vkey(v) == ck {
+                        self.emit0("ZEXT");
+                        self.emit0("SWAP");
+                        self.store_mem(&m, &l.ty);
+                        return;
+                    }
+                }
+            }
+            self.emit("???", "carried shift lost");
+        }
         if self.d_effect(e) {
             return;
+        }
+        if self.level() >= 1 && crate::opt::CARRY_SHL.with(|m| m.borrow().contains(&e.line)) {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let (ExprKind::Var(v), Some(Mem::Rv(_) | Mem::Frame(_))) = (&l.kind, self.mem_operand(l)) {
+                    self.ev(r);
+                    self.carry_shl = Some(crate::opt::vkey(v));
+                    return;
+                }
+            }
         }
         // (-O 1: two hoisted rows from one product, `.lh1 = x + d1, .lh2 =
         // x + d2`: x made once, kept in RW4 (NOLHDISP2; gold probe p8 qe2
@@ -23555,6 +23582,13 @@ impl<'a> Gen<'a> {
                                     // (past NOAXZB)
                                     self.n_emit += 1;
                                     self.out.push(Line::Ins("ZEXT".into(), String::new()));
+                                }
+                                // (a word register: no byte form; the word, its low
+                                // byte kept (NOSHL8RW; was `MOV A, RW1`: a build
+                                // failure, -O 3 up, `d = *p++; d <<= 8;`))
+                                Some(m @ (Mem::Rv(_) | Mem::Reg(..))) if std::env::var("NOSHL8RW").is_err() && !matches!(m, Mem::Reg(_, d) if d != 0) && matches!(m, Mem::Rv(_)) => {
+                                    self.emit("MOVW", &format!("A, {}", m.fmt()));
+                                    self.emit0("ZEXT");
                                 }
                                 Some(m) => self.emit("MOV", &format!("A, {}", m.fmt_pref())),
                                 // (a word of the other signedness: its low

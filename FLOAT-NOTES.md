@@ -4620,3 +4620,17 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   RW5 and RW4 (probes: RW0, RW1) and stores to the volatile non-__io DER by
   the load form; ours left the temporaries to the leaf scratch moves (no
   symbol). No ext gain at the point reached.
+- NOCARRYSHL (-O 1): `d = *p++;` (a byte, p kept), then `d <<= 8;` on a
+  line of its own, d a word: not folded (NOFOLDSHLSE: NOFOLDSHL skips a
+  value with a side of its own); the first line reads and steps, the
+  value left in A, no store; the second line `ZEXT; SWAP` and the store
+  (gold probes p8 qe8 c1-c7; ext ip.c ip_checksum_buf exact). Open: qe8
+  c2, c7 registers (gold: d before the pointer's stand-in), c5 (`*p++` of
+  a word shifted by 8: gold reads its low byte only, `p++` dropped).
+  NOCARRYSHL at every optimised level (gold the same at -O 3, its
+  unrolled copies each `MOV A, @RW0; INCW RW0; ZEXT; SWAP`).
+- Build failure fixed (NOSHL8RW, from -O 1 where NOCARRYSHL does not
+  take it, and -O 3 up before): `d <<= 8` of a word in a register read
+  its low byte by `MOV A, RWn`, which has no such form (E4535A). Now
+  `MOVW A, RWn; ZEXT`. Found by behaviour tests csh1-csh3 (the checksum
+  idiom); not from gold, no probe of its form there yet.
