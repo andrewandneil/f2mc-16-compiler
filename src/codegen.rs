@@ -10995,10 +10995,10 @@ impl<'a> Gen<'a> {
         // (a hoisted value's set joined to the init: the loop's own init
         // looked at for its first test)
         let ginit: Option<&Expr> = match init {
-            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && (ls_set(b) || matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr")))) => {
+            Some(Expr { kind: ExprKind::Comma(a, b), .. }) if std::env::var("NOGINIT").is_err() && (ls_set(b) || matches!(&b.kind, ExprKind::Comma(..)) && only_lh(b) || matches!(&b.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr")))) => {
                 let mut a: &Expr = a;
                 while let ExprKind::Comma(x, y) = &a.kind {
-                    if !ls_set(y) && !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr"))) { break; }
+                    if !ls_set(y) && !(matches!(&y.kind, ExprKind::Comma(..)) && only_lh(y)) && !matches!(&y.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if (crate::opt::is_lh(t) || &*t.borrow().name == ".lw" || &*t.borrow().name == ".usr"))) { break; }
                     a = x;
                 }
                 Some(a)
@@ -17977,6 +17977,40 @@ impl<'a> Gen<'a> {
     fn effect_body(&mut self, e: &Expr) {
         if self.d_effect(e) {
             return;
+        }
+        // (-O 1: two hoisted rows from one product, `.lh1 = x + d1, .lh2 =
+        // x + d2`: x made once, kept in RW4 (NOLHDISP2; gold probe p8 qe2
+        // v1))
+        if self.level() == 1 && self.rt == 0 && std::env::var("NOLHDISP2").is_err() {
+            if let ExprKind::Comma(a, b) = &e.kind {
+                fn row<'a>(g: &mut Gen, z: &'a Expr) -> Option<(Mem, &'a Expr, i64)> {
+                    let ExprKind::Assign(None, l, r) = &z.kind else { return None };
+                    if !matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lh") || l.ty.size(&g.m) != 2 { return None; }
+                    let ExprKind::Bin(BinOp::Add, x, k) = &r.kind else { return None };
+                    let m = g.mem_operand(l).filter(|m| matches!(m, Mem::Rv(_)))?;
+                    Some((m, &**x, const_of(k)?))
+                }
+                if let (Some((m1, x1, d1)), Some((m2, x2, d2))) = (row(self, a), row(self, b)) {
+                    if crate::opt::sx(x1) == crate::opt::sx(x2) && expr_pure(x1) && !has_call(x1) && !calls_helper(x1) {
+                        self.ev(x1);
+                        self.use_reg(4);
+                        self.emit("MOVW", "RW4, A");
+                        for (i, (m, d)) in [(m1, d1), (m2, d2)].into_iter().enumerate() {
+                            if i == 1 {
+                                self.emit("MOVW", "A, RW4");
+                            }
+                            if (0..=15).contains(&d) {
+                                self.emit("MOVN", &format!("A, #{}", d));
+                                self.emit("ADDW", "A");
+                            } else {
+                                self.emit("ADDW", &format!("A, #{}", d));
+                            }
+                            self.store_mem(&m, &crate::ast::Ty::int());
+                        }
+                        return;
+                    }
+                }
+            }
         }
         // (optimized: `*p++ = v`, p a byte pointer in a register: the store
         // through it, then INCW (NOPINCST; ext pop3_client.c))

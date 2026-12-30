@@ -4586,3 +4586,21 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   Open (qd7): copy loops of far pointers set from constants; gold keeps
   `BRA` to the test for a constant first trip there and orders i, dst,
   src.
+- NOGDSEMEM (below -O 4): a store to a plain member of a global struct,
+  the same member (place and size) stored again along straight code
+  before anything reads the struct: gone. Stores to its other members,
+  bit fields' too and at any depth, pass if their values do not read the
+  struct or through a pointer; a volatile read or `g++` in them is no bar,
+  a call is (gold probes p8 qe3 w1-w9, qe4 x1-x5, qe5 y1-y5; ext NDD21.c
+  InitNDD21 `Ndd.Timer = 0` at lines 59 and 69). Open: a member of a
+  member as the target (qe4 x6, `s.info.word`).
+- NOLHDISP2 (-O 1): a hoisted row read with two displacements (`&g + .lh
+  + y + d1`, `... + d2`): two rows, `.lh1 = x + d1, .lh2 = x + d2`, the
+  product x made once and kept in RW4 by codegen (no variable of its
+  own); the loop's set-up still counts as rows only (ginit, only_lh).
+  The pair may take RW6/RW7 in a leaf too (NOLHPAIR67). ext InitNDD21
+  exact with NOGDSEMEM; probes p8 qe2 v1, v2 have the code but not gold's
+  registers (gold: i RW1, j RW5 or RW0, the second row RW2, the first
+  RW6; ours give i RW6 in v2), v5 (int rows, a scaled index) open.
+- Lead (qe2 v3, v1): an inner loop's counter in RW5 with RW0 unused, in a
+  leaf whose row address goes through RW4.
