@@ -4513,3 +4513,19 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   (gold probes p8 qb3, qb4, qb5; corpus lcd.c, mod lcd.c lcd_init_cg
   `p[i - 1]` through a far pointer variable).
 - Lead: qb5 p1-p3, p6: gold `ADDL A, #_t1` where ours goes through RL2.
+- NOTHRRET (-O 1): a return's own jump to the exit, its value kept in
+  the return register (ret_same, marked `\u{0}retj`), is not threaded
+  through: `else { return sum; }` stays an arm of its own, `L_n: ._LINE;
+  BRA exit` (gold probes p8 qb7 r1, r3, r5, qb8 t3; ext global.c and
+  bootloader.c StrHexToLong(_R)).
+- NOWBYTE (-O 1): in a leaf function with loops, a named word local that
+  is a running total (`sum += x` in the loop) before a named byte local
+  (gold probes p8 qb8 t1-t6, qb9 v1-v7). Set plainly (qb7 r5, r6): by weight.
+  Open: qb7 r4 (i RW2 in gold, ours RW1), qb9 v8 (sum RW1, i RW5).
+- Lead (-O 1, loops): gold makes `p[x + k]` (p a near pointer variable)
+  as `t = p + x` in a register, then `@t+k` (gold probes p8 qc1 w4, qc2
+  x1-x8, also k < 0). The temporary takes a register as a local does:
+  RW4 in a leaf, i RW5, sum RW1 (x1); RW1 beside a call (x6). A tree
+  rewrite `*((p + x) + k)` gets the code right but not the registers
+  (codegen's scratch RW4 moves both locals out); no ext change, so not
+  kept (patch in scratch lpreassoc.patch).

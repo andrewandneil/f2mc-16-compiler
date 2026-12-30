@@ -10677,6 +10677,8 @@ impl<'a> Gen<'a> {
                 if std::env::var("NORSNOINV").is_err() {
                     self.out.push(Line::Dbg("\u{0}noinv".into()));
                 }
+                // (and not threaded through (NOTHRRET))
+                self.out.push(Line::Dbg("\u{0}retj".into()));
                 self.line(*line);
                 let l = self.exit_label();
                 self.br("BRA", &l);

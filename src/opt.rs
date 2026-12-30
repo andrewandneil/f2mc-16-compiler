@@ -6207,6 +6207,13 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
             }) {
                 continue;
             }
+            // (-O 1: a return's own jump to the exit, the value kept in its
+            // register: kept, an arm of its own (NOTHRRET; gold probe p8
+            // qb7 r1-r6, qb8 t2, t3; ext global.c StrHexToLong_R
+            // `else { return sum; }`))
+            if std::env::var("NOTHRRET").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && body[i + 1..j].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}retj")) {
+                continue;
+            }
             if let Some(Line::Br(o, a, t)) = body.get(j) {
                 if o == "BRA" && a.is_empty() && t != n {
                     map.insert(n.clone(), t.clone());
@@ -12268,6 +12275,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let sep = |p: &VarRef, x: &VarRef| apart(p, x) || std::env::var("NOPPLBIDX").is_err() && !idx_of(p, x) && w.get(&vkey(x)).copied().unwrap_or(0) > w.get(&vkey(p)).copied().unwrap_or(0);
             if pp(a.1) && nb(b.1) && sep(a.1, b.1) { return std::cmp::Ordering::Greater; }
             if pp(b.1) && nb(a.1) && sep(b.1, a.1) { return std::cmp::Ordering::Less; }
+        }
+        // (in a leaf function with loops: a named word local before a
+        // named byte one (NOWBYTE; gold probe p8 qb9 v1, v3, v5-v7: sum RW4,
+        // the byte counter i RW5; two words or two bytes by weight, v2, v4))
+        if std::env::var("NOWBYTE").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fl.nodes.iter().any(|n| n.call) && fl.nodes.iter().any(|n| n.depth >= 1) {
+            let nm = |v: &VarRef, sz: u32| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == sz && !across_call.contains(&vkey(v)) };
+            // (the word one a running total, `sum += x` in the loop (qb7 r4;
+            // set plainly, by weight: r5, r6))
+            let acc = |v: &VarRef| { let k = vkey(v); fl.nodes.iter().any(|n| n.depth >= 1 && n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= matches!(&y.kind, ExprKind::Assign(Some(_), l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k))); h })) };
+            if nm(a.1, 2) && nm(b.1, 1) && acc(a.1) { return std::cmp::Ordering::Less; }
+            if nm(b.1, 2) && nm(a.1, 1) && acc(b.1) { return std::cmp::Ordering::Greater; }
         }
         // (and after an integer parameter's copy of the same weight
         // (NOPPAFTI; gold u39 q.c, 152 functions `f->m = k; ...`))
