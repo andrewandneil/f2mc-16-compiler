@@ -445,13 +445,24 @@ fn global_dse(body: &mut Stmt) {
                 // (a plain member of a global struct, the same place and
                 // size (NOGDSEMEM; gold probe p8 qe3 w3, w9, ext NDD21.c
                 // InitNDD21 `Ndd.Timer = 0` twice))
-                ExprKind::Member(b, _, off, None) if std::env::var("NOGDSEMEM").is_err() && !l.ty.is_struct() && !l.ty.is_array() && !l.ty.is_float() => match &b.kind {
-                    ExprKind::Var(g) if {
-                        let x = g.borrow();
-                        (x.global || matches!(x.storage, Storage::Extern | Storage::Static)) && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && l.ty.q & Q_VOLATILE == 0
-                    } => Some((vkey(g), *off, (u32::MAX, l.ty.size(&Default::default()) as u32))),
-                    _ => None,
-                },
+                ExprKind::Member(b, _, off, None) if std::env::var("NOGDSEMEM").is_err() && !l.ty.is_struct() && !l.ty.is_array() && !l.ty.is_float() => {
+                    // (a member of a member too, its place summed (NOGDSEMEM2;
+                    // gold probe p8 qe4 x6))
+                    let mut b: &Expr = b;
+                    let mut off = *off;
+                    while let ExprKind::Member(b2, _, o2, None) = &b.kind {
+                        if std::env::var("NOGDSEMEM2").is_ok() { return None; }
+                        off += *o2;
+                        b = b2;
+                    }
+                    match &b.kind {
+                        ExprKind::Var(g) if {
+                            let x = g.borrow();
+                            (x.global || matches!(x.storage, Storage::Extern | Storage::Static)) && x.ty.q & (Q_VOLATILE | Q_IO) == 0 && l.ty.q & Q_VOLATILE == 0
+                        } => Some((vkey(g), off, (u32::MAX, l.ty.size(&Default::default()) as u32))),
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         };
@@ -13397,7 +13408,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // CAN_buffer_))
             let clash = clash || std::env::var("NOLPSTWO").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && PSTAND.with(|m| m.borrow().contains(&k)) && {
                 let wk = w.get(&k).copied().unwrap_or(0);
-                live.iter().filter(|x| { let xk = vkey(x); xk != k && PSTAND.with(|m| m.borrow().contains(&xk)) && x.borrow().ty.size(&Default::default()) <= 2 && w.get(&xk).copied().unwrap_or(0) >= wk && inter.contains(&(k, xk)) }).count() >= 2
+                live.iter().filter(|x| { let xk = vkey(x); xk != k && (PSTAND.with(|m| m.borrow().contains(&xk)) || std::env::var("NOLPSTWOL").is_err() && !x.borrow().name.starts_with('.') && !x.borrow().param) && x.borrow().ty.size(&Default::default()) <= 2 && w.get(&xk).copied().unwrap_or(0) >= wk && inter.contains(&(k, xk)) }).count() >= 2
             };
             let clash0 = clash;
             let clash = clash || lps;
@@ -32390,3 +32401,4 @@ fn ac_kids_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         _ => {}
     }
 }
+

@@ -4604,3 +4604,19 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   RW6; ours give i RW6 in v2), v5 (int rows, a scaled index) open.
 - Lead (qe2 v3, v1): an inner loop's counter in RW5 with RW0 unused, in a
   leaf whose row address goes through RW4.
+- NOGDSEMEM2: NOGDSEMEM's target a member of a member too (`s.info.word`),
+  its place the offsets summed (gold probe p8 qe4 x6).
+- NOLPSTWOL (-O 1): NOLPSTWO counts narrower named locals as well as
+  stand-ins (ext dma.c DMA_change_BAP_restart: the byte parameter nCH and
+  the local pDmaDescr_t, weight 6 each, beat the long adrBAP's 4; the long
+  now in the frame as in gold). No ext change alone; probes qd2-qd4 as
+  before.
+- Lead, tried and set aside (patch $S/bitcse-full.patch): SETBIT and
+  CLEARBIT (`x |= 1 << n`, `x &= ~(1 << n)`) kept across statements.
+  Gold probe p8 qe6 z1-z6: `1 << n` kept when used twice or more, `~` of
+  it in a second when that is used twice and the plain too, only `~(1 <<
+  n)` twice: that kept; n read into the temporary's own register, then
+  RW4 for the shift. In the leaf DMA_change_BAP_restart gold keeps them in
+  RW5 and RW4 (probes: RW0, RW1) and stores to the volatile non-__io DER by
+  the load form; ours left the temporaries to the leaf scratch moves (no
+  symbol). No ext gain at the point reached.
