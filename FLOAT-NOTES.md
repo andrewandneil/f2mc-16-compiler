@@ -4719,3 +4719,23 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   falling to the end closed by two `__asm` lines: the last one's line
   again before the label; a loop body so: that line, not the test's
   (qfr b1, qfs s2, s4, s6; rare: none in the corpora).
+- NOLCKPTR (-O 1 up): a near pointer local set once to a constant
+  0x8000 up, only read: the constant read at each use, the pointer gone
+  (gold probe p8 qe9 e3, qfv v1, v3, v4, v6-v8, qfw w5, w6). Open: below
+  0x8000 gold reads the constant too but keeps the dead store to a
+  register (shared with the loop counter) and the jump to the test (qf3
+  m5, qfv v2, v5, qfw w1-w4, w7, w8); we leave the pointer as it was.
+- NORVARGX (-O 1 up): a byte register local passed as a byte argument
+  of the other signedness: its word is extended as its own type, so
+  ZEXT (EXT) again after `MOVW A, RWn` (ext opentcp arp.c arp_find
+  `arp_send_req(i)` with `INT8 i`; gold probe ag2_a f1, f3, f5, ag2_b
+  f1-f5, f7), explicit cast or not; an argument kept over a later
+  one's call too (ag2_c f1-f4). Same signedness, word parameters and
+  frame or global bytes were already right (ag2_a f2, f4, f7-f9).
+  NOHX7FREE: a scratch word held over a call of the program's own goes
+  to RW7 only when RW0 and RW1 are both locals'; otherwise the first
+  of them free, as the allocator gives (ag2_e f1, f2, ag2_f f3; the
+  ZEXT broke the `MOVW RW1, RW0` copy that had hidden this). Open,
+  seen while probing: ag2_a f6 (MOVEA RW4, @RW1+_tab where we add
+  through RW7), ag2_a f9 (gold drops a store through a pointer to a
+  dying local), ag2_f f4 (three nested int counters kept in registers).

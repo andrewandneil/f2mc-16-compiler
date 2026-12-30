@@ -980,8 +980,14 @@ fn local_const1(body: &mut Stmt) {
                 !v.iter().any(|x| loop_reads(x, k, false)) && writes.get(&k).copied() == Some(1)
             };
         let c = match const_val(strip_casts(r)) { Some(c) => c, None if asym => 0, None => continue };
+        // (a near pointer set once to a constant 0x8000 up: that constant
+        // read instead (NOLCKPTR; gold probe p8 qe9 e3, qfv v1, v3, v4,
+        // v6-v8, qfw w5, w6); below 0x8000 gold reads the constant too but
+        // keeps a dead store to a register and the jump to the test (qf3
+        // m5, qfw w1-w4, w7, w8): not done)
+        let kptr = std::env::var("NOLCKPTR").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && w.borrow().ty.is_ptr() && w.borrow().ty.size(&Default::default()) == 2 && writes.get(&k).copied() == Some(1) && c & 0xFFFF >= 0x8000;
         let b = w.borrow();
-        if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !(b.ty.is_integer() || asym) || b.ty.size(&Default::default()) > 2 && !(std::env::var("NOLCLONG").is_err() && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 4) || b.name.starts_with('.') {
+        if b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !(b.ty.is_integer() || asym || kptr) || b.ty.size(&Default::default()) > 2 && !(std::env::var("NOLCLONG").is_err() && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 4) || b.name.starts_with('.') {
             continue;
         }
         if bad.contains(&k) {
@@ -14576,6 +14582,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
     }
     if std::env::var("DBGFIN").is_ok() { for l in body.iter() { match l { Line::Ins(o, a) => eprintln!("FIN\t{}\t{}", o, a), Line::Label(n) => eprintln!("FIN {}:", n), Line::Br(o, a, t) => eprintln!("FIN\t{}\t{} {}", o, a, t), _ => {} } } }
     if std::env::var("NOHELPX7").is_err() && !vars.contains(&7) && !vars.contains(&6) && (lvl1 || [0u8, 1, 2].iter().all(|w| vars.contains(w))) {
+        // (over a call of the program's own, only with RW0 and RW1 both
+        // locals': else the first of them free, as the allocator gives
+        // (NOHX7FREE; gold probe ag2_e f1, f2, ag2_f f3, ag2_c f1-f3))
+        let free01 = std::env::var("NOHX7FREE").is_err() && !(vars.contains(&0) && vars.contains(&1));
         let mut i = 0;
         while i < body.len() {
             let def = match &body[i] { Line::Ins(o, a) if o == "MOVW" && a.len() == 6 && a.starts_with("RW") && a.ends_with(", A") && a.as_bytes()[2] != b'3' => Some(a[..3].to_string()),
@@ -14594,7 +14604,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         Line::Label(_) | Line::Br(..) => break,
                         Line::Ins(o, a) => {
                             if o == "CALLP" && a.chars().next().map_or(false, |c| c.is_ascii_uppercase()) { helper = true; }
-                            else if o.starts_with("CALL") && std::env::var("NOHX7CALL").is_err() { helper = true; }
+                            else if o.starts_with("CALL") && std::env::var("NOHX7CALL").is_err() && !free01 { helper = true; }
                             else if o.starts_with("CALL") { break; }
                             if a.contains(&r) { end = Some(j); break; }
                             if a.contains("RW7") || a.contains("RW6") || a.contains("RL3") { break; }

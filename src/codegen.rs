@@ -21592,6 +21592,13 @@ impl<'a> Gen<'a> {
             // a byte read as the target type
             if let Some(m) = self.mem_operand(x) {
                 self.load_mem(&m, to);
+                // (a byte register local: its word extended as its own
+                // type, so extended again as the target's: an argument
+                // kept over a later one's call (NORVARGX; gold probe ag2_c
+                // f1-f4)
+                if matches!(m, Mem::Rv(_)) && std::env::var("NORVARGX").is_err() {
+                    self.emit0(if to.is_signed() { "EXT" } else { "ZEXT" });
+                }
                 return;
             }
             // (at a computed address too (NOBYTESX; ext tcp.c tcp_getstate,
@@ -39900,6 +39907,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 }
                 if let Some(y) = byte_retype(a, &a.ty, &self.m).filter(|_| sz == 1) {
                     self.ev(&y);
+                    // (a byte register local of the other signedness: its
+                    // word extended as its own type, so extended again as
+                    // the parameter's (NORVARGX; ext opentcp arp.c arp_find
+                    // `arp_send_req(i)`, gold probe ag2_a f1, f3, f5, ag2_b
+                    // f1-f5, f7))
+                    if std::env::var("NORVARGX").is_err() && self.level() >= 1 && matches!(&y.kind, ExprKind::Var(v) if { let b = v.borrow(); b.ty.is_integer() && b.ty.size(&self.m) == 1 && b.ty.is_signed() != a.ty.is_signed() }) && matches!(self.mem_operand(&y), Some(Mem::Rv(_))) {
+                        self.emit0(if a.ty.is_signed() { "EXT" } else { "ZEXT" });
+                    }
                 } else if let Some(x) = resign.filter(|x| !is_load(x) || matches!(x.kind, ExprKind::Member(_, _, _, Some(_)))) {
                     self.ev(x);
                     self.emit0(if a.ty.is_signed() { "EXT" } else { "ZEXT" });
