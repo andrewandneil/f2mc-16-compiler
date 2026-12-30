@@ -11184,7 +11184,17 @@ impl<'a> Gen<'a> {
             if let Some(kd) = kdefs.as_mut() { kd.extend(d.iter().copied()); }
         }
         // (a register set to a constant just before: its value known too)
-        let kset = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOOLK").is_err() && self.reg_vars.get(k).map_or(false, |r| {
+        // (not a pointer the loop steps: gold keeps the jump (NOOLKSTEP; gold
+        // probes p8 qe9 e1, e4, qf2 h4; e3, read only, not))
+        let lstep = |k: &*const std::cell::RefCell<crate::ast::Var>| -> bool {
+            if std::env::var("NOOLKSTEP").is_ok() || !unsafe { &**k }.borrow().ty.is_ptr() { return false; }
+            let mut h = false;
+            let mut f = |e: &Expr| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { h |= matches!(&strip_casts(l).kind, ExprKind::Var(v) if std::rc::Rc::as_ptr(v) == *k); });
+            crate::opt::each_expr(body, &mut f);
+            if let Some(st) = step { f(st); }
+            h
+        };
+        let kset = |k: &*const std::cell::RefCell<crate::ast::Var>| std::env::var("NOOLK").is_err() && !lstep(k) && self.reg_vars.get(k).map_or(false, |r| {
             let lim = self.init_at.unwrap_or(self.out.len()).min(self.out.len());
             let d = format!("VW{}, ", r);
             self.out[..lim].iter().rev().take_while(|x| !matches!(x, Line::Label(_) | Line::Br(..))).find(|x| matches!(x, Line::Ins(_, a) if a.starts_with(&d))).map_or(false, |x| matches!(x, Line::Ins(o, a) if o == "MOVW" && a[d.len()..].starts_with('#')))

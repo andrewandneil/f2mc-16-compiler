@@ -4634,3 +4634,13 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   its low byte by `MOV A, RWn`, which has no such form (E4535A). Now
   `MOVW A, RWn; ZEXT`. Found by behaviour tests csh1-csh3 (the checksum
   idiom); not from gold, no probe of its form there yet.
+- NOPMULSTEP (-O 1): a named pointer only stepped in a loop (`p++`,
+  `p += c`), never set there whole, is not weighted up as a pointer
+  temporary, unless a byte local is used in a loop (gold probes p8 qe9
+  e1/e4, qf2 h4, qf3 m1-m6, qf4 n1-n5; corpus md_rx_d `char i`; ext
+  arp_init, tcp: set whole in the loop, weighted).
+- NOOLKSTEP: a pointer set to a constant before a loop that the loop
+  steps still counts as another live local: the jump to the test kept
+  (gold e1, e4, h4; e3, only read: not).
+- Open: qf4 n3/n5 `p = (int *)ub` by A (gold `MOVW RW0, #_ub`); qe9 e3
+  (16), qf3 m5 (19): a pointer set to a constant only read in the loop.

@@ -12552,7 +12552,19 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let k = vkey(v);
             !fl.nodes.iter().any(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| if let ExprKind::Deref(q) = &y.kind { h |= mentions(q, k); }); h }))
         };
-        let fa = |v: &VarRef| !(std::env::var("NOFPMUL1").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&crate::ast::cur_model()) == 4) && !st_only(v) && !no_deref(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v)))) && !(std::env::var("NOPSMULAC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)));
+        // (a named pointer only stepped in a loop (`p++`, `p += c`), never
+        // set there whole: not weighted up, unless a byte local is used in
+        // a loop (NOPMULSTEP; gold probes p8 qe9 e1 e4, qf2 h4, qf3 m1-m6,
+        // qf4 n1-n5; corpus md_rx_d `char i`))
+        let pstep = |v: &VarRef| -> bool {
+            let k = vkey(v);
+            let in_loop = |f: &dyn Fn(&Expr) -> bool| fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k) && n.expr.map_or(false, |e| f(unsafe { &*e })));
+            std::env::var("NOPMULSTEP").is_err()
+                && in_loop(&|e| { let mut h = false; crate::ast::walk_expr(e, &mut |y| match &y.kind { ExprKind::IncDec(_, _, x) | ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), x, _) => h |= matches!(&strip_casts(x).kind, ExprKind::Var(z) if vkey(z) == k), _ => {} }); h })
+                && !in_loop(&|e| matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(z) if vkey(z) == k)))
+                && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.iter().any(|u| { let b = unsafe { &**u }.borrow(); !b.name.starts_with('.') && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 1 }))
+        };
+        let fa = |v: &VarRef| !(std::env::var("NOFPMUL1").is_err() && v.borrow().ty.is_ptr() && v.borrow().ty.size(&crate::ast::cur_model()) == 4) && !st_only(v) && !no_deref(v) && topnd(vkey(v)) && (v.borrow().name.starts_with(".cse") || std::env::var("NOPALLMUL").is_err() && !v.borrow().name.starts_with('.') && !pstep(v) && !(std::env::var("NOPMULD2").is_err() && fl.nodes.iter().any(|n| n.depth >= 2 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v)))))) && v.borrow().ty.is_ptr() && !(std::env::var("NOPMULC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !topuse(vkey(v)) && !(fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))))) && !(std::env::var("PSMUL").is_ok() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && (std::env::var("PSMULX").is_ok() || !across_call.contains(&vkey(v)))) && !(std::env::var("NOPSMULAC").is_err() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)));
         let pm: u64 = std::env::var("PSM").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
         let ps = |v: &VarRef| pm > 0 && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v)));
         // (a parameter's stand-in live across a call, or in a function with
