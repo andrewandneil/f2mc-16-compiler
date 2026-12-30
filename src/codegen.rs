@@ -594,6 +594,8 @@ pub struct Gen<'a> {
     off_cycle: std::collections::HashMap<*const Stmt, bool>,
     /// (the statement being put out: in a loop, on its cycle)
     on_cycle: bool,
+    // (the element under a member being addressed (NOARRBFOLD))
+    mb_base: bool,
     /// labels numbered in the late pass (placeholders), the count so far
     late_ph: u32,
     /// the last statement a `++g` (a switch on g may follow on its line)
@@ -934,6 +936,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             noelse_tail: Default::default(),
             off_cycle: Default::default(),
             on_cycle: false,
+            mb_base: false,
             late_ph: 0,
             pre_step: None,
             fld_pre: None,
@@ -20056,7 +20059,12 @@ impl<'a> Gen<'a> {
         // (a loop's test too, made outside its body (NOFOLDLTEST; gold probe
         // gl145 b4))
         let in_loop = self.f.as_ref().map_or(false, |f| f.conts.len() > self.exit_at.last().copied().unwrap_or(0)) || self.ltest && std::env::var("NOFOLDLTEST").is_err();
-        if std::env::var("NOFOLDLOOP").is_err() && !stf && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && in_loop && rv_index {
+        // (an element's own displacement under a member, `s.arr[i].y`: the
+        // array's offset folded into the symbol all the same, only the
+        // member's kept (NOARRBFOLD; gold probes pa6 ag6_c, ag6_d f6, ag6_e;
+        // ext can.c setup_can0))
+        let mbb = self.mb_base && std::env::var("NOARRBFOLD").is_err();
+        if std::env::var("NOFOLDLOOP").is_err() && !stf && !mbb && !(std::env::var("NOFOLD4").is_err() && self.level() >= 4 && self.fold_sz == 1) && in_loop && rv_index {
             return disp;
         }
         // (a long register's index after the symbol: the index first, the
@@ -20108,6 +20116,7 @@ impl<'a> Gen<'a> {
 
     fn address_operand(&mut self, e: &Expr) -> Mem {
         if std::env::var("DBGAO").is_ok() { eprintln!("AO {}", crate::opt::sx(e)); }
+        let mb_base = std::mem::take(&mut self.mb_base);
         self.fold_sz = e.ty.size(&self.m);
         // (optimized: a pointer register plus an index register less a
         // constant, nothing held: their sum into RW4, the constant's
@@ -21151,7 +21160,9 @@ impl<'a> Gen<'a> {
                     self.kaddr0_disp(disp as i64);
                     return Mem::AtA;
                 }
+                self.mb_base = mb_base;
                 let disp = self.fold_disp(disp);
+                self.mb_base = false;
                 if disp == 0 {
                     return Mem::AtA;
                 }
@@ -21241,7 +21252,9 @@ impl<'a> Gen<'a> {
                             self.far_member_small = e.ty.size(&self.m) <= 2 && !e.ty.is_struct()
                                 || e.ty.size(&self.m) == 4 && !e.ty.is_struct() && self.m.far_data && !self.fm_call && std::env::var("NOFMLONG").is_err();
                         }
+                        let mbs = std::mem::replace(&mut self.mb_base, true);
                         let m = self.address_operand(b);
+                        self.mb_base = mbs;
                         self.far_member_off = None;
                         self.adb_long = saved;
                         if fold && std::mem::take(&mut self.far_member_used) {
@@ -26968,6 +26981,20 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         }
         // (in a loop: stored through the row's register itself (NOCSBLOOPD;
         // gold probe cl m1-m3, m5))
+        // (an element's own displacement under a member, `s.arr[i].d`: in
+        // the MOVEA's symbol, only the member's offset left (NOARRBFOLD;
+        // gold probe pa6 ag6_l k1, k3, k4))
+        let di = match &l.kind {
+            ExprKind::Member(b, _, _, None) if std::env::var("NOARRBFOLD").is_err() => match &strip_casts(b).kind {
+                ExprKind::Deref(p) => split_disp(p).1.clamp(0, d.max(0)),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if di > 0 && !sym.contains(['+', '-']) {
+            self.emit("MOVEA", &format!("RW4, @VW{}+{}+{}", t, sym, di));
+            return Some(Mem::Reg(4, d - di));
+        }
         self.emit("MOVEA", &format!("RW4, @VW{}+{}", t, sym));
         Some(Mem::Reg(4, d))
     }

@@ -4780,3 +4780,24 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   the right (`(unsigned char)vw`, ag3_b b12); a byte member array past
   offset 0 (ag3_c c13, ag3_d d12, d13, ag3_f f3-f9); a float member
   array (ag3_d d5); `vs[i].b[1] |= 4` (ag3_j k5).
+- NOARRBFOLD (-O 1 up): a member of an element of a global's member
+  array, `s.arr[i].y` (`*(&s + i * k + 32)` under the member): the
+  array's own offset folded into the symbol (`ADDW A, #_s+32`, `MOVEA
+  RW4, @RWn+_s+32`), only the member's offset left as the displacement,
+  also in a loop where NOFOLDLOOP keeps it (a plain `s3.q[i]` keeps the
+  whole offset there as before) (pa6 ag6_c, ag6_d f6/f8, ag6_e f1-f7,
+  ag6_l k1, k3, k4; ext can.c setup_can0/1 closer, still the allocator's
+  RW7). Triage of the 165 ext -O 1 misses (pa6 fd3.txt): 27 register or
+  frame-slot names only, about 40 a parameter or global address loaded
+  at entry, about 30 a local spilt to the frame, the rest mixed (a few
+  line records, two branch lengths). Open leads: an element read again
+  and dereferenced, `if (t[i]) { if (*t[i] > 0) (*t[i])--; }` (ext
+  Timer.c TimerService): gold keeps the element's value `t[i]` in a
+  register, not the scaled index (ag6_f, ag6_g f1, f4, f8); a long
+  element stored as a constant then read, `w[i] = 1; g = w[i]`: gold
+  reuses the constant (an int element is read again) (ag6_m m1, m3,
+  m6); a long element read at a kept row: gold `MOVEA RWn, @RWn+_w;
+  MOVL A, @RWn` (ag6_l, ag6_m m4); `if (c() != 0) break;` in a switch
+  arm: gold drops the break's line where we keep it (ag6_h, ag6_j) but
+  keeps it in a loop when the arm ends in a return (ag6_i f3, ext tcp.c
+  tcp_poll).
