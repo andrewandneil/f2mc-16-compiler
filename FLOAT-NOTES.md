@@ -4480,3 +4480,17 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
 - NOPSWALK widened: an index stepped in place beside a hoisted address
   (`pos + 1`) counts as a step; a compared byte local still blocks it only
   when stepped once (qv v4 is still open).
+- Lead, loop-depth weights (patch kept as scratchpad wdlin.patch; gold
+  probes p8 qa1-qa5, qx, qy, qz): for named locals, gold weighs a reference
+  two loops deep at about twice one loop deep, not ten times (a2, a4, c1-c5,
+  d3, d4, e1, e4, e5 all fit 10 x depth). But in corpus af.c
+  af_demote_freq the stand-in `v`, read two loops deep, outranks `j` as
+  10^depth says. Linear for every variable: ext O1 +1, KSIZE +1, O3 -1 (ser
+  main), corpus -2 (af). Linear for named locals only: worse (asciitohex
+  lost everywhere, corpus -4). Not adopted; the real rule is still unknown.
+  Also seen: gold CSEs `i + add` across an inner loop's statements (qz),
+  and leaves RW7 unoffered in HighDensPageWrite (qx x1).
+- NOFPBOTH (-O 1): the far-pointer-first rule (fpn before tl) is not
+  applied between two far pointers (a parameter's stand-in and a named
+  one); their weights decide (ext bootloader.c erase). At -O 3 and above
+  gold keeps the old order (RamRead/write), so -O 1 only.

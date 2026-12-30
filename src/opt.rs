@@ -12167,8 +12167,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if ctf(b.1) && !ctf(a.1) { return std::cmp::Ordering::Greater; }
         if lvbo(a.1, b.1) { return std::cmp::Ordering::Less; }
         if lvbo(b.1, a.1) { return std::cmp::Ordering::Greater; }
-        if fpn(a.1) && tl(b.1) { return std::cmp::Ordering::Less; }
-        if fpn(b.1) && tl(a.1) { return std::cmp::Ordering::Greater; }
+        // (not between two such: a far pointer parameter's stand-in and a
+        // named far pointer by their weights (NOFPBOTH; ext bootloader.c
+        // erase, `sector_adr` read in loops, `seq_AAAA` in straight code))
+        let both = std::env::var("NOFPBOTH").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && fpn(a.1) && fpn(b.1);
+        if !both && fpn(a.1) && tl(b.1) { return std::cmp::Ordering::Less; }
+        if !both && fpn(b.1) && tl(a.1) { return std::cmp::Ordering::Greater; }
         // (a named local's reads through a kept product of it: counted)
         let csbx = |v: &VarRef| -> u64 {
             let k = vkey(v);
