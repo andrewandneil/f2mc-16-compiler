@@ -27,6 +27,9 @@ pub struct Opts {
     /// -O 0: a signed int constant made a far pointer kept a conversion
     /// (NOFPKSIGN)
     pub o0_fpk: bool,
+    /// -O 0: a near pointer constant made an int kept a conversion
+    /// (NOKPTRINT)
+    pub o0_kpint: bool,
     /// The library's functions known (-K LIB, -K SPEED, -O 4 without -K
     /// SIZE; gold u80 b1): a function defined as `strlen` returns an
     /// unsigned int (NOSTRLENRET)
@@ -2102,6 +2105,12 @@ impl<'a> Parser<'a> {
                     // (-O 0: a signed int constant made a far pointer kept a
                     // conversion (NOFPKSIGN; gold probe fp g1, g5))
                     if self.o.o0_fpk && matches!(e.kind, ExprKind::Const(k) if k > 255 && k <= 32767) && e.ty.is_integer() && e.ty.is_signed() && e.ty.size(&self.o.model) == 2 && ty.is_ptr() && ty.is_far_ptr(&self.o.model) {
+                        return self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
+                    }
+                    // (-O 0: a near pointer constant made an int kept a
+                    // conversion (NOKPTRINT; gold probe p8 qfb e7; corpus
+                    // 9.67 candrv.c isr_v11))
+                    if self.o.o0_kpint && matches!(e.kind, ExprKind::Const(_)) && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.o.model) && ty.is_integer() && ty.size(&self.o.model) == 2 {
                         return self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
                     }
                     if crate::codegen::fid_cast(&ty, &e, &self.o.model) {

@@ -4680,3 +4680,15 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   number (gold probes p8 qfd g1-g10, qfe h1-h16 at -O 0 and -O 1; 9.67
   cannm.c nm_timers). Open (qfe at -O 1): the line again before such an
   operand made DWBNZ or INCW; `(w = w - 1) == 0` not made DWBNZ.
+- NOSEPTR0 (-O 0): `*d = v`, d in the frame or a global, v stepping or
+  setting something (no call): d into RW0 first, v after, stored through
+  it (gold probe p8 qff k1-k9; 9.67 candrv.c can_unused_copy). Open: k7
+  `*d = s[i++]` (s into RW1 too, i++ in RW4).
+- NOASMLONG: a branch over an inline instruction long (the original
+  knows no size for it; qfg a1-a5, qfh b1-b4, either level; 9.67
+  can_int_disable). Open: -O 1, two or more `__asm` closing an if's
+  block: the line again before its label (qfg a2-a4).
+- NOKPTRINT (-O 0): `(unsigned int)(vu16 *)0x3A00` kept a conversion by
+  the parser, stored through A (qfb e7). 9.67 now 1874/1875 (open:
+  candrv isr_v11 orderings; the
+  `._FILE` order in rpt.c, timer.c).

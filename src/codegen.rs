@@ -30741,6 +30741,22 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         if again { self.ev(&v); } else { self.emit("MOVW", &format!("A, RW{}", k)); }
                         return;
                     }
+                    // (-O 0, a value stepping or setting something: the
+                    // pointer first, in RW0 (NOSEPTR0; gold probe p8 qff
+                    // k1, k3-k5, k7, k8; corpus 9.67 candrv.c can_unused_copy))
+                    if self.level() == 0 && !want && self.rt == 0 && disp == 0 && sz <= 2 && !pb.ty.is_far_ptr(&self.m) && !self.m.far_data && !io_rd && !has_call(r) && std::env::var("NOSEPTR0").is_err()
+                        && matches!(self.mem_operand(pb), Some(Mem::Frame(_) | Mem::Sym(..)))
+                        && { let mut se = false; crate::ast::walk_expr(r, &mut |x| se |= matches!(x.kind, ExprKind::IncDec(..) | ExprKind::Assign(..))); se }
+                    {
+                        let m = self.mem_operand(pb).unwrap();
+                        self.use_reg(0);
+                        self.emit("MOVW", &format!("RW0, {}", m.fmt()));
+                        self.rt = 1;
+                        if sz == 1 { self.ev_narrow(r, &ty); } else { self.ev(r); }
+                        self.rt = 0;
+                        self.store_mem(&Mem::Reg(0, 0), &ty);
+                        return;
+                    }
                     if !(want && std::env::var("NOPTRWANT").is_err()) && disp == 0 && sz <= 2 && self.mem_operand(pb).is_some() && !pb.ty.is_far_ptr(&self.m) && !io_rd {
                         // value, then address: MOVW @AL, AH (no long form)
                         // (-O 0 too, a long narrowed (NOLNAR0; gold probe zx z1, z2, z4))
@@ -34640,6 +34656,13 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // A, its low word stored (NOLKPTR; ext global.c InitProgrammVar,
         // gold probe pk k1, k3-k5, k7-k10, pk2; also a negative one))
         if sz == 2 && self.level() == 0 && r.ty.is_ptr() && const_of(r).is_some_and(|k| !(0..=0xFFFF).contains(&(k as i32))) && std::env::var("NOLKPTR").is_err() {
+            self.ev(r);
+            self.store_mem(m, ty);
+            return;
+        }
+        // (-O 0: a near pointer constant made an int: through A
+        // (NOKPTRINT; gold probe p8 qfb e7; corpus 9.67 candrv.c isr_v11))
+        if sz == 2 && self.level() == 0 && std::env::var("NOKPTRINT").is_err() && matches!(&r.kind, ExprKind::Cast(y, _) if y.ty.is_ptr() && matches!(y.kind, ExprKind::Const(_))) && r.ty.is_integer() {
             self.ev(r);
             self.store_mem(m, ty);
             return;
@@ -42238,6 +42261,7 @@ fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
         let mut addr = vec![0u32; n + 1];
         let mut labels: HashMap<&str, u32> = HashMap::new();
         let mut a = 0u32;
+        let asm_long = std::env::var("NOASMLONG").is_err();
         for (k, l) in lines.iter().enumerate() {
             addr[k] = a;
             a += match l {
@@ -42260,6 +42284,10 @@ fn relax0(lines: Vec<Line>, opt: bool) -> Vec<Line> {
                     labels.insert(name.as_str(), a);
                     0
                 }
+                // (an inline instruction: its size unknown to the original,
+                // a branch over it long (NOASMLONG; gold probes p8 qfg a1-a5,
+                // qfh b1-b4; corpus 9.67 candrv.c can_int_disable))
+                Line::Raw(t) if asm_long && t.starts_with('\t') && !t.starts_with("\t.") && !t.starts_with("\tBRA\tL_") => 128,
                 _ => 0,
             };
         }
