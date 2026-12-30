@@ -11717,6 +11717,26 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (a long row kept from inside a statement: live beside whatever else
+    // that statement reads, as the rest of it may read that after it is
+    // set (NOLCINTRA; wrong code before: COMPACT `ti[i] = gb = r * 2;
+    // p->a = tb[i]`, the row in RL0 over r's RW0; callgen c16845))
+    if std::env::var("NOLCINTRA").is_err() {
+        // (set in a store's target, read on its right, made after it)
+        let mut pairs: Vec<(VKey, VKey)> = vec![];
+        for b in [body] {
+            each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, r) = &x.kind {
+                let mut ks = vec![];
+                crate::ast::walk_expr(l, &mut |y| if let ExprKind::Assign(None, t, _) = &y.kind { if let ExprKind::Var(v) = &strip_casts(t).kind { if &*v.borrow().name == ".lc" { ks.push(vkey(v)); } } });
+                if ks.is_empty() { return; }
+                crate::ast::walk_expr(r, &mut |y| if let ExprKind::Var(v) = &y.kind { for k in &ks { if vkey(v) != *k { pairs.push((*k, vkey(v))); } } });
+            }));
+        }
+        for (k, o) in pairs {
+            inter.insert((k, o));
+            inter.insert((o, k));
+        }
+    }
     // (a statement's kept row sum: no register of any other local's
     // (NOCSBRSUMI))
     if std::env::var("NOCSBRSUMI").is_err() {
@@ -12064,8 +12084,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let Some(e) = n.expr else { return 0 };
             let e = unsafe { &*e };
             let mut c = 0;
+            // (`k + K` beside a hoisted address: k stepped in place, as
+            // `INCW` (gold probe p8 qv v4; not qw w1, a displacement))
+            let mut lh = false;
+            crate::ast::walk_expr(e, &mut |y| lh |= matches!(&y.kind, ExprKind::Var(v) if &*v.borrow().name == ".lh"));
             crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                ExprKind::Bin(BinOp::Add, x, kk) if lh && const_val(kk).is_some() && matches!(&strip_casts(x).kind, ExprKind::Var(v) if vkey(v) == k) => c += 1,
                 ExprKind::IncDec(_, _, x) | ExprKind::Assign(Some(_), x, _) if matches!(&strip_casts(x).kind, ExprKind::Var(v) if vkey(v) == k) => c += 1,
+                // (`x = x + 1`, a stepped index made so (qv v4))
+                ExprKind::Assign(None, x, r) if matches!(&strip_casts(x).kind, ExprKind::Var(v) if vkey(v) == k) && { let mut m = false; crate::ast::walk_expr(r, &mut |z| m |= matches!(&z.kind, ExprKind::Var(v) if vkey(v) == k)); m } => c += 1,
                 _ => {}
             });
             c
@@ -12079,7 +12106,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         if cands.len() == 1 && rmw(cands[0]) >= 1 {
             let p = cands[0];
             let rp = rmw(p);
-            let others_ok = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && vkey(x) != p && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).all(|x| x.borrow().ty.size(&Default::default()) == 1 && (test(vkey(x)) || rmw(vkey(x)) < rp));
+            let others_ok = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && vkey(x) != p && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).all(|x| x.borrow().ty.size(&Default::default()) == 1 && (test(vkey(x)) && rmw(vkey(x)) <= 1 || rmw(vkey(x)) < rp));
             if others_ok { Some(p) } else { None }
         } else { None }
     } else { None };
@@ -12090,6 +12117,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let nl = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) };
             if vkey(a.1) == p && nl(b.1) { return std::cmp::Ordering::Less; }
             if vkey(b.1) == p && nl(a.1) { return std::cmp::Ordering::Greater; }
+        }
+        // (two kept addresses of the same weight, both kept over calls, set
+        // in straight code: the one set first first (NOCSEFIRST; ext
+        // appLED.c main, init's statics' memsets inlined))
+        if std::env::var("NOCSEFIRST").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+            let ca = |v: &VarRef| &*v.borrow().name == ".cse" && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && v.borrow().ty.is_ptr();
+            let d0 = |v: &VarRef| !fl.nodes.iter().any(|n| n.depth >= 1 && (n.defs.contains(&vkey(v)) || n.uses.contains(&vkey(v))));
+            if ca(a.1) && ca(b.1) && w.get(&vkey(a.1)) == w.get(&vkey(b.1)) && d0(a.1) && d0(b.1) {
+                let first = |k: VKey| fl.nodes.iter().position(|n| n.defs.contains(&k)).unwrap_or(usize::MAX);
+                let (fa, fb) = (first(vkey(a.1)), first(vkey(b.1)));
+                if fa != fb { return fa.cmp(&fb); }
+            }
         }
         {
             let c = |v: &VarRef| lhcp.contains(&vkey(v));

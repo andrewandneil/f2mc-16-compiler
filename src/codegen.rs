@@ -58,6 +58,9 @@ pub enum Space {
 }
 
 thread_local! {
+    static BUMP_FROM: std::cell::RefCell<Vec<(usize, usize)>> = std::cell::RefCell::new(Vec::new());
+}
+thread_local! {
     /// The slot a ?: stored through a pointer keeps that pointer in.
     static COND_SP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -2103,12 +2106,24 @@ impl<'a> Gen<'a> {
     /// The next work register: RW2 and RW3 (the frame pointer) are
     /// skipped, RW1 is followed by RW4.
     fn bump(&mut self, n: usize) {
+        let x = self.rt;
         self.rt += n;
         if (2..4).contains(&self.rt) {
             self.rt += 2;
         }
+        // (from RW2 or RW3, as argument registers start: not undone by the
+        // sum below, so remembered (NOBUMPREST; wrong code before: -K SPEED
+        // `helper_sum(a0[k % 2], 3)`, the address made in RW4, RW2 pushed;
+        // localgen l16974))
+        if (2..4).contains(&x) && std::env::var("NOBUMPREST").is_err() {
+            BUMP_FROM.with(|m| m.borrow_mut().push((x, self.rt)));
+        }
     }
     fn unbump(&mut self, n: usize) {
+        if let Some((x, _)) = BUMP_FROM.with(|m| { let mut m = m.borrow_mut(); if m.last().map_or(false, |&(_, y)| y == self.rt) { m.pop() } else { None } }) {
+            self.rt = x;
+            return;
+        }
         self.rt -= n;
         if (2..4).contains(&self.rt) {
             self.rt -= 2;

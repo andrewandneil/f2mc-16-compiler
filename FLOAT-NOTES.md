@@ -4465,3 +4465,18 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   gold probe p8 qu u1-u5): gold gives an inlined function's parameter
   copy RW5 when its result goes to RW4, and splits the outer parameter's
   range around the inline (u5: f in RW5 up to the inline, RW1 after).
+- WRONG CODE fixed, NOLCINTRA: a long row (`.lc`) set inside a store's
+  target now interferes with what the store's right side reads. Before,
+  COMPACT `ti[i] = gb = r * 2; p->a = tb[i]` put the row in RL0 over r's
+  RW0, so gb got i*2 (callgen c16845; on master too).
+- WRONG CODE fixed, NOBUMPREST: `bump` from RW2/RW3 (where argument
+  registers start) skips to RW5, and `unbump` came back to RW4, not RW2.
+  Under -K SPEED, `helper_sum(a0[k % 2], 3)` made the address in RW4 and
+  pushed RW2 (localgen l16974; on master too). Such bumps are now recorded
+  and undone exactly.
+- NOCSEFIRST (-O 1): two kept addresses of the same weight, both over
+  calls and both outside loops: the one set first ranks first (ext appLED.c
+  main).
+- NOPSWALK widened: an index stepped in place beside a hoisted address
+  (`pos + 1`) counts as a step; a compared byte local still blocks it only
+  when stepped once (qv v4 is still open).
