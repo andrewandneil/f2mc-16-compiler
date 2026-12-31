@@ -5483,3 +5483,94 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   then carried in A); h2 (a dead index register reused in place); a
   frame element read twice (gold keeps `i + 1`); `g += b[x()]` (g kept
   over the call in RW0, c18); `ps[i].n` (c24).
+- -O 3 label numbering, continued (pa24). NOMIXCH (-O 3 up, not -K
+  SIZE): a rotated while's mixed test (`g && (g2 || g3)`, `(g && g2) ||
+  g3`) takes, in the first pass, two labels per operator whose first
+  operand is a chain and one fewer otherwise (the saving taken before
+  the next function's case labels, else a label was named twice, mgd
+  m336); late, those operators' labels are numbered before the guard,
+  nested chains none more, and the line marked again before a right
+  operand after a chain (ag24_h-k, ag24_ay, pa17 ag17_r 12, 13, ag17_s
+  12, 13, ag17_y 5). NOWDBLAB: late, an if/else in a while or for body
+  whose then arm breaks (THBRKNE) or whose else is a bare break
+  (ELBRKNOL) takes a label more, after the first loop's top when the
+  else arm holds a loop (NOWDBLOOP) (ag24_b-g, ag24_y, ag24_z, pa21
+  ag21_i 2, 3, 8, ag21_j 2, 3, 6). In a do body gold numbers the
+  break's label again at the body's end instead (ag24_q, ag24_u, ag24_e
+  2, 3): written but left off unless NOWDBDO is set, ext D1Ware.c
+  OWSearch (a label over at its do's start, its code not gold's)
+  coming out worse. NOWFBEXIT: a guarded while with a break, its exit
+  renamed to the label numbered after the bottom test. NOORLPSP: the
+  NOLOREX label of an `||` if with a loop in its then arm only when
+  the `||`'s second takes a spare (ag24_aa-ac, corpus code.c). NOANDXLM:
+  NOANDXL's no-label rule not when the second test reads memory the
+  first does not (ag24_ag, ag24_ah, ag24_ai; corpus misc.c keeps it for
+  `*p >= a && *p <= b`). NOCONTSW: a continue inside a switch counts as
+  the loop's (ag21_i 7 made late); NOCSCONT: late, a case whose arm is
+  a bare continue takes the continue's label, none of its own. Ext:
+  CAN.asm onCANTransmit/Receive, sdo.c sendSDO, SDOmGR, proceedSDO at
+  -O 4 and -K SPEED, timers.c decrement_timers better; sdo.c SDOmGR and
+  proceedSDO at -O 3 worse (846 and 2264 diff lines from 830 and 2216):
+  the file's first pass is four labels short in SDOmGR (its code not
+  gold's at -O 3, the same with or without these rules) and the late
+  offset, made uniform by the sendSDO fix, no longer happens to line
+  up. Left: gold does not fold `if (a && b) break;` (nor `||`) into
+  the chain's last branch when the break has a line of its own (`BEQ
+  else; BRA brk`), even at -O 1 (ag24_ar, ag24_as); a for's mixed test
+  (ag24_k 7); a do's mixed test made late (ag24_k 9); a do's
+  `if (g) break;` without else, its exit numbered last (ag24_b 8,
+  ag24_q 4); gold dropping a last `if (c) continue;` (ag21_f 6, ag21_d
+  2: its labels still numbered, one at -O 0 and -O 1, two at -O 3,
+  and not dropped at -O 0 when the arm is a block); dead code after a
+  `while (1)` with a continue (ag21_e 2); write_MHX_com_R,
+  ObrCmd_R and bootloader.c unchanged, not reached.
+- Register choices left as "allocator" (pa26). NOCEVBYTE (-O 1 up): the
+  one named register local a byte used in a loop, beside it only an
+  element's kept pointer value (`.cev`, the NOELVAL temporary, read
+  through) and a kept test value: the `.cev` first (RW0), the byte RW1,
+  whatever their weights (ag26_e e4-e6, ag26_f f3, f4, f6, f8, ag26_h,
+  ag26_i, ag26_j; not with a second named register local, h1, i6, j4,
+  m2, nor a word counter, f5, g3; ext Timer.c TimerService at every
+  level). NOCTWCEV (-O 1 up): NOCTWLOW's test value first not when the
+  pointer beside it is a `.cev`: then it comes last (`if (pt[i]) if
+  (*pt[i] > 0) (*pt[i])--;`, ag26_k k5, ag26_a a1-a3, ag26_e e1-e3,
+  byte or word counter). NOP54CNT (-O 1 up): finalize_regs's pair moved
+  off RW4/RW5 (a shift's R0) in RW4's order, not RW5's first for its
+  covering run, when RW5 holds two locals or more one after another
+  (`as2 = ch`) and RW4 one heavier than each (ag26_q q1, ag26_r r5, ext
+  system.c hextoascii; RW5's one local covering stays first: corpus
+  tuner_am_as_add, lcd_put_xcd_time; r1 left). Ext before/after, exact
+  functions: O1 611/780 -> 614, O3 528 -> 531, -K SIZE 582 -> 585, O4
+  508/764 -> 511, -K SPEED 508 -> 511, O0 846/846; nothing worse.
+  Register-only ext diffs (registers masked equal) after: O1 11 (InitNDD,
+  NE2000WriteEthernetHeader, tcp_poll, the rest ._FPARAM lines of the
+  next function's parameter), O3 18, -K SIZE 23, O4 24, -K SPEED 24.
+  Probed and left: the byte counter against any word temporary or named
+  pointer follows no weight gold shows (j2: a byte counter read eight
+  times still after a `.cev` of weight 20; l1: a word counter before a
+  named pointer, k4 a byte one after it); nested byte counters (ag26_o
+  o1, o2 against o3, o4: one more store of i turns the order; InitNDD);
+  NE2000WriteEthernetHeader (a signed byte counter after a frame
+  pointer stand-in once that is read twice more, t1 against t6, not a
+  word counter, t2). `x = (L op= r); use(x)` (pa23 t1, ag26_b, ag26_c,
+  ag26_d): gold gives x no home (`A, 0`) wherever its uses lie in the
+  statements straight after it, even across calls and a later `x = 5`
+  (b7, c1, c11, d4-d10), the compound's own value register serving as
+  x (RW1 beside the index's RW0); x a register local only when read in
+  a loop or an if's arm (c2, c14): not started (the codegen's value
+  temporary would have to be x's register). Wrong code found by the
+  runtime test, COMPACT and LARGE (far data): NOCTWIDE (every level) a
+  ?:'s value kept in a frame temporary, long or far pointer, an arm a
+  word (`st.t[k] = c ? 0 : &v[k]`, the null pointer's 0): the arm now
+  widened (ZEXTW, EXTW for a signed integer) before the MOVL, which
+  stored what MOVN had pushed into AH as the high word; NOLRBCOND (-O 1
+  up) lrow_base's kept widened local (`.lc`) not made when the local is
+  reached in a ?:'s arm or the right of && / ||: it was set in one arm
+  and read unset after the join on the other path (`p = k == 3 ? 0 :
+  &tv[k]; st.t[k] = p;`). Both were in master already. No corpus
+  (MEDIUM, small, compact, large), r955, r967, mod or ext function
+  changed by them. Runtime tests pa26 rt/ag26_rt.c and rt/ag26_ct.c in
+  four models at six levels. Left: at -O 0 gold widens such an arm by
+  ZEXTW where a direct store gives ours EXTW (`gp = k ? 0 : &v[k]`,
+  rt/d3.c n1; the same value), and gold stores the ?: arms straight to
+  the element with no frame temporary (rt/d2.c m2).

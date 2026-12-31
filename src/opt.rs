@@ -4414,6 +4414,8 @@ fn switch_leaves(b: &mut Stmt, out: &mut Vec<*mut Expr>, line: &mut u32) -> bool
 thread_local! {
     /// per variable, the stores merged into one past a join (less one)
     pub static SUNK_W: std::cell::RefCell<std::collections::HashMap<VKey, u64>> = Default::default();
+    /// (the weights of the locals the allocator gave RW4 and RW5 (NOP54CNT))
+    pub static REG45_W: std::cell::RefCell<(Vec<u64>, Vec<u64>)> = Default::default();
     /// switch temporaries: the variable, its switch's value, its reads
     pub static SW_TMP: std::cell::RefCell<Vec<(VKey, *const Expr, u64)>> = Default::default();
     /// locals switched on with no register: a register copy compared (SWFRAME)
@@ -11287,6 +11289,7 @@ pub fn allocate_w(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashS
 }
 
 fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
+    REG45_W.with(|m| *m.borrow_mut() = Default::default());
     let mut lv_r0: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOLVR0").is_err() {
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
@@ -12594,7 +12597,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (a bit-field store's pointer put aside: before the logical value
     // (NOLOGTMPP0; gold probe cq c3, d3, ext appLED))
     let lqb = |v: &VarRef| std::env::var("NOLOGTMPP0").is_err() && LQ_BF.with(|m| m.borrow().contains(&vkey(v)));
-    let ctw = |v: &VarRef| std::env::var("NOCTWLOW").is_err() && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)));
+    // (not where the pointer is an element's kept value, `.cev`: the test
+    // value then last, after the counter (NOCTWCEV; gold probes pa26
+    // ag26_k k5, ag26_a a3))
+    let ctwcev = |x: &VarRef| std::env::var("NOCTWCEV").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && &*x.borrow().name == ".cev";
+    let ctw = |v: &VarRef| std::env::var("NOCTWLOW").is_err() && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)) && !ctwcev(x));
     // (a kept local address against another: the one live across more
     // calls on every path first, a named local on a tie (NOCLAORD; gold
     // probes gl55, gl56, gl57))
@@ -13594,6 +13601,29 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     if std::env::var("NOSWV").is_err() && swt.is_empty() {
         switch_rw0_vars(body, &mut sw0);
     }
+    // (-O 1 up: the one named register local a byte used in a loop, an
+    // element's kept pointer value (`.cev`, read through) beside it: the
+    // value first, the byte after it, whatever their weights (NOCEVBYTE;
+    // gold probes pa26 ag26_e e4-e6, ag26_f f3, f4, f6, f8, ag26_h h2, h4,
+    // h7, ag26_i, ag26_j j1-j3; not with a second named one, h1, i6, j4,
+    // nor a word counter, f5; ext Timer.c TimerService))
+    if std::env::var("NOCEVBYTE").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 {
+        let named: Vec<&VarRef> = order.iter().map(|(_, v)| *v).filter(|v| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) }).collect();
+        if named.len() == 1 && live.iter().all(|v| { let b = v.borrow(); !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) }) {
+            let i = named[0];
+            let ik = vkey(i);
+            let bt = { let b = i.borrow(); b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 1 };
+            let inloop = fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&ik) || n.defs.contains(&ik)));
+            let cev = |v: &VarRef| { let b = v.borrow(); &*b.name == ".cev" && b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 } && inter.contains(&(ik, vkey(v)));
+            // (a kept test value read through it may follow: after the byte, k5)
+            let pos = |k: VKey| order.iter().position(|(_, x)| vkey(x) == k);
+            let others_ok = order.iter().all(|(_, v)| vkey(v) == ik || cev(v) || &*v.borrow().name == ".ct" && pos(ik) < pos(vkey(v)));
+            if bt && inloop && others_ok && order.iter().any(|(_, v)| cev(v)) {
+                let (c, r): (Vec<_>, Vec<_>) = order.drain(..).partition(|(_, v)| cev(v));
+                order = c.into_iter().chain(r).collect();
+            }
+        }
+    }
     let mut out: std::collections::HashMap<VKey, u8> = Default::default();
     let mut longs: std::collections::HashSet<VKey> = Default::default();
     let mut fplongs: std::collections::HashSet<VKey> = Default::default();
@@ -13981,7 +14011,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (NOLOGTMPP0; gold probe cq d4, d5))
         // (a member's kept test value, a pointer kept low too: low, first
         // (NOCTWLOW; gold probe rx y2-y4))
-        let ctwl = std::env::var("NOCTWLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)));
+        let ctwl = std::env::var("NOCTWLOW").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && CTW.with(|m| m.borrow().contains(&vkey(v))) && live.iter().any(|x| !Rc::ptr_eq(x, v) && deref0.contains(&vkey(x)) && !(std::env::var("NOCTWCEV").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && &*x.borrow().name == ".cev"));
         let regs: &[u8] = if ctwl { &[0, 1, 2, 6, 7] } else { regs };
         // (a kept test value read through a pointer variable at no
         // displacement: low, the pointer read into the next (NOCTD0; gold
@@ -14588,6 +14618,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
     }
     BLT_REGS.with(|m| *m.borrow_mut() = blt.iter().filter_map(|k| out.get(k).copied()).collect());
+    // (the weights of the locals given RW4 and RW5, for finalize_regs's
+    // order of the pair (NOP54CNT))
+    REG45_W.with(|m| *m.borrow_mut() = (out.iter().filter(|(_, r)| **r == 4).map(|(k, _)| w.get(k).copied().unwrap_or(0)).collect(), out.iter().filter(|(_, r)| **r == 5).map(|(k, _)| w.get(k).copied().unwrap_or(0)).collect()));
     if let Ok(f) = std::env::var("DBGFORCE") {
         for kv in f.split(',') {
             let mut it = kv.split('=');
@@ -15793,6 +15826,14 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 let depth = |w: u8| body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(w)))).map(|(i, _)| loops.iter().filter(|(a, b)| *a <= i && i <= *b).count()).max().unwrap_or(0);
                 depth(4) > depth(5)
             });
+            // (-O 1 up: not when RW5 holds two locals or more one after
+            // another, RW4 one, heavier than each as the allocator weighed
+            // them: RW4's first (NOP54CNT; gold probes pa26 ag26_q q1, ag26_r
+            // r5, ext system.c hextoascii; not RW5's one local whose run
+            // covers, corpus tuner_am_as_add, lcd_put_xcd_time))
+            let (w4, w5) = REG45_W.with(|m| m.borrow().clone());
+            if std::env::var("DBGP54").is_ok() && pend5 { eprintln!("P54W {:?} {:?}", w5, w4); }
+            let rev = rev && !(std::env::var("NOP54CNT").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && w4.len() == 1 && w5.len() >= 2 && w5.iter().all(|x| *x < w4[0]));
             // (or RW5's set once, then only read, and RW4's not: RW5's
             // first (NOP54ONCE; gold probe lh2 h8))
             let once = |w: u8| body.iter().filter(|l| matches!(l, Line::Ins(o, x) if x.starts_with(&format!("VW{}, ", w)) || (o.starts_with("INC") || o.starts_with("DEC")) && *x == format!("VW{}", w))).count() == 1;
@@ -20768,6 +20809,20 @@ pub fn cse_lrow(body: &mut Stmt) -> Vec<VarRef> {
             false
         });
         let (key, vk, ty) = key?;
+        // (not a widened local reached in a ?:'s arm or the right of && or
+        // ||: kept there, it was read unset on the other path (NOLRBCOND;
+        // wrong code was: `p = k == 3 ? 0 : &tv[k]; st.t[k] = p;` far data,
+        // -O 1 up, pa26 rt/ag26_ct.c m3))
+        if std::env::var("NOLRBCOND").is_err() {
+            let ecount = |e: &Expr| { let mut n = 0; let mut e2 = e.clone(); walk_mut(&mut e2, &mut |x| { if let Some(w) = base_of(x) { n += (sx(w) == key) as usize; } false }); n };
+            let mut hit = false;
+            crate::ast::walk_expr(&e1, &mut |x| match &x.kind {
+                ExprKind::Cond(_, a, b) => hit |= ecount(a) + ecount(b) > 0,
+                ExprKind::Bin(BinOp::LAnd | BinOp::LOr, _, r) => hit |= ecount(r) > 0,
+                _ => {}
+            });
+            if hit { return None; }
+        }
         // (the first row a scaled one: a byte table's first, not (NOLROWB1))
         if std::env::var("LROWB1").is_ok() {
             let mut scaled = false;
