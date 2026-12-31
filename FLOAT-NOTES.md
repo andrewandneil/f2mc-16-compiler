@@ -5651,3 +5651,41 @@ too, its count by DIVW (ag28_d k3); unsigned-`i < n - 1` loops (ag28_f).
   line of the body (RW0 left in the list), and panicked. It is now skipped,
   as there is nothing to move. Output of every file that compiled before is
   unchanged. Found by callgen c18320 (ca68 batch).
+## -O 1 values of locals met again (2026-12-31, agent 31)
+
+Probes pa31 ag31_a-i. Of the 162 ext functions with code differences at
+-O 1, the first differing hunk (registers masked) is: which locals and
+parameters get registers, entry copies, frame layout 74; register
+choice only (mostly the next function's ._FPARAM lines, three a DTB:
+prefix from another register) 26; kept global addresses (`.g`) 20;
+common values 10; compare, branch and loop forms 8; address making and
+indexing 8; a value carried in A or read back 7; widening forms 3; line
+records 2; call argument order 2; operand order 2.
+- NOARCSE (-O 1, -O 3, -K SIZE; avail.rs cse_arith): gold keeps a value
+  worked out from locals and parameters alone (none address-taken or
+  volatile; a far pointer cast to an integer too) and constants by + - *
+  & | ^ << >> ~ and casts, met again in a later statement, an if's arm
+  or a later call's argument, its variables unwritten between, in a
+  temporary set where it is first met; calls and stores through
+  pointers between do not matter (ag31_c c2, c3, c5, c6, c8, c15, c16,
+  ag31_e e2, e6, e8, e10, e12, e14, e16; written out by hand as a local
+  the same code, ag31_d). A product's operands and a call's arguments
+  are set ahead of the statement (c4, e10). Not: a plain store's whole
+  right side (gold carries it in A, or reads the stored global back:
+  c1, c13, e1, e3, e13), twice in one statement (e4), a global in it
+  (e11), into a loop from outside it (gold hoists it, e7), inside an
+  address, `~v` alone (ext CAN.c onCANTransmit: `t = R; R &= ~t; b &=
+  ~t;` gives t no home in gold). A temporary given no register: the
+  function made again without (gold's long ones in RL2, ag31_b f4, ext
+  Flash2.c erase2, bootloader.c write, are the allocator's; a shift's
+  count in R0 beside one, ag31_h). Not -O 4 nor -K SPEED (ext Uart.c
+  Send_Pkt worse there). Runtime test rt/ag31_rt.c 24/24 right (four
+  models, six levels). Ext: Send_Pkt, CreateAndSend_Pkt_UART0,
+  DMA_restart, DMA_change_BAP_restart closer at -O 1, -O 3, -K SIZE (the
+  last two now register choices only); exact counts unchanged; nothing
+  worse. Left: register choices of the temporary (gold RW0 beside a
+  shift by a variable, c12, e15; RW4 not RW0 for c4); a long product's
+  operands (ag31_b f5); gold's copy forwarding (`a = x - 3; ... (x - 3)
+  + 9` folded, c17) and loop hoisting (e7, ext timers.c
+  decrement_timers, bootloader.c write's `wdata & 128`); a global in the
+  value (ext dynamicmem.c sbrk keeps `brk_siz + size`, but e11 not).

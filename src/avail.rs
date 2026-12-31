@@ -557,3 +557,231 @@ pub fn cse_avail(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("DBGAV").is_ok() && !out.is_empty() { crate::opt::st_dump(body, 0); }
     out
 }
+
+/// -O 1 and up: a value worked out from local variables and parameters
+/// alone (no address of one taken, none volatile) and constants, by + - *
+/// & | ^ << >> ~ and casts, met again in a later statement, a test's arm or
+/// a later call's argument, its variables not written between: kept in a
+/// temporary from the first (NOARCSE; gold probes pa31 ag31_b f1-f6,
+/// ag31_c c2-c8, c11, c12, c15, c16, ag31_e e2, e8, e10, e12, e14-e16; the
+/// same as the temporary written out, ag31_d).  Not where the first is a
+/// plain store's whole right side (gold carries it in A or reads the
+/// store back, c1, c13, e1, e3, e13), nor twice in one statement (e4),
+/// nor anything with a global in it (e11), nor into a loop from outside
+/// it (gold hoists, e7), nor inside an address.
+pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
+    if std::env::var("NOARCSE").is_ok() {
+        return vec![];
+    }
+    struct Occ { at: *mut Expr, uses: Vec<*mut Expr>, vars: Vec<VKey>, region: usize, bad: bool, hoist: bool }
+    type St = BTreeMap<String, usize>;
+    struct A { occs: Vec<Occ>, regions: Vec<*mut Expr> }
+    fn leaf_ok(e: &Expr) -> (bool, bool) {
+        // (all parts allowed, some operation in it)
+        let mut ok = true;
+        let mut op = false;
+        let mut var = false;
+        walk_expr(e, &mut |x| {
+            // (a pointer only as a variable, cast to an integer)
+            let pv = matches!(&x.kind, ExprKind::Var(_)) && x.ty.is_ptr() && size(&x.ty) == 4 && !x.ty.pointee().map_or(false, |t| t.is_func());
+            if !x.ty.is_integer() && !pv || if pv { x.ty.q & (Q_VOLATILE | Q_IO) != 0 } else { vol(&x.ty) } { ok = false; return; }
+            match &x.kind {
+                ExprKind::Var(v) => {
+                    let b = v.borrow();
+                    var = true;
+                    ok &= own_local(v) && (if pv { b.ty.q & (Q_VOLATILE | Q_IO) == 0 } else { !vol(&b.ty) }) && (b.ty.is_integer() || pv) && !b.name.starts_with('.');
+                }
+                ExprKind::Const(_) | ExprKind::Cast(..) => {}
+                ExprKind::Un(UnOp::Neg | UnOp::Not, _) => op = true,
+                ExprKind::Bin(o, ..) => {
+                    op = true;
+                    ok &= matches!(o, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
+                }
+                _ => ok = false,
+            }
+        });
+        (ok && var, op)
+    }
+    fn acand(e: &Expr) -> bool {
+        if !e.ty.is_integer() || !matches!(size(&e.ty), 1 | 2 | 4) || vol(&e.ty) {
+            return false;
+        }
+        if !matches!(&e.kind, ExprKind::Bin(..) | ExprKind::Un(..) | ExprKind::Cast(..)) {
+            return false;
+        }
+        // (not `~v`, `-v`: ext CAN.c onCANTransmit_0, `t = R; R &= ~t;
+        // b &= ~t;` gold gives t no home, ~t a register)
+        if let ExprKind::Un(_, x) = &strip_casts(e).kind {
+            if matches!(&strip_casts(x).kind, ExprKind::Var(_)) { return false; }
+        }
+        let (ok, op) = leaf_ok(e);
+        if std::env::var("DBGARC").is_ok() { eprintln!("ARC {} ok={} op={}", crate::opt::sx(e), ok, op); }
+        ok && op
+    }
+    fn kills(e: &Expr, out: &mut Vec<VKey>) {
+        walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => {
+                if let ExprKind::Var(v) = &strip_casts(l).kind { out.push(vkey(v)); }
+            }
+            _ => {}
+        });
+    }
+    impl A {
+        fn drop(&self, st: &mut St, e: &Expr) {
+            let mut k = vec![];
+            kills(e, &mut k);
+            st.retain(|_, o| !self.occs[*o].vars.iter().any(|v| k.contains(v)));
+        }
+        fn visit(&mut self, e: &mut Expr, r: usize, st: &mut St, top: bool, hz: bool) {
+            if acand(e) {
+                let k = key(e);
+                if let Some(&o) = st.get(&k) {
+                    if self.occs[o].region == r { self.occs[o].bad = true; }
+                    self.occs[o].uses.push(e as *mut Expr);
+                    return;
+                }
+                // (a store's whole right side: kept as met, never set from)
+                let mut vars = vec![];
+                walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { vars.push(vkey(v)); });
+                self.occs.push(Occ { at: e as *mut Expr, uses: vec![], vars, region: r, bad: top, hoist: hz });
+                st.insert(k, self.occs.len() - 1);
+            }
+            match &mut e.kind {
+                ExprKind::Cast(x, _) => self.visit(x, r, st, top, hz),
+                ExprKind::Un(UnOp::Neg | UnOp::Not, x) => self.visit(x, r, st, false, hz),
+                ExprKind::Bin(o, a, b) if !e.ty.is_ptr() && !matches!(o, BinOp::LAnd | BinOp::LOr) && !a.ty.is_ptr() && !b.ty.is_ptr() => {
+                    // (a product's operands set ahead of the statement)
+                    let h = hz || matches!(o, BinOp::Mul);
+                    self.visit(a, r, st, false, h);
+                    self.visit(b, r, st, false, h);
+                }
+                // (the right of a store, a compound one's as an operand)
+                ExprKind::Assign(op, _, rr) => {
+                    let t = op.is_none();
+                    self.visit(rr, r, st, t, hz);
+                }
+                ExprKind::Call(_, args) => {
+                    // (an argument's: ahead of the statement)
+                    for a in args.iter_mut() { self.visit(a, r, st, false, true); }
+                }
+                _ => {}
+            }
+        }
+        fn expr(&mut self, e: &mut Expr, st: &mut St, top: bool) {
+            let r = self.regions.len();
+            self.regions.push(e as *mut Expr);
+            self.visit(e, r, st, top, false);
+            self.drop(st, e);
+        }
+        fn stmt(&mut self, s: &mut Stmt, st: &mut St) {
+            // (a case label inside: reached past what came before it)
+            let entry = !matches!(s, Stmt::Switch(..)) && has_entry(s);
+            self.stmt_in(s, st);
+            if entry { st.clear(); }
+        }
+        fn stmt_in(&mut self, s: &mut Stmt, st: &mut St) {
+            match s {
+                Stmt::Expr(e) => self.expr(e, st, false),
+                Stmt::Block(v, ..) => v.iter_mut().for_each(|x| self.stmt(x, st)),
+                Stmt::If(..) => {
+                    let mut k = vec![];
+                    walk_stmt(s, &mut |e| kills(e, &mut k));
+                    let Stmt::If(c, a, b, _) = s else { unreachable!() };
+                    self.expr(c, st, false);
+                    let mut t = st.clone();
+                    self.stmt(a, &mut t);
+                    if let Some(b) = b { let mut f = st.clone(); self.stmt(b, &mut f); }
+                    st.retain(|_, o| !self.occs[*o].vars.iter().any(|v| k.contains(v)));
+                }
+                Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) => {
+                    if let Stmt::For(Some(i), ..) = s { self.expr(i, st, false); }
+                    let mut inner = St::default();
+                    match s {
+                        Stmt::While(c, b, ..) => { self.expr(c, &mut inner, false); self.stmt(b, &mut inner); }
+                        Stmt::DoWhile(b, ..) => self.stmt(b, &mut inner),
+                        Stmt::For(_, c, _, b, ..) => { if let Some(c) = c { self.expr(c, &mut inner, false); } self.stmt(b, &mut inner); }
+                        Stmt::Switch(e, b, _) => { self.expr(e, st, false); self.stmt(b, &mut inner); }
+                        _ => unreachable!(),
+                    }
+                    self.kill_all_written(s, st);
+                }
+                Stmt::Case(..) | Stmt::Default(_) | Stmt::Label(..) | Stmt::Asm(..) | Stmt::Decl(..) => st.clear(),
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) => st.clear(),
+                Stmt::Return(..) => st.clear(),
+                Stmt::Empty(_) => {}
+            }
+        }
+        fn kill_all_written(&self, s: &Stmt, st: &mut St) {
+            let mut k = vec![];
+            walk_stmt(s, &mut |e| kills(e, &mut k));
+            st.retain(|_, o| !self.occs[*o].vars.iter().any(|v| k.contains(v)));
+        }
+    }
+    fn has_entry(s: &Stmt) -> bool {
+        match s {
+            Stmt::Case(..) | Stmt::Default(_) | Stmt::Label(..) => true,
+            Stmt::Block(v, ..) => v.iter().any(has_entry),
+            Stmt::If(_, a, b, _) => has_entry(a) || b.as_ref().map_or(false, |b| has_entry(b)),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => has_entry(b),
+            // (a switch's own cases are its body's)
+            Stmt::Switch(_, b, _) => { fn lab(s: &Stmt) -> bool { match s { Stmt::Label(..) => true, Stmt::Block(v, ..) => v.iter().any(lab), Stmt::If(_, a, b, _) => lab(a) || b.as_ref().map_or(false, |b| lab(b)), Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => lab(b), _ => false } } lab(b) }
+            _ => false,
+        }
+    }
+    // (no goto in the function: a label reached from anywhere)
+    fn has_goto(s: &Stmt) -> bool {
+        match s {
+            Stmt::Goto(..) | Stmt::Label(..) => true,
+            Stmt::Block(v, ..) => v.iter().any(has_goto),
+            Stmt::If(_, a, b, _) => has_goto(a) || b.as_ref().map_or(false, |b| has_goto(b)),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => has_goto(b),
+            _ => false,
+        }
+    }
+    fn top_stmts(s: &mut Stmt, a: &mut A, st: &mut St) {
+        if has_goto(s) { return; }
+        a.stmt(s, st);
+    }
+    let mut a = A { occs: vec![], regions: vec![] };
+    let mut st = St::default();
+    top_stmts(body, &mut a, &mut st);
+    let mut out = vec![];
+    let mut wraps: Vec<(usize, Expr)> = vec![];
+    for o in a.occs.iter().filter(|o| !o.uses.is_empty() && !o.bad) {
+        // (set ahead: not past a write of its variables in the statement)
+        if o.hoist {
+            let mut k = vec![];
+            kills(unsafe { &*a.regions[o.region] }, &mut k);
+            if o.vars.iter().any(|v| k.contains(v)) { continue; }
+        }
+        // SAFETY: as cse_avail's: each place a node of `body` found once; a
+        // use's parts were not recorded, a set keeps its children's boxes
+        unsafe {
+            let (ty, line) = ((*o.at).ty.unqual(), (*o.at).line);
+            let mut t = atemp(&ty);
+            if let ExprKind::Var(v) = &t.kind {
+                v.borrow_mut().name = ".ar".into();
+                out.push(v.clone());
+            }
+            t.line = line;
+            for &u in &o.uses {
+                let (uty, ul) = ((*u).ty.clone(), (*u).line);
+                *u = Expr { kind: t.kind.clone(), ty: uty, line: ul };
+            }
+            let x = std::mem::replace(&mut *o.at, t.clone());
+            let set = Expr { kind: ExprKind::Assign(None, Box::new(t), Box::new(x)), ty: ty.clone(), line };
+            if o.hoist { wraps.push((o.region, set)); } else { *o.at = set; }
+        }
+    }
+    // (sets ahead of a statement: one found inside another's set first)
+    for (r, set) in wraps {
+        unsafe {
+            let root = a.regions[r];
+            let (ty, line) = ((*root).ty.clone(), (*root).line);
+            let e = std::mem::replace(&mut *root, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+            *root = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(e)), ty, line };
+        }
+    }
+    if std::env::var("DBGAR").is_ok() && !out.is_empty() { crate::opt::st_dump(body, 0); }
+    out
+}

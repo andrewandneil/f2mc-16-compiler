@@ -6048,6 +6048,7 @@ impl<'a> Gen<'a> {
             crate::opt::CSB_SKIP.with(|m| m.borrow_mut().clear());
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
+            let mut no_ar = false;
             let (mut gct_tried, mut gct_off) = (Vec::new(), false);
             let mut fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
             // (not where a kept global is read more than the table)
@@ -6157,6 +6158,11 @@ impl<'a> Gen<'a> {
                     // (-O 4 as -K SIZE: the pointer read again (NORAO4))
                     tmps.extend(crate::opt::cse_crmw(&mut b2, !self.cfg.kopts.iter().any(|k| k == "SIZE") && (self.level() < 4 || std::env::var("NORAO4").is_ok())));
                     if self.level() >= 1 { tmps.extend(crate::avail::cse_avail(&mut b2)); }
+                    // (a value of locals and constants met again (NOARCSE;
+                    // gold probes pa31 ag31_b, ag31_c, ag31_e); not -O 4 nor
+                    // -K SPEED (ext Uart.c Send_Pkt there: gold's other
+                    // registers))
+                    if self.level() >= 1 && (self.level() < 4 || self.cfg.kopts.iter().any(|k| k == "SIZE")) && !no_ar { tmps.extend(crate::avail::cse_arith(&mut b2)); }
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
                     tmps.extend(crate::opt::cse_bnot(&mut b2));
                     // (float values shared over statements (fcse))
@@ -6562,6 +6568,12 @@ impl<'a> Gen<'a> {
                         pskip.extend(pm);
                         continue;
                     }
+                }
+                // (a value of locals with no register: worked out again at
+                // each use, the rest as before (NOARCSE))
+                if !no_ar && miss.iter().any(|t| &*t.borrow().name == ".ar") {
+                    no_ar = true;
+                    continue;
                 }
                 // (a test's value with no register: read again)
                 if !no_ct && miss.iter().any(|t| &*t.borrow().name == ".ct" && std::env::var("NOCTF").is_ok() || &*t.borrow().name == ".cv") {
