@@ -6204,6 +6204,7 @@ impl<'a> Gen<'a> {
             crate::loopa::FAR_DATA.with(|c| c.set(self.m.far_data));
             loop {
                 let mut b2 = body.clone();
+                crate::opt::AC_SUB.with(|m| m.borrow_mut().clear());
                 // (a loop step's value met in the body (NOINDTMP; gold probe
                 // pa39 ag39_e))
                 let it_t = if self.level() >= 1 { crate::opt::ind_temp(&mut b2) } else { vec![] };

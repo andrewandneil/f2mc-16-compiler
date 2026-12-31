@@ -12220,7 +12220,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 // wrong code before, `ga[k % 5] = (-k >> (t = k & 15)) +
                 // *lp; u >>= t`, t given lp's register (far model); longgen
                 // g17028)
-                if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".ar" || &*v.borrow().name == ".it" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
+                if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".ar" || std::env::var("NOACINNER").is_err() && &*v.borrow().name == ".ac" || &*v.borrow().name == ".it" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
                 let ctd = std::env::var("NOCTDEADO").is_err() && live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ct");
@@ -25453,6 +25453,14 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             eprintln!("GC {} {} bad={} copies={}", g.borrow().name, wt, bad, copies);
         }
     }
+    // (address values taken by cse_addrval's `.ac`: not counted, but its
+    // set (NOACLATE, NOACELEM; gold probes pa44 ag44_d d1, d5))
+    if std::env::var("NOACLATE").is_err() || std::env::var("NOACELEM").is_err() {
+        AC_SUB.with(|m| for (k, n) in m.borrow().iter() {
+            if let Some(q) = w.iter_mut().find(|q| vkey(&q.0) == *k) { q.1 = q.1.saturating_sub(*n); }
+            if let Some(x) = w3.get_mut(k) { *x = x.saturating_sub(*n); }
+        });
+    }
     // (a pointer never written has its value kept instead)
     let mut written: std::collections::HashSet<VKey> = Default::default();
     each_expr(body, &mut |e| {
@@ -34412,22 +34420,57 @@ pub fn cse_addrval(body: &mut Stmt) -> Vec<VarRef> {
             ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
                 for x in [a, b] { if addr_g(x).is_none() { count(x, m); } }
             }
-            ExprKind::Member(..) | ExprKind::Deref(_) if { let mut base = false; if let ExprKind::Deref(q) | ExprKind::Member(q, ..) = &e.kind { base = addr_g(q).is_some(); } base } => {}
+            ExprKind::Member(..) | ExprKind::Deref(_) if { let mut base = false; if let ExprKind::Deref(q) | ExprKind::Member(q, ..) = &e.kind { base = addr_g(q).is_some() || std::env::var("NOACELEM").is_err() && addr_g(strip_casts(q)).is_some(); } base } => {}
             _ => ac_kids(e, &mut |c| count(c, m)),
         }
     }
     let mut m: std::collections::HashMap<VKey, usize> = Default::default();
     each_expr(body, &mut |e| count(e, &mut m));
     let mut out = vec![];
-    let ks: Vec<VKey> = { let mut v: Vec<_> = m.iter().filter(|(_, n)| (2..5).contains(*n)).map(|(k, _)| *k).collect(); v.sort(); v };
+    // (-O 1, NOACLATE: first met in an if's test or inside a nested
+    // block, or five times and more: set ahead of the statement or the
+    // test holding the first use, in the innermost block holding them all
+    // (gold probes pa44 ag44_a f2-f5, ag44_c c3, c5, c6, c7, c10-c12,
+    // ag44_d d7, d8, p8 qd5 q1, q3; ext global.c parse_cmd))
+    let late_on = std::env::var("NOACLATE").is_err();
+    // (NOACELEM: its elements reached too, as gold (ag44_qd6 r8, ag44_d
+    // d1-d5, ag44_c c11); the kept global address, if any, then copied)
+    let elem_on = std::env::var("NOACELEM").is_err();
+    // (NOACARGSET: the first use not what the statement makes first, a
+    // call's earlier argument: set ahead of the statement (ag44_b h2,
+    // ag44_d d6))
+    let argset = std::env::var("NOACARGSET").is_err();
+    AC_SUB.with(|m| m.borrow_mut().clear());
+    let golab = has_entry(body, false);
+    let ks: Vec<VKey> = { let mut v: Vec<_> = m.iter().filter(|(_, n)| (2..5).contains(*n) || late_on && **n >= 5).map(|(k, _)| *k).collect(); v.sort(); v };
+    // (NOACEXT: a static array's only; an external one's address is
+    // made each time, or kept from entry by cse_globals (gold probes pa44
+    // ag44_bx, ag44_hx k1, ag44_cx, ag44_qd6x; ext can.c DrawCanStatus))
+    let ext_off = std::env::var("NOACEXT").is_err();
     for k in ks {
+        let nuse = m[&k];
+        if ext_off && unsafe { &*k }.borrow().storage != Storage::Static { continue; }
+        if std::env::var("DBGAC").is_ok() { eprintln!("AC {} n={}", unsafe { &*k }.borrow().name, nuse); each_expr(body, &mut |e| { let mut mm = Default::default(); count(e, &mut mm); if mm.contains_key(&k) { eprintln!("  use in {}", sx(e)); } }); }
         // (only an address passed about: no element of it reached)
         let mut elem = false;
         each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
             ExprKind::Deref(q) | ExprKind::Member(q, ..) => { crate::ast::walk_expr(q, &mut |y| if addr_g(y) == Some(k) { elem = true; }); }
             _ => {}
         }));
-        if elem { continue; }
+        if elem && !elem_on { continue; }
+        // (NOACGW: its elements at constants reached four times and more:
+        // kept from entry by cse_globals, the values read from there as
+        // before (ext PakUart.c CreateAndSend_Pkt_UART0; gold keeps a copy
+        // there too, ag44_d d1, d5, but in the frame))
+        if elem && std::env::var("NOACGW").is_err() {
+            let mut kel = 0usize;
+            each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Deref(q) | ExprKind::Member(q, ..) = &x.kind {
+                let q = strip_casts(q);
+                let hit = addr_g(q) == Some(k) || matches!(&q.kind, ExprKind::Bin(BinOp::Add, a, c) if addr_g(strip_casts(a)) == Some(k) && const_val(strip_casts(c)).is_some());
+                if hit { kel += 1; }
+            }));
+            if kel >= 4 { continue; }
+        }
         // the first use: in a top-level statement of the body, not under && || ?:
         let Stmt::Block(v, ..) = body else { return out };
         let mut first_ok = None;
@@ -34445,7 +34488,41 @@ pub fn cse_addrval(body: &mut Stmt) -> Vec<VarRef> {
             // (a statement around it with the use in its arms: not first)
             if let Stmt::If(..) = st { let mut h = false; each_expr(st, &mut |e| { let mut mm = Default::default(); count(e, &mut mm); h |= mm.contains_key(&k); }); if h { break; } }
         }
-        let Some(_) = first_ok else { continue };
+        if nuse >= 5 { first_ok = None; }
+        let gv0 = { let mut found = None; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Addr(y) = &x.kind { if let ExprKind::Var(v) = &y.kind { if vkey(v) == k && found.is_none() { found = Some(x.clone()); } } })); found };
+        if first_ok.is_none() {
+            // (the new placement: no use in a loop, no label to come in by)
+            let Some(gv) = gv0 else { continue };
+            if !late_on || golab { continue; }
+            let Stmt::Block(v, ..) = body else { return out };
+            let sub = ac_region(v, k, &gv, &mut out);
+            if sub > 0 {
+                AC_SUB.with(|m| m.borrow_mut().insert(k, sub));
+            }
+            continue;
+        }
+        let Some(fi) = first_ok else { continue };
+        // (NOACARGSET: the first use not made first: set ahead instead)
+        if argset && elem_on {
+            let Stmt::Block(v, ..) = &mut *body else { return out };
+            let ok_inplace = match &v[fi] { Stmt::Expr(e) | Stmt::Return(Some(e), _) => ac_cnt(e, k) == 1 && ac_first_eval(e, k), _ => true };
+            if !ok_inplace {
+                let gv = gv0.clone().unwrap();
+                let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                    name: ".ac".into(), ty: gv.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
+                    offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
+                    ord: 0, referenced: true, implicit: false, implicit_read: 0,
+                }));
+                if let Stmt::Expr(e) | Stmt::Return(Some(e), _) = &mut v[fi] { ac_prefix(e, &tv, &gv); }
+                stmt_exprs_mut(body, &mut |e| ac_repl(e, k, &tv));
+                AC_SUB.with(|m| m.borrow_mut().insert(k, nuse as u64 - 1));
+                out.push(tv);
+                continue;
+            }
+        }
+        if elem_on || late_on {
+            AC_SUB.with(|m| m.borrow_mut().insert(k, nuse as u64 - 1));
+        }
         let gv = { let mut found = None; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Addr(y) = &x.kind { if let ExprKind::Var(v) = &y.kind { if vkey(v) == k && found.is_none() { found = Some(x.clone()); } } })); found.unwrap() };
         let pty = gv.ty.clone();
         let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
@@ -34469,7 +34546,7 @@ pub fn cse_addrval(body: &mut Stmt) -> Vec<VarRef> {
                 ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
                     for x in [a, b] { if addr_g(x).is_none() { repl(x, k, tv, first); } }
                 }
-                ExprKind::Deref(q) | ExprKind::Member(q, ..) if addr_g(q).is_some() => {}
+                ExprKind::Deref(q) | ExprKind::Member(q, ..) if addr_g(q).is_some() || std::env::var("NOACELEM").is_err() && addr_g(strip_casts(q)).is_some() => {}
                 _ => ac_kids_mut(e, &mut |c| repl(c, k, tv, first)),
             }
         }
@@ -34489,6 +34566,215 @@ fn ac_kids(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         _ => {}
     }
 }
+thread_local! {
+    /// (cse_addrval) each global array whose address values went to a
+    /// `.ac`: the uses so taken from cse_globals' count, the set's own left
+    pub static AC_SUB: std::cell::RefCell<std::collections::HashMap<VKey, u64>> = Default::default();
+}
+
+fn ac_addr_g(e: &Expr) -> Option<VKey> {
+    if let ExprKind::Addr(x) = &e.kind {
+        if let ExprKind::Var(v) = &x.kind {
+            let b = v.borrow();
+            if (b.global || matches!(b.storage, Storage::Static | Storage::Extern)) && b.ty.is_array() && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 {
+                return Some(vkey(v));
+            }
+        }
+    }
+    None
+}
+
+/// (cse_addrval) the value uses of k's address in e
+fn ac_cnt(e: &Expr, k: VKey) -> usize {
+    if ac_addr_g(e) == Some(k) { return 1; }
+    match &e.kind {
+        ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
+            [a, b].iter().map(|x| if ac_addr_g(x).is_none() { ac_cnt(x, k) } else { 0 }).sum()
+        }
+        ExprKind::Member(q, ..) | ExprKind::Deref(q) if ac_addr_g(strip_casts(q)).is_some() => 0,
+        _ => { let mut n = 0; ac_kids(e, &mut |c| n += ac_cnt(c, k)); n }
+    }
+}
+
+/// (cse_addrval) a value use of k's address made whenever e is: not on
+/// the right of && or ||, nor in a ?:'s arms
+fn ac_ucnt(e: &Expr, k: VKey) -> bool {
+    if ac_addr_g(e) == Some(k) { return true; }
+    match &e.kind {
+        ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) => ac_ucnt(a, k),
+        ExprKind::Cond(a, _, _) => ac_ucnt(a, k),
+        ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
+            [a, b].iter().any(|x| ac_addr_g(x).is_none() && ac_ucnt(x, k))
+        }
+        ExprKind::Member(q, ..) | ExprKind::Deref(q) if ac_addr_g(strip_casts(q)).is_some() => false,
+        _ => { let mut r = false; ac_kids(e, &mut |c| r |= ac_ucnt(c, k)); r }
+    }
+}
+
+/// (cse_addrval) the first thing e makes is k's address (a call's last
+/// argument goes first)
+fn ac_first_eval(e: &Expr, k: VKey) -> bool {
+    if ac_addr_g(e) == Some(k) { return true; }
+    match &e.kind {
+        ExprKind::Call(_, args) => args.last().map_or(false, |a| ac_first_eval(a, k)),
+        ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(_)) => ac_first_eval(r, k),
+        ExprKind::Cast(x, _) | ExprKind::Un(_, x) => ac_first_eval(x, k),
+        _ => false,
+    }
+}
+
+fn ac_has(s: &Stmt, k: VKey) -> bool {
+    let mut h = false;
+    each_expr(s, &mut |e| h |= ac_cnt(e, k) > 0);
+    h
+}
+
+/// (cse_addrval) `(tv = &g, e)`
+fn ac_prefix(e: &mut Expr, tv: &VarRef, gv: &Expr) {
+    // (among the sets made there already: in the order the arrays are
+    // first written in the statement (gold probe pa44 ag44_m m1, m2))
+    fn is_acset(a: &Expr) -> Option<VarRef> {
+        if let ExprKind::Assign(None, l, _) = &a.kind {
+            if let ExprKind::Var(v) = &l.kind { if &*v.borrow().name == ".ac" { return Some(v.clone()); } }
+        }
+        None
+    }
+    let mut sets: Vec<Expr> = vec![];
+    let mut cur = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: e.ty.clone(), line: e.line });
+    loop {
+        match cur.kind {
+            ExprKind::Comma(a, b) if is_acset(&a).is_some() => { sets.push(*a); cur = *b; }
+            k => { cur.kind = k; break; }
+        }
+    }
+    // (first places, as written)
+    fn pos(e: &Expr, n: &mut usize, f: &mut dyn FnMut(&Expr, usize)) {
+        *n += 1;
+        f(e, *n);
+        ac_kids(e, &mut |c| pos(c, n, f));
+    }
+    let gk = ac_addr_g(gv);
+    let mut pk = usize::MAX;
+    let mut ps: Vec<usize> = vec![usize::MAX; sets.len()];
+    let tvs: Vec<VarRef> = sets.iter().map(|x| is_acset(x).unwrap()).collect();
+    let mut n = 0;
+    pos(&cur, &mut n, &mut |x, i| {
+        if gk.is_some() && ac_addr_g(x) == gk && pk == usize::MAX { pk = i; }
+        if let ExprKind::Var(v) = &x.kind {
+            for (j, t) in tvs.iter().enumerate() { if Rc::ptr_eq(v, t) && ps[j] == usize::MAX { ps[j] = i; } }
+        }
+    });
+    let at = if std::env::var("NOACORD").is_ok() { 0 } else { ps.iter().filter(|&&p| p < pk).count() };
+    let line = cur.line;
+    let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: gv.ty.clone(), line };
+    let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar), Box::new(Expr { line, ..gv.clone() })), ty: gv.ty.clone(), line };
+    sets.insert(at, set);
+    let ty = cur.ty.clone();
+    let mut out = cur;
+    for x in sets.into_iter().rev() {
+        out = Expr { kind: ExprKind::Comma(Box::new(x), Box::new(out)), ty: ty.clone(), line };
+    }
+    *e = out;
+}
+
+/// (cse_addrval) k's address values read from tv (not the set's own)
+fn ac_repl(e: &mut Expr, k: VKey, tv: &VarRef) {
+    if let ExprKind::Assign(None, l, _) = &e.kind {
+        if matches!(&l.kind, ExprKind::Var(v) if Rc::ptr_eq(v, tv)) { return; }
+    }
+    if ac_addr_g(e) == Some(k) {
+        *e = Expr { kind: ExprKind::Var(tv.clone()), ty: e.ty.clone(), line: e.line };
+        return;
+    }
+    match &mut e.kind {
+        ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() || a.ty.is_ptr() => {
+            for x in [a, b] { if ac_addr_g(x).is_none() { ac_repl(x, k, tv); } }
+        }
+        ExprKind::Deref(q) | ExprKind::Member(q, ..) if ac_addr_g(strip_casts(q)).is_some() => {}
+        _ => ac_kids_mut(e, &mut |c| ac_repl(c, k, tv)),
+    }
+}
+
+/// (cse_addrval) a new `.ac` for k's address
+fn ac_new(gv: &Expr) -> VarRef {
+    Rc::new(std::cell::RefCell::new(Var {
+        name: ".ac".into(), ty: gv.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
+        offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
+        ord: 0, referenced: true, implicit: false, implicit_read: 0,
+    }))
+}
+
+/// (cse_addrval) k's address values in the statements v, each first one
+/// made whenever its statement is (not inside a loop's test, an arm or
+/// on the right of && ||) kept from there for the rest of its statement
+/// list, the arms of an if whose test holds it too; the uses not reached
+/// past it (an if's arms, what follows an if holding uses only in its
+/// arms) each list on its own (gold probes pa44 ag44_c c4, c12). The set
+/// in place when the statement makes it first and once, else ahead of
+/// the statement or test. Returns the uses so taken less the sets.
+fn ac_region(v: &mut [Stmt], k: VKey, gv: &Expr, out: &mut Vec<VarRef>) -> u64 {
+    let Some(i) = (0..v.len()).find(|&i| ac_has(&v[i], k)) else { return 0 };
+    if entry_after(v, i) { return 0; }
+    let dom = match &v[i] {
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => ac_ucnt(e, k),
+        Stmt::If(c, ..) => ac_ucnt(c, k),
+        _ => false,
+    };
+    if dom {
+        let n: usize = v[i..].iter().map(|x| { let mut n = 0; each_expr(x, &mut |e| n += ac_cnt(e, k)); n }).sum();
+        if n >= 2 {
+            let tv = ac_new(gv);
+            match &mut v[i] {
+                Stmt::Expr(e) | Stmt::Return(Some(e), _) if ac_cnt(e, k) == 1 && ac_first_eval(e, k) => {
+                    // (in place)
+                    fn inplace(e: &mut Expr, k: VKey, tv: &VarRef) -> bool {
+                        if ac_addr_g(e) == Some(k) {
+                            let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: e.ty.clone(), line: e.line };
+                            *e = Expr { kind: ExprKind::Assign(None, Box::new(tvar), Box::new(e.clone())), ty: e.ty.clone(), line: e.line };
+                            return true;
+                        }
+                        match &mut e.kind {
+                            ExprKind::Call(_, args) => args.last_mut().map_or(false, |a| inplace(a, k, tv)),
+                            ExprKind::Assign(None, _, r) => inplace(r, k, tv),
+                            ExprKind::Cast(x, _) | ExprKind::Un(_, x) => inplace(x, k, tv),
+                            _ => false,
+                        }
+                    }
+                    inplace(e, k, &tv);
+                }
+                Stmt::Expr(e) | Stmt::Return(Some(e), _) => ac_prefix(e, &tv, gv),
+                Stmt::If(c, ..) => ac_prefix(c, &tv, gv),
+                _ => unreachable!(),
+            }
+            for x in v[i..].iter_mut() {
+                stmt_exprs_mut(x, &mut |e| ac_repl(e, k, &tv));
+            }
+            out.push(tv);
+            return n as u64 - 1;
+        }
+        return 0;
+    }
+    let (head, rest) = v.split_at_mut(i + 1);
+    let mut sub = 0;
+    match &mut head[i] {
+        Stmt::If(_, a, b, _) => {
+            sub += ac_arm(a, k, gv, out);
+            if let Some(b) = b { sub += ac_arm(b, k, gv, out); }
+        }
+        Stmt::Block(w, ..) => sub += ac_region(w, k, gv, out),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => sub += ac_arm(b, k, gv, out),
+        _ => {}
+    }
+    sub + ac_region(rest, k, gv, out)
+}
+
+fn ac_arm(s: &mut Stmt, k: VKey, gv: &Expr, out: &mut Vec<VarRef>) -> u64 {
+    match s {
+        Stmt::Block(w, ..) => ac_region(w, k, gv, out),
+        _ => ac_region(std::slice::from_mut(s), k, gv, out),
+    }
+}
+
 fn ac_kids_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     match &mut e.kind {
         ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => { f(a); f(b); }

@@ -6201,3 +6201,62 @@ longgen 54200-54319 and callgen 45001-45060 3600/3600 (four models, -O 0,
 Ext output unchanged at every level (O0 846, O1 617, O3 551, O4 521,
 -K SIZE 587, -K SPEED 521); corpus, r955, r967 unchanged; modgate no
 LOST.
+
+## -O 1 a static array's address values kept, set where first met (2026-12-31, agent 44)
+
+Probes pa44 ag44_a-h, ag44_bx, ag44_cx, ag44_hx, ag44_qd5, ag44_qd6x;
+runtime test rt/ag44_rt.c. Of the -O 1 ext functions whose first
+differing hunk (registers masked, prologue and debug lines skipped) is a
+kept address set (`MOVW RWn, #_g` or `#LI_n`): the parse_cmd family
+(global.c parse_cmd, bootloader.c parse_cmd, Terminal.c parse_cmd_t),
+dio.c main, sbrk (a value of a global, NOARCSE's), bootpc_run (constant
+indexes after `i++` propagated), and register ranking of a `.g` against
+locals (OWSearch, receive_line_echo, DriverCanOpen,
+CreateAndSend_Pkt_UART0, DriverNDD, dhcpc_send_message, write_spi_reg,
+arp_manage, ObrCmd_R).
+- Gold keeps a static array's address used as a value (a call's
+  argument, `p = a`), not an element's base, in a temporary set where
+  the first such use is made whenever its statement is (not on the right
+  of && or ||, nor in a ?:'s arms), read from there by the uses that
+  follow in its statement list and in the arms of an if whose test holds
+  it; uses not reached past it (both arms of an if, what follows an if
+  holding uses only in its arms) each list on its own (ag44_c c3-c12,
+  ag44_g, ag44_h, ag44_f in loop bodies too). Two uses or more, five and
+  more too (not from entry: ag44_c c6, c7, ag44_h k1-k6). The set is in
+  place (`MOVW A, #LI_n; MOVW RW0, A; PUSHW A`) when the statement makes
+  the address first (a call's last argument), else ahead of the
+  statement or the test (`MOVW RW0, #LI_n`; ag44_b h2, ag44_d d6).
+  NOACLATE (cse_addrval, opt.rs ac_region): first met in an if's test,
+  inside a nested block, or five times and more. NOACARGSET: the
+  earlier path's set ahead when the first use is not made first.
+- NOACELEM: its elements reached too (ag44_qd6 r8, ag44_d d3, ag44_c
+  c11, ag44_a f5); cse_globals no longer counts the uses so taken
+  (AC_SUB), only the set. NOACGW: not when its elements are reached at
+  constants four times or more (kept from entry by cse_globals as
+  before: ext CreateAndSend_Pkt_UART0; gold then copies the kept address
+  into a second temporary, ag44_d d1, d5, but in the frame there).
+- NOACEXT: an external or global array's address is not kept so at all
+  (ag44_bx h1-h9, ag44_cx, ag44_qd6x r1-r8: made each time, or kept
+  from entry by cse_globals at five and more, ag44_hx k1; ext can.c
+  DrawCanStatus); before, the 2-4 use form was made for those too.
+- NOACINNER: `.ac` set inside an expression joins the inner-def
+  interference list. NOACORD: two arrays' sets ahead of one statement
+  in the order the arrays are first written there (ag44_m m1, m2).
+Ext at -O 1: Terminal.c parse_cmd_t 170 → 22 lines, global.c parse_cmd
+164 → 153, bootloader.c parse_cmd 175 → 165, dio.c main 32 → 28
+(register names only now); exact counts unchanged at every level (O0 846,
+O1 617, O3 551, O4 521, -K SIZE 587, -K SPEED 521), nothing worse;
+corpus, r955, r967 unchanged; modgate no LOST. Run time: rt/ag44_rt.c
+24/24 right (four models, six levels); mg 640/640, mgd 800/800 (LARGE,
+MEDIUM; -O 0, -O 1, -O 3, -K SIZE); ptrgen and structgen 47001-47060
+960/960 (SMALL, LARGE; -O 1, -O 3, -K SIZE, -O 4); longgen 54500-54559
+960/960 and vgen 47101-47200 1200/1200 (four models).
+Left: the two parse_cmd's `i_str` kept address that gold does not keep
+(NOGLOOPMAX's loop-first choice: i_str heavier than cmd_type there, not
+in Terminal.c; agent 43's area); `if (++i < i_str)` copied through RW4
+in gold (all three); the temporary's register against locals (gold
+reuses a dead local's, ag44_a f2, ag44_qd5 q1, q2; RW7 in a loop,
+rt f7); a set inside a while's test, made each trip (ag44_c c9); gold
+drops `if (n == 0)` after `n = 4` for a static n (ag44_g g7);
+write_spi_reg's `.g` from loop-indexed reads gold counts there but not
+in parse_cmd.
