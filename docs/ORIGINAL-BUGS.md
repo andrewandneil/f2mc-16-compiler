@@ -129,6 +129,9 @@ int f(unsigned char a) { unsigned char h; h = a; if (g) h++; return h * 2; }
   wherever the whole word is read later.
 - **Found:** volgen programs 79, 98 and 122, 2026-12-17. Gold probe wb1 a2-a4
   and a8 shows the original's code; ours is the same.
+- **Also:** a post-decrement past zero, `while (n-- > 0) f(n); g(n);`, passes
+  -1 to `g` where 255 is right (`DECW RW0` from 0), and `n & 0xFF` does not
+  help: the mask on a byte is dropped. Gold probe pa29 ag29_m p1, 2026-12-31.
 
 ### 13. A constant `if` as a function's first statement loses the locals' debug symbols (-O 1 and up)
 - **Wrong:** when the first statement of a function body is an `if` whose

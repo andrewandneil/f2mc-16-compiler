@@ -5689,3 +5689,104 @@ records 2; call argument order 2; operand order 2.
   + 9` folded, c17) and loop hoisting (e7, ext timers.c
   decrement_timers, bootloader.c write's `wdata & 128`); a global in the
   value (ext dynamicmem.c sbrk keeps `brk_siz + size`, but e11 not).
+
+## -O 3 loop guards, first trips and returns in loops (2026-12-31, agent 29)
+
+Probes pa29 ag29_a-o; run time rt/ag29_rt.c SAME in all four models at
+every level (wrong before with NOSINKGRD or NOGUCL4 set).
+- Wrong code fixed, -O 3 and up: NOSINKGRD, a constant set before a
+  for loop and sunk past the guard of a rotated loop when the body does
+  not set it at its top level was left unset when the loop is not
+  entered, though read after it (`DWORD sum = 0; for (i = 0; i < n; i++)
+  { if (..) sum = ..; else return sum; } return sum;` returned junk for
+  n == 0; ext global.c StrHexToLong_R, bootloader.c StrHexToLong); such a
+  set now stays before the guard unless the first test is known to pass.
+- Wrong code fixed, -O 3 and up: NOGUCL4, a word or byte constant put
+  into a long guard (`for (i = 1; i < len; i++)`, len a long) kept its
+  narrow type, so the guard compared len with AL and AL's old value in AH
+  (ag29_j v1); NOGUCC2: a byte's constant widened twice to a long is made
+  plain, the guard then `len > 0` as the original's MOVL / AND CCR,#124
+  (ag29_i u1, u3, ag29_j v5; ext http_server.c https_calculatehash exact).
+- NORETJO3: NOTHRRET (a return's own jump to the exit kept, not
+  threaded) at -O 3, -O 4, -K SIZE and -K SPEED too; NOKEEPRET: late,
+  the loop's end before a function's last `return x` (every return the
+  same local) kept apart from the exit label (ag29_d f2, f3, ag29_f r1).
+- NOBPDTMP: an unsigned byte's post-step in a while test, compared with
+  a constant on either side, under a cast, as an && chain's first
+  operand, or `n++` alone, copied to `.pd` as `while (n--)` was
+  (ag29_e; ext bootloader.c puts_count `(count--) > 0`); not yet in a
+  loop inside another (BPDTMPNEST takes it): gold copies there too
+  (ext dns.c dns_eventlistener) but our registers then get worse.
+- NOGSTEPIX: a known local's one step inside the entry test of a rotated
+  while (`while (c = p[ix++])`, `p[ix--]`, `p[++ix]`, an int index, an
+  && operand) made a setting first, its value the constant, a byte
+  wrapping (ag29_g h1, h3-h9, ag29_o; ext util.c HexToBinD); NOGIXFOLD:
+  the operations over it folded (`1UL << (number++ - 1)`, ag29_k c3,
+  ag29_l); the assignment's NEGW kept (NOASTEPT's form).
+Gold's own: a byte local stepped in a word register is not cut back
+(ORIGINAL-BUGS 12) for `n--` either: `while (n-- > 0) ..; put(n)` passes
+-1, and `n & 0xFF` is dropped too (ag29_m; gold and ours alike).
+Open: puts_count's pointer in RW2 (DTB:) and dhcpc_read_n_bytes's long in
+the frame are register choices (the allocator's); StrHexToLong_R's `c`
+kept as a word in RW2 (allocator); CAN_GetRxBuffer needs a known value
+carried into if arms and the dead first setting dropped across them
+(ag29_k c1, c2, c4); masterReadNodeState is the address sum
+`bus_id * 32 + i` shared by two arrays (ag29_n m1, m2), not a loop guard;
+a `||` test's right operand stepped (ag29_o ix8); `while (p[++ix])` not
+rotated (ag29_g h7); a void `else return;` in a loop takes a label more
+(ag29_f r8); a guard's `n < m` with n known not substituted (ag29_o ix7).
+Ext functions not deterministic between runs: CanOpenMain init.c
+initCANopenMain at -K SPEED swaps two temporaries' registers on some runs
+(master too).
+
+- Non-deterministic output (predates the round): LH_NEST, the loop
+  hoister's list of (copy, source) pairs, is keyed by the locals' addresses.
+  A local dropped by a later pass left its address to a temporary made
+  later, which then matched a stale pair and lost one use's weight, so two
+  tied `.csb` temporaries swapped RW4 and RW5 (ext init.c initCANopenMain at
+  -K SPEED, about one compile in eighty-five on the build host, never seen
+  locally). LH_NEST's locals are now held alive (LH_KEEP) until it is
+  cleared, and LH_NEST and LH_PAIR are cleared for every function, not only
+  when the hoister runs. 1200 compiles in a row now give one output. Other
+  thread-local maps keyed by VKey may hide the same fault; the check is to
+  compile one file a few hundred times in parallel on the host.
+
+## -O 3 unrolling of counted loops, sinks before guards (2026-12-31, agent 30)
+
+Probes pa30 ag30_*. Fixed (wrong code first):
+- NOSINKUNR, NOGRDSINK (named NOSINKGRD in pa30; kept beside the pa29 NOSINKGRD check, a set sunk only when both allow it) (wrong code, already in the base): at -O 3 and
+  up a constant set before a `for` (`s = 0; for (i = 0; i < n; i++)`)
+  was sunk past the loop's guard, so with n = 0 the value after the
+  loop was never set; for a loop unrolled with a run-time count the
+  set was lost altogether. Gold keeps the set in place: now sunk only
+  when the loop's first test is known to pass or nothing after the
+  loop reads it (ag30_y y1, ag30_x pf2, pf5, ag30_z3 z5, z6; ext
+  StrHexToLong closer).
+- NOSTRMW (wrong code): same_test's test went back past `INCW RW0`,
+  so an unrolled `if (i < m) f();` sent each copy's skip past the next
+  copies' steps (ag30_w w1).
+- NOKDSIGN (wrong code, -K SPEED): a signed word divided by 2^k inline
+  spread the sign by `>> 1` for every k; now k - 1 (-32767 / 8 gave
+  -4096) (ag30_v v1-v5).
+- NOCSTRV: `data[i] = f()` with register pointer and register or frame
+  index: the call first, the address summed after, so the loop
+  unrolls (ag30_g s1, ag30_a, ag30_c c3, ag30_d d7); global operands
+  are still read first.
+- NOKFVLH, NOBNDFOLD: a hoisted `n - 1` in an unrolled loop's init is
+  set past the guard, or folded into n itself (`DECW`, `n += -k` for
+  signed, as `MOVW A, #-1; ADDW`) when n is read nowhere else
+  (ag30_q q1, q3, q4, q7; ag28_f r1-r5).
+- NOKSTEPU: steps 2 up to 18 unrolled, the count by shift or DIVW
+  (ag30_k k3, ag30_e, ag30_h); past 127 bytes gold reads through
+  XCHW, not made.
+- NOUNRLEADIF, NOUNRENDIF, NOUNRMKLOC: line marks of copies whose body
+  starts or ends with an if (ag30_m m1-m3, ag30_f r6).
+- NOPINCFAR, NOPINCIF: `*p++` in an unrolled body also for far
+  pointers and in an if's test (ext flash.c FL_CheckEmpty exact).
+Run time right in all four models at every level (rt/ag30_rt.c, trip
+counts 0-33, steps 2-16, signed starts, divisions near -32768); the
+base binary got 12 of those 24 wrong.
+Open: register order in the unrolled i2c reads (data/numbytes swapped,
+the allocator's); -O 4 forms of the folded bound (q*, r1, r4, r5);
+putdec_, conv_dec (a call loop unrolled whole), ip_checksum_buf; far
+byte `s ^= *p++` (ag30_p p3) not unrolled.

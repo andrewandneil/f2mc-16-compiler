@@ -253,9 +253,10 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         }
         walk(&body, 0);
     }
+    LH_NEST.with(|m| m.borrow_mut().clear());
+    LH_PAIR.with(|m| m.borrow_mut().clear());
+    LH_KEEP.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLHOIST").is_err() && (OPT_LEVEL.with(|l| l.get()) <= 2 || std::env::var("NOLHO3").is_err() && OPT_LEVEL.with(|l| l.get()) == 3 || ks("lh")) {
-        LH_NEST.with(|m| m.borrow_mut().clear());
-        LH_PAIR.with(|m| m.borrow_mut().clear());
         LH_AFTCP.with(|m| m.borrow_mut().clear());
         LH_LW.with(|m| m.borrow_mut().clear());
         loop_hoist(&mut body);
@@ -3015,6 +3016,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                             if let (ExprKind::Var(a), ExprKind::Var(b)) = (&l.kind, &r.kind) {
                                 if &*a.borrow().name == ".lh" && vkey(b) == tk {
                                     LH_NEST.with(|m| { let mut m = m.borrow_mut(); if !m.contains(&(vkey(a), tk)) { m.push((vkey(a), tk)); } });
+                                    LH_KEEP.with(|m| { let mut m = m.borrow_mut(); m.push(a.clone()); m.push(tv.clone()); });
                                     LH_AFTCP.with(|m| m.borrow_mut().push((vkey(a), tk)));
                                 }
                             }
@@ -3368,7 +3370,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                                 for e in [&mut *c, &mut *st].into_iter().flatten() { sub(e); }
                                 stmt_exprs_mut(b, &mut sub);
                                 let line = init.as_ref().map_or(t.line, |i| i.line);
-                                if let ExprKind::Var(x2) = &t2.kind { LH_NEST.with(|m| m.borrow_mut().push((vkey(x2), tk))); }
+                                if let ExprKind::Var(x2) = &t2.kind { LH_NEST.with(|m| m.borrow_mut().push((vkey(x2), tk))); LH_KEEP.with(|m| { let mut m = m.borrow_mut(); m.push(x2.clone()); m.push(tv.clone()); }); }
                                 let set = Expr { kind: ExprKind::Assign(None, Box::new(t2.clone()), Box::new(t.clone())), ty: t.ty.clone(), line };
                                 *init = Some(match init.take() {
                                     Some(i) => { let ty = set.ty.clone(); Expr { kind: ExprKind::Comma(Box::new(i), Box::new(set)), ty, line } }
@@ -6555,7 +6557,9 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
             // register: kept, an arm of its own (NOTHRRET; gold probe p8
             // qb7 r1-r6, qb8 t2, t3; ext global.c StrHexToLong_R
             // `else { return sum; }`))
-            if std::env::var("NOTHRRET").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && body[i + 1..j].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}retj")) {
+            // (-O 3 and up, -K SIZE too (NORETJO3; gold probe pa29 ag29_d
+            // f2, f3, ag29_f r1))
+            if std::env::var("NOTHRRET").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NORETJO3").is_err()) && body[i + 1..j].iter().any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}retj")) {
                 continue;
             }
             if let Some(Line::Br(o, a, t)) = body.get(j) {
@@ -20711,6 +20715,10 @@ thread_local! {
     pub static CTN: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a nested loop's copy of a hoisted value: (copy, source)
     pub static LH_NEST: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
+    // (LH_NEST's locals held alive while it is: one dropped by a later pass
+    // left its address to a later temporary, which then lost a use's weight
+    // (ext init.c initCANopenMain at -K SPEED, about one run in a hundred))
+    pub static LH_KEEP: std::cell::RefCell<Vec<VarRef>> = Default::default();
     /// (the rows NOLHDISP2 made, two from one product)
     pub static LH_PAIR: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// (those made by a read after an earlier loop (NOLHAFT))
@@ -22101,7 +22109,12 @@ pub fn kspeed_div(body: &mut Stmt) -> Vec<VarRef> {
         let cst = |v: i64| mk(ExprKind::Const(v), &Ty::int());
         let uty = Ty::base(Base::UInt);
         let set = mk(ExprKind::Assign(None, Box::new(t.clone()), a.clone()), &ty);
-        let s1 = mk(ExprKind::Bin(BinOp::Shr, Box::new(t.clone()), Box::new(cst(1))), &ty);
+        // (the sign spread over the low k bits: `t >> (k - 1)`, none for
+        // k = 1 (NOKDSIGN; wrong code before: `t >> 1` always, so `x / 8`
+        // of x below -16384 with bit 14 clear rounded down, -32767 / 8 gave
+        // -4096; gold probe pa30 ag30_v v1-v5))
+        let n1 = if std::env::var("NOKDSIGN").is_err() { n - 1 } else { 1 };
+        let s1 = if n1 == 0 { t.clone() } else { mk(ExprKind::Bin(BinOp::Shr, Box::new(t.clone()), Box::new(cst(n1))), &ty) };
         let u1 = mk(ExprKind::Cast(Box::new(s1), false), &uty);
         let s2 = mk(ExprKind::Bin(BinOp::Shr, Box::new(u1), Box::new(cst(16 - n))), &uty);
         let i2 = mk(ExprKind::Cast(Box::new(s2), false), &ty);
@@ -27034,7 +27047,7 @@ pub fn cse_postdec_test(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("NOPDTMP").is_ok() {
         return out;
     }
-    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>) {
+    fn walk(s: &mut Stmt, out: &mut Vec<VarRef>, nest: bool) {
         match s {
             // (a while whose entry test's step is folded, the value before
             // it known: no temporary, the test `MOVW A, n; DECW n; NEGW A`
@@ -27042,21 +27055,82 @@ pub fn cse_postdec_test(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::Block(v, ..) => for k in 0..v.len() {
                 if std::env::var("NOGSTEPK").is_err() && crate::codegen::gstep_passes(v, k) {
                     if let Stmt::While(_, b, ..) = &mut v[k] {
-                        walk(b, out);
+                        walk(b, out, true);
                     }
                     continue;
                 }
-                walk(&mut v[k], out);
+                walk(&mut v[k], out, nest);
             },
             Stmt::If(_, a, b, _) => {
-                walk(a, out);
+                walk(a, out, nest);
                 if let Some(b) = b {
-                    walk(b, out);
+                    walk(b, out, nest);
                 }
             }
-            Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => walk(b, out),
+            Stmt::Switch(_, b, _) => walk(b, out, nest),
+            Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => walk(b, out, true),
             Stmt::While(c, b, ..) => {
-                walk(b, out);
+                walk(b, out, true);
+                // (an unsigned byte's post-step compared with a constant, an
+                // && chain's first operand, a post-increment, under a cast:
+                // copied too (NOBPDTMP; gold probe pa29 ag29_e f1-f4, f6-f12,
+                // f14, ext bootloader.c puts_count `(count--) > 0`); not yet
+                // in a loop inside another: gold copies there too (ext dns.c
+                // dns_eventlistener `while ((tmp_byte--) != 0)`), but its
+                // register then pushes a counter to the frame and the rest
+                // of that function's registers still differ; BPDTMPNEST to
+                // take it)
+                if std::env::var("NOBPDTMP").is_err() && (!nest || std::env::var("BPDTMPNEST").is_ok()) {
+                    fn find(e: &mut Expr) -> Option<&mut Expr> {
+                        // (0 the step itself, 1 a cast, 2 the left operand, 3 the right)
+                        let tag = match &e.kind {
+                            ExprKind::IncDec(_, false, _) => 0,
+                            ExprKind::Cast(..) => 1,
+                            ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, a, b) => {
+                                let ka = const_val(strip_casts(a)).is_some();
+                                let kb = const_val(strip_casts(b)).is_some();
+                                if ka == kb {
+                                    return None;
+                                }
+                                if ka { 3 } else { 2 }
+                            }
+                            ExprKind::Bin(BinOp::LAnd, ..) => 2,
+                            _ => return None,
+                        };
+                        if tag == 0 {
+                            return Some(e);
+                        }
+                        match (tag, &mut e.kind) {
+                            (1, ExprKind::Cast(x, _)) => find(x),
+                            (2, ExprKind::Bin(_, a, _)) => find(a),
+                            (3, ExprKind::Bin(_, _, b)) => find(b),
+                            _ => None,
+                        }
+                    }
+                    let at_top = matches!(&c.kind, ExprKind::IncDec(false, false, _));
+                    if !at_top {
+                        let Some(x) = find(c) else { return };
+                        let ExprKind::IncDec(inc, false, nv) = &x.kind else { return };
+                        let inc = *inc;
+                        let ExprKind::Var(n) = &nv.kind else { return };
+                        {
+                            let nb = n.borrow();
+                            if nb.global || nb.addr_taken || nb.name.starts_with('.') || matches!(nb.storage, Storage::Extern | Storage::Static) || !nb.ty.is_integer() || nb.ty.size(&Default::default()) != 1 || nb.ty.q & Q_VOLATILE != 0 || nb.ty.is_signed() {
+                                return;
+                            }
+                        }
+                        let line = x.line;
+                        let ty = x.ty.clone();
+                        let nv = nv.clone();
+                        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".pd".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
+                        let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new((*nv).clone())), ty: ty.clone(), line };
+                        let step = Expr { kind: ExprKind::IncDec(inc, false, nv), ty: ty.clone(), line };
+                        *x = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(Expr { kind: ExprKind::Comma(Box::new(step), Box::new(tvar)), ty: ty.clone(), line })), ty, line };
+                        out.push(tv);
+                        return;
+                    }
+                }
                 let ExprKind::IncDec(false, false, nv) = &c.kind else { return };
                 let ExprKind::Var(n) = &nv.kind else { return };
                 let n = n.clone();
@@ -27078,7 +27152,7 @@ pub fn cse_postdec_test(body: &mut Stmt) -> Vec<VarRef> {
             _ => {}
         }
     }
-    walk(body, &mut out);
+    walk(body, &mut out, false);
     out
 }
 
@@ -28058,6 +28132,11 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
         while k > 0 {
             k -= 1;
             match &body[k] {
+                // (not past a step of a register or memory, `INCW RW0`: made
+                // again it is not the same test (NOSTRMW; wrong code before:
+                // an unrolled `if (i < m) f();`, each copy's skip sent past
+                // the next copies' steps; probe pa30 ag30_w w1, -O 3 up))
+                Line::Ins(o, a) if std::env::var("NOSTRMW").is_err() && !o.starts_with("MOV") && !o.starts_with("CMP") && { let f = a.split(',').next().unwrap_or("").trim(); !f.is_empty() && f != "A" } => break,
                 Line::Ins(..) => seq.push(&body[k]),
                 Line::Dbg(_) => {}
                 _ => break,
