@@ -5142,6 +5142,7 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &Func) {
+        if std::env::var_os("FCC907_TREE").is_some() { eprintln!("{}:", f.var.borrow().name); crate::ast::tree_stmt(&f.body); }
         float::HOLD_ALL.with(|c| c.set(float::HOLD_FNS.with(|h| h.borrow().contains(&*f.var.borrow().name))));
         crate::opt::SCLOOP_NO.with(|c| c.set(crate::opt::SCLOOP_OFF.with(|h| h.borrow().contains(&*f.var.borrow().name))));
         // (nor that: its expressions taken apart as well (NOSIMPLE))

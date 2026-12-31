@@ -21,6 +21,9 @@ pub struct Opts {
     /// -O 0: a global's member array decays to its constant address, the
     /// member offset folded into the symbol (NOO0MEMARR; ext probe fc2)
     pub o0_memarr: bool,
+    /// -O 1 and up: a multi-dimensional or member array element's address
+    /// summed as gold does (NOGADDR; see ga_index)
+    pub gaddr: bool,
     /// -O 0: a pointer compared with an explicit null pointer constant
     /// (`(void *)0`) keeps the null as a value of its own (NONULLCMP)
     pub o0_null: bool,
@@ -98,6 +101,8 @@ pub struct Parser<'a> {
     static_n: u32,
     pending_items: Vec<TopItem>,
     pending_impl: Vec<VarRef>,
+    /// (the loop bodies being parsed, NOGAPTR)
+    loop_depth: u32,
 }
 
 #[derive(Default, Clone)]
@@ -147,6 +152,7 @@ impl<'a> Parser<'a> {
             },
             files,
             in_addr: false,
+            loop_depth: 0,
             locals: vec![],
             params: vec![],
             cur_ret: None,
@@ -1397,14 +1403,18 @@ impl<'a> Parser<'a> {
                     let c = self.to_cond(c);
                     let cl = self.line();
                     self.expect(")");
+                    self.loop_depth += 1;
                     let b = self.stmt();
+                    self.loop_depth -= 1;
                     // (NOFORIFEND, as for a for)
                     let bend = if std::env::var("NOFORIFEND").is_err() && open_tail(&b) { self.line() } else { self.prev_line() };
                     return Stmt::While(c, Box::new(b), line, cl, bend);
                 }
                 "do" => {
                     self.i += 1;
+                    self.loop_depth += 1;
                     let b = self.stmt();
+                    self.loop_depth -= 1;
                     let wl = self.line();
                     self.expect("while");
                     self.expect("(");
@@ -1428,7 +1438,9 @@ impl<'a> Parser<'a> {
                     // step and `)` on lines of their own))
                     let cl = if std::env::var("NOFORCPLINE").is_err() { self.line() } else { cl0 };
                     self.expect(")");
+                    self.loop_depth += 1;
                     let s = self.stmt();
+                    self.loop_depth -= 1;
                     // (a body an if without an else: the next token read for one, its
                     // line the end's (NOFORIFEND; gold probe w7 b2, b3, b5))
                     let bend = if std::env::var("NOFORIFEND").is_err() && open_tail(&s) { self.line() } else { self.prev_line() };
@@ -1749,6 +1761,11 @@ impl<'a> Parser<'a> {
                     self.convert(i, &Ty::int())
                 };
                 let i = self.scale(i, &pty);
+                if op == Add && !swapped && self.o.gaddr {
+                    if let Some(e) = self.ga_index(&p, &i, &pty, line) {
+                        return e;
+                    }
+                }
                 if op == Add && !swapped && pty.pointee().map(|t| t.size(&self.o.model)) == Some(1) && !pty.is_far_ptr(&self.o.model) {
                     // (s.m[x + k], the member's address `&s + d`: x + (&s +
                     // (d + k)) the same (NOMEMKFOLD; gold probes p8 q6 e3,
@@ -2498,7 +2515,7 @@ impl<'a> Parser<'a> {
                     if let (ExprKind::Deref(p), true) = (&x.kind, total > 0 && !std::ptr::eq(x, &e)) {
                         let mut base = (**p).clone();
                         base.ty = ty.clone();
-                        let c = self.mk(ExprKind::Const(total as i64), Ty::int(), line);
+                        let c = self.mk(ExprKind::Const(total as i64), self.moff_ty(), line);
                         return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
                     }
                     // p->m at offset 0: the pointer itself (NOMEMB0)
@@ -2523,7 +2540,7 @@ impl<'a> Parser<'a> {
                         if total > 0 && matches!(x.kind, ExprKind::Var(_)) {
                             let mut base = self.mk(ExprKind::Addr(Box::new(x.clone())), ty.clone(), line);
                             base.ty = ty.clone();
-                            let c = self.mk(ExprKind::Const(total as i64), Ty::int(), line);
+                            let c = self.mk(ExprKind::Const(total as i64), self.moff_ty(), line);
                             return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
                         }
                     }
@@ -2553,7 +2570,7 @@ impl<'a> Parser<'a> {
                             _ => self.mk(ExprKind::Addr(b.clone()), ty.clone(), line),
                         };
                         base.ty = ty.clone();
-                        let c = self.mk(ExprKind::Const(*off as i64), Ty::int(), line);
+                        let c = self.mk(ExprKind::Const(*off as i64), self.moff_ty(), line);
                         return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
                     }
                 }
@@ -2565,6 +2582,266 @@ impl<'a> Parser<'a> {
                 self.mk(ExprKind::Addr(Box::new(e)), ty, line)
             }
             _ => e,
+        }
+    }
+
+    /// A member offset's constant, marked when NOGADDR's sums are made.
+    fn moff_ty(&self) -> Ty {
+        let mut t = Ty::int();
+        if self.o.gaddr {
+            t.tdef = Some(Rc::from("$moff"));
+        }
+        t
+    }
+
+    /// (-O 1 and up: an element of a multi-dimensional array or of a member
+    /// array of a static object, `p + i`, its address summed as gold does
+    /// (NOGADDR; gold probes pa15 ag15_a-e, ag15_p, pa12 ag12_gd, ag12_ix;
+    /// ext D1Ware.c GetDataWare at -K SIZE, -O 4): the subscripts before
+    /// the first member summed in order (T0), each `(x + k) * n` made `x *
+    /// n + k * n`; a member's offset kept apart until the next subscript
+    /// not constant, which it joins (`j + off`), and from there on the
+    /// subscripts summed apart (M); the address `&sym + (T0 + M)`.
+    /// Constants fold: `(x + k1) + k2`, `k1 + (x + k2)`; a constant T0
+    /// meeting a member joins its offset.)
+    fn ga_index(&self, p: &Expr, i: &Expr, pty: &Ty, line: u32) -> Option<Expr> {
+        let el = pty.pointee()?;
+        if pty.is_far_ptr(&self.o.model) || !(el.is_scalar() || el.is_array() || el.is_struct()) || i.ty.size(&self.o.model) != 2 || !i.ty.is_integer() {
+            return None;
+        }
+        let mut g = self.ga_split(p)?;
+        if el.is_scalar() && g.t0.is_none() && g.m.is_none() && g.pend.is_none() {
+            // (one subscript of a symbol: as before)
+            return None;
+        }
+        if g.m.is_none() && g.pend == Some(0) {
+            // (a member at offset 0 subscripted: as before (corpus af.c
+            // af_merge_heard at -K SIZE))
+            return None;
+        }
+        if el.is_struct() && g.m.is_none() && g.pend.is_none() {
+            // (a struct element outside a member: as before)
+            return None;
+        }
+        self.ga_step(&mut g, i, line);
+        Some(self.ga_build(g, el.is_scalar(), pty, line))
+    }
+
+    fn ga_kind(e: &Expr) -> Option<i64> {
+        match &e.kind {
+            ExprKind::Const(k) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// x + k as x and k (x - k: k negative)
+    fn ga_xk(e: &Expr) -> Option<(&Expr, i64)> {
+        match &e.kind {
+            ExprKind::Bin(BinOp::Add, x, c) if Self::ga_kind(x).is_none() => Self::ga_kind(c).map(|k| (&**x, k)),
+            ExprKind::Bin(BinOp::Sub, x, c) if Self::ga_kind(x).is_none() => Self::ga_kind(c).map(|k| (&**x, -k)),
+            _ => None,
+        }
+    }
+
+    fn ga_plus(&self, x: Expr, k: i64, ty: Ty, line: u32) -> Expr {
+        if k == 0 {
+            return x;
+        }
+        let (op, k) = if k < 0 { (BinOp::Sub, -k) } else { (BinOp::Add, k) };
+        let c = self.mk(ExprKind::Const(k), Ty::int(), line);
+        self.mk(ExprKind::Bin(op, Box::new(x), Box::new(c)), ty, line)
+    }
+
+    /// a + b, constants folded
+    fn ga_add(&self, a: Option<Expr>, b: Expr, line: u32) -> Expr {
+        let Some(a) = a else { return b };
+        match (Self::ga_kind(&a), Self::ga_kind(&b)) {
+            (Some(x), Some(y)) => self.mk(ExprKind::Const(x + y), Ty::int(), line),
+            (None, Some(y)) => match Self::ga_xk(&a) {
+                Some((x, k)) => { let ty = a.ty.clone(); self.ga_plus(x.clone(), k + y, ty, line) }
+                None => { let ty = a.ty.clone(); self.ga_plus(a, y, ty, line) }
+            },
+            (Some(x), None) => match Self::ga_xk(&b) {
+                Some((y, k)) => { let ty = b.ty.clone(); self.ga_plus(y.clone(), k + x, ty, line) }
+                None => { let ty = b.ty.clone(); self.ga_plus(b, x, ty, line) }
+            },
+            (None, None) => {
+                let mut ty = b.ty.clone();
+                ty.tdef = None;
+                ty.q |= Q_ROWSUM;
+                self.mk(ExprKind::Bin(BinOp::Add, Box::new(a), Box::new(b)), ty, line)
+            }
+        }
+    }
+
+    /// (x + k) * n -> x * n + k * n
+    fn ga_dist(&self, s: &Expr, line: u32) -> Expr {
+        if let ExprKind::Bin(BinOp::Mul, a, n) = &s.kind {
+            if let (Some((x, k)), Some(nv)) = (Self::ga_xk(a), Self::ga_kind(n)) {
+                let m = self.mk(ExprKind::Bin(BinOp::Mul, Box::new(x.clone()), n.clone()), s.ty.clone(), line);
+                return self.ga_plus(m, k * nv, s.ty.clone(), line);
+            }
+        }
+        s.clone()
+    }
+
+    fn ga_member(g: &mut GaAddr, off: i64) {
+        if g.m.is_none() {
+            let t = match g.t0.as_ref().map(Self::ga_kind) {
+                None => Some(0),
+                Some(Some(k)) => Some(k),
+                Some(None) => None,
+            };
+            if let Some(t) = t {
+                g.t0 = None;
+                g.pend = Some(g.pend.unwrap_or(0) + t + off);
+                return;
+            }
+        }
+        g.pend = Some(g.pend.unwrap_or(0) + off);
+    }
+
+    fn ga_step(&self, g: &mut GaAddr, s: &Expr, line: u32) {
+        let s = self.ga_dist(s, line);
+        if let Some(k) = Self::ga_kind(&s) {
+            if let Some(c) = g.pend.as_mut() {
+                *c += k;
+            } else if g.m.is_some() {
+                g.m = Some(self.ga_add(g.m.take(), s, line));
+            } else {
+                g.t0 = Some(self.ga_add(g.t0.take(), s, line));
+            }
+            return;
+        }
+        let member = g.pend.is_some() || g.m.is_some();
+        let seg = match g.pend.take() {
+            Some(c) => self.ga_add(Some(s), self.mk(ExprKind::Const(c), Ty::int(), line), line),
+            None => s,
+        };
+        if member {
+            g.m = Some(self.ga_add(g.m.take(), seg, line));
+        } else {
+            g.t0 = Some(self.ga_add(g.t0.take(), seg, line));
+        }
+    }
+
+    fn ga_build(&self, mut g: GaAddr, scalar: bool, pty: &Ty, line: u32) -> Expr {
+        if scalar {
+            if let Some(c) = g.pend.take() {
+                if g.m.is_some() {
+                    g.m = Some(self.ga_add(g.m.take(), self.mk(ExprKind::Const(c), Ty::int(), line), line));
+                } else {
+                    g.t0 = Some(self.ga_add(g.t0.take(), self.mk(ExprKind::Const(c), Ty::int(), line), line));
+                }
+            }
+        }
+        // (a constant last joins the symbol: `(&sym + x) + k`)
+        let stat = matches!(&g.base.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(w) if { let wb = w.borrow(); wb.global || wb.storage == Storage::Static }));
+        let ptr = matches!(&g.base.kind, ExprKind::Var(_));
+        let alone = (g.t0.is_none() || g.m.is_none()) && (stat || ptr && self.loop_depth > 0);
+        let m = g.m.map(|mut m| {
+            if !scalar && g.t0.is_some() {
+                m.ty.tdef = Some(Rc::from("$mseg"));
+            }
+            m
+        });
+        let t = match (g.t0, m) {
+            (None, None) => None,
+            (Some(t), None) => Some(t),
+            (None, Some(m)) => Some(m),
+            (Some(t), Some(m)) => {
+                let mut ty = m.ty.clone();
+                ty.tdef = None;
+                ty.q |= Q_ROWSUM;
+                Some(self.mk(ExprKind::Bin(BinOp::Add, Box::new(t), Box::new(m)), ty, line))
+            }
+        };
+        let mut e = g.base;
+        e.ty = pty.clone();
+        if let Some(t) = t {
+            match &t.kind {
+                ExprKind::Bin(BinOp::Add, x, k) if alone && g.pend.is_none() && Self::ga_kind(x).is_none() && Self::ga_kind(k).map_or(false, |k| k > 0) => {
+                    e = self.mk(ExprKind::Bin(BinOp::Add, Box::new(e), x.clone()), pty.clone(), line);
+                    e = self.mk(ExprKind::Bin(BinOp::Add, Box::new(e), k.clone()), pty.clone(), line);
+                }
+                _ => e = self.mk(ExprKind::Bin(BinOp::Add, Box::new(e), Box::new(t)), pty.clone(), line),
+            }
+        }
+        if let Some(c) = g.pend {
+            let c = self.mk(ExprKind::Const(c), self.moff_ty(), line);
+            e = self.mk(ExprKind::Bin(BinOp::Add, Box::new(e), Box::new(c)), pty.clone(), line);
+        }
+        e
+    }
+
+    /// (-O 1 up, outside loops: a frame array of structs' (NOGALOC; gold
+    /// probe pa15 ag15_c d18))
+    fn ga_local(&self, v: &VarRef) -> bool {
+        let vb = v.borrow();
+        self.loop_depth == 0 && std::env::var("NOGALOC").is_err() && !vb.global && !matches!(vb.storage, Storage::Static | Storage::Extern) && !vb.param && vb.ty.is_array() && vb.ty.q & (Q_VOLATILE | Q_FAR | Q_IO | Q_DIRECT | Q_NEAR) == 0
+    }
+
+    /// The parts of an address ga_index sums, a static object's.
+    fn ga_split(&self, e: &Expr) -> Option<GaAddr> {
+        let stat = |v: &VarRef| {
+            let vb = v.borrow();
+            (vb.global || vb.storage == Storage::Static) && vb.ty.q & (Q_FAR | Q_IO | Q_DIRECT | Q_NEAR) == 0
+        };
+        match &e.kind {
+            ExprKind::Addr(x) => {
+                let mut offs = Vec::new();
+                let mut y: &Expr = x;
+                while let ExprKind::Member(b, _, off, None) = &y.kind {
+                    offs.push(*off as i64);
+                    y = b;
+                }
+                let mut g = match &y.kind {
+                    ExprKind::Var(v) if stat(v) || self.ga_local(v) => GaAddr { base: self.mk(ExprKind::Addr(Box::new(y.clone())), e.ty.clone(), e.line), t0: None, m: None, pend: None },
+                    ExprKind::Deref(q) if !offs.is_empty() => self.ga_split(q)?,
+                    _ => return None,
+                };
+                for off in offs.into_iter().rev() {
+                    Self::ga_member(&mut g, off);
+                }
+                Some(g)
+            }
+            // (-O 1 up: a near pointer variable's too (NOGAPTR; gold probes
+            // pa15 ag15_p, ag15_q); in a loop body a constant last is kept
+            // a displacement, `(p + x) + k`, ag15_r, ag15_q q4, q7)
+            ExprKind::Var(v) if std::env::var("NOGAPTR").is_err() && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.o.model) && { let vb = v.borrow(); vb.ty.q & (Q_VOLATILE | Q_IO | Q_DIRECT) == 0 } => {
+                Some(GaAddr { base: e.clone(), t0: None, m: None, pend: None })
+            }
+            ExprKind::Bin(BinOp::Add, x, y) if x.ty.is_ptr() && !y.ty.is_ptr() && !x.ty.is_far_ptr(&self.o.model) => {
+                let mut g = self.ga_split(x)?;
+                if y.ty.tdef.as_deref() == Some("$moff") {
+                    Self::ga_member(&mut g, Self::ga_kind(y)?);
+                    return Some(g);
+                }
+                if g.t0.is_none() && g.m.is_none() && g.pend.is_none() {
+                    // (a sum ga_build made: T0 + M, or M)
+                    if y.ty.tdef.as_deref() == Some("$mseg") {
+                        let mut m = (**y).clone();
+                        m.ty.tdef = None;
+                        g.m = Some(m);
+                                        return Some(g);
+                    }
+                    if let ExprKind::Bin(BinOp::Add, t, m) = &y.kind {
+                        if m.ty.tdef.as_deref() == Some("$mseg") {
+                            let mut m = (**m).clone();
+                            m.ty.tdef = None;
+                            g.t0 = Some((**t).clone());
+                            g.m = Some(m);
+                                                return Some(g);
+                        }
+                    }
+                }
+                if y.ty.size(&self.o.model) != 2 || !y.ty.is_integer() {
+                    return None;
+                }
+                self.ga_step(&mut g, y, e.line);
+                Some(g)
+            }
+            _ => None,
         }
     }
 
@@ -2750,6 +3027,15 @@ impl<'a> Parser<'a> {
     fn to_cond(&self, e: Expr) -> Expr {
         self.decay(e)
     }
+}
+
+/// ga_index's parts of an address: the base, the subscripts before the
+/// first member, those after it, and the member offset not yet joined
+struct GaAddr {
+    base: Expr,
+    t0: Option<Expr>,
+    m: Option<Expr>,
+    pend: Option<i64>,
 }
 
 fn spec_mem_q(q: u8) -> u8 {

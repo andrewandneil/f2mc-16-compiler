@@ -575,3 +575,29 @@ pub fn walk_expr_post(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 pub const EMPTY_STMT: u32 = 0x2000_0000;
 /// an inlined body's closing line (written past its loop's jump back)
 pub const INLINE_END: u32 = 0x1000_0000;
+
+/// (debug: a compact print of an expression, FCC907_TREE)
+pub fn tree_str(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Const(k) => format!("{}", k),
+        ExprKind::Var(v) => v.borrow().name.to_string(),
+        ExprKind::Bin(op, a, b) => format!("({} {:?} {})", tree_str(a), op, tree_str(b)),
+        ExprKind::Un(op, a) => format!("{:?}({})", op, tree_str(a)),
+        ExprKind::Assign(op, a, b) => format!("({} ={:?} {})", tree_str(a), op, tree_str(b)),
+        ExprKind::Cast(a, _) => format!("c[{}]", tree_str(a)),
+        ExprKind::Deref(a) => format!("*{}", tree_str(a)),
+        ExprKind::Addr(a) => format!("&{}", tree_str(a)),
+        ExprKind::Member(a, n, o, _) => format!("{}.{}@{}", tree_str(a), n, o),
+        _ => "?".into(),
+    }
+}
+pub fn tree_stmt(s: &Stmt) {
+    match s {
+        Stmt::Expr(e) => eprintln!("  {}", tree_str(e)),
+        Stmt::Return(Some(e), _) => eprintln!("  ret {}", tree_str(e)),
+        Stmt::Block(v, _, _) => v.iter().for_each(tree_stmt),
+        Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => tree_stmt(b),
+        Stmt::If(c, a, b, _) => { eprintln!("  if {}", tree_str(c)); tree_stmt(a); if let Some(b) = b { tree_stmt(b); } }
+        _ => {}
+    }
+}

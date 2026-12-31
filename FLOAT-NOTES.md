@@ -5094,3 +5094,37 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   `a[i] = 0` with i dead after is stored `@RWi+_a`, not by `MOVEA` into
   RWi (also -O 1, ag12_rl3 f3); https_loadbuffer two lines further off
   at -K SIZE (gold keeps the row's member from the test in the frame).
+- -O 1 up: the address of a multi-dimensional or member array element
+  summed as gold does (pa15, NOGADDR; parse.rs ga_index). Gold's rule
+  (probes ag15_a-e, ag15_p-r, pa12 ag12_gd, ag12_ix): the subscripts
+  before the first member are summed in order (T0), each `(x + k) * n`
+  made `x * n + k * n` (`a[i+1][j]` is `(i*8 + 8) + j`, `a[i-1][j]` `(i*8
+  - 8) + j`); a member's offset (nested members' summed, constant
+  subscripts added to it) waits for the next subscript that is not
+  constant and joins it (`s[i].m[j]` is `i*24 + (j + 1)`, `s[i].m[j+1]`
+  `i*24 + (j + 2)`, `one.t[i][j]` `(i*4 + 12) + j`), and from there on
+  the subscripts, later members too, are summed apart (M: `sa[k].a[i].m[j]`
+  is `k*29 + ((i*4 + 1) + (j + 1))`); the address `base + (T0 + M)`, the
+  left side made first. Constants fold, `(x + k1) + k2` and `k1 + (x +
+  k2)`; a constant T0 meeting a member joins its offset (`s[2].t[i][j]`
+  is `(i*4 + 60) + j`); a constant left at the top joins the symbol.
+  Pointer bases the same (`p->m[j]` is `(j + 1) + p`), but in a loop body
+  gold keeps the constant a displacement, `(p + x) + k`. Left as before:
+  one subscript of a symbol, a member at offset 0 subscripted, a struct
+  element outside a member. Passes that knew the old shape taught the new
+  one: NOGALH (lh_kfold, `&sym + ((lh + K) + x)`, a pointer's too),
+  NOGAROW (cse_rowidx), NOGASTEP (cse_stepinc, -O 3), NOGADISP
+  (lh_fold_disp's two displacements, NDD21.c InitNDD21). A local array of
+  structs (NOGALOC) only outside loops. Every reordering is a sum of the
+  same terms mod 2^16. FCC907_TREE=1 prints each function's tree as
+  codegen gets it. Ext: D1Ware.c GetDataWare now exact at -K SIZE, label
+  only at -O 4 and -K SPEED; sdo.c, Uart.c, init.c functions closer.
+  Open: `a[i][j] += 3` and `s[i].w[j] += 7` (gold `MOVEA RW1,
+  @RW0+_a`, the index in RW0; ours holds `#_a` in a register through
+  Q_ROWSUM, before as well); a pointer's word member in a loop (`p->w[j]`,
+  gold `@RW+6`, a codegen rule moves 6 onto the index, ag15_r r3); a
+  frame base made `ADDW RW4, A` then `MOVEA` (ag15_c d18); a CSE'd member
+  sum kept apart from the symbol (ag15_e f6); `q = &sv[1]; q->m[j]`
+  (ag15_p p3); resetSDOline/initCANopenMain's struct row kept from the
+  member stores (gold `MOVW RW6, RW4`, then `(k + 7) + RW6`); gd f1, ix
+  f2, the ag15_q/r loops allocator-only.

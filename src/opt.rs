@@ -2190,6 +2190,34 @@ fn lh_fold_disp(body: &mut Stmt) {
         }
         Some((vkey(v), d))
     }
+    // (NOGADDR's `&g + ((lh + d) + y)` the same (NOGADISP; ext NDD21.c
+    // InitNDD21))
+    fn shape2(e: &Expr) -> Option<(VKey, i64)> {
+        if std::env::var("NOGADISP").is_ok() {
+            return None;
+        }
+        let ExprKind::Bin(BinOp::Add, g, r) = &e.kind else { return None };
+        let ExprKind::Bin(BinOp::Add, ld, y) = &r.kind else { return None };
+        let ExprKind::Bin(BinOp::Add, l, k) = &ld.kind else { return None };
+        let d = const_val(k)?;
+        if !matches!(&g.kind, ExprKind::Addr(v) if matches!(&v.kind, ExprKind::Var(gv) if gv.borrow().global)) || const_val(y).is_some() || y.ty.is_ptr() {
+            return None;
+        }
+        let ExprKind::Var(v) = &l.kind else { return None };
+        if &*v.borrow().name != ".lh" || d <= 0 {
+            return None;
+        }
+        Some((vkey(v), d))
+    }
+    // (shape2's `lh + d` made `t`)
+    fn shape2_set(y: &mut Expr, t: Expr) {
+        let ExprKind::Bin(_, _, r) = &mut y.kind else { return };
+        let ExprKind::Bin(_, ld, _) = &mut r.kind else { return };
+        let line = ld.line;
+        **ld = t;
+        ld.line = line;
+    }
+    let shape = |e: &Expr| shape(e).or_else(|| shape2(e));
     // the reads in that shape, every read, and the plain defs
     let mut shaped: HashMap<VKey, (usize, Option<i64>, bool)> = HashMap::new();
     let mut all: HashMap<VKey, usize> = HashMap::new();
@@ -2266,6 +2294,13 @@ fn lh_fold_disp(body: &mut Stmt) {
                 if let Some((k, d)) = shape(y) {
                     if let Some(rows) = two.get(&k) {
                         let tv = rows.iter().find(|r| r.0 == d).unwrap().1.clone();
+                        if shape2(y).is_some() {
+                            let ExprKind::Bin(_, _, r) = &y.kind else { unreachable!() };
+                            let ExprKind::Bin(_, ld, _) = &r.kind else { unreachable!() };
+                            let (ty, line) = (ld.ty.clone(), ld.line);
+                            shape2_set(y, Expr { kind: ExprKind::Var(tv), ty, line });
+                            return false;
+                        }
                         let ExprKind::Bin(BinOp::Add, x, _) = std::mem::replace(&mut y.kind, ExprKind::Const(0)) else { unreachable!() };
                         let mut x = *x;
                         if let ExprKind::Bin(BinOp::Add, x2, _) = &mut x.kind {
@@ -2308,6 +2343,14 @@ fn lh_fold_disp(body: &mut Stmt) {
     stmt_exprs_mut(body, &mut |e| walk_mut(e, &mut |y| {
         if let Some((k, _)) = shape(y) {
             if fold.contains_key(&k) {
+                if shape2(y).is_some() {
+                    let ExprKind::Bin(_, _, r) = &y.kind else { unreachable!() };
+                    let ExprKind::Bin(_, ld, _) = &r.kind else { unreachable!() };
+                    let ExprKind::Bin(_, l, _) = &ld.kind else { unreachable!() };
+                    let l = (**l).clone();
+                    shape2_set(y, l);
+                    return false;
+                }
                 let ExprKind::Bin(BinOp::Add, x, _) = std::mem::replace(&mut y.kind, ExprKind::Const(0)) else { unreachable!() };
                 *y = *x;
                 return false;
@@ -2505,6 +2548,22 @@ fn lh_kfold(s: &mut Stmt) {
         }
         None
     };
+    // (and NOGADDR's `&sym + ((lh + K) + x)`, or a pointer's `p + ((lh +
+    // K) + x)` (NOGALH; gold probes pa12 ag12_gd f1, f3, pa15 ag15_q q7))
+    let pat2 = |e: &Expr| -> Option<(VKey, i64)> {
+        if std::env::var("NOGALH").is_ok() { return None; }
+        if let ExprKind::Bin(BinOp::Add, sa, r) = &e.kind {
+            if let ExprKind::Bin(BinOp::Add, lk, _) = &r.kind {
+                if let ExprKind::Bin(BinOp::Add, l, k) = &lk.kind {
+                    let base = matches!(strip_casts(sa).kind, ExprKind::Addr(_)) || matches!(&sa.kind, ExprKind::Var(p) if sa.ty.is_ptr() && !p.borrow().name.starts_with('.'));
+                    if let (true, Some(kv), Some(q)) = (base, const_val(k), lhk(l)) {
+                        if kv != 0 { return Some((q, kv)); }
+                    }
+                }
+            }
+        }
+        None
+    };
     let mut defs: std::collections::HashMap<VKey, usize> = Default::default();
     let mut ks: std::collections::HashMap<VKey, Vec<i64>> = Default::default();
     let mut reads: std::collections::HashMap<VKey, usize> = Default::default();
@@ -2512,7 +2571,7 @@ fn lh_kfold(s: &mut Stmt) {
         if let ExprKind::Assign(op, l, r) = &x.kind {
             if let Some(k) = lhk(l) { *defs.entry(k).or_insert(0) += 1; if op.is_some() || !matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::Mul, ..)) { *defs.entry(k).or_insert(0) += 100; } }
         }
-        if let Some((k, kv)) = pat(x) { ks.entry(k).or_default().push(kv); }
+        if let Some((k, kv)) = pat(x).or_else(|| pat2(x)) { ks.entry(k).or_default().push(kv); }
         if let Some(k) = lhk(x) { *reads.entry(k).or_insert(0) += 1; }
     }));
     for (k, v) in ks.iter() {
@@ -2533,6 +2592,14 @@ fn lh_kfold(s: &mut Stmt) {
                 let ExprKind::Bin(_, a, _) = &x.kind else { return false };
                 let a = (**a).clone();
                 *x = Expr { line: x.line, ty: x.ty.clone(), kind: a.kind };
+                return true;
+            }
+            if pat2(x).map_or(false, |(q, _)| q == k) {
+                let ExprKind::Bin(_, _, r) = &mut x.kind else { return false };
+                let ExprKind::Bin(_, lk, _) = &mut r.kind else { return false };
+                let ExprKind::Bin(_, l, _) = &lk.kind else { return false };
+                let l = (**l).clone();
+                **lk = l;
                 return true;
             }
             false
@@ -26087,6 +26154,20 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
             return None;
         }
         let ExprKind::Bin(BinOp::Add, a, k) = &x.kind else { return None };
+        // (NOGADDR's `&sym + (.lh + (idx + k))` the same (NOGAROW; corpus
+        // af.c rds_station_add_af))
+        if let (ExprKind::Bin(BinOp::Add, l, ik), true) = (&k.kind, std::env::var("NOGAROW").is_err() && matches!(&strip_casts(a).kind, ExprKind::Addr(_))) {
+            if let ExprKind::Bin(BinOp::Add, idx, k2) = &ik.kind {
+                if const_val(k2).is_some() && const_val(idx).is_none() {
+                    let l = strip_casts(l);
+                    if matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".lh" || v.borrow().name.starts_with(".cse"))
+                        || matches!(&l.kind, ExprKind::Bin(BinOp::Mul, ..)) && std::env::var("NOCSROWL").is_err() && grow(l).is_some()
+                    {
+                        return Some((l, &**idx, &**k2, &**a));
+                    }
+                }
+            }
+        }
         const_val(k)?;
         let ExprKind::Bin(BinOp::Add, b, idx) = &a.kind else { return None };
         let ExprKind::Bin(BinOp::Add, s, l) = &b.kind else { return None };
@@ -30273,6 +30354,23 @@ pub fn cse_stepinc(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("NOSTEPINC").is_ok() || OPT_LEVEL.with(|l| l.get()) < 3 {
         return out;
     }
+    // (NOGADDR's `&sym + (.lh + ((int)i + 1))` made `((&sym + .lh) + (int)i)
+    // + 1` (NOGASTEP; corpus ebus.c bus_send at -O 3))
+    fn old_shape(x: &mut Expr, k: VKey) {
+        if std::env::var("NOGASTEP").is_ok() || !x.ty.is_ptr() {
+            return;
+        }
+        let ExprKind::Bin(BinOp::Add, s, r) = &x.kind else { return };
+        let ExprKind::Bin(BinOp::Add, h, ic) = &r.kind else { return };
+        let ExprKind::Bin(BinOp::Add, iv, c) = &ic.kind else { return };
+        if !matches!(&s.kind, ExprKind::Addr(_)) || !matches!(&h.kind, ExprKind::Var(t) if is_lh(t)) || const_val(c) != Some(1) || !matches!(&iv.kind, ExprKind::Cast(w, _) if matches!(&w.kind, ExprKind::Var(w) if vkey(w) == k)) {
+            return;
+        }
+        let (ty, line) = (x.ty.clone(), x.line);
+        let b = Expr { kind: ExprKind::Bin(BinOp::Add, s.clone(), h.clone()), ty: ty.clone(), line };
+        let a = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(b), iv.clone()), ty: ty.clone(), line };
+        *x = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(a), c.clone()), ty, line };
+    }
     // (`((&sym + .lh) + (int)i) + 1`: i's key)
     fn hit(x: &Expr, k: VKey) -> bool {
         let ExprKind::Bin(BinOp::Add, a, c) = &x.kind else { return false };
@@ -30322,8 +30420,17 @@ pub fn cse_stepinc(body: &mut Stmt) -> Vec<VarRef> {
                         if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k) { wr = true; }
                     }
                 });
+                if wr {
+                    return;
+                }
+                if let ExprKind::Assign(None, l, _) = &mut e.kind {
+                    if let ExprKind::Deref(p) = &mut l.kind {
+                        old_shape(p, k);
+                    }
+                }
+                let ExprKind::Assign(None, l, _) = &e.kind else { return };
                 let ExprKind::Deref(p) = &l.kind else { return };
-                if wr || !hit(p, k) {
+                if !hit(p, k) {
                     return;
                 }
                 let ExprKind::Bin(_, a, c) = &p.kind else { return };
