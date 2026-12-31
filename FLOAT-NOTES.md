@@ -5790,3 +5790,94 @@ Open: register order in the unrolled i2c reads (data/numbytes swapped,
 the allocator's); -O 4 forms of the folded bound (q*, r1, r4, r5);
 putdec_, conv_dec (a call loop unrolled whole), ip_checksum_buf; far
 byte `s ^= *p++` (ag30_p p3) not unrolled.
+## -O 1 call values carried in A; RW6/RW7 beside longs (2026-12-31, agent 32)
+
+Probes pa32 ag32_a-v, runtime test rt/ag32_rt.c.
+- NOOPGF (-O 1 up; opt.rs forward): `x = f(); g op= x;` with op + - & |
+  ^, x a word read only there (or an unsigned byte from an unsigned byte
+  call), g a file-level word or byte, a pointer's target or a member:
+  x has no register, its value is the operand from A (`ADDW _gw, A`,
+  `ADD _gb, A`, `ADDW @RW0+4, A`; ag32_g g5-g7, ag32_h h1-h8, h10,
+  h13-h16; not * nor >> h11, h12). Before, ours stored it to a register
+  never read. Far data: not through a pointer (its address is made in A
+  first; it gave `SUBW A, A` for `p[2] -= d` in LARGE).
+- NOIFLAND: `x = f(); if (x == 0 && ...)`, `||` likewise: the first
+  operand's first leaf, x carried in A (ag32_p p1, p2, p5, p7, p8, p12;
+  not a value p9, nor a loop's test p11). Words and bytes only: gold
+  does so for a long too (p3, p4, p10, ext sdo.c/pdo.c objDict), but with
+  RL0 freed our allocator gives RW6 to what gold keeps out of RW6/RW7
+  beside a long (below), worse in ext sdo.c writeNetworkDict/proceedSDO.
+- NOCMPLINA (wrong assembly before, every level from -O 1): a long
+  call's value carried in A compared with a constant came out as `MOVN
+  A, #5; ZEXTW; CMPL A, A`, which fasm907 rejects (E4535A); now `CMPL A,
+  #5` (ag32_q q1, q3, gold the same).
+- Ext: no function changed at any level; corpus, r955, r967 unchanged.
+- Left, the allocator: in a function with calls that works on a long
+  integer value anywhere (a long variable read or written, a long
+  operation, a long call's value used; not a constant argument, nor a
+  long call's value thrown away, nor a long never used), gold puts no
+  named word or byte local, pointers too, nor a parameter's stand-in in
+  RW6/RW7: they go to the frame (ag32_a itoa's shape, ag32_d, ag32_e
+  e2-e5, ag32_r r2-r9, ag32_s s1, s2, s5-s9, s11; not r1, s3, s4, s10).
+  Tried as a bar in the register choice: right for the probes and ext
+  tcp_connect exact, itoa, ltoa, udp_send, process_tcp_out, Inputhex
+  closer, but sendPDOevent, readNetworkDict, CAN_SendMessage,
+  ServiceBootloadUpd, ip_check_cs, process_udp_in worse, as what gold
+  does with the freed values differs (gold propagates `cs_cnt++`
+  constants, keeps `pSize = &size` as an address temporary, hoists
+  `0x1400 + i`). Not landed. Also seen: a call's value read twice next
+  in a nested loop, no call between, is a temporary in RW4 to gold
+  (ag32_f f1); deep loop nests rank a parameter or a local read once in
+  the innermost loop below the outer counters (ag32_u u3, not 10x per
+  level); a leaf with five nested counters keeps only RW2, RW4-RW6
+  (ag32_t t0, and with a long only RW2, RW4, RW5).
+- NOGDW3 (-O 1 and up; opt.rs allocate_w0, weights from cse_globals):
+  a kept global address (.g) used in a loop, against a named word
+  pointer used in a loop, or against any named local when the address
+  is used in a loop within a loop: both sides weighed as their
+  references times one plus three for each loop they sit in (1, 4, 7),
+  the address's less six; the heavier first, at a tie the address
+  before a non-pointer and after a pointer; a byte local after the
+  address (gold probes pa33 ag33_a, d, h, i-l, n). Wider scopes break
+  the corpus: a byte local in a loop goes before the address in
+  sio_parse and sq_check_data but after it in ag33_m, unresolved; a
+  word local outside a pointer's case moved ext receive_line_echo
+  away. NOCSESBRA (codegen, every level): the A-reload scan that makes
+  `MOVW RWn, #LI_k` direct goes past labels and through BRA to its
+  label. NOCMPGRV: a register local against a word global through
+  its kept address is `CMPW A, @RWn`. NOGWCMP: the same for an
+  unsigned short so re-typed. Runtime test rt/ag33_rt.c 24/24 right
+  (four models, six levels); ptrgen and structgen 37001-37060 960/960
+  right (-O 1, -O 3, -K SIZE, -O 4; SMALL, LARGE). Ext: tcp_poll exact at
+  -O 1 (300 lines to 0), and tcp_getfreeport and udp_getfreeport about
+  half their diff at every optimising level; exact counts otherwise
+  unchanged; nothing worse. Left: what remains in getfreeport is
+  `if (x == s) return 0; return x;` shaped as `BRA L; L:`; byte local
+  against .g (arp_manage); write_spi_reg (gold gives the .g RW1 and
+  i RW0 there, the other order in ag33_t k2/k3); the parse_cmd family
+  (.g set late in RW2); gold splitting a .g's range around a loop
+  (ag33_c f4, f5).
+## Wrong code: an arithmetic temporary set inside an expression; a long shifted past RL0 (2026-12-31, agent 37)
+
+Probes pa37 (longgen g17028, ag37_r3, ag37_r9, ag37_z1, var/ag37_v*).
+- Plain fix (opt.rs allocate_w0, the inner-def interference): a
+  cse_arith temporary (.ar) set inside a statement's expression now
+  interferes with what the expression reads after it, as .cse2 and .csg
+  do. Before, `ga[k % 5] = ((-k >> (t = k & 15)) & M) + (*lp & M); u &=
+  (gb[k & 3] - u) >> t;` gave t RW0, the low word of lp's RL0 (far
+  data), at -O 1 and -K SIZE in COMPACT and LARGE (g17028 line 11, ga[3]
+  written wrong by an earlier f4 call). The function now comes out as it
+  did before cse_arith (NOARCSE): made again in the frame, as no
+  register is left for t. Gold keeps lp in the frame and t in RW1; not
+  matched.
+- NOSHVRL1 (wrong code before, every level, COMPACT and LARGE): a long
+  shifted by a computed count, the long kept while the count is made,
+  with RL0 held (far data's pointer for a byte or word store) was kept
+  in RL1, over the frame pointer RW3; now RL3, as gold (ag37_z1 exact at
+  -O 0).
+- Runtime: g17028 and the reduced forms 72/72 (four models, six levels);
+  27 variants (byte, word, long; default, near, far; three shapes) right
+  in all models but far data in SMALL and MEDIUM, which the test link
+  does not place (gold's own code gives the same wrong output there);
+  longgen 41001-41120 1440/1440 (COMPACT, LARGE, six levels). Corpus,
+  r955, r967 unchanged.

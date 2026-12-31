@@ -7907,8 +7907,25 @@ impl<'a> Gen<'a> {
                             // and the next reads no AH
                             let rest: Vec<&Line> = body[i + 2..].iter().filter(|l| !matches!(l, Line::Dbg(_))).collect();
                             let mut ok = false;
-                            for (k, l) in rest.iter().enumerate() {
+                            // (on past a label and through a jump to one, the
+                            // first instruction there loading A (NOCSESBRA; ext
+                            // tcp.c tcp_getfreeport, udp.c udp_getfreeport))
+                            let bra = std::env::var("NOCSESBRA").is_err();
+                            let mut k = 0usize;
+                            let mut steps = 0usize;
+                            while k < rest.len() {
+                                let l = rest[k];
+                                k += 1;
+                                steps += 1;
+                                if steps > 64 { break; }
                                 match l {
+                                    Line::Label(_) if bra => continue,
+                                    Line::Br(o, p, t) if bra && o == "BRA" && p.is_empty() => {
+                                        match rest.iter().position(|x| matches!(x, Line::Label(n) if n == t)) {
+                                            Some(at) => { k = at + 1; continue; }
+                                            None => break,
+                                        }
+                                    }
                                     Line::Ins(o, a) if !mentions_a(a) && !o.starts_with("CALL") && !matches!(o.as_str(), "SWAPW" | "ZEXT" | "ZEXTW" | "EXTW" | "EXT" | "NEGW" | "NOTW" | "POPW" | "PUSHW" | "RET" | "RETP") => continue,
                                     // (a call of a C function: A not read
                                     // (NOCSESADDRC; ext FSMv1 appLED.c appLED,
@@ -7919,7 +7936,7 @@ impl<'a> Gen<'a> {
                                     }
                                     // (a bit's too (NOCSESADDRB; ext uart.c irq_uart0_rx))
                                     Line::Ins(o, a) if (matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVZ") || o == "MOVB" && std::env::var("NOCSESADDRB").is_err()) && a.starts_with("A, ") && !a[3..].contains('A') => {
-                                        ok = match rest.get(k + 1) {
+                                        ok = match rest.get(k) {
                                             // (a one-operand step of AL alone reads no AH
                                             // (NOCSESADDRB))
                                             Some(Line::Ins(o2, a2)) => !(a2 == "A" && o2 != "PUSHW" && !(std::env::var("NOCSESADDRB").is_err() && matches!(o2.as_str(), "NEG" | "NOT" | "NEGW" | "NOTW" | "ZEXT" | "EXT"))) && !a2.starts_with("A, A"),
@@ -18678,6 +18695,20 @@ impl<'a> Gen<'a> {
                 }
             }
             if const_of(b).is_none() {
+                // (a register local against a word global through its kept
+                // address: the local in A, against @RWn (NOCMPGRV; ext udp.c
+                // udp_getfreeport `start != lastport`, gold probe pa33 ag33_a))
+                if std::env::var("NOCMPGRV").is_err() && rv(self, a).is_some() {
+                    let sb = strip_casts(b);
+                    if sb.ty.size(&self.m) == 2 && sb.ty.q & Q_VOLATILE == 0 && matches!(&sb.kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")) {
+                        if let Some(m @ Mem::Vp(_, 0)) = self.mem_operand(sb) {
+                            self.ev(a);
+                            self.emit("CMPW", &format!("A, {}", m.fmt()));
+                            self.br(branch_op(op, uns), target);
+                            return;
+                        }
+                    }
+                }
                 // (two locals in registers: the first in A, as written)
                 if std::env::var("NORVRV").is_err() && rv(self, a).is_some() {
                     if let Some(m) = rv(self, b) {
@@ -18962,7 +18993,10 @@ impl<'a> Gen<'a> {
                 }
                 self.out.truncate(n0);
             }
-            if let Some(mb) = self.mem_operand(a).filter(|m| !wide && !val0 && !(std::env::var("NOCMPLRV").is_err() && matches!(m, Mem::RvL(_)) && const_of(b).is_some()
+            // (not the variable a call's value left in A: compared there
+            // (NOCMPLINA; gold probe pa32 ag32_q q1, q3; `MOVN A, #5; ZEXTW;
+            // CMPL A, A` before, which fasm907 rejects))
+            if let Some(mb) = self.mem_operand(a).filter(|m| !(std::env::var("NOCMPLINA").is_err() && matches!(m, Mem::InA | Mem::InAx))).filter(|m| !wide && !val0 && !(std::env::var("NOCMPLRV").is_err() && matches!(m, Mem::RvL(_)) && const_of(b).is_some()
                 // (as a value only: a branch's test the constant first
                 // (NOCMPLRVB; gold probe lk2, li l1))
                 // (or the value still in A, just set (mod af))
@@ -19684,7 +19718,10 @@ impl<'a> Gen<'a> {
             // `dlen > blen`))
             // (or a member so re-typed (NOCMPWCM; ext objacces.c `wIndex >
             // dict_cstes.receive_PDO_last`, unsigned short))
-            let wcb = std::env::var("NOCMPWCB").is_err() && strip_casts(b).ty.size(&self.m) == 2 && (matches!(strip_casts(b).kind, ExprKind::Var(_)) || std::env::var("NOCMPWCM").is_err() && matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, None)) && !strip_casts(b).ty.is_float()) && matches!(&b.kind, ExprKind::Cast(..));
+            // (or a word global so re-typed through its kept address
+            // (NOGWCMP; ext udp.c udp_getfreeport `soc->locport ==
+            // lastport`, unsigned short, gold probe pa33 ag33_s))
+            let wcb = std::env::var("NOCMPWCB").is_err() && strip_casts(b).ty.size(&self.m) == 2 && (matches!(strip_casts(b).kind, ExprKind::Var(_)) || std::env::var("NOGWCMP").is_err() && strip_casts(b).ty.q & Q_VOLATILE == 0 && matches!(&strip_casts(b).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")) || std::env::var("NOCMPWCM").is_err() && matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, None)) && !strip_casts(b).ty.is_float()) && matches!(&b.kind, ExprKind::Cast(..));
             // (or explicitly so (NOCMPWCX; rtl fwrite `w != (int)size`))
             let bx = {
                 let mut x: &Expr = b;
@@ -26369,12 +26406,27 @@ impl<'a> Gen<'a> {
                         self.ev(a);
                     } else {
                         self.ev(a);
+                        // (never RL1, RW2:RW3 over the frame pointer, nor
+                        // RL2, whose RW4 takes the count: past a held RL0
+                        // (far data's pointer for a byte or word store),
+                        // RL3, as gold has it (NOSHVRL1; wrong code before:
+                        // the frame pointer overwritten, -O 0 LARGE `ga[k] =
+                        // ((-(long)k >> (k & 15)) & 31) + ..` with ga char;
+                        // pa37 ag37_z1))
+                        let r0 = r;
+                        let r = if (2..6).contains(&r) && std::env::var("NOSHVRL1").is_err() { 6 } else { r };
                         self.use_reg(r);
                         self.use_reg(r + 1);
                         self.emit("MOVL", &format!("RL{}, A", r / 2));
-                        self.bump(2);
-                        self.ev(b);
-                        self.unbump(2);
+                        if r == r0 {
+                            self.bump(2);
+                            self.ev(b);
+                            self.unbump(2);
+                        } else {
+                            self.rt = r + 2;
+                            self.ev(b);
+                            self.rt = r0;
+                        }
                         self.emit("MOVW", "RW4, A");
                         self.emit("MOVL", &format!("A, RL{}", r / 2));
                     }

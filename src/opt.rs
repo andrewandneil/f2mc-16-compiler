@@ -10267,6 +10267,21 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                 {
                                     in_a.insert(key);
                                 }
+                                // (so too `g op= x` for a word not a register
+                                // local: a global, a pointer's target, a
+                                // member (NOOPGF; gold probe pa32 ag32_g g5,
+                                // g7, ag32_h h1-h8, h10, h13-h16))
+                                // (a byte: an unsigned byte call's value, as A holds it)
+                                let ubc = x.borrow().ty.size(&Default::default()) == 1 && !x.borrow().ty.is_signed() && matches!(&strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) == 1 && !strip_casts(r).ty.is_signed();
+                                if std::env::var("NOOPGF").is_err() && cands.contains(&key) && n.get(&key).copied() == Some(1) && j == k + 1 && !rvol && (x.borrow().ty.size(&Default::default()) == 2 || ubc) && x.borrow().ty.is_integer()
+                                    && matches!(&v[j], Stmt::Expr(e2) if matches!(&e2.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), l2, r2)
+                                        if matches!(&strip_casts(r2).kind, ExprKind::Var(y) if vkey(y) == key) && (l2.ty.size(&Default::default()) == 2 || ubc && l2.ty.size(&Default::default()) == 1) && l2.ty.is_integer() && !mentions(l2, key) && !matches!(&strip_casts(l2).kind, ExprKind::Var(h) if cands.contains(&vkey(h)))
+                                            // (far data: not through a pointer, its address made in A first
+                                            // (wrong code otherwise: `p[2] -= d` as SUBW A, A, LARGE))
+                                            && !(crate::ast::cur_model().far_data && { let mut d = false; walk_expr(l2, &mut |y| d |= matches!(y.kind, ExprKind::Deref(_))); d })))
+                                {
+                                    in_a.insert(key);
+                                }
                                 // (the value itself a store to another variable the next
                                 // statement reads: not carried, that read made first from
                                 // the old value (NOFWDNEST; wrong code before: `m = b =
@@ -10294,7 +10309,22 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                         && !matches!(stmt_first_leaf(&v[j]).map(|u| &u.kind), Some(ExprKind::Var(y)) if vkey(y) == key) {
                                         FWD_IXB.with(|m| m.borrow_mut().insert(key));
                                     }
-                                    if let Some(u) = stmt_first_leaf(&v[j]).or(if row_keep_w { Some(&**l) } else { None }) {
+                                    // (an if's test of && or ||: its first operand's
+                                    // (NOIFLAND; gold probe pa32 ag32_p p1, p2, p5-p8,
+                                    // p12; not a value p9, nor a loop's test p11))
+                                    // (not a long, though gold so too (p3, p4, p10): with no
+                                    // register of its own, the RL0 freed is taken by what gold
+                                    // keeps out of RW6/RW7 once a long is about (ext sdo.c
+                                    // writeNetworkDict's parameters))
+                                    let fl_and = if std::env::var("NOIFLAND").is_err() && x.borrow().ty.size(&Default::default()) <= 2 {
+                                        if let Stmt::If(c0, ..) = &v[j] {
+                                            let mut c: &Expr = c0;
+                                            let mut d = false;
+                                            while let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) = &c.kind { c = a; d = true; }
+                                            if d { first_leaf(c) } else { None }
+                                        } else { None }
+                                    } else { None };
+                                    if let Some(u) = stmt_first_leaf(&v[j]).or(fl_and).or(if row_keep_w { Some(&**l) } else { None }) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) || row_keep_w {
                                             if copied_dead {
                                                 COPY_DEAD.with(|m| m.borrow_mut().insert(key));
@@ -11787,7 +11817,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                         }
                     }
                 }
-                if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
+                // (and cse_arith's temporary set inside the expression:
+                // wrong code before, `ga[k % 5] = (-k >> (t = k & 15)) +
+                // *lp; u >>= t`, t given lp's register (far model); longgen
+                // g17028)
+                if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".ar" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
                 let ctd = std::env::var("NOCTDEADO").is_err() && live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ct");
@@ -12745,7 +12779,35 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     } else { None };
     if std::env::var("DBGORD").is_ok() { if let Some(p) = walkp { eprintln!("WALKP {:?}", p); } }
     let leaf_one_named = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).count() == 1;
+    // (a kept global's address used in a loop, against a named word pointer
+    // used in one, or used itself in a loop within a loop, against a named
+    // local: each side's references weighed one and three more for each
+    // loop they are in, the address's less six; at a tie the address first,
+    // but after a pointer; a byte local after the address (NOGDW3; gold
+    // probes pa33 ag33_d, ag33_h, ag33_i-ag33_l, ag33_n; ext tcp.c
+    // tcp_getfreeport, tcp_poll, udp.c udp_getfreeport))
+    let gdw3 = std::env::var("NOGDW3").is_err();
+    let w3l = |v: &VarRef| -> u64 { let k = vkey(v); fl.nodes.iter().map(|n| (n.uses.contains(&k) as u64 + n.defs.contains(&k) as u64) * (1 + 3 * n.wdepth.min(6) as u64)).sum() };
+    let w3g = |v: &VarRef| -> Option<u64> { let gk = GW3_OF.with(|m| m.borrow().get(&vkey(v)).copied())?; Some(GW3.with(|m| m.borrow().get(&gk).copied().unwrap_or(0)).saturating_sub(6)) };
     let cmp = |a: &(usize, &VarRef), b: &(usize, &VarRef)| -> std::cmp::Ordering {
+        if gdw3 {
+            let isg = |v: &VarRef| &*v.borrow().name == ".g";
+            let other = |v: &VarRef| { let b = v.borrow(); !isg(v) && !b.name.starts_with('.') && !b.name.starts_with('~') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) };
+            let inl = |v: &VarRef| fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
+            for (g, o, sign) in [(a.1, b.1, std::cmp::Ordering::Less), (b.1, a.1, std::cmp::Ordering::Greater)] {
+                if !(isg(g) && other(o)) { continue; }
+                let wptr = { let ob = o.borrow(); ob.ty.size(&Default::default()) == 2 && ob.ty.is_ptr() };
+                let deep = fl.nodes.iter().any(|n| n.wdepth >= 2 && n.uses.contains(&vkey(g)));
+                if inl(g) && (inl(o) && wptr || deep) {
+                    if let Some(wg) = w3g(g) {
+                        let wo = w3l(o);
+                        let byte = o.borrow().ty.size(&Default::default()) == 1;
+                        let first = byte || wg > wo || wg == wo && !o.borrow().ty.is_ptr();
+                        return if first { sign } else { sign.reverse() };
+                    }
+                }
+            }
+        }
         if let Some(p) = walkp {
             let nl = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) };
             if vkey(a.1) == p && nl(b.1) { return std::cmp::Ordering::Less; }
@@ -24451,6 +24513,10 @@ thread_local! {
     /// the globals whose uses lie in one nested block
     pub static GLATE_OK: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     pub static GLATE_TOP: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// each global's references, weighed one and three more per loop
+    pub static GW3: std::cell::RefCell<std::collections::HashMap<VKey, u64>> = Default::default();
+    /// a kept global's stand-in's key -> its global's key
+    pub static GW3_OF: std::cell::RefCell<std::collections::HashMap<VKey, VKey>> = Default::default();
 }
 
 /// The tree whose global references are counted: arms dead by a known test
@@ -24564,6 +24630,7 @@ fn gcount_prune(s: &Stmt) -> Stmt {
 }
 
 pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet<VKey>) -> Vec<(VarRef, VKey, u64)> {
+    GW3_OF.with(|m| m.borrow_mut().clear());
     // (not where a block of memory is copied: RW0 counts it)
     let mut copies = false;
     each_expr(body, &mut |e| {
@@ -24583,6 +24650,10 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     let pre = if std::env::var("NOGDEADARM").is_err() || std::env::var("NOGEMPTYIF").is_err() || std::env::var("NOGELSEREAD").is_err() { pruned = gcount_prune(pre); &pruned } else { pre };
     let fl = flow(pre);
     let mut w: Vec<(VarRef, u64, bool)> = vec![];
+    // (each global's references weighed by loop depth, one and three more
+    // for each loop it is in: against a local's alike (NOGDW3))
+    let mut w3: std::collections::HashMap<VKey, u64> = Default::default();
+    let mut ix3: std::collections::HashMap<VKey, u64> = Default::default();
     // (each global's references at a computed index)
     let mut ixcnt: std::collections::HashMap<VKey, u64> = Default::default();
     // (and those at an index plus or less a constant)
@@ -24610,8 +24681,10 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let f = if unr_x.contains(&(e as *const Expr)) { f * 9 } else { f };
         let mut inside: std::collections::HashSet<*const Expr> = Default::default();
         let dbgv = std::env::var("DBGGV").ok();
+        let d3 = 1 + 3 * n.depth.min(6) as u64;
         let mut rec = |w: &mut Vec<(VarRef, u64, bool)>, v: &VarRef, k: u64, bad: bool| {
             if dbgv.as_deref() == Some(&*v.borrow().name) { eprintln!("GV {} +{} in {}", v.borrow().name, k, sx(e)); }
+            *w3.entry(vkey(v)).or_insert(0) += k * d3;
             match w.iter_mut().find(|q| Rc::ptr_eq(&q.0, v)) {
                 Some(q) => {
                     q.1 += k;
@@ -24719,6 +24792,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                                 }
                                 if matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
                                     *ixcnt.entry(vkey(v)).or_insert(0) += f;
+                                    *ix3.entry(vkey(v)).or_insert(0) += d3;
                                     if offk { *ixoff.entry(vkey(v)).or_insert(0) += 1; }
                                     if std::env::var("NOGIXNOREG").is_err() {
                                         inside.insert(&**y as *const Expr);
@@ -24804,6 +24878,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     for (g, k) in sw {
         if let Some(q) = w.iter_mut().find(|q| Rc::ptr_eq(&q.0, &g)) {
             q.1 += k;
+            *w3.entry(vkey(&g)).or_insert(0) += k;
         }
     }
     // (an array read at an index plus or less a constant twice or more:
@@ -24814,6 +24889,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         for (k, n) in &ixoff {
             if *n < ixo_n { continue; }
             let c = ixcnt.get(k).copied().unwrap_or(0);
+            *w3.entry(*k).or_insert(0) += ix3.get(k).copied().unwrap_or(0);
             ixo_set.insert(*k);
             match w.iter_mut().find(|q| vkey(&q.0) == *k) {
                 Some(q) => q.1 += c,
@@ -24853,6 +24929,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     // kept (cse_gptrs), its address kept instead)
     let pstore = std::env::var("NOGPSTA").is_err() && has_ptr_store(body);
     let mut out = vec![];
+    GW3.with(|m| *m.borrow_mut() = w3.clone());
     for (g, wt, bad) in w {
         let gk = vkey(&g);
         let b = g.borrow();
@@ -25176,6 +25253,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         } else {
             continue;
         }
+        GW3_OF.with(|m| m.borrow_mut().insert(vkey(&tv), gk));
         out.push((tv, gk, wt.saturating_sub(std::env::var("GPEN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(4))));
     }
     out
