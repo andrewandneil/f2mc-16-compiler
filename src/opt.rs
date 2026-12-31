@@ -11648,9 +11648,22 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let fl = fl;
     // weights: references, ten times over per loop level
     let mut w: std::collections::HashMap<VKey, u64> = Default::default();
+    // (the weights with a read only inside a call's arguments counted at
+    // three tenths: for NOLDEFRANK's weighing (NOLDARGW))
+    let mut w_arg: std::collections::HashMap<VKey, u64> = Default::default();
     for n in &fl.nodes {
         let f = 10u64.pow(n.wdepth.min(6));
+        // (a variable read in the node only inside call arguments)
+        let argonly = |v: &VKey| -> bool {
+            let Some(e) = n.expr else { return false };
+            let e: &Expr = unsafe { &*e };
+            let (mut tot, mut inarg) = (0usize, 0usize);
+            crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(y) if vkey(y) == *v) { tot += 1; });
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Call(_, args) = &x.kind { for a in args { crate::ast::walk_expr(a, &mut |y| if matches!(&y.kind, ExprKind::Var(z) if vkey(z) == *v) { inarg += 1; }); } });
+            tot > 0 && tot == inarg && !n.defs.contains(v)
+        };
         for v in n.uses.iter().chain(n.defs.iter()) {
+            *w_arg.entry(*v).or_insert(0) += if argonly(v) { f * 3 / 10 } else { f };
             *w.entry(*v).or_insert(0) += f;
         }
     }
@@ -12728,6 +12741,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     }
     // (a named local live across a call whose extent meets a kept global
     // address's: kept off its register)
+    let givl_soft = std::env::var("NOGIVLSOFT").is_err();
+    let mut soft: std::collections::HashSet<(VKey, VKey)> = Default::default();
     if std::env::var("NOGLOCIVL").is_err() {
         let ext = |k: &VKey| -> Option<(usize, usize)> {
             let a = fl.nodes.iter().position(|n| n.defs.contains(k) || n.uses.contains(k))?;
@@ -12742,6 +12757,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 if !across_live.contains(&ok) { continue; }
                 if let Some((oa, ob)) = ext(&ok) {
                     if oa < gb && ga < ob {
+                        // (only a preference where the flow has them
+                        // apart: another register first, theirs if no
+                        // other is free (NOGIVLSOFT; gold probes pa40
+                        // ag40_a, ag40_c c3 sharing the address's register
+                        // across a switch's cases when none other is left,
+                        // sbus_step not when one is))
+                        if givl_soft && !inter.contains(&(gk, ok)) {
+                            soft.insert((gk, ok));
+                            soft.insert((ok, gk));
+                            continue;
+                        }
                         inter.insert((gk, ok));
                         inter.insert((ok, gk));
                     }
@@ -14265,16 +14291,36 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     ExprKind::Assign(Some(BinOp::Shl | BinOp::Shr | BinOp::Mul | BinOp::Div | BinOp::Mod), l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(q) if vkey(q) == k),
                     ExprKind::Bin(BinOp::Shl | BinOp::Shr | BinOp::Mul | BinOp::Div | BinOp::Mod, l, r) => [l, r].iter().any(|x| matches!(&strip_casts(x).kind, ExprKind::Var(q) if vkey(q) == k)),
                     _ => false }); h })) {
-                let wk = w.get(&k).copied().unwrap_or(0);
-                let heavy = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].defs.contains(&k)).any(|i| fl.live_out[i].iter().any(|o| *o != k && live.iter().any(|x| vkey(x) == *o && x.borrow().ty.size(&Default::default()) <= 2 && (!x.borrow().name.starts_with('.') || PSTAND.with(|m| m.borrow().contains(o)))) && w.get(o).copied().unwrap_or(0) >= wk));
+                // (a word's reads only inside calls' arguments counted at
+                // three tenths here (NOLDARGW; gold probes pa40 ag40_l x0-x8,
+                // ag40_m, ag40_n c2, q0, r0, ag40_k c1-c6: `ind` passed to the
+                // calls loses RL0 to the long however often; not when
+                // compared, ag40_n c6, c12))
+                let lda = std::env::var("NOLDARGW").is_err();
+                let wo = |o: &VKey| if lda { w_arg.get(o).copied().unwrap_or(0) } else { w.get(o).copied().unwrap_or(0) };
+                let wk = if lda { w_arg.get(&k).copied().unwrap_or(0) } else { w.get(&k).copied().unwrap_or(0) };
+                let heavy = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].defs.contains(&k)).any(|i| fl.live_out[i].iter().any(|o| *o != k && live.iter().any(|x| vkey(x) == *o && x.borrow().ty.size(&Default::default()) <= 2 && (!x.borrow().name.starts_with('.') || PSTAND.with(|m| m.borrow().contains(o)))) && wo(o) >= wk));
                 let words = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].defs.contains(&k)).any(|i| fl.live_out[i].iter().any(|o| *o != k && live.iter().any(|x| vkey(x) == *o && x.borrow().ty.size(&Default::default()) <= 2 && (!x.borrow().name.starts_with('.') || PSTAND.with(|m| m.borrow().contains(o))))));
                 // (with a word to weigh against: else as below, Terminal.c `col`)
                 let heavy = heavy || !words;
                 Some(heavy)
             } else { None };
+            // (beside a long in a function with calls: a named long whose
+            // rivals for RW0-RW2 (named words and stand-ins it meets, a long
+            // two, a kept global address too) leave it a pair: RL0 whatever
+            // their weight, no ranking (NOLROOM; gold probes pa40 ag40_d
+            // d0-d5, ag40_e, ag40_g g5; not g2, g3, where two words meet it;
+            // live over a call only: else RL2 as before, ext util.c
+            // putBIN_lword))
+            let room = clng67 && std::env::var("NOLROOM").is_err() && !fptr && across_call.contains(&k) && !v.borrow().name.starts_with('.') && !PSTAND.with(|m| m.borrow().contains(&k)) && {
+                let need: usize = live.iter().filter(|x| { let xk = vkey(x); xk != k && inter.contains(&(k, xk)) && (!x.borrow().name.starts_with('.') || PSTAND.with(|m| m.borrow().contains(&xk)) || &*x.borrow().name == ".g") && !x.borrow().ty.is_array() && !x.borrow().ty.is_struct() })
+                    .map(|x| if x.borrow().ty.size(&Default::default()) == 4 { 2 } else { 1 }).sum();
+                need + 2 <= 3
+            };
+            if std::env::var("DBGA").is_ok() { eprintln!("LROOM {} room={} ldef={:?}", v.borrow().name, room, ldef); }
             // (where it says the frame, the ranking below decides: init.c,
             // sync.c proceedSYNC, sdo.c readNetworkDict)
-            let clash = if let Some(false) = ldef { clash } else { clash || std::env::var("NOLONGRANK").is_err() && !lrcall && !(fptr && std::env::var("NOFPRANK").is_err()) && !v.borrow().name.starts_with('.') && {
+            let clash = if room || matches!(ldef, Some(false)) { clash } else { clash || std::env::var("NOLONGRANK").is_err() && !lrcall && !(fptr && std::env::var("NOFPRANK").is_err()) && !v.borrow().name.starts_with('.') && {
                 let wd = live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && vkey(x) != k && b.ty.size(&Default::default()) <= 2 && !b.ty.is_array() })
                     .flat_map(|x| { let xk = vkey(x); fl.nodes.iter().filter(move |n| n.uses.contains(&xk) || n.defs.contains(&xk)).map(|n| n.depth as i64) }).max();
                 let sd = fl.nodes.iter().filter(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= match &y.kind {
@@ -14697,6 +14743,20 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         } else {
             regs
         };
+        // (NOGIVLSOFT: a register a softly met address holds: last; the
+        // address itself, ranked after the local, kept off the local's
+        // register as before (ext global.c ObrCmd_R, the watchdog's address
+        // set late))
+        let gsoft = &*v.borrow().name == ".g";
+        let soft_owned: Vec<u8>;
+        let regs: &[u8] = if !gsoft && !soft.is_empty() && out.iter().any(|(o, _)| soft.contains(&(k, *o))) {
+            let held = |r: u8| out.iter().any(|(o, rr)| (*rr == r || longs.contains(o) && *rr + 1 == r) && soft.contains(&(k, *o)));
+            let (a, b): (Vec<u8>, Vec<u8>) = regs.iter().copied().partition(|r| !held(*r));
+            soft_owned = a.into_iter().chain(b).collect();
+            &soft_owned
+        } else {
+            regs
+        };
         for r in regs {
             // (never RW4/RW5 for a value live across a call: a call keeps
             // neither (NOX45CALL; wrong code before, master too: a row's
@@ -14754,7 +14814,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (-K SPEED, a remainder's copies: no register another local has
             // anywhere (NOKSPMOD))
             let kmx = v.borrow().name.starts_with(".km");
-            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && (inter.contains(&(k, *o)) || kmx && !unsafe { &**o }.borrow().name.starts_with(".km")) && Some(*o) != didx) {
+            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && (inter.contains(&(k, *o)) || gsoft && soft.contains(&(k, *o)) || kmx && !unsafe { &**o }.borrow().name.starts_with(".km")) && Some(*o) != didx) {
                 out.insert(k, *r);
                 if io5_on && *r == 5 { IORMW5.with(|c| c.set(true)); }
                 if cselh && *r == 4 { CSELH4.with(|c| c.set(true)); }

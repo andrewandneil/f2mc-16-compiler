@@ -3441,7 +3441,14 @@ impl<'a> Gen<'a> {
                 let m = match m {
                     Mem::Ix(ir, sym) if ir >= 0x80 && tabk.is_none() && self.out.len() == at_a && std::env::var("NOCFIX").is_err() => {
                         let ir = ir & 0x7f;
-                        if self.reg_vars.iter().any(|(k, x)| *x == ir && &*unsafe { &**k }.borrow().name == "~pi") {
+                        // (the index itself the `~pi` temporary, not another
+                        // variable sharing its register: a named index stays
+                        // live past the store (wrong code before: rt/ag40_rt.c
+                        // a1, `buf[j] = rd(adr++)` with `j` in RW1 and a `~pi`
+                        // of another switch case also in RW1)
+                        let mut own = false;
+                        crate::ast::walk_expr(lk.as_ref().unwrap_or(l), &mut |e| if let ExprKind::Var(w) = &e.kind { if &*w.borrow().name == "~pi" && self.reg_vars.get(&Rc::as_ptr(w)) == Some(&ir) { own = true; } });
+                        if own {
                             self.emit("MOVEA", &format!("VW{}, @VW{}+{}", ir, ir, sym));
                             Mem::Vp(ir, 0)
                         } else if matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && a.ends_with(", A")) {

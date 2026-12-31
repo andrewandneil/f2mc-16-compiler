@@ -6097,3 +6097,59 @@ copied to RW0 before the loop); GetPak_Uart (frame-spilled CSEs);
 SendCanBuf/_R (msg.len kept in RW4 then a frame slot as the loop bound);
 heartbeatMGR's remaining diff is register and frame order; ag39_i
 f3-f11 have the index in RW4 where gold has RW0.
+## A long's room beside the words, kept addresses across a switch's cases (2026-12-31, agent 40)
+
+Probes pa40 (ag40_a-e, g, k-o; ag40_35p, q, r, e are agent 35's probes
+re-run; rt/ag40_rt.c). Symbol placements matching gold over these
+probes: 53 of 141 before, 86 after.
+- NOLROOM: in a function with calls that works on a long (NOCLNG67's),
+  a named long live over a call whose rivals for RW0-RW2 (the named
+  words, stand-ins and kept global addresses it meets, a long counting
+  two) leave it a pair: RL0 whatever their weight, no NOLDEFRANK or
+  NOLONGRANK ranking (ag40_d d0-d5, ag40_e d0-d10, h0-h10, ag40_g g5:
+  `adr` over a loop beside one counter of any weight; not g2, g3, where
+  two words meet it). One not live over a call is left to RL2 as before
+  (ext util.c putBIN_lword).
+- NOGIVLSOFT: NOGLOCIVL (a named local over a call whose extent meets a
+  kept global address's) is now only a preference where the flow has
+  them apart: another register first, the address's when no other is
+  free (ag40_a, ag40_c c3: gold's `j` shares RW0 with `&cnt` across a
+  switch's cases when RW1/RW2 are taken; sbus_step not, RW2 being free).
+  The address itself, ranked after the local, is kept off its register
+  as before (ext global.c ObrCmd_R, the watchdog's address set late).
+- NOLDARGW: NOLDEFRANK weighs the words at a long's sets with a read only
+  inside calls' arguments counted at three tenths (ag40_l x0-x8, ag40_n
+  c2, q0, r0, ag35_c c1-c4, c6: `ind`, passed to calls only, loses RL0 to
+  the long; compared, it keeps its register, ag40_n c6, c12). Still
+  wrong: ag40_m (ind passed 12-26 times more, gold still the long).
+- Wrong code fixed (before this work too, every model and level from
+  -O 1): a byte store through a scaled index made the address in the
+  index's own register (NOCFIX's `MOVEA RWn, @RWn+sym`) whenever any
+  `~pi` temporary had that register, not only when the index was the
+  `~pi` itself; a named index sharing the register with another
+  statement's `~pi` was then lost (rt/ag40_rt.c a1: `buf[j] = rd(...)`
+  with `j` read again after). Now only when the `~pi` is in the address.
+- Ext: no function's diff count changed at any level (exact O1 617, O3
+  544, KSIZE 587, O4 517, KSPEED 517 before and after); corpus, r955,
+  r967 unchanged.
+- ObrCmd (MB96F330), the real condition: not the stand-in bar. Gold's
+  stand-in for TypeInterf sits in RW2, inside the bar; what differs is
+  that gold keeps two loop addresses at entry (the watchdog's in RW0 and
+  CountReadComm's in RW1, ours only the first: NOGLOOPMAX's "heaviest
+  only"), puts the stand-in before `j`, and lets `j`, `st_send` and
+  `crc` share those two registers across the switch's cases (now
+  possible with NOGIVLSOFT). Letting every loop address go first
+  (NOGLOOPMAX=1) makes ObrCmd 297 → 280 and dhcpc_send_message exact,
+  but parse_cmd (three copies), ObrCmd_R and pop3c_eventlistener worse;
+  the heaviest of the loop ones only, as a rule, the same mixture. The
+  same stand-in shows in wait_mks's diff (ObrCmd's ._FPARAM lines).
+- Left: c5 and the ag35 p-series (p2_0-p2_2, p3_0, p3_1, p4_0, q, r
+  series): ours gives `d` RL0 through NOLRANKNS where gold weighs it
+  against `s`, `i` (a short-lived long, set only from calls, loses to
+  words heavier at its sets: threshold the lighter word's weight); in
+  the x-series, the long live round the loop, gold gives RL0 even
+  against a word four times heavier passed to calls. ext arp.c arp_add:
+  its pointer parameter's stand-in (gold RW2) is lost because the last
+  retry (a `.csgm` long with no register, not removable) reallocates
+  with no stand-ins at all. dns_eventlistener and canRcvHardMB90591 not
+  reached.
