@@ -6506,3 +6506,9 @@ impl<'a> Gen<'a> {
         true
     }
 }
+
+/// A new run of the file: the marks of the run before dropped (NOGENCLR).
+pub(crate) fn run_reset() {
+    DEAD_DECL.with(|m| m.borrow_mut().clear());
+    VANISHED.with(|m| m.borrow_mut().clear());
+}

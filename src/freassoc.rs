@@ -1196,3 +1196,11 @@ pub fn run(body: &mut Stmt) {
         walk(e, false)
     });
 }
+
+/// A new run of the file: the groups of the run before dropped (NOGENCLR).
+pub(crate) fn run_reset() {
+    HGROUPS.with(|m| m.borrow_mut().clear());
+    FLEAVES.with(|m| m.borrow_mut().clear());
+    HOISTED.with(|m| m.borrow_mut().clear());
+    SWAPS.with(|m| m.borrow_mut().clear());
+}

@@ -1133,8 +1133,13 @@ fn join(k: usize, a: (&St, &St), b: (&St, &St)) -> Option<(St, St)> {
 }
 
 impl St {
+    /// places(self) == places(o), with the same n and versions; compared
+    /// field by field, without building the maps (compile time). (A
+    /// register's place holds its own value; the places' names of each
+    /// kind cannot meet another kind's.)
     fn equal(&self, o: &St) -> bool {
-        places(self) == places(o) && self.n == o.n && self.ver == o.ver
+        let fv = |s: &St| if s.flags.0 == 250 { s.flags.1 } else { h(s.flags) };
+        self.al == o.al && self.ah == o.ah && fv(self) == fv(o) && self.regs == o.regs && self.stack == o.stack && self.fmem == o.fmem && self.n == o.n && self.ver == o.ver
     }
 }
 

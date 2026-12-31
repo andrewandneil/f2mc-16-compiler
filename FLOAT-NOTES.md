@@ -6694,3 +6694,153 @@ SPEED 66 to 46). Corpus 4x 1659/1659, r955 1734/1734, r967 1875/1875,
 modgate no LOST. rt 24/24, cg 2412/2412, mg 640/640, mgd 800/800,
 localgen and arrgen 51001-51060 960/960, arrgen and structgen 59001-59200
 4800/4800, longgen 54900-54959 960/960, vgen 51101-51200 1200/1200.
+## Retries made repeatable: state carried from one run of a file into the next (2026-12-31, agent 53)
+A function refused is made again in a later run of the whole file (held
+arguments, then as at -O 0, then the simple pass). Each run read what the
+run before had left, so a retried function was not made as a fresh build
+in that state would make it (pa50 ag50_i f0 at -O 3, SMALL and MEDIUM, with
+ARGHELD=1: pass 3 kept `RW2` between A and RW7, pass 4 and a fresh plain
+build did not). Fixed, each behind its own flag:
+- NOVARRESET: each run starts from the variables as parsed (main.rs
+  all_vars, restored before every generate). Frame offsets (and inits the
+  passes rewrite through the shared declarations) were left by the run
+  before.
+- NOBUMPCLR: NOBUMPREST's marks (BUMP_FROM) cleared at each attempt
+  (func_once). One left over sent the next attempt's work register back to
+  RW2. This was the ag50_i f0 difference.
+- NODBGIDCLR: the debug tag numbers (Tag.dbg) reset each run. A tag
+  numbered in the run before gave no `._MEMBER` definition in the next, so
+  a file that needed a retry lost local struct definitions in its -g
+  output (ext FSMv2 appLED.c at LARGE -K SIZE; corpus iic.c, u6a.c, u6b.c
+  when made twice).
+- NOGENCLR: never-cleared marks reset at the start of generate():
+  BUMP_FROM, UBCALLS, LANDWB, STATIC_LABS, IO_SYMS, INL_SPANS,
+  LATEOR_ROOT, LATEAND_ROOT, DEAD_DECL, VANISHED, GONE, NEXT_FOR, the
+  freassoc groups (HGROUPS, FLEAVES, HOISTED, SWAPS), simple INITS,
+  EMPTY_LINES, BRK_LINES, UCMP0, SINKSUB_LINES, SW_HEAD and G_REGKEYS.
+- NOFILECLR: with several files on one command line, FB_LABN, SCLOOP_OFF
+  and REF_COUNT are cleared before each file.
+FB_LABN (the label count of a function's usual attempt, kept on purpose)
+is still carried from run to run. All of these clear state that is empty
+when the first run starts, so first-run output cannot change. Checked by
+byte-diff against the base for every ext file at O0, O1, O3, O4, KSIZE and
+KSPEED and for the corpus (r1001 at default, O1, O3, KSIZE and O4; r955;
+r967): identical apart from __TIME__.
+Debug aids: DBGRETRY makes every run twice and reports a function whose
+code differs between the two, or between two runs that made it the same
+way (labels renumbered per function). DBGRETRY=dir also writes each run's
+output. DBGRETRYV lists every function's mode per pass. DBGRETRYSET=
+`hold;plain;simple;scloop` starts a fresh build in a given retry state.
+DBGRETRYAST hashes, and DBGRETRYAST=dir also writes, the tree before each
+run; deep expressions can overflow the stack.
+Sweep (ext + r1001/r955/r967 + miscgen 58001-58300 at -O 1, -O 3,
+-K SIZE, -O 4 in SMALL, MEDIUM and LARGE): 184 reports without the
+fixes (mg 40 in 6 programs, r1001/r955/r967 48 each in iic.c, u6a.c and
+u6b.c), 0 with them. The only stop, in both, is ext MB96F330 dma.c in
+LARGE: `MOV R0, #15 overwrites a pending RW4/RW5`. Retries that changed
+(m58141 f1 and f2, m58175 f4, m58209 f3, m58288 f3, and appLED's debug
+head) now equal a fresh build in the final retry state, labels apart. All
+300 miscgen programs run right in 3600 builds.
+Open: per-attempt state inside func_m's own retries (EVICT, the
+Decl-init edits made by an attempt, the level >= 1 gate that skips
+func_once's per-function clears for -O 0 and plain functions) is
+untouched, and DBGRETRY does not see it. ORIG, COPIES and NVAR (inlbody)
+still cross files.
+## Compile time: long blocks and long functions (2026-12-31, agent 52)
+
+Agent 49's run-time test with ~200 statements in main took minutes. Made
+again in mg/pa52 (gen.py: ag49_rt.c with main as N straight-line test
+blocks, 9 statements each; gen2.py: N mixed statements with locals, ifs
+and loops) and timed on the build host, one at a time, CPU seconds:
+
+    file (stmts)          level        before   after
+    m160 (1440)  SMALL    -O 0         17.1     0.08
+    m160         SMALL    -O 3         27.9     1.6
+    m160         LARGE    -O 3         68.7     1.7
+    m160         LARGE    -K SPEED     82.3     2.2
+    g800 (800)   SMALL    -O 3         11.1     0.74
+    g800         SMALL    -K SPEED     13.1     0.73
+    g3200 (3200) SMALL    -O 3        >300      8.7
+
+(-O 0 grew as n^3: m20 0.12 s, m40 0.37, m80 1.7, m160 13-17.) Every
+level was slow; found by sampling stacks (eu-stack) on the host. All
+pure speed-ups, no output byte changed, no new flag:
+- codegen block loops: prev_far_of (the run of expression statements
+  before each statement, each with defs_before at it) was cubic in the
+  block's length, defs_before and kdefs_before per statement quadratic,
+  with an env::var per element. Now BlockCache, built once per block:
+  defs_before / kdefs_before as reversed slices of one list, prev_far's
+  entries shared (Rc). defs_one / kdefs_one are the old loop bodies; the
+  flags they test are read once (env_on!).
+- opt::flow liveness: HashSet per node per pass; now bit rows over the
+  variables read anywhere, same order, same fixed point, turned into the
+  same HashSets at the end (main of 2880 nodes: 150 ms to a few ms per
+  call, about 50 calls).
+- set_banks rl_live / rw_live: a forward scan to the end per line; now
+  one backward sweep per register, kept.
+- allocate_w0's ordering (an insertion sort, so quadratic comparisons):
+  per-variable predicates asked again by every comparison are kept
+  (memo_b): fa, psacr, thr, the variable's part of px, joinv, topuse,
+  topnd, post_test_only, switch_reads_of; gmax once; st_only's counts and
+  top_reads_nd for all variables by one walk each.
+- cross_jump_x: each label's jumps found by a scan of the whole body (and
+  a format! per line) per label per round; now one index per round.
+- finalize_regs ldl: last read and back jump per word kept.
+- bankchk St::equal compares the fields instead of building both places
+  maps.
+Proof: every ext file at all six levels, the corpus (r1001 four
+variants), r955, r967 and the mod files at all six levels compared byte
+for byte before and after (1488 files; only __DATE__/__TIME__ strings
+differ), plus the pa52 probes at six levels in SMALL and LARGE (72
+identical). Ext at -O 3, CPU total: 18.7 s before, 16.1 s after.
+Left: -O 3 on g3200/g6400 still grows about n^1.6 (allocate_w0's
+comparisons, bankchk alloc's joins building BTreeMaps of string keys,
+cond_temps); nothing cubic seen.
+
+## Agent 51: -O 3, -O 4 and -K SPEED label numbering, continued (pa51)
+Probes in pa51 (ag51_*), gold from probes only. All behind flags:
+- NODEMORG (opt.rs), NODMCOUNT: at -O 3 and -O 4 a loop's test
+  `!(a && b)` is rewritten by De Morgan to `!a || !b`, as gold numbers it;
+  count_loops and the first pass's mix count see through `!` (ag47_r1-r6,
+  r8, r15; ag51_a*).
+- NOVOLNOTL, NOVOLNOTO, NOVOLNOTS, NOVCMPSP, NOCHVOWE: a volatile read
+  under `!`, or compared with a constant, owes its label like a plain
+  volatile operand; a chain as the second operand owes by its first leaf.
+- NOMIXVOL, NOMIXSPARE, NOGMIXOWE, NOMIXORX, NOVOL2LATE: the mix formula
+  and the late guard and bottom tests take what the test really used
+  (volatile and pointer operands); the guard's labels are renumbered
+  with the unused ones first (ag51_h2, p4, ag47_r5).
+- NOFORAWL2: `for (;;)` written as such, straight after code, has its
+  line twice (not after a label, where it is twice already; not with a
+  continue, nor when its body starts with an inline copy; ag51_p5,
+  p7-p9, pb, pc, ag41_pu_3, ag47_q4, w13).
+- NOINLCALLLT, NOINLCALL2, NOLPCLOSE, NOILXLAST: a late copy with a loop
+  marks the call's line after the first loop's guard jump and its own
+  closing line after a plain last statement; a copy right after another
+  copy's closing line puts that line in place of its call line (-O 1
+  too); a copy ending at a loop's or if's end label renumbers it as the
+  copy's exit, after the copy's labels (not when the copy is an if's arm
+  itself, ag51_k7). Fixed ag47_j1-j5, ag41_pv_0, 1, pu_5, ag47_i5,
+  ag51_k2-k7; ag47_i2 is now label-only.
+- NOBRKLASTLN: -O 1, a tested loop whose body ends in a break has no
+  line after its test (ag51_y0, br1, br2, br5, br6).
+- NOBRKONCE, NOONCELINE, NOONCEBOT: a tested loop always left by its
+  last break (no continue) does not make a function late, is not counted
+  in the first pass, has no line after its guard, and its unreached
+  bottom test takes a label fewer (ag41_y 0, 2, ag51_br1, br2, br5,
+  bl1-bl3).
+allchk over every pa* probe: 221 better, 0 worse, no MISSING or DUP.
+Ext unchanged at every level (O0 846, O1 627, O3 575 + 9 label-only, O4
+and K SPEED 536 + 19, K SIZE 597 + 3).
+No new temporary kind, so no NOINNERDEF entry.
+Open: ag47_i3, ag41_pv_3, pu_4 (a non-static inline function also
+emitted: its own late labels start one high); ag47_i2, i6 labels; a
+copy as an if's braced arm (ag51_kk1-kk5); 3-operand volatile chains
+(ag51_m22, a7, h4) and empty-body `va || ...` (x5-x8, m2, m5); a once
+loop with a return in it (ag41_pq_2, ag51_bl4) or a break in an if
+(ag51_br6); -O 1 for-loop step line and do-break (ag51_br3, br4, pq2);
+agent 41's items: do loops with continue or break late (ag41_cd,
+ct 7), `if (0)` in a case (ag41_c2: the loop's exit value is not known
+after the dropped break and its labels are not counted), empty switches
+(ag41_ns 1, 9), appLED and pop3c_parsestat; pul main still 1 label
+short.

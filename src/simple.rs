@@ -387,3 +387,8 @@ pub fn split(f: &Func, m: &Model) -> Func {
     locals.extend(s.temps);
     Func { var: f.var.clone(), params: f.params.clone(), locals, body, line: f.line, open_line: f.open_line, close_line: f.close_line, file: f.file }
 }
+
+/// A new run of the file (NOGENCLR).
+pub(crate) fn run_reset() {
+    INITS.with(|m| m.borrow_mut().clear());
+}

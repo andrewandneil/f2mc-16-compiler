@@ -310,3 +310,10 @@ pub fn strip_dead_lines(body: &mut Vec<crate::codegen::Line>) {
     let mut k = 0;
     body.retain(|_| { k += 1; !gone[k - 1] });
 }
+
+/// A new run of the file: the loops dropped in the run before forgotten
+/// (NOGENCLR).
+pub(crate) fn run_reset() {
+    NEXT_FOR.with(|m| m.borrow_mut().clear());
+    GONE.with(|m| m.borrow_mut().clear());
+}

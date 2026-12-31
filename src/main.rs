@@ -349,6 +349,14 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         sys_display,
         keep_comments: false,
     };
+    // (several files on the command line: none takes what the one before
+    // left, its functions' label counts, the functions taken out of
+    // NOSCLOOP or its variables' reference counts (NOFILECLR))
+    if std::env::var("NOFILECLR").is_err() {
+        codegen::file_reset();
+        crate::opt::SCLOOP_OFF.with(|h| h.borrow_mut().clear());
+        parse::REF_COUNT.with(|m| m.borrow_mut().clear());
+    }
     let pre = pp::Pp::new(opts).run(file, &display);
     if pre.errors > 0 {
         return false;
@@ -399,12 +407,102 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         stem.clone()
     };
     codegen::retry_fns(Default::default(), Default::default());
-    let mut asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+    // (DBGRETRYSET=`hold,..;plain,..;simple,..;scloop-off,..`: start from
+    // that retry state, for a fresh build to compare a retry with)
+    if let Ok(v) = std::env::var("DBGRETRYSET") {
+        let mut p = v.split(';').map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect::<std::collections::HashSet<String>>());
+        let (h, pl, si, sc) = (p.next().unwrap_or_default(), p.next().unwrap_or_default(), p.next().unwrap_or_default(), p.next().unwrap_or_default());
+        let pl: std::collections::HashSet<String> = pl.union(&si).cloned().collect();
+        codegen::retry_fns(h.union(&pl).cloned().collect(), pl);
+        simple::FNS.with(|f| *f.borrow_mut() = si);
+        crate::opt::SCLOOP_OFF.with(|h| *h.borrow_mut() = sc);
+    }
+    // (DBGRETRY: each run made twice, and a function whose code differs
+    // between the two, or between two runs that made it the same way,
+    // reported (state carried from one run into the next))
+    let dbg = std::env::var_os("DBGRETRY").is_some();
+    let mut dbg_pass = 0u32;
+    let mut dbg_prev: std::collections::HashMap<String, (String, String)> = Default::default();
+    let mut dbg_tree: Option<u64> = None;
+    // (each run from the tree as parsed: a run sets the variables' frame
+    // offsets, and the next one read those left by the run before (a
+    // function made again as at -O 0 not as made first that way: pa50
+    // ag50_i f0 at -O 3) (NOVARRESET))
+    let tree_vars = if std::env::var("NOVARRESET").is_err() { all_vars(&unit) } else { vec![] };
+    // (each run its own debug type numbers: a tag numbered in the run
+    // before gave no `._MEMBER` definition in the next (corpus iic.c with
+    // -g, -model SMALL -O 1, made twice) (NODBGIDCLR))
+    let tag_ids: Vec<(ast::TagRef, Option<u32>)> = if std::env::var("NODBGIDCLR").is_err() { unit.tags.iter().map(|t| (t.clone(), t.borrow().dbg)).collect() } else { vec![] };
+    let restore = || {
+        for (v, b) in &tree_vars {
+            *v.borrow_mut() = b.clone();
+        }
+        for (t, d) in &tag_ids {
+            t.borrow_mut().dbg = *d;
+        }
+    };
+    let mut regen = |dbg_pass: &mut u32| {
+        restore();
+        // (DBGRETRYAST: the tree's hash before each run, and a change
+        // reported; DBGRETRYAST=a folder: the tree written there; deep
+        // expressions can overflow the stack)
+        if std::env::var_os("DBGRETRYAST").is_some() {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}{:?}", unit.items, unit.globals).hash(&mut h);
+            let t = h.finish();
+            eprintln!("DBGRETRY {} before run {}: tree {:016x}", display, *dbg_pass + 1, t);
+            if *dbg_tree.get_or_insert(t) != t {
+                eprintln!("DBGRETRY {} before run {}: tree changed", display, *dbg_pass + 1);
+            }
+            if let Ok(d) = std::env::var("DBGRETRYAST") {
+                if Path::new(&d).is_dir() {
+                    let _ = std::fs::write(Path::new(&d).join(format!("{}.tree{}", stem, *dbg_pass + 1)), format!("{:#?}\n{:#?}", unit.items, unit.globals));
+                }
+            }
+        }
+        let a = codegen::generate(cfg, &unit, &files, &modname, &model);
+        if dbg {
+            *dbg_pass += 1;
+            let mode = |n: &str| {
+                let h = codegen::hold_fn(n);
+                let p = codegen::plain_fn(n);
+                let s = simple::FNS.with(|f| f.borrow().contains(n));
+                let c = crate::opt::SCLOOP_OFF.with(|f| f.borrow().contains(n));
+                format!("{}{}{}{}", if h { "h" } else { "" }, if p { "p" } else { "" }, if s { "s" } else { "" }, if c { "c" } else { "" })
+            };
+            restore();
+            let b = codegen::generate(cfg, &unit, &files, &modname, &model);
+            // (DBGRETRY=a folder: each run's output written there too)
+            if let Some(d) = std::env::var_os("DBGRETRY").filter(|d| Path::new(d).is_dir()) {
+                let _ = std::fs::write(Path::new(&d).join(format!("{}.{}.asm", stem, dbg_pass)), &a);
+                let _ = std::fs::write(Path::new(&d).join(format!("{}.{}b.asm", stem, dbg_pass)), &b);
+            }
+            let (fa, fb) = (dbg_split(&a), dbg_split(&b));
+            for (n, t) in &fa {
+                if fb.get(n) != Some(t) {
+                    eprintln!("DBGRETRY {} pass {} {} [{}]: second run differs", display, dbg_pass, n, mode(n));
+                }
+                let m = mode(n);
+                if std::env::var_os("DBGRETRYV").is_some() {
+                    eprintln!("DBGRETRY {} pass {} {} [{}]", display, dbg_pass, n, m);
+                }
+                if let Some((pm, pt)) = dbg_prev.get(n) {
+                    if *pm == m && *pt != *t {
+                        eprintln!("DBGRETRY {} pass {} {} [{}]: differs from the pass before", display, dbg_pass, n, m);
+                    }
+                }
+                dbg_prev.insert(n.clone(), (m, t.clone()));
+            }
+        }
+        a
+    };
+    let mut asm = regen(&mut dbg_pass);
     // (a function the registers did not do for: again, its calls' held
     // arguments all in the frame (NOHOLDRETRY; FCC_TWICE: always again, to
     // check that a second run gives the same code))
     if std::env::var_os("FCC_TWICE").is_some() {
-        asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        asm = regen(&mut dbg_pass);
     }
     // (a register past the last, RW8 on: run out too)
     let runs_out = |l: &str| l.contains("???") || l.starts_with('\t') && !l.starts_with("\t.") && ["RW8", "RW9", "RW10", "RL4", "RL5"].iter().any(|r| l.match_indices(r).any(|(i, _)| {
@@ -429,18 +527,18 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     // SDOmGR at -K SIZE and -O 4))
     if !hold.is_empty() && cfg.level() >= 4 && std::env::var("NOSCLRETRY").is_err() && std::env::var("NOSCLOOP").is_err() {
         crate::opt::SCLOOP_OFF.with(|h| *h.borrow_mut() = hold.clone());
-        asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        asm = regen(&mut dbg_pass);
         hold = failed(&asm);
     }
     if !hold.is_empty() && std::env::var("NOHOLDRETRY").is_err() {
         codegen::retry_fns(hold.clone(), Default::default());
-        asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        asm = regen(&mut dbg_pass);
         // (still not: as at -O 0, the locals in the frame too (NOPLAINRETRY))
         let plain = failed(&asm);
         if !plain.is_empty() && cfg.level() > 0 && std::env::var("NOPLAINRETRY").is_err() {
             hold.extend(plain.iter().cloned());
             codegen::retry_fns(hold.clone(), plain.clone());
-            asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+            asm = regen(&mut dbg_pass);
         }
         // (nor that: one operation a statement, each value in the frame
         // (NOSIMPLE; memgen m10: `g += f(p->a[i & 3])` and the like with
@@ -451,7 +549,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
             let plain = plain.union(&left).cloned().collect();
             simple::FNS.with(|f| *f.borrow_mut() = left);
             codegen::retry_fns(hold, plain);
-            asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+            asm = regen(&mut dbg_pass);
             simple::FNS.with(|f| f.borrow_mut().clear());
         }
     }
@@ -491,6 +589,109 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         println!("COMPLETED C Compile, FOUND NO ERROR : {}", display);
     }
     true
+}
+
+/// Every variable of the tree, as it is now (NOVARRESET).
+fn all_vars(unit: &parse::Unit) -> Vec<(ast::VarRef, ast::Var)> {
+    fn init_vars(i: &ast::Init, out: &mut Vec<ast::VarRef>) {
+        match i {
+            ast::Init::Expr(e) => ast::walk_expr(e, &mut |x| if let ast::ExprKind::Var(v) = &x.kind { out.push(v.clone()) }),
+            ast::Init::List(l) => l.iter().for_each(|x| init_vars(x, out)),
+            ast::Init::Str(_) => {}
+        }
+    }
+    fn stmt_vars(s: &ast::Stmt, out: &mut Vec<ast::VarRef>) {
+        match s {
+            ast::Stmt::Decl(v, _) => out.push(v.clone()),
+            ast::Stmt::Block(v, ..) => v.iter().for_each(|x| stmt_vars(x, out)),
+            ast::Stmt::If(_, a, b, _) => {
+                stmt_vars(a, out);
+                if let Some(b) = b {
+                    stmt_vars(b, out);
+                }
+            }
+            ast::Stmt::While(_, b, ..) | ast::Stmt::DoWhile(b, ..) | ast::Stmt::For(_, _, _, b, ..) | ast::Stmt::Switch(_, b, _) => stmt_vars(b, out),
+            _ => {}
+        }
+        ast::walk_stmt(s, &mut |x| if let ast::ExprKind::Var(v) = &x.kind { out.push(v.clone()) });
+    }
+    let mut work: Vec<ast::VarRef> = unit.globals.clone();
+    for it in &unit.items {
+        match it {
+            ast::TopItem::Func(f) => {
+                work.push(f.var.clone());
+                work.extend(f.params.iter().cloned());
+                work.extend(f.locals.iter().cloned());
+                stmt_vars(&f.body, &mut work);
+            }
+            ast::TopItem::Var(v) => work.push(v.clone()),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    while let Some(v) = work.pop() {
+        if !seen.insert(std::rc::Rc::as_ptr(&v)) {
+            continue;
+        }
+        let b = v.borrow().clone();
+        if let Some(i) = &b.init {
+            init_vars(i, &mut work);
+        }
+        out.push((v, b));
+    }
+    out
+}
+
+/// The functions of an output, each its lines (from its debug record or
+/// its `;-------begin_of_function` on) with the labels numbered afresh in
+/// order of first use (DBGRETRY).
+fn dbg_split(asm: &str) -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    // (name once its label is seen, text, started by its debug record)
+    let mut cur: Option<(Option<String>, String, bool)> = None;
+    let mut labs: std::collections::HashMap<String, usize> = Default::default();
+    let mut close = |cur: &mut Option<(Option<String>, String, bool)>, m: &mut std::collections::HashMap<String, String>| {
+        if let Some((Some(n), t, _)) = cur.take() {
+            m.insert(n, t);
+        }
+    };
+    for l in asm.lines() {
+        let rec = l.starts_with("\t._SYMBOL\t\"") && l.contains("\", F, ");
+        let begin = l == ";-------begin_of_function";
+        if rec || begin && !matches!(&cur, Some((None, _, true))) {
+            close(&mut cur, &mut m);
+            labs.clear();
+            cur = Some((None, String::new(), rec));
+        }
+        if let Some((n, t, _)) = cur.as_mut() {
+            if n.is_none() && l.starts_with('_') && l.ends_with(':') {
+                *n = Some(l[1..l.len() - 1].to_string());
+            }
+            let mut o = String::new();
+            let b = l.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'L' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) && i + 1 < b.len() && b[i + 1] == b'_' {
+                    let mut j = i + 2;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    let k = labs.len();
+                    let n = *labs.entry(l[i..j].to_string()).or_insert(k);
+                    o.push_str(&format!("L#{}", n));
+                    i = j;
+                } else {
+                    o.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            t.push_str(&o);
+            t.push('\n');
+        }
+    }
+    close(&mut cur, &mut m);
+    m
 }
 
 fn run_assembler(cfg: &Config, asm: &Path, obj: &Path) -> bool {
