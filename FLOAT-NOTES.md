@@ -6006,3 +6006,94 @@ Probes pa35 (ag35_f, g, h, k, k2, k4, m, p, q, r, e, s; rt/ag35_rt.c).
   at O1-KSPEED, as before).
 - Open: ag35_c c5 (a long set only in the loop) comes out with every
   local in the frame at -O 1 before and after this; gold uses registers.
+
+## Agent 38: -O 3 late label numbering in ext files (pa38)
+
+Label-only ext functions at -O 3, -O 4 and -K SPEED, by where the
+numbering first drifts. New rules (gold probes pa38 ag38_*):
+- NOELJARM (wrong code): the else numbered before the end (elast) only
+  when the if sits directly in an arm that ends in a jump, and not when
+  the else is a bare `return;`. Before, `while (g3) h(); if (g2) { h(); }
+  else return; h();` in a late void function named L_42 twice and
+  placed the L_66998 placeholder (ag38_zb 2, 3, ag38_zc 5, ag38_zd 1).
+- NOWGBK1: a while guarded by the set before it (`rs = f(); while (rs)`),
+  not a first-thing one: any break gives one label more (ag38_c, ag38_d,
+  ag38_e; GetDataWare). NOZTGALL makes the old ZTG3 ztest default at
+  -O 3 (ag38_we), and NODOBRKL makes NOWDBDO's do-break count the default
+  (pa24 probes); both were needed so that OWSearch's first pass and late
+  pass still balance with NOWGBK1.
+- NOTOPASMJ, NOTOPASMN: a `#pragma asm` block right after another
+  is joined to it (no new section header, no label). At late levels
+  each block line owes one late label, less one for a block that starts
+  a run.
+- NOFNASMLB: a function whose body is only `__asm` statements owes late
+  labels: 2 for two statements; n+1, plus n+3 at its place in the late
+  order, for n >= 3 (set_stack).
+- NOASMTHL: in a file with any asm text, an if skipped by thl_ne still
+  takes its number (ag38_md, ag38_me, ag38_mf, ag38_m 4-6;
+  write_MHX_com).
+No new temporary kind, so no NOINNERDEF entry.
+Open: a loop with no test left by a break inside another loop is
+counted 3 labels high in the late pass (ag38_o, ag38_oa 2, 3, 5, 6, 8;
+ObrCmd's CMD_READ). Treating it like a lone one (awclab) fixes the count
+but breaks its lines (`._LINE` of the break and of the outer for), so it
+was not kept. SDOmGR's first pass is 4 short (sdo.c); NDD22 is the
+allocator's; PakUart, uart, pop3, udp, appLED not looked at.
+
+- Wrong code, -O 1 and up, far data (from NOARCSE, on master since ae76399):
+  the NOINNERDEF interference only joined `.ar` with what the expression
+  reads after it in source order, but a long division makes its divisor
+  first: `.ar = k & 15` in the divisor took k's register (RW2) and the
+  dividend's `-k` read the temporary. `.ar` now interferes with every local
+  the expression reads (NOARALL). longgen g17797 (COMPACT, LARGE).
+## -O 1 indexed read-modify-write, CSE-if element operands, the induction temporary (2026-12-31, agent 39)
+
+Probes pa39 (ag39_a-l, ag39_ak = ag36_ak). All in codegen.rs unless noted.
+- NOVIXINPL: at -O 1 and up a volatile element at a register-variable
+  index in RW0-RW3 is changed in place (`INC @RW0+sym`), not loaded,
+  changed and stored (ag39_b, c; SendFifoCanMsg). ix_rmw now takes
+  volatile non-IO elements, only with the index in RW0-RW3 (@RW4-RW7
+  take no symbol: the NOLEGSYM2 retry put whole functions in the frame).
+- NOIXRSUB: a byte `-=`/`--` on such an element outside loops is `DEC m`
+  for 1, else `MOV A, #k; SUB m, A`; inside loops gold keeps
+  `MOV A, #-k; ADD` (ag39_f, g, h; kernel.c ser_next).
+- NOBIXMOPV: a plain word or byte variable operand of `+= &= |= ^=`
+  is `OP @RWn+sym, A` after loading it (ag39_h, i).
+- NOCSIFWMEM (mem_operand): a word integer element at a CSE-if `.cse`
+  index in RW0-RW3 is a memory operand too, as NOIFIXMEM does for bytes
+  (ag39_j). NOCMPCSIF (compare_body): a word variable against such an
+  element is `MOVW A, var; CMPW A, @RWn+sym` (ag39_j5).
+- NOVOLMFIRST (binop_rest, beside NOVOLLFIRST): a word member of a
+  volatile or IO variable counts as the volatile side, so it is read
+  first, unless the other side is an element at a register-variable
+  index (ag39_k, k2, k11; CAN_ReceiveMessage).
+- NOINDTMP (opt.rs ind_temp, -O 1 and -K SIZE): in a for loop stepped
+  by `i++`/`i--`/`+= 1`/`-= 1`, or a while loop ending in such a step,
+  with i a plain local not written in the body (no continue, goto or
+  label), the first top-level statement or if test that holds `i + 1`
+  (`i - 1`) gets `.it = i + 1` ahead of it, later values read `.it`,
+  and the step is `i = (i, .it)`; the comma keeps i live to the step,
+  as gold does not give its register away (NOINDLIVE; heartbeatMGR).
+  NOINDINC: when i is read nowhere after that statement and the value
+  is there once, it is `++i` in place and the step goes (ag39_e e1-e20,
+  ag36_ak h1-h6). Not for `x = i + 1` alone (gold case C) and not
+  inside an address: `buf[i - 1]` has the -1 folded into the
+  displacement (bootloader.c conv_dec, putdec). `.it` is in the
+  NOINNERDEF list.
+Checks: corpus 4x 1659/1659, r955 1734/1734, r967 1875/1875, modgate no
+LOST, mg 640/640, mgd 800/800, arrgen + structgen 43001-43060 720/720,
+longgen 53900-53959 960/960, rt/ag39_rt.c 24/24 (four models, six
+levels; a first version used a byte loop that wraps, which gold also
+gets wrong at -O 3: ORIGINAL-BUGS #12).
+Ext exact counts unchanged at every level (O0 846, O1 615, O3 542, O4
+517, -K SIZE 587, -K SPEED 517). Better: f_can_receive, SendFifoCanMsg
+(both files), CAN_ReceiveMessage and CAN_SendMessage at -O 1 and up,
+heartbeatMGR at -O 1 and -K SIZE (103 -> 101); none worse.
+Open: onCANReceive_0/1 (allocator: box and the `.csb` in RW0/RW7, gold
+the CSE in RW0); https_init (gold keeps `i*16` one CSE over the loop
+body across `if (soch < 0) rs();`, ag39_d f1); https_run (a static
+`ses*16` CSE across if tests and arms); resetSDOline (row sum in RW4,
+copied to RW0 before the loop); GetPak_Uart (frame-spilled CSEs);
+SendCanBuf/_R (msg.len kept in RW4 then a frame slot as the loop bound);
+heartbeatMGR's remaining diff is register and frame order; ag39_i
+f3-f11 have the index in RW4 where gold has RW0.

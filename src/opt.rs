@@ -12044,10 +12044,24 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 // wrong code before, `ga[k % 5] = (-k >> (t = k & 15)) +
                 // *lp; u >>= t`, t given lp's register (far model); longgen
                 // g17028)
-                if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".ar" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
+                if !*isdef || !n.defs.contains(d) || !comma && !live.iter().any(|v| vkey(v) == *d && (&*v.borrow().name == ".cse2" || &*v.borrow().name == ".ar" || &*v.borrow().name == ".it" || &*v.borrow().name == ".csg" || &*v.borrow().name == ".kd" || v.borrow().name.starts_with(".km") || ctue && v.borrow().name.starts_with(".ct"))) {
                     continue;
                 }
                 let ctd = std::env::var("NOCTDEADO").is_err() && live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ct");
+                // (cse_arith's temporary: live with every local the
+                // expression reads, before it too, as code may make the
+                // later operand first (NOARALL; wrong code before: a long
+                // division's divisor made first set `.ar = k & 15` in k's
+                // register, the dividend's `-k` read it after (far model);
+                // longgen g17797))
+                if std::env::var("NOARALL").is_err() && live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".ar") {
+                    for (_, o) in ev[..i].iter() {
+                        if o != d {
+                            inter.insert((*d, *o));
+                            inter.insert((*o, *d));
+                        }
+                    }
+                }
                 for (j, (_, o)) in ev.iter().enumerate().skip(i + 1) {
                     if o != d {
                         // (NOCTDEADO: o set next, the temporary not read after)
@@ -34450,6 +34464,327 @@ pub fn cse_elemval(body: &mut Stmt) -> Vec<VarRef> {
             Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
+    }
+    go(body, &mut out);
+    out
+}
+
+/// -O 1 and -K SIZE: a counted loop's step `i++` (or `i--`, `i += 1`), its
+/// value `i + 1` met in the body in a statement made every trip: the value
+/// kept in a temporary set ahead of that statement, i set from it as the
+/// step (`.it`); when i is not read after it, i stepped there instead and
+/// read (NOINDTMP, NOINDINC; gold probes pa39 ag39_e e1, e3, e4, e6, e8-e15,
+/// e17, e18, e20, pa36 ag36_ak h1-h3, h5, h6; ext lifegrd.c heartbeatMGR).
+/// Not -O 3 (gold keeps the temporary there, e8). Returns the temporaries.
+pub fn ind_temp(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOINDTMP").is_ok() {
+        return out;
+    }
+    let lvl = OPT_LEVEL.with(|l| l.get());
+    if !(lvl == 1 || lvl >= 4 && KSIZE_ON.with(|c| c.get())) {
+        return out;
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>) {
+        match s {
+            Stmt::Block(v, ..) => {
+                for x in v.iter_mut() {
+                    go(x, out);
+                }
+            }
+            Stmt::If(_, a, b, _) => {
+                go(a, out);
+                if let Some(b) = b {
+                    go(b, out);
+                }
+            }
+            Stmt::Switch(_, b, _) | Stmt::DoWhile(b, ..) => go(b, out),
+            Stmt::While(_, b, ..) => {
+                go(b, out);
+                // (a while whose body ends in the step)
+                let Stmt::Block(v, ..) = &mut **b else { return };
+                let Some(Stmt::Expr(st)) = v.last() else { return };
+                let Some((iv, inc)) = step_of(st) else { return };
+                let n = v.len() - 1;
+                let st = v[n].clone();
+                if let Some(t) = one(&mut v[..n], &iv, inc) {
+                    match t {
+                        Some(t) => {
+                            let Stmt::Expr(e) = &st else { return };
+                            v[n] = Stmt::Expr(set_from(&iv, &t, e.line));
+                            out.push(t);
+                        }
+                        None => {
+                            let line = match &st { Stmt::Expr(e) => e.line, _ => 0 };
+                            v[n] = Stmt::Empty(line);
+                        }
+                    }
+                }
+            }
+            Stmt::For(_, _, step, b, ..) => {
+                go(b, out);
+                let Some(st) = step.as_ref() else { return };
+                let Some((iv, inc)) = step_of(st) else { return };
+                let line = st.line;
+                let Stmt::Block(v, ..) = &mut **b else { return };
+                if let Some(t) = one(&mut v[..], &iv, inc) {
+                    match t {
+                        Some(t) => {
+                            *step = Some(set_from(&iv, &t, line));
+                            out.push(t);
+                        }
+                        None => {
+                            // (the step's own line kept: a constant
+                            // statement, nothing made)
+                            *step = Some(Expr { kind: ExprKind::Const(0), ty: Ty::base(Base::Int), line });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn set_from(iv: &VarRef, t: &VarRef, line: u32) -> Expr {
+        let ty = iv.borrow().ty.clone();
+        // (i read there too, nothing made for it: live to the step as
+        // before, its register not given to another value (ext lifegrd.c
+        // heartbeatMGR))
+        let tv = Expr { kind: ExprKind::Var(t.clone()), ty: ty.clone(), line };
+        let rhs = if std::env::var("NOINDLIVE").is_err() { Expr { kind: ExprKind::Comma(Box::new(Expr { kind: ExprKind::Var(iv.clone()), ty: ty.clone(), line }), Box::new(tv)), ty: ty.clone(), line } } else { tv };
+        Expr {
+            kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(iv.clone()), ty: ty.clone(), line }), Box::new(rhs)),
+            ty,
+            line,
+        }
+    }
+    // (the step: a plain local word or byte stepped by one)
+    fn step_of(e: &Expr) -> Option<(VarRef, bool)> {
+        let (x, inc) = match &e.kind {
+            ExprKind::IncDec(inc, _, x) => (x, *inc),
+            ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub)), x, k) if const_val(k) == Some(1) => (x, *op == BinOp::Add),
+            _ => return None,
+        };
+        let ExprKind::Var(v) = &x.kind else { return None };
+        let b = v.borrow();
+        if b.addr_taken || b.global || b.storage == Storage::Static || b.ty.q & (Q_VOLATILE | Q_IO) != 0 || !b.ty.is_integer() || b.ty.is_ptr() || b.name.starts_with('.') || !matches!(b.ty.size(&Default::default()), 1 | 2) {
+            return None;
+        }
+        drop(b);
+        Some((v.clone(), inc))
+    }
+    // (`i + 1` as the step makes it: a word's, or a byte's narrowed)
+    fn is_val(x: &Expr, k: VKey, inc: bool, isz: u32) -> bool {
+        let inner = match &x.kind {
+            ExprKind::Cast(y, _) if x.ty.size(&Default::default()) == isz && x.ty.is_integer() => &**y,
+            _ if isz == 2 && x.ty.size(&Default::default()) == 2 => x,
+            _ => return false,
+        };
+        let inner = if isz == 2 { strip_casts(inner) } else { inner };
+        matches!(&inner.kind, ExprKind::Bin(op, a, c) if *op == if inc { BinOp::Add } else { BinOp::Sub } && const_val(c) == Some(1) && inner.ty.size(&Default::default()) == 2 && matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == k))
+    }
+    fn writes_v(e: &Expr, k: VKey) -> bool {
+        let mut w = false;
+        crate::ast::walk_expr(e, &mut |x| {
+            if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) = &x.kind {
+                if matches!(&strip_casts(l).kind, ExprKind::Var(v) if vkey(v) == k) {
+                    w = true;
+                }
+            }
+        });
+        w
+    }
+    // (made only where the value is not conditional: not under && || ?:)
+    fn find_val(e: &Expr, k: VKey, inc: bool, isz: u32, n: &mut usize) {
+        if is_val(e, k, inc, isz) {
+            *n += 1;
+            return;
+        }
+        match &e.kind {
+            ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) => find_val(a, k, inc, isz, n),
+            ExprKind::Cond(a, _, _) => find_val(a, k, inc, isz, &mut *n),
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+                find_val(a, k, inc, isz, n);
+                find_val(b, k, inc, isz, n);
+            }
+            // (not in an address: gold folds the constant there, `buf[i - 1]`
+            // is `(buf - 1) + i` (ext bootloader.c conv_dec))
+            ExprKind::Deref(_) | ExprKind::Addr(_) => {}
+            ExprKind::Member(a, ..) if !matches!(a.kind, ExprKind::Deref(_)) => find_val(a, k, inc, isz, n),
+            ExprKind::Member(..) => {}
+            ExprKind::Un(_, a) | ExprKind::IncDec(_, _, a) | ExprKind::Cast(a, _) => find_val(a, k, inc, isz, n),
+            ExprKind::Call(g, args) => {
+                find_val(g, k, inc, isz, n);
+                args.iter().for_each(|x| find_val(x, k, inc, isz, n));
+            }
+            _ => {}
+        }
+    }
+    fn all_vals(e: &Expr, k: VKey, inc: bool, isz: u32) -> usize {
+        let mut n = 0;
+        let mut c = e.clone();
+        walk_mut(&mut c, &mut |x| { if in_addr(x) { return true; } let h = is_val(x, k, inc, isz); n += h as usize; h });
+        n
+    }
+    fn in_addr(x: &Expr) -> bool {
+        matches!(x.kind, ExprKind::Deref(_) | ExprKind::Addr(_)) || matches!(&x.kind, ExprKind::Member(a, ..) if matches!(a.kind, ExprKind::Deref(_)))
+    }
+    fn has_jump(s: &Stmt) -> bool {
+        match s {
+            Stmt::Continue(_) | Stmt::Goto(..) | Stmt::Label(..) | Stmt::Asm(..) => true,
+            Stmt::Block(v, ..) => v.iter().any(has_jump),
+            Stmt::If(_, a, b, _) => has_jump(a) || b.as_ref().map_or(false, |b| has_jump(b)),
+            Stmt::Switch(_, b, _) => has_jump(b),
+            // (a loop's own continue is its own)
+            Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) => { let mut g = false; each_stmt_jump(s, &mut g); g }
+            _ => false,
+        }
+    }
+    fn each_stmt_jump(s: &Stmt, g: &mut bool) {
+        match s {
+            Stmt::Goto(..) | Stmt::Label(..) | Stmt::Asm(..) => *g = true,
+            Stmt::Block(v, ..) => v.iter().for_each(|x| each_stmt_jump(x, g)),
+            Stmt::If(_, a, b, _) => { each_stmt_jump(a, g); if let Some(b) = b { each_stmt_jump(b, g); } }
+            Stmt::Switch(_, b, _) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => each_stmt_jump(b, g),
+            _ => {}
+        }
+    }
+    // the body: the first statement holding the value; Some(Some(t)) a
+    // temporary made, Some(None) i stepped there
+    fn one(v: &mut [Stmt], iv: &VarRef, inc: bool) -> Option<Option<VarRef>> {
+        let k = vkey(iv);
+        let isz = iv.borrow().ty.size(&Default::default());
+        if v.iter().any(has_jump) {
+            return None;
+        }
+        let mut w = false;
+        for s in v.iter() {
+            each_expr(s, &mut |e| w |= writes_v(e, k));
+        }
+        if w {
+            return None;
+        }
+        fn top(s: &Stmt) -> Option<&Expr> {
+            match s {
+                Stmt::Expr(e) => Some(e),
+                Stmt::If(c, ..) => Some(c),
+                _ => None,
+            }
+        }
+        let mut at = None;
+        for (j, s) in v.iter().enumerate() {
+            let mut any = 0;
+            each_expr(s, &mut |e| any += all_vals(e, k, inc, isz));
+            if any == 0 {
+                continue;
+            }
+            let Some(e) = top(s) else { return None };
+            let mut n = 0;
+            find_val(e, k, inc, isz, &mut n);
+            if n == 0 {
+                return None;
+            }
+            at = Some(j);
+            break;
+        }
+        let j = at?;
+        // (a store of the value itself to a variable: gold reads that back,
+        // not made here)
+        if let Some(Stmt::Expr(Expr { kind: ExprKind::Assign(None, l, r), .. })) = v.get(j) {
+            if matches!(strip_casts(l).kind, ExprKind::Var(_)) && is_val(r, k, inc, isz) {
+                return None;
+            }
+        }
+        // (read after, other than as the value: in the statement, or later)
+        let reads = |e: &Expr| -> usize {
+            let mut c = std::collections::HashMap::new();
+            count_expr(e, &mut c);
+            c.get(&k).copied().unwrap_or(0) as usize
+        };
+        let mut other = 0usize;
+        for (jj, s) in v[j..].iter().enumerate() {
+            each_expr(s, &mut |e| { let r = reads(e); let n = all_vals(e, k, inc, isz); other += r.saturating_sub(n); if r < n { other += 1; } });
+            let _ = jj;
+        }
+        let reads_after = other > 0 || all_vals(top(&v[j]).unwrap(), k, inc, isz) > 1;
+        let ity = iv.borrow().ty.unqual();
+        if !reads_after {
+            // (i stepped at the value: `++i` there, the step dropped)
+            if std::env::var("NOINDINC").is_ok() {
+                return None;
+            }
+            // (the value read again later: i itself there)
+            let mut done = false;
+            let ivc = iv.clone();
+            {
+                let e = match &mut v[j] { Stmt::Expr(e) => e, Stmt::If(c, ..) => c, _ => unreachable!() };
+                walk_mut(e, &mut |x| {
+                    if in_addr(x) {
+                        return true;
+                    }
+                    if !done && is_val(x, k, inc, isz) {
+                        let line = x.line;
+                        let ty = x.ty.clone();
+                        let var = Expr { kind: ExprKind::Var(ivc.clone()), ty: ity.clone(), line };
+                        let st = Expr { kind: ExprKind::IncDec(inc, true, Box::new(var.clone())), ty: ity.clone(), line };
+                        let st = Expr { kind: ExprKind::Comma(Box::new(st), Box::new(var)), ty: ity.clone(), line };
+                        *x = if ty.size(&Default::default()) == isz && ty.is_signed() == ity.is_signed() { st } else { Expr { kind: ExprKind::Cast(Box::new(st), true), ty, line } };
+                        done = true;
+                        return true;
+                    }
+                    false
+                });
+            }
+            if !done {
+                return None;
+            }
+            for s in v[j..].iter_mut() {
+                stmt_exprs_mut(s, &mut |e| walk_mut(e, &mut |x| {
+                    if in_addr(x) {
+                        return true;
+                    }
+                    if is_val(x, k, inc, isz) {
+                        let line = x.line;
+                        let ty = x.ty.clone();
+                        let var = Expr { kind: ExprKind::Var(ivc.clone()), ty: ity.clone(), line };
+                        *x = if ty.size(&Default::default()) == isz && ty.is_signed() == ity.is_signed() { var } else { Expr { kind: ExprKind::Cast(Box::new(var), true), ty, line } };
+                        return true;
+                    }
+                    false
+                }));
+            }
+            return Some(None);
+        }
+        let t = Var { name: ".it".into(), ty: ity.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7700, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 };
+        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let e = match &mut v[j] { Stmt::Expr(e) => e, Stmt::If(c, ..) => c, _ => unreachable!() };
+        let mut val = None;
+        let tvc = tv.clone();
+        walk_mut(e, &mut |x| {
+            if in_addr(x) {
+                return true;
+            }
+            if is_val(x, k, inc, isz) {
+                let line = x.line;
+                let ty = x.ty.clone();
+                if val.is_none() {
+                    val = Some(x.clone());
+                }
+                let tvar = Expr { kind: ExprKind::Var(tvc.clone()), ty: ity.clone(), line };
+                *x = if ty.size(&Default::default()) == isz && ty.is_signed() == ity.is_signed() { tvar } else { Expr { kind: ExprKind::Cast(Box::new(tvar), true), ty, line } };
+                return true;
+            }
+            false
+        });
+        let val = val?;
+        let line = e.line;
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ity.clone(), line };
+        let vty = val.ty.clone();
+        let rhs = if vty.size(&Default::default()) == isz && vty.is_signed() == ity.is_signed() { val } else { Expr { kind: ExprKind::Cast(Box::new(val), true), ty: ity.clone(), line } };
+        let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar), Box::new(rhs)), ty: ity.clone(), line };
+        let ty = e.ty.clone();
+        let old = std::mem::replace(e, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+        *e = Expr { kind: ExprKind::Comma(Box::new(set), Box::new(old)), ty, line };
+        Some(Some(tv))
     }
     go(body, &mut out);
     out
