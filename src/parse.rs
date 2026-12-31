@@ -1581,6 +1581,22 @@ impl<'a> Parser<'a> {
         self.i += 1;
         let r = self.assign_expr();
         let lt = l.ty.clone();
+        // (a byte stored from a byte widened to a word, `*pu = (int)a`:
+        // the byte converted at once (NOBWBFOLD; wrong code before: the
+        // signed byte loaded with MOVX, so the assignment's unsigned byte
+        // value in `m = *pu = (int)a` kept the sign's high byte, every
+        // level; narrowgen n21715, gold probe zz_m1 f, g at -O 0))
+        let r = if op.is_none() && std::env::var_os("NOBWBFOLD").is_none() && lt.is_integer() && !lt.is_ptr() && lt.size(&self.o.model) == 1 {
+            match r.kind {
+                // (the word kept, the byte read as the stored type: gold
+                // keeps the word in RW0, r955 kernel `t = kind = (int)uv`)
+                ExprKind::Cast(y, f) if y.ty.is_integer() && !y.ty.is_ptr() && y.ty.size(&self.o.model) == 1 && r.ty.is_integer() && r.ty.size(&self.o.model) == 2 => {
+                    let inner = self.convert(*y, &lt);
+                    Expr { kind: ExprKind::Cast(Box::new(inner), f), ..r }
+                }
+                _ => r,
+            }
+        } else { r };
         let r = match op {
             None => self.convert(r, &lt),
             Some(BinOp::Shl) | Some(BinOp::Shr) => self.promote(r),

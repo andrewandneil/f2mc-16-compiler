@@ -262,6 +262,8 @@ pub struct Gen<'a> {
     cse_last: HashMap<*const std::cell::RefCell<crate::ast::Var>, u32>,
     /// (how many reads of it on that last line)
     cse_last_n: HashMap<*const std::cell::RefCell<crate::ast::Var>, usize>,
+    /// `.cse` temporaries whose reads span a branch (NOCSESPAN)
+    cse_span: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>>,
     extra_at: Vec<(*const Expr, *const Expr)>,
     cond_depth: u32,
     /// labels reserved for the nested operators of a && / || chain
@@ -786,6 +788,8 @@ pub struct Gen<'a> {
     pre_at: Option<*const Stmt>,
     /// a loop body's last if, left by a break: its false branch to the step
     cont_tail: Option<*const Stmt>,
+    /// if labels made a loop's step label for an arm that never ends (NOCTINF)
+    ct_own: std::collections::HashSet<String>,
     /// a known-true if's closing line: where it was put
     ifk_at: Option<usize>,
     /// -O 3, late: that line, to go past the next loop's setting
@@ -969,6 +973,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             chain_inner: false,
             cse_last: Default::default(),
             cse_last_n: Default::default(),
+            cse_span: Default::default(),
             node_label: HashMap::new(),
             owner: vec![],
             roots: vec![],
@@ -1119,6 +1124,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             fold_sz: 0,
             pre_at: None,
             cont_tail: None,
+            ct_own: Default::default(),
             ifk_at: None,
             ifk_move: None,
             pre_sink: Vec::new(),
@@ -6029,6 +6035,7 @@ impl<'a> Gen<'a> {
         self.unrolled_any = false;
         crate::opt::PRIXK_N.with(|c| c.set(0));
         crate::opt::PRIXK_FAIL.with(|c| c.set(None));
+        if std::env::var("DBGORD").is_ok() { eprintln!("FUNCORD {}", f.var.borrow().name); }
         if std::env::var("DBGL").is_ok() || std::env::var("DBGPRE").is_ok() { eprintln!("FUNC {} label_n={} late={}", f.var.borrow().name, self.label_n, self.in_late); }
         self.bab_defer = 0;
         self.ct_defer = 0;
@@ -6473,6 +6480,27 @@ impl<'a> Gen<'a> {
                         }
                     }));
                     self.cse_last_n = vn;
+                }
+                // (a kept scaled index read on both sides of a branch: every
+                // store through it at `@RWn+sym`, none by MOVEA first, even
+                // those before the branch (NOCSESPAN; gold probes pa45 ag45_g
+                // t6, t8, t11-t13, t15, ag45_b p5, p6; one block, q8, s1, t1:
+                // MOVEA as before))
+                self.cse_span.clear();
+                if std::env::var("NOCSESPAN").is_err() {
+                    let mut ks: Vec<VarRef> = vec![];
+                    crate::opt::each_expr(&b2, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                        if let ExprKind::Var(v) = &x.kind {
+                            if &*v.borrow().name == ".cse" && !ks.iter().any(|w| std::rc::Rc::ptr_eq(w, v)) {
+                                ks.push(v.clone());
+                            }
+                        }
+                    }));
+                    for v in ks {
+                        if crate::opt::cse_spans(&b2, &v) {
+                            self.cse_span.insert(std::rc::Rc::as_ptr(&v));
+                        }
+                    }
                 }
                 if std::env::var("DBGIG").is_ok() { eprintln!("IGNAME {}", f.var.borrow().name); }
                 let mut rv = crate::opt::allocate_w(&b2, &all, &self.dead_locals, &given, gregs);
@@ -11154,7 +11182,15 @@ impl<'a> Gen<'a> {
                     self.cont_tail = None;
                     let f = self.f.as_mut().unwrap();
                     if matches!(f.conts.last(), Some(None)) {
-                        *f.conts.last_mut().unwrap() = Some("L_CONTPH".to_string());
+                        // (an arm ending in a loop that never ends, `while
+                        // (1);` (RESET_SYSTEM): the if's own label the step's
+                        // (NOCTINF; gold probes pa45 ag45_m f1, f2, ag45_o f2;
+                        // ext http_server.c https_init))
+                        let own = std::env::var("NOCTINF").is_err() && ends_forever(a);
+                        *f.conts.last_mut().unwrap() = Some(if own { lelse.clone() } else { "L_CONTPH".to_string() });
+                        if own {
+                            self.ct_own.insert(lelse.clone());
+                        }
                     }
                     f.conts.last().cloned().flatten().unwrap_or(lelse)
                 } else {
@@ -14419,6 +14455,11 @@ impl<'a> Gen<'a> {
         let mut outstep = false;
         let mut os_reuse = false;
         let lcont = match lcont {
+            // (the placeholder's number still taken (NOCTINF))
+            Some(l) if self.ct_own.remove(&l) => {
+                let _ = self.new_label();
+                l
+            }
             Some(l) if l == "L_CONTPH" => {
                 let n = self.new_label();
                 for x in self.out.iter_mut() {
@@ -21655,6 +21696,11 @@ impl<'a> Gen<'a> {
         self.reg_vars.iter().any(|(v, rr)| *rr == r && unsafe { &**v }.borrow().name.starts_with(".cse") && !ps(v))
     }
 
+    /// At a kept `.cse` index whose reads span a branch (NOCSESPAN).
+    fn ix_span(&self, m: &Mem) -> bool {
+        matches!(m, Mem::Ix(cr, _) if self.reg_vars.iter().any(|(k, rr)| *rr == (cr & 0x7f) && self.cse_span.contains(k)))
+    }
+
     fn store_mem(&mut self, m: &Mem, ty: &Ty) {
         let sz = ty.size(&self.m);
         // (-O 0, through a pinned pointer kept in its word: RW0 from the
@@ -21696,7 +21742,7 @@ impl<'a> Gen<'a> {
                 l => k(l),
             }
         };
-        if sz == 4 && self.ix_cse(m) && (kval && (std::env::var("NOIXLLOOP").is_ok() || self.f.as_ref().map_or(false, |f| f.conts.is_empty())) || std::env::var("NOIXLVAL").is_ok()) {
+        if sz == 4 && self.ix_cse(m) && !self.ix_span(m) && (kval && (std::env::var("NOIXLLOOP").is_ok() || self.f.as_ref().map_or(false, |f| f.conts.is_empty())) || std::env::var("NOIXLVAL").is_ok()) {
             let r = self.rt;
             self.use_reg(r);
             self.emit("MOVEA", &format!("RW{}, {}", r, m.fmt()));
@@ -38737,6 +38783,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
             _ => false,
         };
+        let span = self.ix_span(m);
+        let same_block = same_block && !span;
+        let lfirst = lfirst && !span;
         // (an index in RW0..RW3 only)
         let lowix = matches!(m, Mem::Ix(cr, _) if (cr & 0x7f) < 4);
         let wfirst = wfirst && same_block && lowix;
@@ -45049,6 +45098,8 @@ fn ends_open_if(s: &Stmt) -> bool {
             Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))).map_or(false, jumps),
             // (an if/else left by a jump from both arms)
             Stmt::If(_, a, Some(b), _) if std::env::var("NOENTMX").is_err() => jumps(a) && jumps(b),
+            // (a loop that never ends, `while (1);` (NOCTINF))
+            x if std::env::var("NOCTINF").is_err() && is_forever(x) => true,
             _ => false,
         }
     }
@@ -45878,6 +45929,18 @@ fn brk_next_walk(s: &Stmt, brk: u8, set: &mut HashMap<*const Stmt, u8>) {
         Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => brk_next_walk(b, 0, set),
         _ => {}
     }
+}
+
+/// An arm whose last statement is a loop that never ends and has no break
+/// (`while (1);`, `for (;;);`).
+fn ends_forever(a: &Stmt) -> bool {
+    let x = match a { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), x => Some(x) };
+    x.map_or(false, is_forever)
+}
+
+/// A loop that never ends and has no break.
+fn is_forever(l: &Stmt) -> bool {
+    matches!(l, Stmt::While(..) | Stmt::For(..) | Stmt::DoWhile(..)) && !stmt_falls(l) && !matches!(l, Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::DoWhile(b, ..) if has_break(b))
 }
 
 fn stmt_falls(s: &Stmt) -> bool {

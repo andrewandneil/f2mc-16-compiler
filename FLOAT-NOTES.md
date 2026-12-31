@@ -6369,3 +6369,125 @@ short), pop3c_parsestat. Uart putdec and OstatokDiv10 differ in
 unrolling; NDD22 is the allocator's. At -O 4 the block-full counts are
 off in tcp.c (gold takes one in process_tcp_out) and ip.c (gold takes
 none in ip_check_cs, -O 3 does), so tcp_mapsocket is 2 labels high.
+## A named byte and a named word at the top of the order (2026-12-31, agent 46)
+
+Probes pa46 (ag46_a-j; pa43 ag43_t-z re-run; rt/ag46_rt.c). Agent 43's
+"word before a non-index byte" lost 7 corpus functions because the word
+there was not second: gold's rule is about the first two only.
+- NOTOPBW (opt.rs allocate_w0, after every reordering, just before the
+  registers are given): when the first two locals to get registers (longs
+  and far pointers counted) are a named byte (or a byte parameter's
+  stand-in) and then a named word, pointer or stand-in it meets, in a
+  function with calls, the word goes first, RW0 (ag46_a a3, a4, a6, a7,
+  ag46_b b1, b3, b8-b14, ag46_c c1, c2, c4, c10, c11; dns_eventlistener's
+  tmp_int RW0, tmp_byte RW1). Two bytes on top keep the word behind them
+  (ag43_z v2-v4, ag46_a a1, a8: the corpus functions, several bytes, the
+  word last); a kept address on top, no swap (ag46_c c3).
+- Not when: the word is second only through a rule over a heavier named
+  local (misc.c key2_send; stand-ins left out of that test, ag43_k k2);
+  a scaled index made from the byte takes its register where the byte
+  dies (ag46_h h1, misc.c tmo_check; one live beside it swaps, ag46_g g9);
+  the word is made from the byte or the byte from the word (ag46_i i1-i4,
+  util.c putBIN_int; canOpenDriver.c receiveMsgHandler_); the word is a
+  byte call's value widened, no loop in the function (gold makes no
+  variable of it, `A, 0`: ag43_v v2, ag46_e e2, e3, e5); the byte is passed
+  widened to a call in a loop that does not set it (gold makes the word
+  once ahead of the loop and that comes first: ag46_e e10, ag46_f f6, f8);
+  both are parameters' stand-ins (ag46_j j2 at -O 3, bootloader.c
+  puts_count); a leaf function (tuner.c tuner_pi_stored).
+- DBGORD now prints FUNCORD lines (the function), FINALORD (the order the
+  registers are given in) and TOPBW (a swap).
+- Ext exact, base → new: O0 846 → 846, O1 623 → 626, O3 572 → 575, O4
+  529 → 532, -K SIZE 593 → 596, -K SPEED 529 → 532 (arp_send_req,
+  InitTransmission, NE2000WriteEthernetHeader at every level), none lost,
+  no diff count higher. arp_add 96 → 32, dns_eventlistener O1 132 → 38
+  (O3 196 → 98, -K SIZE 137 → 45), Slugebn tem 38 → 4, receive_line
+  (-O 3 and up, -K SIZE), f_can_send (-O 4, -K SIZE, -K SPEED) better.
+- Left: arp_add now has q RW0, i/j RW1 as gold, but the stand-in for its
+  hardware-address pointer still goes first on the retry made for the
+  `.csgm` long (the first try has the long parameter's stand-in on top),
+  so it misses RW2 and `.csgm` RL0. canRcvHardMB90591 is not this rule
+  (two `.csb` on top; gold copies the byte parameter into RW2 and has RW0
+  for the scaled index then pM, ours leaves RW0 unused). ag43_v v1 (both
+  `A, 0`), ag46_f f1 (gold's hoisted widened byte in RW0) and the leaf
+  case ag46_b b9 (ours puts the word in RW4) not reached.
+Checks: corpus 4x 1659/1659, r955 1734/1734, r967 1875/1875, modgate no
+LOST, rt/ag46_rt.c 24/24, mg 640/640, mgd 800/800, localgen + narrowgen
+49001-49060 960/960, longgen 54700-54759 960/960, vgen 49101-49200
+1188/1200: the 12 are v49168 f26 in every model and level, the same code
+before this work, and right for a 16-bit int (the generator's
+`(tb[a] + tb[b]) | 1` overflows 16 bits in the gcc reference: 65568 there,
+32 here); a vgen fault, not the compiler's.
+
+## -O 1 kept rows across ifs, known statics, a static array's address from a loop's test (2026-12-31, agent 45)
+
+Probes pa45 ag45_a-s; run time rt/ag45_rt.c. All -O 1, -O 3 and -K SIZE.
+- NOCSBRUNIF (opt.rs cse_block, run_if): an if with no jump, label or
+  loop in it (no else or an else) is one of a run: the row kept across
+  it, its test and arms read through it, none writing the index (gold
+  keeps `i*16` over a loop body across `if (soch < 0) rs();`, ag45_a f1,
+  pa39 ag39_d f1). NOWINFLOOP: an arm ending in `while (1);` (the
+  RESET_SYSTEM macro) is such an if too (ag45_l).
+- NOCTINF (codegen.rs): a loop body's last if whose arm ends in a loop
+  that never ends: its own false label is the step's label (the
+  placeholder's number still taken), and the body counts as not ending
+  in an open if, so the step's markers follow (ag45_m f1, f2, ag45_n f6,
+  ag45_o f2). Ext http_server.c https_init exact at -O 1 and -K SIZE (74
+  and 81 lines before), -O 3 85 -> 10.
+- NOCSESPAN (codegen.rs, opt.rs cse_spans): a never-written index's
+  `.cse` whose reads span a branch (in the smallest statement list holding
+  them, a statement between the first and last that is not a plain
+  expression): every store through it at `@RWn+sym`, none by MOVEA first,
+  the last not changed in place, even those before the branch (ag45_b
+  p5-p9, p12, ag45_d q4-q6, q10-q12, ag45_g t6-t15); all in one block,
+  MOVEA as before (ag45_f s1, s2, ag45_g t1, t10, ag45_d q1-q3, q8).
+- NOSTATPTRK (gconst_prop): a static whose address is taken nowhere in
+  the file keeps its known value past a store through a pointer (ag45_e
+  r4, r11, ag45_h k4, k6); an external one (k1, k5, k7) or one whose
+  address is taken (k2) is forgotten as before; calls still forget all
+  (r3, r10). NOGTESTFOLD: an if's test (no else) made of constants by the
+  known values folded, so the if goes or becomes its arm (ag44_g g7,
+  ag45_e r1, r2, r5, r14); with an else, or a switch, only the constants'
+  widening (corpus climate.c pnl_init needs known_conds' own dropping).
+  NOGKFOLD: a statement reading a known value has its constant operations
+  folded, `n = 4; gv = n + 1` stores 5 (ag45_e r9, ag45_i m1, m2, m4, m5;
+  m3 `n * 3 + gi`: gold loads gi first, open).
+- NOJIFLEAVE (cse_block, leave_if): in a loop, an if whose block arm of
+  plain call-free statements ends in a continue (`{ k++; continue; }`)
+  is a jump if of the run, its test read through the row, the uses after
+  it by MOVEA (IFL_T) and the last not changed in place (ag45_p w1, w2).
+  NOCSBSTAT: a static index never address-taken keyed as a local but
+  killed by calls (ag45_p w1, ag45_q w5, w7, w9; w4 across a call: made
+  again); NOCSBGVAR: an external index too, killed also by any store
+  through a pointer or into an array (ag45_q w6; w8 not); both only in a
+  run and read in more than one statement (corpus af.c af_demote_freq at
+  -K SIZE). Ext https_run 66 -> 53 at -O 1 and -K SIZE, 100 -> 87 at -O 3;
+  what is left is register choice (gold the row in RW1, the counter RW2).
+- NOACWHILE (ac_region): a static array's address first met in a while's
+  or a for's test, made whatever passes: set there each trip, read by the
+  body, not by what follows the loop (ag44_c c9, ag45_s v1, v3, v5; v2:
+  after the loop, not kept). Not a do-while (v4) nor the right of && (v6).
+- NOACDET: cse_addrval's arrays in declaration order, not by address:
+  ext dio.c main was 28 or 32 lines from run to run (master too).
+Ext exact before/after: O1 617 -> 618, O3 551 -> 551, -K SIZE 587 ->
+588, O0 846, O4 521, -K SPEED 521 unchanged; only https_init and
+https_run changed; nothing lost, no function worse. Corpus 4x 1659/1659,
+r955 1734/1734, r967 1875/1875; modgate no LOST.
+Left: bootpc_run (gold propagates `i = 0; a[8 + i++] = ..` constants;
+ours only `a[i++]`, ag45_j b2, ag45_k c1; and gold enters `for (; i < 40;
+i++)` past its test when i is known, c2-c4); sbrk (gold keeps `brk_siz +
+size` for a static from the if's two tests, makes `brk_siz += size` a
+store of it and reads it again for `brk_siz`); w3 (gold drops a
+parameter's `k++` before a return); the `.cse`/`.csb` registers against
+locals (ag45_p w2, ag45_q w5).
+
+- Wrong code, every level (an old one, found by narrowgen n21715 in SMALL
+  and MEDIUM): `m = *pu = (int)a` with `a` a signed byte and `*pu` an
+  unsigned byte loaded `a` with MOVX, so the assignment's value (the
+  unsigned byte, widened with ZEXTW) kept the sign's high byte. Gold folds a
+  byte widened to a word and stored to a byte: `*pu = (int)a` is `*pu = a`,
+  read with MOV (gold probe zz_m1 f, g at -O 0, equal to ours now). The
+  parser reads the byte as the stored type under that widening in a plain
+  byte assignment, `(int)(UC)a` (NOBWBFOLD); the word itself is kept, as gold
+  keeps it in RW0 (r955 kernel `t = kind = (int)unit_variant`: dropping the
+  widening lost that function).
