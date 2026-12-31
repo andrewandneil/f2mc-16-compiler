@@ -6260,3 +6260,112 @@ rt f7); a set inside a while's test, made each trip (ag44_c c9); gold
 drops `if (n == 0)` after `n = 4` for a static n (ag44_g g7);
 write_spi_reg's `.g` from loop-indexed reads gold counts there but not
 in parse_cmd.
+## Kept addresses for a loop weighed by depth, a second one kept, index plus constant forms (2026-12-31, agent 43)
+
+Probes pa43 (ag43_a-n for the kept addresses, ag43_h-j for the
+address forms, ag43_k, l for arp_add, ag43_q-x for dns_eventlistener;
+rt/ag43_rt.c).
+- NOGDEPW: the loop-first test for kept global addresses (NOGLOOPMAX's
+  "heaviest only", NOPLOOP's `.p` too) weighs each address by
+  cse_globals' GW3 (each reference one and three more per loop it sits
+  in), not its plain weight (ag43_d f8, f9, f13-f15: an array read in two
+  loops ahead of a scalar compared 7-12 times outside; corpus af.c
+  af_store_freq at -K SIZE). ext dhcpc_send_message exact at -O 1, the
+  parse_cmd family better at every level.
+- NOGLMAR: an address within two of the heaviest also goes first, the
+  two then by their plain weights (ag43_m f8, ag43_n f2-f5: the
+  watchdog's address RW0, the counter's RW1, as ObrCmd; five apart not,
+  ag43_n f4, corpus kernel.c timer_start).
+- NOGODEEP: NOGDW3's address-against-local weighing by w3 now also when
+  the local (a byte too) is used in a loop within a loop and the address
+  is not the heaviest (ag43_m f4, f6, ag43_n f1: the inner loop's
+  counter before the lighter address).
+- NOGNAMIX: `.g + i + k` with `i` a named register local: the address,
+  the index added, the displacement kept (ag43_j j1, j3; dhcpc's
+  unrolled clearing loop at -O 3). NOREGIXK: `p[i + k]` / `p[i - k]`
+  (pointer and index in registers, k 1-127; less only for a signed
+  index): `MOVW A, p; ADDW A, i; MOVW RWt, A` then `@RWt+k` (ag43_j j2,
+  j4; ext PakUart.c GetPak_Uart's `pData[nLen - 2]` keeps the old form).
+- Wrong code fixed (a build failure, before this work too): `NOT
+  ADB:LI_n` (a far static byte's `~`) had no size and was taken for two
+  bytes, so a short branch over it went out of range (rt/ag43_rt.c m1,
+  m2: LARGE and COMPACT, -O 0 to -O 4). NOSZUN: unmeasured NOT/NOTW/
+  NEG/NEGW forms take each other's size, a bank prefix one more.
+- Ext exact: O1 617 → 623, O3 551 → 557, KSIZE 587 → 592, O4 521 → 526,
+  KSPEED 521 → 526, none lost. ObrCmd 297 → 236 (O1), 448 → 359 (O3),
+  271 → 208 (KSIZE), 537 → 422 (O4/KSPEED); wait_mks exact at O1, O3,
+  KSIZE; ReadAdc 106 → 42, write_spi_reg O1/KSIZE 137 → 15. Higher counts:
+  write_spi_reg O3/O4/KSPEED 161 → 173 and DriverNDD KSIZE 700 → 734
+  (label numbering only: label-normalised 15 → 15 and 404 → 380).
+- Left: in ag43_m f3, f5, f7 gold keeps a second address, set at entry,
+  that ours does not get a register for (ordered after the loop's
+  `~pi`; giving it a place first changed nothing). arp_add: gold is
+  always q RW0, i/j RW1, the stand-in RW2 (ag43_k, ag43_l); ours puts
+  the stand-in first through NOPACROSS and then loses `.csgm` RL0; no
+  single rule found.
+- dns_eventlistener: at -O 1 gold and ours both have dns_ancount RW2 and
+  dns_nscount in the frame; the difference is tmp_int RW0 / tmp_byte RW1
+  (ours the other way). Probes ag43_t-z: with one named byte and one
+  named word meeting, gold gives the word RW0 whatever their weights (a
+  byte loop counter twenty times heavier, ag43_x v1-v3, v8, ag43_v
+  v3-v11, ag43_y v1-v8, ag43_z v1, v5-v7); two bytes or two words by
+  weight (ag43_x v4-v7); but with a second byte in the loop the bytes
+  come first again (ag43_z v2-v4: x RW0, z RW1, y RW2). "Word before a
+  non-index byte" as a rule (tried, not kept) matches every probe and
+  dns_eventlistener's q-variants but loses 7 corpus functions at each
+  of -O 1, -O 3, -K SIZE (af_merge_heard, pnl_knobs, key2_event,
+  key2_send, tuner_fm1/fm2_preset_store, tuner_ast_insert: several
+  bytes, the word last). It looks like a two-variable case only. At -O 3
+  and -O 4 gold has both counts in the frame.
+- canRcvHardMB90591 not reached (its pM-before-byte shape looks like
+  the same word-before-byte rule).
+## Agent 41: more -O 3 late label numbering in ext files (pa41)
+Carries on from agent 38 (gold probes pa41 ag41_*). New rules:
+- NOAWNESTB, NOAWNBRK, NOASMNBRK: a loop with no test inside another
+  loop or a switch is numbered as a lone one, and its breaks' label goes
+  where a break's would; a break right after it gives no label of its
+  own. The `._LINE` output of the break and of the outer for stays as it
+  was (ag41_a, ag41_e; ObrCmd's CMD_READ). NOASMDBRK: in a file with any
+  asm text, a default's number is taken all the same (ag41_p, ag41_q).
+- NOFBLABN: a function made again at -O 0, or taken apart, takes as many
+  labels as the usual way would have (ag41_u, ag41_r; SDOmGR in sdo.c,
+  so that the functions after it come out right).
+- NOSWNDB, NOSWDFB: a switch followed by a break. Its nodef label and
+  its L_69998 break label are placeholders only when the body has no
+  break, or when it has a default and ends in a break (ag41_w, ag41_y,
+  ag41_z, ag41_zb).
+- NOLITJBRA: a dead if's end joins a label reached only by a BRA
+  (ag41_c3, ag41_c4). NOUCMPL: an unsigned test against 0 folded to a
+  known value, whose arm is a bare break, is not gone (ag41_c2, ag41_v;
+  demo main).
+- NOLCONTPH: in the late pass a continue's label is numbered after the
+  body (not in a do loop) (ag41_ct 0-6, ag41_ar; arp_find).
+- NOLITRUN: a run of gone dead ifs, with only line records between them,
+  takes no labels (ag41_ud, ag41_uf; udp_init). Only at -O 3: gold does
+  it at -O 4 too (ag41_ud 0, 4, ag41_uf 0), but there it made tcp.c and
+  ip.c worse, because the block-full counts are off at -O 4.
+- NOSWLNE: a case arm that does not fall through, directly in a switch,
+  is skipped like thl_ne (ag41_pp, ag41_pq; pop3c_eventlistener).
+- NOESWPRE: an if with an empty switch (swskip, three or more labels) in
+  its arms numbers k-2 of them before the if (ag41_ns, ag41_nu;
+  NSCDataStore).
+- NOBLKKEEP, NOBLKPOS: the old NOBLKLATE subtraction is now off at -O 3.
+  Block-full numbers are taken off only for the late functions after the
+  block's own function, and a late function's own blocks count from that
+  function on (ext tcp_getsocket, tcp_mapsocket, bootpc_run). At -O 4
+  and -K SPEED it still works the old way. Not settled: the gold probes
+  ag41_bl 0-3 and ag41_bm 0-3 (a block filled in the middle of a plain
+  function between two late ones) want no subtraction at all; they are
+  all right with NOBLKPOS=1 and 2 of 8 without it, so NOBLKPOS fits the
+  ext files, not the mechanism. ag41_bn 0, 2: a block that fills on the
+  last statement but one takes no label in gold; we take one.
+No new temporary kind, so no NOINNERDEF entry.
+Open: an inline function with a loop at -O 3 (ag41_pv, ag41_pu; likely
+PakUart AddDataToSend0 and pul main); a do loop with continue or break
+in the late pass (ag41_cd, ag41_ct 7); `while (g) { .. break; }` in the
+first pass (ag41_y 0, ag41_pq 2); if (0) in a case (ag41_c2 1, 4, 5);
+an empty switch with no default or in a loop (ag41_ns 1, 9); appLED (1
+short), pop3c_parsestat. Uart putdec and OstatokDiv10 differ in
+unrolling; NDD22 is the allocator's. At -O 4 the block-full counts are
+off in tcp.c (gold takes one in process_tcp_out) and ip.c (gold takes
+none in ip_check_cs, -O 3 does), so tcp_mapsocket is 2 labels high.

@@ -310,5 +310,14 @@ pub fn size(op: &str, args: &str) -> Option<u32> {
         };
         if std::env::var("NOSZFAMST").is_ok() || !args.ends_with(", A") || args.starts_with("A, ") { return None; }
         rep.iter().filter(|r| **r != op).find_map(|r| sibling(&shape(r, args)))
+    }).or_else(|| {
+        // (a one-operand operation on memory, `NOT ADB:LI_1`, not measured:
+        // NEG's form, the same encoding (NOSZUN; taken for two bytes, a
+        // short branch over it out of range: pa43 rt ag43_rt.c, LARGE and
+        // COMPACT -O 0 to -O 4))
+        let r = match op { "NOT" => "NEG", "NOTW" => "NEGW", "NEG" => "NOT", "NEGW" => "NOTW", _ => return None };
+        if std::env::var("NOSZUN").is_ok() { return None; }
+        let sh = shape(r, args);
+        sibling(&sh).or_else(|| ["ADB:", "DTB:", "SPB:", "PCB:"].iter().find(|b| args.contains(**b)).and_then(|b| sibling(&shape(r, &args.replacen(*b, "", 1))).map(|n| n + 1)))
     })
 }

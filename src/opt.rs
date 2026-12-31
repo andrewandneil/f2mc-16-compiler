@@ -52,6 +52,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
             };
             if let Some(k) = k {
                 let line = c.line;
+                UCMP0.with(|m| m.borrow_mut().insert(line));
                 *c = Expr { kind: ExprKind::Const(k), ty: Ty::int(), line };
             }
         });
@@ -13043,6 +13044,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }));
     }
+    // (a kept global's address against the others for a loop's first
+    // places: each reference one and three more for each loop it is in
+    // (cse_globals' GW3), not its plain weight
+    // (NOGDEPW; gold probes pa43 ag43_d f8, f9, f13-f15: an array read in
+    // two loops ahead of a scalar compared seven to twelve times outside
+    // them, ag43_g; corpus af.c af_store_freq at -K SIZE; ext
+    // dhcpc_send_message, the parse_cmd family))
+    let gdep = std::env::var("NOGDEPW").is_err();
+    let gw3 = |v: &VarRef| -> Option<u64> { let gk = GW3_OF.with(|m| m.borrow().get(&vkey(v)).copied())?; GW3.with(|m| m.borrow().get(&gk).copied()) };
+    let lwm: std::collections::HashMap<VKey, u64> = live.iter().filter(|v| matches!(&*v.borrow().name, ".g" | ".p")).map(|v| (vkey(v), if gdep { gw3(v) } else { None }.unwrap_or_else(|| given.get(&vkey(v)).copied().unwrap_or(0)))).collect();
+    let gmax0 = live.iter().filter(|v| &*v.borrow().name == ".g" || std::env::var("NOPLOOP").is_err() && &*v.borrow().name == ".p").map(|v| lwm.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
+    if std::env::var("DBGGLW").is_ok() { for v in live.iter().filter(|v| matches!(&*v.borrow().name, ".g" | ".p")) { let gn = GW3_OF.with(|m| m.borrow().get(&vkey(v)).map(|k| unsafe { (**k).borrow().name.to_string() })).unwrap_or_default(); eprintln!("LW {} {} given={:?} lw={}", v.borrow().name, gn, given.get(&vkey(v)), lwm[&vkey(v)]); } }
     let mut order: Vec<(usize, &VarRef)> = live.iter().enumerate().map(|(i, v)| (i, *v)).collect();
     // (a parameter's stand-in read only in conditional code outside loops:
     // a pointer's not weighted up)
@@ -13243,10 +13256,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 if !(isg(g) && other(o)) { continue; }
                 let wptr = { let ob = o.borrow(); ob.ty.size(&Default::default()) == 2 && ob.ty.is_ptr() };
                 let deep = fl.nodes.iter().any(|n| n.wdepth >= 2 && n.uses.contains(&vkey(g)));
-                if inl(g) && (inl(o) && wptr || deep) {
+                // (or, not the heaviest address, against a named local used
+                // in a loop within a loop, the address in a loop: by weight
+                // alone, a byte's too (NOGODEEP; gold probes pa43 ag43_m f4,
+                // f6, ag43_n f1: the inner loop's counter before the lighter
+                // address, ag43_m f8, ag43_n f2-f5 after the heavier; ext
+                // bootloader.c ObrCmd))
+                let odeep = std::env::var("NOGODEEP").is_err() && !deep && lwm.get(&vkey(g)).copied().unwrap_or(0) < gmax0 && !(inl(o) && wptr) && fl.nodes.iter().any(|n| n.wdepth >= 2 && (n.uses.contains(&vkey(o)) || n.defs.contains(&vkey(o))));
+                if inl(g) && (inl(o) && wptr || deep || odeep) {
                     if let Some(wg) = w3g(g) {
                         let wo = w3l(o);
-                        let byte = o.borrow().ty.size(&Default::default()) == 1;
+                        let byte = o.borrow().ty.size(&Default::default()) == 1 && !odeep;
                         let first = byte || wg > wo || wg == wo && !o.borrow().ty.is_ptr();
                         return if first { sign } else { sign.reverse() };
                     }
@@ -13572,11 +13592,18 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             });
             rd || nd > if std::env::var("NOGLOOPRD").is_err() { ns } else { 0 }
         })));
-        // (only the heaviest kept global put first for a loop)
-        let gmax = live.iter().filter(|v| &*v.borrow().name == ".g" || std::env::var("NOPLOOP").is_err() && &*v.borrow().name == ".p").map(|v| given.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
-        let heavy = |v: &VarRef| std::env::var("NOGLOOPMAX").is_ok() || given.get(&vkey(v)).copied().unwrap_or(0) >= gmax;
         // (or read for a loop's hoisted value, set before the loop)
         let glh = |v: &VarRef| std::env::var("NOGLHLOOP").is_err() && &*v.borrow().name == ".g" && fl.nodes.iter().any(|n| n.uses.contains(&vkey(v)) && n.expr.map_or(false, |e| { let mut hit = false; crate::ast::walk_expr(unsafe { &*e }, &mut |x| hit |= matches!(&x.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(t) if &*t.borrow().name == ".lh") && mentions(r, vkey(v)) && matches!(&r.kind, ExprKind::Bin(BinOp::Mul, _, k) if const_val(k).map_or(false, |k| k > 0 && k & (k - 1) == 0)))); hit }));
+        // (only the heaviest kept global put first for a loop, weighed as
+        // `lwm` above (NOGDEPW))
+        let gmax = live.iter().filter(|v| &*v.borrow().name == ".g" || std::env::var("NOPLOOP").is_err() && &*v.borrow().name == ".p").map(|v| lwm.get(&vkey(v)).copied().unwrap_or(0)).max().unwrap_or(0);
+        // (and one within two of it as well, the two then by their plain
+        // weights (NOGLMAR; gold probes pa43 ag43_m f8, ag43_n f5: the
+        // watchdog's address RW0 and the counter's RW1, as ext
+        // bootloader.c ObrCmd; five apart, the lighter not, ag43_n f4,
+        // corpus kernel.c timer_start))
+        let gmar: u64 = if std::env::var("NOGLMAR").is_err() { 2 } else { 0 };
+        let heavy = |v: &VarRef| std::env::var("NOGLOOPMAX").is_ok() || lwm.get(&vkey(v)).copied().unwrap_or(0) + gmar >= gmax;
         // (not ahead of a named pointer read in the loop several times as much)
         let gptr = |v: &VarRef, x: &VarRef| std::env::var("NOGLPTR").is_err() && !x.borrow().name.starts_with('.') && x.borrow().ty.is_ptr() && w.get(&vkey(x)).copied().unwrap_or(0) >= 4 * w.get(&vkey(v)).copied().unwrap_or(0) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(x)));
         // (a leaf function whose loops all sit in a switch's arms: no kept
@@ -13870,6 +13897,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             first(vkey(b.1)).cmp(&first(vkey(a.1)))
         }).then(b.0.cmp(&a.0))
     };
+    if std::env::var("DBGCMP").is_ok() {
+        for x in &order { for y in &order { if x.0 < y.0 { eprintln!("CMP {}:{} {}:{} {:?}", x.1.borrow().name, w.get(&vkey(x.1)).copied().unwrap_or(0), y.1.borrow().name, w.get(&vkey(y.1)).copied().unwrap_or(0), cmp(x, y)); } } }
+    }
     // (an insertion sort, as the library's own up to 20 items: these rules
     // are no total order, which its sort for more items refuses)
     for i in 1..order.len() {
@@ -26221,6 +26251,9 @@ struct Range {
 }
 
 thread_local! {
+    /// the lines of ifs on an unsigned value against 0, known so (NOUCMP0),
+    /// kept for the whole file
+    pub static UCMP0: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// the lines of ifs whose chain of tests known conditions decided whole
     pub static KC_FOLDED: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     /// switch cases (switch line, value) known not reached

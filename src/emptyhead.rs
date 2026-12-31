@@ -55,7 +55,19 @@ pub fn exit_asked() {
 /// The end label `to` of a known false `if`, the last thing given a label
 /// fallen into: that label takes its number once the body is done.
 pub fn join(out: &[Line], to: &str) {
-    if let Some(n) = fallen_into(out, START.with(|s| s.get())) {
+    // (a label only jumped to, after a branch: so too (NOLITJBRA; gold
+    // probes pa41 ag41_c4 1-5, ag41_c3 2: an else's or a case's))
+    let s0 = START.with(|s| s.get());
+    let n = fallen_into(out, s0).or_else(|| {
+        if std::env::var("NOLITJBRA").is_ok() { return None; }
+        let mut it = out[s0.min(out.len())..].iter().rev().filter(|l| !matches!(l, Line::Dbg(_)));
+        let Some(Line::Label(n)) = it.next() else { return None };
+        if !out[s0..].iter().any(|l| matches!(l, Line::Br(_, _, t) if t == n)) {
+            return None;
+        }
+        matches!(it.find(|l| !matches!(l, Line::Label(_))), Some(Line::Br(o, ..)) if o.starts_with("BRA")).then_some(n)
+    });
+    if let Some(n) = n {
         JOIN.with(|j| j.borrow_mut().push((n.clone(), to.to_string())));
     }
 }
