@@ -2734,8 +2734,11 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                             return Some((vkey(v), -2 - *off as i64));
                         }
                         // (-O 1: a frame struct's, its address never taken
-                        // (NOLHLMEM; ext pdo.c PDOmGR, gold probe gl62 m1))
-                        if !vb.global && vb.storage == Storage::Auto && !vb.param && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 && OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOLHLMEM").is_err() && (!vb.addr_taken && LH_LOK.with(|m| m.borrow().contains(&vkey(v)))
+                        // (NOLHLMEM; ext pdo.c PDOmGR, gold probe gl62 m1));
+                        // -O 3 too, not -O 4 nor -K (NOLMEMO3; gold probe
+                        // pa28 ag28_b g1, g2)
+                        let lmem3 = OPT_LEVEL.with(|l| l.get()) == 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOLMEMO3").is_err();
+                        if !vb.global && vb.storage == Storage::Auto && !vb.param && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 && (OPT_LEVEL.with(|l| l.get()) < 3 || lmem3) && std::env::var("NOLHLMEM").is_err() && (!vb.addr_taken && LH_LOK.with(|m| m.borrow().contains(&vkey(v)))
                             // (or taken only after this loop, inside no other
                             // (NOLHLESC; ext pdo.c PDOmGR))
                             || std::env::var("NOLHLESC").is_err() && LH_LEND.with(|c| c.get()).map_or(false, |end| LH_LESC.with(|m| m.borrow().iter().any(|(k, l)| *k == vkey(v) && *l > end)))) {
@@ -3233,8 +3236,9 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 // (a global read only in the test of an if leaving the loop
                 // by a break, the loop's only statement: not kept)
                 // (-O 1: a member's read kept all the same (NOLHBRKM; gold
-                // probe lh h1, lh2 h5, h8; ext GLOBAL.C GetError))
-                if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHBRK1").is_err() && !(k != -1 && OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOLHBRKM").is_err()) && {
+                // probe lh h1, lh2 h5, h8; ext GLOBAL.C GetError); -O 3 too,
+                // not -O 4 nor -K (NOMBRKO3; gold probe pa28 ag28_a f1, f3, f4))
+                if LH_LOAD.with(|c| c.get()) && std::env::var("NOLHBRK1").is_err() && !(k != -1 && (OPT_LEVEL.with(|l| l.get()) < 3 || OPT_LEVEL.with(|l| l.get()) == 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOMBRKO3").is_err()) && std::env::var("NOLHBRKM").is_err()) && {
                     let mut x: &Stmt = b;
                     while let Stmt::Block(v, ..) = x { let w: Vec<&Stmt> = v.iter().filter(|y| !matches!(y, Stmt::Empty(_))).collect(); if w.len() == 1 { x = w[0]; } else { break; } }
                     match x {
@@ -9009,8 +9013,15 @@ thread_local! {
     static CROSS_K: std::cell::RefCell<std::collections::HashMap<VKey, u32>> = Default::default();
 }
 
+thread_local! {
+    /// (locals set in a loop the late pass unrolls by eight: not
+    /// candidates (NOUNRINA))
+    pub static UNR_KEEPV: std::cell::RefCell<Vec<VKey>> = Default::default();
+}
+
 pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<VKey>, std::collections::HashSet<VKey>, std::collections::HashSet<VKey>) {
-    let cands = candidates(locals);
+    let mut cands = candidates(locals);
+    UNR_KEEPV.with(|m| for k in m.borrow().iter() { cands.remove(k); });
     CROSS_K.with(|m| m.borrow_mut().clear());
     CONV_G.with(|m| m.borrow_mut().clear());
     ROW_ONCE.with(|m| m.borrow_mut().clear());
@@ -9138,6 +9149,19 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         if OPT_LEVEL.with(|l| l.get()) >= 1 {
             dd(body, &cands);
         }
+    }
+    // (`g = i; g2 = i;`: the second g's value (NOZXFOLD))
+    ZX_LINES.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOZXFOLD").is_err() && std::env::var("NOZXNARB").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && !crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) {
+        zx_fold(body);
+    }
+    // (a written local's `i + k` kept before the forwarding decision: the
+    // local then read once, by the common value's setting (NOKWCSE))
+    KW_T.with(|m| m.borrow_mut().clear());
+    KW_TMPS.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOKWCSE").is_err() {
+        let t = cse_bk_in(body, true);
+        KW_TMPS.with(|m| *m.borrow_mut() = t);
     }
     let mut n = std::collections::HashMap::new();
     count_uses(body, &mut n);
@@ -9575,6 +9599,28 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
 fn first_leaf(e: &Expr) -> Option<&Expr> {
     match &e.kind {
         ExprKind::Var(_) => Some(e),
+        // (a member past the start of an element at a computed index
+        // through a near pointer variable, `ps[i].n`: the index first
+        // (NOMIXOFF; gold probe pa27 ag27_m m7))
+        ExprKind::Member(y, _, off, None) if *off > 0 && std::env::var("NOMIXOFF").is_err() && !crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) && e.ty.size(&Default::default()) <= 2 && e.ty.q & Q_VOLATILE == 0
+            && matches!(&y.kind, ExprKind::Deref(p) if matches!(&p.kind, ExprKind::Bin(BinOp::Add, x1, x2) if {
+                let (pa, ix) = if x1.ty.is_ptr() { (x1, x2) } else { (x2, x1) };
+                matches!(&pa.kind, ExprKind::Var(v) if { let b = v.borrow(); b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 })
+                    && !ix.ty.is_ptr() && ix.ty.is_integer() && ix.ty.size(&Default::default()) == 2 && const_val(ix).is_none() && !has_call(ix)
+            })) =>
+        {
+            let ExprKind::Deref(p) = &y.kind else { unreachable!() };
+            let ExprKind::Bin(_, x1, x2) = &p.kind else { unreachable!() };
+            let ix = if x1.ty.is_ptr() { x2 } else { x1 };
+            // (a scaled index: the index)
+            match &ix.kind {
+                ExprKind::Bin(BinOp::Mul | BinOp::Shl, a, k) if const_val(k).is_some() => first_leaf(a),
+                _ => first_leaf(ix),
+            }
+        }
+        // (cse_bk's early common value set first: its value's first leaf
+        // (NOKWCSE; gold probe ag27_a a1))
+        ExprKind::Comma(a, _) if matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if KW_T.with(|m| m.borrow().contains(&vkey(t))))) => first_leaf(a),
         ExprKind::Cast(x, _) => first_leaf(x),
         ExprKind::Un(crate::ast::UnOp::LNot, x) => first_leaf(x),
         ExprKind::Bin(op, a, b) if const_val(b).is_some() && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) => first_leaf(a),
@@ -16540,7 +16586,10 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             continue;
         }
         if (words(*r).iter().any(|w| vars.contains(w) || unr05 && *w == 0) || defer.contains(r)) && !before_var(r) && !after_var(r) {
-            let sp = span[r];
+            // (a temporary on no line of the body (RW0 left in the list
+            // after its lines were renumbered): nothing to move (callgen
+            // c18320, a panic here at -O 1 up, SMALL and MEDIUM))
+            let Some(&sp) = span.get(r) else { continue };
             let to = match r {
                 // (a temporary within straight code: a scratch register
                 // first; one held over a branch or label: as a local)
@@ -19738,6 +19787,8 @@ thread_local! {
 }
 pub fn cse_bsum(body: &mut Stmt) -> Vec<VarRef> {
     BSUM_T.with(|m| m.borrow_mut().clear());
+    // (cse_bk's early common values (NOKWCSE) kept among them)
+    KW_T.with(|k| BSUM_T.with(|m| m.borrow_mut().extend(k.borrow().iter().copied())));
     if std::env::var("NOCSEIJ").is_ok() || OPT_LEVEL.with(|l| l.get()) < 1 {
         return vec![];
     }
@@ -19838,6 +19889,88 @@ pub fn cse_bsum(body: &mut Stmt) -> Vec<VarRef> {
 /// g3; not k4 (two constants), k9 (written), k12 (in an arm), k13 (no
 /// constant), k16 (a loop)).
 pub fn cse_bk(body: &mut Stmt) -> Vec<VarRef> {
+    cse_bk_in(body, false)
+}
+
+thread_local! {
+    /// (zx_fold's statements: their lines)
+    pub static ZX_LINES: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
+/// -O 1 up, near data: `g = i; g2 = i;` (g, g2 file-level unsigned bytes,
+/// i a local word; or g2 a file-level word set from `(unsigned char)i`):
+/// the second, and any more after it, set from g, so i read once there
+/// and a call's value carried in A (NOZXFOLD; gold probe pa25 ag25_z z11;
+/// the codegen's ZEXT from A, zx_narb, as before for z1, z2, z4-z6, z14).
+fn zx_fold(body: &mut Stmt) {
+    let Stmt::Block(v, ..) = body else { return };
+    let d: crate::ast::Model = Default::default();
+    let fvar = |g: &VarRef| { let b = g.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && b.ty.is_integer() };
+    let lvar = |x: &Expr| -> Option<VKey> {
+        let ExprKind::Var(i) = &x.kind else { return None };
+        let b = i.borrow();
+        if b.global || matches!(b.storage, Storage::Extern | Storage::Static) || b.addr_taken || !x.ty.is_integer() || x.ty.size(&d) != 2 || x.ty.q & (Q_VOLATILE | Q_IO) != 0 || b.name.starts_with('.') {
+            return None;
+        }
+        Some(vkey(i))
+    };
+    // (`g = (unsigned char)i`: g and i)
+    let narb = |e: &Expr| -> Option<(VarRef, VKey)> {
+        let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+        let ExprKind::Var(g) = &l.kind else { return None };
+        if !fvar(g) || l.ty.size(&d) != 1 || l.ty.is_signed() {
+            return None;
+        }
+        let ExprKind::Cast(x, _) = &r.kind else { return None };
+        Some((g.clone(), lvar(x)?))
+    };
+    // (`gw = (unsigned short)(unsigned char)i`: i)
+    let narw = |e: &Expr| -> Option<VKey> {
+        let ExprKind::Assign(None, l, r) = &e.kind else { return None };
+        let ExprKind::Var(g) = &l.kind else { return None };
+        if !fvar(g) || l.ty.size(&d) != 2 {
+            return None;
+        }
+        let ExprKind::Cast(y, _) = &r.kind else { return None };
+        let ExprKind::Cast(x, false) = &y.kind else { return None };
+        if !y.ty.is_integer() || y.ty.size(&d) != 1 || y.ty.is_signed() {
+            return None;
+        }
+        lvar(x)
+    };
+    let mut src: Option<(VarRef, VKey)> = None;
+    for st in v.iter_mut() {
+        let Stmt::Expr(e) = st else { src = None; continue };
+        if let Some((g1, k)) = &src {
+            let hit = narb(e).map(|x| x.1) == Some(*k) && narb(e).map_or(false, |x| !Rc::ptr_eq(&x.0, g1)) || narw(e) == Some(*k);
+            if hit {
+                let ExprKind::Assign(None, l, r) = &mut e.kind else { unreachable!() };
+                let gx = Expr { kind: ExprKind::Var(g1.clone()), ty: g1.borrow().ty.clone(), line: r.line };
+                let lt = l.ty.clone();
+                **r = if lt.size(&d) == 1 { gx } else { Expr { kind: ExprKind::Cast(Box::new(gx), true), ty: lt, line: r.line } };
+                ZX_LINES.with(|m| m.borrow_mut().insert(e.line));
+                continue;
+            }
+        }
+        src = narb(e);
+    }
+}
+
+thread_local! {
+    /// (cse_bk's early common values: their keys, and the locals made,
+    /// taken by the caller of `locals`)
+    pub static KW_T: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    pub static KW_TMPS: std::cell::RefCell<Vec<VarRef>> = Default::default();
+}
+
+/// `early`: before the forwarding decision, a local or parameter that is
+/// written: `i + k` kept as cse_bk's between two writes, the uses all in
+/// the function's own straight-line statements, none of them writing it
+/// (NOKWCSE; gold probe pa27 ag27_a a1-a3, a7, a8, a10-a13, a16, a17, a19-a21,
+/// a25, ag27_b b1-b7, b9-b11, b15: `i = x(); b[i + 1] = g; b[i + 1] = 0;`
+/// the common value set from A, i carried there (a1); not two constants
+/// a6, a use in an arm a9, i = gw propagated a4).
+fn cse_bk_in(body: &mut Stmt, early: bool) -> Vec<VarRef> {
     let mut out = vec![];
     if std::env::var("NOCSEIK").is_ok() || OPT_LEVEL.with(|l| l.get()) < 1 {
         return out;
@@ -19862,7 +19995,7 @@ pub fn cse_bk(body: &mut Stmt) -> Vec<VarRef> {
         }
         let ExprKind::Var(v) = &strip_casts(e).kind else { return None };
         let vb = v.borrow();
-        if vb.addr_taken || vb.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) != 0 || vb.global || matches!(vb.storage, Storage::Static | Storage::Extern) || !vb.ty.is_integer() || vb.name.starts_with('.') || vb.ty.size(&d) > 2 || written.contains(&vkey(v)) {
+        if vb.addr_taken || vb.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) != 0 || vb.global || matches!(vb.storage, Storage::Static | Storage::Extern) || !vb.ty.is_integer() || vb.name.starts_with('.') || vb.ty.size(&d) > 2 || written.contains(&vkey(v)) != early {
             return None;
         }
         Some(vkey(v))
@@ -19904,29 +20037,129 @@ pub fn cse_bk(body: &mut Stmt) -> Vec<VarRef> {
                 return Some(((okv(a)?, kc(k)?), (**g).clone(), (**a).clone()));
             }
         }
+        // (any other sum of the array's address, the variable and
+        // constants, `*(b + i + 3)`, `(&b[3])[i]`, `*(b + 3 + i)` (NOBKFLAT;
+        // gold probe pa27 ag27_j j1-j7, pa25 ag25_p p6))
+        if std::env::var("NOBKFLAT").is_err() {
+            fn flat<'a>(e: &'a Expr, k: i64, out: &mut Vec<&'a Expr>, ks: &mut i64) -> bool {
+                let d: crate::ast::Model = Default::default();
+                match &e.kind {
+                    ExprKind::Bin(BinOp::Add, a, b) if e.ty.size(&d) == 2 => flat(a, k, out, ks) && flat(b, k, out, ks),
+                    ExprKind::Bin(BinOp::Sub, a, b) if e.ty.size(&d) == 2 && const_val(b).is_some() => {
+                        *ks -= k * const_val(b).unwrap();
+                        flat(a, k, out, ks)
+                    }
+                    ExprKind::Cast(x, _) if e.ty.size(&d) == 2 && x.ty.size(&d) == 2 && (x.ty.is_integer() || x.ty.is_ptr()) => flat(x, k, out, ks),
+                    _ if const_val(e).is_some() => {
+                        *ks += k * const_val(e).unwrap();
+                        true
+                    }
+                    _ => {
+                        out.push(e);
+                        true
+                    }
+                }
+            }
+            let mut lv = vec![];
+            let mut ks = 0i64;
+            if flat(p, 1, &mut lv, &mut ks) && lv.len() == 2 && ks != 0 {
+                let (g, iv) = if gaddr(lv[0]) { (lv[0], lv[1]) } else if gaddr(lv[1]) { (lv[1], lv[0]) } else { return None };
+                let vk = okv(iv)?;
+                if ks.abs() >= 0x8000 {
+                    return None;
+                }
+                return Some(((vk, ks), g.clone(), iv.clone()));
+            }
+        }
         None
     };
     // (each key: its count, whether an element's, its index operand, and
     // whether any is outside the straight-line statements)
-    let mut fs: Vec<((VKey, i64), usize, bool, Expr, bool)> = vec![];
+    // (early: the statements writing each variable; a key's segment the
+    // number of writes before it, a writing statement's uses none)
+    let wv: Vec<std::collections::HashSet<VKey>> = v.iter().map(|s| {
+        let mut w: std::collections::HashSet<VKey> = Default::default();
+        if early {
+            each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) | ExprKind::Addr(l) => {
+                    if let ExprKind::Var(v) = &strip_casts(l).kind {
+                        w.insert(vkey(v));
+                    }
+                }
+                _ => {}
+            }));
+            // (a declaration's initialiser a write too)
+            fn decls(s: &Stmt, w: &mut std::collections::HashSet<VKey>) {
+                match s {
+                    Stmt::Decl(v, _) => { if v.borrow().init.is_some() { w.insert(vkey(v)); } }
+                    Stmt::Block(v, ..) => v.iter().for_each(|x| decls(x, w)),
+                    Stmt::If(_, a, b, _) => { decls(a, w); if let Some(b) = b { decls(b, w); } }
+                    Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) | Stmt::For(_, _, _, b, ..) => decls(b, w),
+                    _ => {}
+                }
+            }
+            decls(s, &mut w);
+        }
+        w
+    }).collect();
+    let seg = |vk: VKey, si: usize| -> Option<usize> {
+        if wv[si].contains(&vk) {
+            return None;
+        }
+        Some(wv[..si].iter().filter(|w| w.contains(&vk)).count())
+    };
+    // (early: a statement that is a byte element's compound assignment or
+    // step, `b[i + 1] |= g`, `b[i + 1]++`: the element read and stored, two
+    // uses (NOKWCMPD; gold probe pa27 ag27_d d2, ag27_e e5, e6, e12))
+    let cmpd = |s: &Stmt| -> Option<(BinOp, Expr, Expr)> {
+        if !early || std::env::var("NOKWCMPD").is_ok() {
+            return None;
+        }
+        let Stmt::Expr(e) = s else { return None };
+        let (op, l, r) = match &e.kind {
+            ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)), l, r) => (*op, (**l).clone(), (**r).clone()),
+            ExprKind::IncDec(inc, _, l) => (if *inc { BinOp::Add } else { BinOp::Sub }, (**l).clone(), Expr { kind: ExprKind::Const(1), ty: Ty::int(), line: e.line }),
+            _ => return None,
+        };
+        if !l.ty.is_integer() || has_call(&r) || ekey(&l).is_none() {
+            return None;
+        }
+        Some((op, l, r))
+    };
+    let mut fs: Vec<((VKey, i64), usize, bool, Expr, bool, usize)> = vec![];
+    // (the statements each key is used in, in order)
+    let mut at: std::collections::HashMap<((VKey, i64), usize), Vec<usize>> = Default::default();
     for (si, s) in v.iter().enumerate() {
         let top = matches!(s, Stmt::Expr(_));
-        let _ = si;
+        if let Some((_, l, _)) = cmpd(s) {
+            let (k, _, i) = ekey(&l).unwrap();
+            if let Some(sg) = seg(k.0, si) {
+                at.entry((k, sg)).or_default().extend([si, si]);
+                match fs.iter_mut().find(|y| y.0 == k && y.5 == sg) {
+                    Some(y) => { y.1 += 1; y.2 = true; }
+                    None => fs.push((k, 1, true, i, false, sg)),
+                }
+            }
+        }
         let mut s0 = s.clone();
         stmt_exprs_mut(&mut s0, &mut |e| {
             walk_mut(e, &mut |x| {
                 if let Some((k, _, i)) = ekey(x) {
-                    match fs.iter_mut().find(|y| y.0 == k) {
+                    let Some(sg) = seg(k.0, si) else { return true };
+                    at.entry((k, sg)).or_default().push(si);
+                    match fs.iter_mut().find(|y| y.0 == k && y.5 == sg) {
                         Some(y) => { y.1 += 1; y.2 = true; y.4 |= !top; }
-                        None => fs.push((k, 1, true, i, !top)),
+                        None => fs.push((k, 1, true, i, !top, sg)),
                     }
                     return true;
                 }
                 if let Some(k) = pkey(x) {
+                    let Some(sg) = seg(k.0, si) else { return true };
+                    at.entry((k, sg)).or_default().push(si);
                     let ExprKind::Bin(_, i, _) = &x.kind else { unreachable!() };
-                    match fs.iter_mut().find(|y| y.0 == k) {
+                    match fs.iter_mut().find(|y| y.0 == k && y.5 == sg) {
                         Some(y) => { y.1 += 1; y.4 |= !top; }
-                        None => fs.push((k, 1, false, (**i).clone(), !top)),
+                        None => fs.push((k, 1, false, (**i).clone(), !top, sg)),
                     }
                     return true;
                 }
@@ -19935,10 +20168,83 @@ pub fn cse_bk(body: &mut Stmt) -> Vec<VarRef> {
         });
     }
     let mut taken: std::collections::HashSet<VKey> = Default::default();
-    for (k, c, el, i, inner) in fs {
+    for (k, c, el, i, inner, sg) in fs {
         // (one constant per variable: two would be two values)
         if c < 2 || !el || inner || !taken.insert(k.0) {
             continue;
+        }
+        let ats = at.get(&(k, sg)).cloned().unwrap_or_default();
+        let Stmt::Block(vv, ..) = &*body else { unreachable!() };
+        // (early: two reads in one statement, not a compound's, are the
+        // element's own common value, not the index's (NOKWMULTI; gold
+        // probe pa27 ag27_b b13 `g2 = b[i + 1] + b[i + 1]`))
+        let stores_k = |s: &Stmt| matches!(s, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if ekey(strip_casts(l)).map(|x| x.0) == Some(k)));
+        if early && std::env::var("NOKWMULTI").is_err() && ats.first() == ats.last() && !stores_k(&vv[ats[0]]) {
+            continue;
+        }
+        // (the first use a file-level word's store, `gw = i + 1`, and the
+        // rest before any call, store through a pointer or store to it:
+        // the rest read the word, no common value (NOKWGFWD; gold probe
+        // pa27 ag27_h h1, h3, h9, h10, ag27_a a14, pa22 ag22_f k14; not
+        // past a call h2, a store through a pointer h4))
+        if std::env::var("NOKWGFWD").is_err() && ats.len() >= 2 {
+            let f0 = ats[0];
+            let gv = match &vv[f0] {
+                Stmt::Expr(e) => match &e.kind {
+                    ExprKind::Assign(None, l, r) if pkey(strip_casts(r)) == Some(k) && r.ty.size(&d) == 2 && ats.get(1) != Some(&f0) => match &l.kind {
+                        ExprKind::Var(g) if { let gb = g.borrow(); (gb.global || matches!(gb.storage, Storage::Extern | Storage::Static)) && gb.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && gb.ty.is_integer() && gb.ty.size(&d) == 2 && !gb.addr_taken } => Some(g.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(g) = gv {
+                let gk = vkey(&g);
+                let last = *ats.last().unwrap();
+                // (nothing between that could change the word)
+                let kills = |s: &Stmt| {
+                    let mut kill = !matches!(s, Stmt::Expr(_));
+                    each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                        ExprKind::Call(..) => kill = true,
+                        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => match &strip_casts(l).kind {
+                            ExprKind::Var(y) => kill |= vkey(y) == gk || y.borrow().addr_taken,
+                            ExprKind::Deref(p) => kill |= !matches!(&strip_casts(p).kind, ExprKind::Bin(BinOp::Add, a, b) if [a, b].iter().any(|y| gaddr(y) || matches!(&strip_casts(y).kind, ExprKind::Bin(BinOp::Add, g2, c) if gaddr(g2) && const_val(c).is_some()))),
+                            _ => kill = true,
+                        },
+                        _ => {}
+                    }));
+                    kill
+                };
+                if !vv[f0 + 1..=last].iter().any(|s| kills(s)) {
+                    let gx = Expr { kind: ExprKind::Var(g.clone()), ty: g.borrow().ty.clone(), line: i.line };
+                    let mut b2 = body.clone();
+                    let Stmt::Block(v2, ..) = &mut b2 else { unreachable!() };
+                    for s2 in v2[f0 + 1..=last].iter_mut() {
+                        stmt_exprs_mut(s2, &mut |e| {
+                            walk_mut(e, &mut |x| {
+                                if let Some((k2, ga, _)) = ekey(x) {
+                                    if k2 == k {
+                                        let line = x.line;
+                                        let ExprKind::Deref(p) = &mut x.kind else { unreachable!() };
+                                        let pty = p.ty.clone();
+                                        **p = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(ga), Box::new(Expr { line, ..gx.clone() })), ty: pty, line };
+                                        return true;
+                                    }
+                                }
+                                if pkey(x) == Some(k) {
+                                    let line = x.line;
+                                    *x = Expr { line, ..gx.clone() };
+                                    return true;
+                                }
+                                false
+                            })
+                        });
+                    }
+                    *body = b2;
+                    continue;
+                }
+            }
         }
         let ity = i.ty.clone();
         let ExprKind::Var(av) = &strip_casts(&i).kind else { continue };
@@ -19948,7 +20254,22 @@ pub fn cse_bk(body: &mut Stmt) -> Vec<VarRef> {
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ity.clone(), line: i.line };
         let mut b2 = body.clone();
-        stmt_exprs_mut(&mut b2, &mut |e| {
+        let Stmt::Block(v2, ..) = &mut b2 else { unreachable!() };
+        for (si, s2) in v2.iter_mut().enumerate() {
+        if seg(k.0, si) != Some(sg) {
+            continue;
+        }
+        // (a compound or step at the key: `x = x op y`)
+        if let Some((op, l, r)) = cmpd(s2) {
+            if ekey(&l).map(|x| x.0) == Some(k) {
+                let Stmt::Expr(e) = s2 else { unreachable!() };
+                let lt = l.ty.clone();
+                let wide = Expr { kind: ExprKind::Cast(Box::new(l.clone()), true), ty: Ty::int(), line: l.line };
+                let rv = Expr { kind: ExprKind::Bin(op, Box::new(wide), Box::new(r)), ty: lt.clone(), line: e.line };
+                *e = Expr { kind: ExprKind::Assign(None, Box::new(l), Box::new(rv)), ty: lt, line: e.line };
+            }
+        }
+        stmt_exprs_mut(s2, &mut |e| {
             walk_mut(e, &mut |x| {
                 if let Some((k2, g, _)) = ekey(x) {
                     if k2 == k {
@@ -19968,12 +20289,16 @@ pub fn cse_bk(body: &mut Stmt) -> Vec<VarRef> {
                 false
             })
         });
+        }
         let kk = Expr { kind: ExprKind::Const(k.1.abs()), ty: ity.clone(), line: i.line };
         let val = Expr { kind: ExprKind::Bin(if k.1 < 0 { BinOp::Sub } else { BinOp::Add }, Box::new(i.clone()), Box::new(kk)), ty: ity.clone(), line: i.line };
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(val)), ty: ity.clone(), line: i.line };
         if insert_first_cond(&mut b2, &tv, &set) {
             *body = b2;
             BSUM_T.with(|m| m.borrow_mut().insert(vkey(&tv)));
+            if early {
+                KW_T.with(|m| m.borrow_mut().insert(vkey(&tv)));
+            }
             out.push(tv);
         }
     }

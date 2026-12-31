@@ -5574,3 +5574,80 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   ZEXTW where a direct store gives ours EXTW (`gp = k ? 0 : &v[k]`,
   rt/d3.c n1; the same value), and gold stores the ?: arms straight to
   the element with no frame temporary (rt/d2.c m2).
+
+## -O 3 hoists and unrolled locals (2026-12-31, agent 28)
+
+Probes pa28 ag28_a-g. Of the ext functions exact at -O 1 but not at
+-O 3 (58), most are register choice or ._FPARAM lines (26), unrolling
+(10), loop guards and inits (9), hoists (5), label or string numbering
+(2) and others (6). Fixed:
+- NOMBRKO3: a global struct's member read only in the test of an if
+  leaving the loop by a return is hoisted at -O 3 as at -O 1 (NOLHBRKM
+  was -O 1 only); a plain global still is not, and -O 4, -K SIZE and
+  -K SPEED hoist neither (ag28_a f1, f3, f4; ext GLOBAL.C GetError).
+- NOLMEMO3: a frame struct's member as a loop bound, hoisted at -O 3
+  too (NOLHLMEM was -O 1 only; not -O 4 nor -K) (ag28_b g1, g2; ext
+  pdo.c PDOmGR).
+- NOUNRINA: a local set once and read once in a loop the late pass
+  unrolls by eight is no longer folded into its read nor carried in A:
+  gold keeps it in a register, each copy setting it (ag28_c h1, ext
+  Uart.c puts at -O 3, -O 4, -K SPEED). Its register is the
+  allocator's: right when the bound is a local (h1), RW6 for gold's
+  RW1 when the bound is a parameter (h2, e1, e4, e5 already wrong
+  before). Run time SAME in all four models at every level (rt/ag28_rt.c).
+Open: at -O 3 (not -O 4) a loop storing a call's byte through a
+parameter pointer (`data[i] = f()`) is not unrolled: the first copy
+keeps the pointer and index in scratch registers over the call, no
+register is free, TEMP_CLASH makes it again rolled (ag28_g s1, s2;
+ext i2c_Func.c Low/HighDensSequentialRead); gold unrolls a step-3 loop
+too, its count by DIVW (ag28_d k3); unsigned-`i < n - 1` loops (ag28_f).
+- Common values against carrying a value in A (pa27). NOKWCSE (-O 1
+  up): cse_bk's `i + k` for a local or parameter that is written, now
+  before the forwarding decision (in `locals`), between two writes of
+  it, the uses in the function's own straight-line statements, none of
+  them writing it: `i = x(); b[i + 1] = g; b[i + 1] = 0;` keeps `i + 1`
+  set from A, i carried there (pa22 ag20_a a12, ag27_a a1-a3, a7, a8,
+  a10-a13, a16, a17, a19-a21, ag27_b b1-b7, b9-b11, b15; not two
+  constants a6, a use in an arm a9, i = gw propagated a4). NOKWCMPD: a
+  statement `b[i + 1] op= y` or `b[i + 1]++` is two uses, made `x = x op
+  y` (ag27_d d2, ag27_e e5, e6, e12). NOKWMULTI: two reads in one
+  statement, no store there, are the element's value, not the index's
+  (ag27_b b13). NOKWGFWD (early and late): the first use a file-level
+  word's store `gw = i + 1`, the rest before any call, store through a
+  pointer or to gw: the rest read gw, no common value (ag27_h h1, h3,
+  h9, h10, ag22_f k14; not past a call h2, `*pw = 0` h4). NOBKFLAT: any
+  sum of a byte array's address, the variable and constants is the
+  same key, `*(b + i + 3)`, `(&b[3])[i]`, `*(b + 3 + i)` (ag27_j,
+  ag25_p p6). NOBKRMW: `b[.cse] = b[.cse] +- 1` not INC/DEC in place,
+  read and stored through the made address (ag27_d d1, d6, ag27_e e7);
+  NOBKLFIRST: `b[.cse] op g` the element first, as written (d3, d4,
+  e10, e11, ag27_f f4); NOBKRLNAR: `g2 = i + 1` (a byte's store of the
+  common value as it is set) reloads from the register (ag27_i, ag27_h
+  h5). NOZXFOLD: `g = i; g2 = i;` the second (and more) set from g
+  before the forwarding decision, so a call's value is carried in A,
+  ZEXT from A as before (ag25_z z11). NOBPRCALL: `g op= b[x()]`, `b[x()
+  + k]`: g read first, kept in RW0 over the call (ag25_c c18, ag27_k
+  k1, k2, k4, k5, k12). NOBPRMEM: a member of an element at a computed
+  index, `ps[i].n`, `sa[i].n`, is an element whose address is made
+  (k8, k9). NOMIXOFF (-O 1 up, near data): reading a member past the
+  start of an element at a computed index through a pointer variable
+  (in memory, the frame or a register): the member's offset added to
+  the index, then the pointer, read through A (`LSLW A; MOVN A, #1;
+  ADDW A; ADDW A, _ps; MOV A, @A`), the index first for the forwarding
+  (ag27_m m1-m3, m5, m7, m8, m10, ag27_l l1, l2, ag25_c c24; -O 0 keeps
+  `@RWn+d`). Runtime test pa27 rt/ag27_rt.c 24/24 right (four models,
+  six levels). No ext function changed at any level. Left: register
+  choices with i kept in a register beside the common value (gold i RW0,
+  the common value RW1; ours swapped: a2, a3, b1, b3, b6, b10, c3, i3,
+  j4, p6), two such values (b8); uses in an if arm (b16, b17), `i + j`
+  for a written i (a18), word elements `w[i + 1]` (a22); a dead store to
+  a global dropped by gold (h7, a24, h6); `ps[i].n` stores and
+  read-modify-writes (m6, m12, l3) and `b[i] &= g` in place (f3);
+  `g = b[i + 1]++` (e13); O3/-K SIZE one-line functions' last-use MOVEA
+  register (line heuristic, as before).
+
+- Crash, -O 1 up, SMALL and MEDIUM (predates the round): the temporaries'
+  relocation in opt.rs looked up the extent of a temporary that is on no
+  line of the body (RW0 left in the list), and panicked. It is now skipped,
+  as there is nothing to move. Output of every file that compiled before is
+  unchanged. Found by callgen c18320 (ca68 batch).
