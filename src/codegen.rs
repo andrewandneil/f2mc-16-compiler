@@ -650,6 +650,10 @@ pub struct Gen<'a> {
     /// generating a function in the late pass
     in_late: bool,
     fbody_at: usize,
+    /// the function's body holds a return (NOAWTOP)
+    fn_ret: bool,
+    /// a jump-only case's lines from here on to go at the next label (NOCSDEAD)
+    cs_dead_at: Option<usize>,
     vol_owe: u32,
     /// an if's end label just placed, no else, and where (NOEMPTYIFLAB)
     if_end_lab: Option<(String, usize)>,
@@ -1003,6 +1007,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             late_ph0: 0,
             in_late: false,
             fbody_at: 0,
+            fn_ret: false,
+            cs_dead_at: None,
             vol_owe: 0,
             lead_owe: 0,
             blk_split: vec![],
@@ -1859,6 +1865,13 @@ impl<'a> Gen<'a> {
             return self.label(&n);
         }
         if std::env::var("DBGL").is_ok() { eprintln!("emit {}", l); }
+        // (a jump-only case's lines after its own: gone (NOCSDEAD))
+        if let Some(k) = self.cs_dead_at.take() {
+            if k <= self.out.len() {
+                let tail = self.out.split_off(k);
+                self.out.extend(tail.into_iter().filter(|x| !crate::opt::is_line(x)));
+            }
+        }
         // (a held line: dropped at a label (NOLITDEFER))
         if self.cond_depth == 0 {
             self.lit_line = None;
@@ -1877,7 +1890,13 @@ impl<'a> Gen<'a> {
             // a jump that cannot be reached: the original numbers a label for it
             let prev = self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_)));
             if let Some(Line::Br(p, _, t0)) = prev {
-                if p == "BRA" && !(std::env::var("NOEXITLEND").is_err() && self.in_late && t0 == l && self.f.as_ref().map_or(false, |f| f.exit == l)) && !(std::env::var("NODEFBRK").is_err() && self.in_late && t0 == l && l == "L_69998") && !(l == "L_66998") && !(self.in_late && !self.nest_lend.is_empty() && l == self.nest_lend) && !(std::mem::take(&mut self.bab_skip) && (self.f.as_ref().map_or(false, |f| f.exit == *t0) || std::mem::take(&mut self.bab_brk) && { self.bab_defer += 1; true })) {
+                if p == "BRA" && !(std::env::var("NOEXITLEND").is_err() && self.in_late && t0 == l && self.f.as_ref().map_or(false, |f| f.exit == l)) && !(std::env::var("NODEFBRK").is_err() && self.in_late && t0 == l && l == "L_69998")
+                    // (nor a jump-only case's break after the jump past the
+                    // cases (NOCSBAB; gold probe pa14 ag14_i f1))
+                    && !(self.cs_dead_at.is_some() && l == "L_69998" && std::env::var("NOCSBAB").is_err())
+                    // (nor a switch's break right after a return (NORETBRK;
+                    // gold probe pa14 ag14_m 0, 3))
+                    && !(self.in_late && l == "L_69998" && self.f.as_ref().map_or(false, |f| f.exit == *t0) && std::env::var("NORETBRK").is_err()) && !(l == "L_66998") && !(self.in_late && !self.nest_lend.is_empty() && l == self.nest_lend) && !(std::mem::take(&mut self.bab_skip) && (self.f.as_ref().map_or(false, |f| f.exit == *t0) || std::mem::take(&mut self.bab_brk) && { self.bab_defer += 1; true })) {
                     if std::env::var("DBGL").is_ok() { eprintln!("label {} BRA-after-BRA {}", self.label_n, l); }
                     self.label_n += 1;
                 }
@@ -4104,6 +4123,7 @@ impl<'a> Gen<'a> {
         }
         let late_on = self.level() >= 3 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOLATE").is_err();
         let mut late: Vec<(usize, usize, &Func, u32, u32, u32)> = vec![];
+        let mut tail_owe = 0u32;
         self.late_ph = 0;
         for it in &unit.items {
             match it {
@@ -4123,7 +4143,7 @@ impl<'a> Gen<'a> {
                     let ln0 = self.local_n;
                     // (a function generated again later: its first pass as
                     // -O 1's, a label fewer for each loop)
-                    let first = late_on && (late_loop(&f.body) || std::env::var("NOTAILREC").is_err() && tail_self_loop(f).is_some()) && std::env::var("NOLATE1").is_err();
+                    let first = late_on && (late_body(&f.body) || std::env::var("NOTAILREC").is_err() && tail_self_loop(f).is_some()) && std::env::var("NOLATE1").is_err();
                     if first {
                         self.level_over = Some(1);
                     }
@@ -4139,8 +4159,16 @@ impl<'a> Gen<'a> {
                             let keep = if std::env::var("NOSECFAR").is_ok() { secmp } else { secmp.min(self.pd_far_n) };
                             self.label_n -= count_loops(&f.body) + secmp - keep;
                             // (a tail call made a loop: a label more (NOTAILN))
+                            // (taken after the first pass, before the late
+                            // one: the later functions' first-pass labels not
+                            // moved (NOOWETAIL; gold probe pa14 ag14_u, ext
+                            // Timer.c getTime))
                             if std::env::var("NOTAILREC").is_err() && std::env::var("NOTAILN").is_err() && tail_self_loop(f).is_some() {
-                                self.label_n += 1;
+                                if std::env::var("NOOWETAIL").is_err() {
+                                    tail_owe += 1;
+                                } else {
+                                    self.label_n += 1;
+                                }
                             }
                         } else {
                             // (a label fewer for each loop whose first test
@@ -4194,7 +4222,7 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     code.push_str(&text);
-                    if late_on && (late_loop(&f.body) || std::env::var("NOTAILREC").is_err() && tail_self_loop(f).is_some()) {
+                    if late_on && (late_body(&f.body) || std::env::var("NOTAILREC").is_err() && tail_self_loop(f).is_some()) {
                         late.push((at, code.len(), f, 0, ln0, self.local_n));
                     } else if self.late_ph > ph0 {
                         late.push((at, code.len(), f, self.late_ph - ph0, ln0, self.local_n));
@@ -4230,6 +4258,7 @@ impl<'a> Gen<'a> {
         {
             let cs = std::mem::take(&mut self.cnt_save);
             self.label_n -= cs;
+            self.label_n += tail_owe;
             if std::mem::take(&mut self.and3_owe) {
                 self.label_n += 1;
             }
@@ -6662,6 +6691,8 @@ impl<'a> Gen<'a> {
         let body_start = self.out.len();
         self.lit_line = None;
         self.fbody_at = body_start;
+        self.fn_ret = stmt_has_return(&f.body);
+        self.cs_dead_at = None;
         self.noelse_tail.clear();
         {
             fn arms(s: &Stmt, set: &mut std::collections::HashSet<*const Stmt>) {
@@ -10838,7 +10869,11 @@ impl<'a> Gen<'a> {
                 // (in an inlined copy: numbered where placed, after the test
                 // (NOINLDOEND; gold probes pa1 ag1_h f5, ag1_d f7))
                 let lazy = !end_late && self.inl_in && !self.in_late && self.level() >= 1 && std::env::var("NOINLLAZY").is_err() && std::env::var("NOINLDOEND").is_err() && !stmt_has_cont(body);
-                let mut lend = if end_late { String::new() } else if lazy { self.lz_label() } else { self.new_label() };
+                // (-O 3, late, a test always true: no end label unless a
+                // jump needs one, numbered then at the end (NODOW1END; gold
+                // probe pa14 ag14_ac 0, 1, 4, ext uart.c getkey))
+                let dw1 = !end_late && !lazy && self.in_late && std::env::var("NODOW1END").is_err() && const_of(strip_casts(c)).map_or(false, |k| k != 0);
+                let mut lend = if end_late { String::new() } else if lazy { self.lz_label() } else if dw1 { "L_67991".to_string() } else { self.new_label() };
                 self.label(&ltop);
                 self.push_loop(None);
                 *self.loop_do.last_mut().unwrap() = true;
@@ -10848,7 +10883,13 @@ impl<'a> Gen<'a> {
                 let ido = std::mem::replace(&mut self.in_do_body, true);
                 self.stmt(body);
                 self.in_do_body = ido;
-                if end_late {
+                // (late, its test joining a second with a side effect: its
+                // end numbered after the test's own (NODOENDTST; gold probe
+                // pa14 ag14_q 0, 1, 4-7))
+                let end_tst = end_late && self.in_late && std::env::var("NODOENDTST").is_err() && matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, _, r) if crate::opt::side_effects(r));
+                if end_tst {
+                    lend = "L_67990".to_string();
+                } else if end_late {
                     lend = self.new_label();
                 }
                 let (lcont, _, lbrk, brk) = self.pop_loop();
@@ -10862,9 +10903,24 @@ impl<'a> Gen<'a> {
                     self.line(*wline);
                 }
                 self.out.push(Line::Dbg("\u{0}dotst".into()));
+                let tst_at = self.out.len();
                 let idt = std::mem::replace(&mut self.in_do_test, true);
                 self.cond_with(c, true, &ltop, &lend);
                 self.in_do_test = idt;
+                if end_tst {
+                    let n = self.new_label();
+                    self.rename_labels(tst_at, &[("L_67990", n.clone())]);
+                    lend = n;
+                }
+                if dw1 {
+                    if self.out.iter().any(|l| matches!(l, Line::Br(_, _, t) if t == "L_67991")) {
+                        let n = self.new_label();
+                        self.rename_labels(0, &[("L_67991", n.clone())]);
+                        lend = n;
+                    } else {
+                        lend = String::new();
+                    }
+                }
                 // (the do's closing line again, when a label some jump
                 // reaches comes next: settled at the function's end
                 // (NODOWL; gold probe dw2 e4, e5))
@@ -10874,7 +10930,9 @@ impl<'a> Gen<'a> {
                     let mark = if self.dbg_on { "" } else { "\u{0}" };
                     self.out.push(Line::Dbg(format!("\u{0}dowl{}._LINE\t0, {}", mark, wline)));
                 }
-                self.label(&lend);
+                if !lend.is_empty() {
+                    self.label(&lend);
+                }
                 if let Some(l) = lbrk {
                     self.label(&l);
                     // (a copy's last: its breaks to the copy's exit (NOINLBRKX))
@@ -10962,6 +11020,16 @@ impl<'a> Gen<'a> {
                     flat(body, &mut v);
                     for (i, x) in v.iter().enumerate() {
                         if matches!(x, Stmt::Default(_)) && matches!(v.get(i + 1), Some(Stmt::Break(_))) {
+                            self.def_brk.insert(*x as *const Stmt);
+                        }
+                        // (a case too: no label of its own, its jump to the
+                        // switch's end (NOCSBRK; gold probe pa14 ag14_g 0-4,
+                        // ext tcp_client_demo.c tcpc_demo_eventlistener))
+                        // (not when no code follows it in the switch, only
+                        // cases that leave, its label then the end's (corpus
+                        // misc.c key2_event at -O 3))
+                        if matches!(x, Stmt::Case(..)) && matches!(v.get(i + 1), Some(Stmt::Break(_))) && std::env::var("NOCSBRK").is_err()
+                            && v[i + 2..].iter().any(|y| !matches!(y, Stmt::Case(..) | Stmt::Default(_) | Stmt::Break(_) | Stmt::Return(None, _))) {
                             self.def_brk.insert(*x as *const Stmt);
                         }
                         // (a default that only continues: the continue's label (NODEFCONT))
@@ -11309,7 +11377,10 @@ impl<'a> Gen<'a> {
                         self.skip_cont = true;
                         None
                     }
-                    Some(ph) if dbrk && ph[2..].parse::<u32>().map_or(false, |k| k > CASE_BASE && k < GUARD_BASE) => {
+                    // (a case's, not in a jump table: there its label is
+                    // numbered still (NOCSBRK; corpus iic.c iic_msg at -O 3))
+                    Some(ph) if dbrk && ph[2..].parse::<u32>().map_or(false, |k| k > CASE_BASE && k < GUARD_BASE)
+                        && !(matches!(s, Stmt::Case(..)) && self.out.iter().any(|x| matches!(x, Line::Ins(o, a) if o == ".DATA.H" && *a == ph))) => {
                         for x in self.out.iter_mut() {
                             match x {
                                 Line::Label(t) | Line::Br(_, _, t) if *t == ph => *t = "L_69998".into(),
@@ -11318,7 +11389,25 @@ impl<'a> Gen<'a> {
                             }
                         }
                         self.f.as_mut().unwrap().case_labels.insert(s as *const Stmt, "L_69998".into());
+                        // (after a jump: its own line kept, the lines after
+                        // it up to the next label gone, as at -O 1 (NOCSDEAD;
+                        // gold probe pa14 ag14_i f1, f2, ag14_j f4-f6))
+                        let after_jump = matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty());
+                        // (a line after the jump already: its own gone too)
+                        // (or the jumps after the first, a break after a
+                        // return, and the lines among them)
+                        let lined = {
+                            let k = self.out.iter().rposition(|l| !matches!(l, Line::Dbg(_)) && !matches!(l, Line::Br(o, a, _) if o == "BRA" && a.is_empty())).map_or(0, |k| k + 1);
+                            let first = (k..self.out.len()).find(|&j| matches!(self.out[j], Line::Br(..))).unwrap_or(self.out.len());
+                            self.out[first..].iter().any(crate::opt::is_line)
+                        };
+                        if after_jump && lined && self.cs_dead_at.is_none() && std::env::var("NOCSDEAD").is_err() {
+                            self.cs_dead_at = Some(self.out.len());
+                        }
                         self.line(line);
+                        if after_jump && self.cs_dead_at.is_none() && std::env::var("NOCSDEAD").is_err() {
+                            self.cs_dead_at = Some(self.out.len());
+                        }
                         None
                     }
                     Some(ph) if ph[2..].parse::<u32>().map_or(false, |k| k > CASE_BASE && k < GUARD_BASE) => {
@@ -11885,6 +11974,9 @@ impl<'a> Gen<'a> {
                 }
                 [a, format!("L_{}", GUARD_BASE + self.guard_ph - 1), format!("L_{}", GUARD_BASE + self.guard_ph), b]
             }
+            // (-O 3, not made late (NOAWLEFT): as -O 1's, a label fewer,
+            // the first (NOAWONUM; gold probe pa14 ag14_aa against ag14_ab))
+            None if always && self.loops_late() && !self.in_late && std::env::var("NOAWONUM").is_err() && aw_left_one(body) => ["L_AWX0".to_string(), self.new_label(), self.new_label(), self.new_label()],
             // (-O 3, a loop without a test: its top the second label, the
             // others numbered after the body)
             None if always && self.loops_late() && std::env::var("NOAWLATE").is_err() => {
@@ -12671,6 +12763,9 @@ impl<'a> Gen<'a> {
         };
         let aw_cont = aw_late && step.is_none() && std::env::var("NOAWCONT").is_err();
         let pre = if aw_cont { Some(lbody.clone()) } else { pre };
+        // (in no loop, switch or if: the function's own, for NOAWTOP below)
+        // (nor in a function with a return (ag14_f 2-5))
+        let aw_top = aw_late && !self.fn_ret && self.if_nest == 0 && self.f.as_ref().map_or(false, |f| f.breaks.is_empty());
         self.push_loop(pre);
         // (the body's last statement, for an if's numbering)
         // (or any, in a loop without a test (NOTAALW; gold probe lblret v9))
@@ -12869,6 +12964,13 @@ impl<'a> Gen<'a> {
             let awr = awr && !used(&self.out, "L_AWPH1") && !used(&self.out, "L_AWPH2");
             let (n1, n2) = if awr {
                 self.brk_ph += 1;
+                // (in no loop, switch or if, a block's at most: one label
+                // taken after its body still (NOAWTOP; gold probes pa14
+                // ag14_b 0-2, ag14_c 2-8, 11, 12, ag14_e 1; none in an if's
+                // arm, a switch or another loop's body, ag14_d 1-4, ag14_e 4-6))
+                if aw_top && std::env::var("NOAWTOP").is_err() {
+                    self.label_n += 1;
+                }
                 (format!("L_66992_{}a", self.brk_ph), format!("L_66992_{}b", self.brk_ph))
             } else {
                 (self.new_label(), self.new_label())
@@ -14602,7 +14704,10 @@ impl<'a> Gen<'a> {
             // q1-q3, mod iic iic_init))
             // (-O 3: in the first pass only (NORLINC3; gold probes v0-v4,
             // ext global.c CANx_SendMessage_R))
-            if inc && std::env::var("NORLINCL").is_err() && self.level() >= 1 && (!self.loops_late_cfg() || std::env::var("NORLINC3").is_err() && !self.in_late) && { let mut f = false; crate::ast::walk_expr(lead, &mut |x| f |= matches!(&x.kind, ExprKind::IncDec(_, false, y) if y.ty.size(&Default::default()) == 4 || std::env::var("NORLINCW").is_err() && !self.in_do_test)); f } {
+            // (in a do's test too, a word's (NODOWINC; gold probe pa14 ag14_s
+            // 1, 4-6 at -O 1, ag14_q 2, 3 at -O 3; a byte's not, ag14_s 0, 2,
+            // 3, 7))
+            if inc && std::env::var("NORLINCL").is_err() && self.level() >= 1 && (!self.loops_late_cfg() || std::env::var("NORLINC3").is_err() && !self.in_late) && { let mut f = false; crate::ast::walk_expr(lead, &mut |x| f |= matches!(&x.kind, ExprKind::IncDec(_, false, y) if y.ty.size(&Default::default()) == 4 || std::env::var("NORLINCW").is_err() && (!self.in_do_test || std::env::var("NODOWINC").is_err() && y.ty.size(&Default::default()) == 2))); f } {
                 self.label_n += 1;
             }
             // (a global tested against zero: no (NORZTG; gold probe bo))
@@ -44744,10 +44849,86 @@ fn is_atemp(e: &Expr) -> bool {
 /// A loop anywhere in the statement.
 /// A loop in the statement:
 /// the function numbered again late.
+/// A loop body left by one break or return, no more (NOAWLEFT; two:
+/// made late, gold probe pa14 ag14_aa 4).
+fn aw_left_one(b: &Stmt) -> bool {
+    fn n(s: &Stmt) -> u32 {
+        match s {
+            Stmt::Break(..) | Stmt::Return(..) => 1,
+            Stmt::Block(v, ..) => v.iter().map(n).sum(),
+            Stmt::If(_, a, b, _) => n(a) + b.as_ref().map_or(0, |b| n(b)),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => count_returns(b),
+            _ => 0,
+        }
+    }
+    fn count_returns(s: &Stmt) -> u32 {
+        match s {
+            Stmt::Return(..) => 1,
+            Stmt::Block(v, ..) => v.iter().map(count_returns).sum(),
+            Stmt::If(_, a, b, _) => count_returns(a) + b.as_ref().map_or(0, |b| count_returns(b)),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => count_returns(b),
+            _ => 0,
+        }
+    }
+    n(b) == 1
+}
+
+thread_local! {
+    /// NOAWLEFT applies: the function has no return outside its loops
+    /// without a test
+    static AWLEFT_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// A function's body made again late (late_loop); NOAWLEFT only when no
+/// return is outside its loops without a test (gold probes pa14 ag14_f 4,
+/// 5, ag14_z 1, 2: `if (g) return;` before the loop, late).
+fn late_body(b: &Stmt) -> bool {
+    fn ret_out(s: &Stmt) -> bool {
+        match s {
+            Stmt::Return(..) => true,
+            Stmt::Block(v, ..) => v.iter().any(ret_out),
+            Stmt::If(_, a, b, _) => ret_out(a) || b.as_ref().map_or(false, |b| ret_out(b)),
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => const_of(strip_casts(c)).map_or(true, |k| k == 0) && ret_out(b),
+            Stmt::For(_, c, _, b, ..) => c.as_ref().map_or(false, |c| const_of(strip_casts(c)).map_or(true, |k| k == 0)) && ret_out(b),
+            Stmt::Switch(_, b, _) => ret_out(b),
+            _ => false,
+        }
+    }
+    AWLEFT_OK.with(|c| c.set(!ret_out(b)));
+    let r = late_loop(b);
+    AWLEFT_OK.with(|c| c.set(true));
+    r
+}
+
 fn late_loop(s: &Stmt) -> bool {
+    // (a loop without a test left by a break or a return: not, only what
+    // its body holds (NOAWLEFT; gold probes pa14 ag14_c 0, 1, 9, ag14_f 6,
+    // ag14_w 0, 1, 6, pa13 ag13_i f2; ext uart.c receive_line))
+    let always = |c: Option<&Expr>| c.map_or(true, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0));
+    let left = |b: &Stmt| aw_left_one(b);
+    if std::env::var("NOAWLEFT").is_err() && AWLEFT_OK.with(|c| c.get()) {
+        match s {
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) if always(Some(c)) && left(b) => return late_loop(b),
+            Stmt::For(None, c, None, b, ..) if always(c.as_ref()) && left(b) => return late_loop(b),
+            _ => {}
+        }
+    }
     match s {
         Stmt::While(..) | Stmt::For(..) => true,
         // (probe pb17: a do loop with no branch in its body: not)
+        // (nor one whose test joins by && or || a second test with a side
+        // effect or a volatile read: that is (NODOSIDE; gold probes pa14
+        // ag14_o 2, 5, ag14_p 4, 9, ag14_q; ext D1Ware.c OWWriteByte))
+        Stmt::DoWhile(_, c, ..) if std::env::var("NODOSIDE").is_err() && matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, _, r) if crate::opt::side_effects(r)) => true,
+        // (nor one with a `?:` in its body or test, or an && or || in its
+        // body (NODOCOND; gold probe pa14 ag14_v 0, 2, 3, 5, ext util.c
+        // ctobits))
+        Stmt::DoWhile(b, c, ..) if std::env::var("NODOCOND").is_err() && {
+            let mut x = false;
+            crate::opt::each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |y| x |= matches!(y.kind, ExprKind::Cond(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))));
+            crate::ast::walk_expr(c, &mut |y| x |= matches!(y.kind, ExprKind::Cond(..)));
+            x
+        } => true,
         Stmt::DoWhile(b, ..) => std::env::var("NODOPLAIN").is_ok() || late_loop(b) || { fn br(s: &Stmt) -> bool { match s { Stmt::If(..) | Stmt::Continue(_) | Stmt::Break(_) | Stmt::Switch(..) => true, Stmt::Block(v, ..) => v.iter().any(br), _ => false } } br(b) },
         Stmt::Block(v, ..) => v.iter().any(late_loop),
         Stmt::If(_, a, b, _) => late_loop(a) || b.as_ref().map_or(false, |b| late_loop(b)),

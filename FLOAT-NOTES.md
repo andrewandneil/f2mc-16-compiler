@@ -5128,3 +5128,61 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   (ag15_p p3); resetSDOline/initCANopenMain's struct row kept from the
   member stores (gold `MOVW RW6, RW4`, then `(k + 7) + RW6`); gd f1, ix
   f2, the ag15_q/r loops allocator-only.
+- -O 3 label numbering (pa14). NOAWTOP (-O 3 up, late): a loop with no
+  test, break or continue whose body falls through (`while (1) h();`),
+  in no if, switch or other loop and in a function with no return: one
+  label more after its body, 5 a function where we took 4 (pa14 ag14_b,
+  ag14_c, ag14_e 1; none in an if's arm, a switch, a do or another
+  loop's body, ag14_d 1-4, ag14_e 4-6; none with a return anywhere,
+  ag14_f 2-5). NOCSBRK (-O 3 up, late): a case that only breaks, with
+  code after it in the switch and not in a jump table: no label of its
+  own, its jumps to the switch's end, as a default that only breaks was
+  (ag14_g, ag14_h 6, ag14_i, ag14_j; a jump table numbers it still,
+  corpus iic_msg; with no code after it, only cases that leave, its
+  label is the end's, corpus key2_event). NOCSDEAD: such a case (or
+  default) after a jump keeps its own line only, the lines up to the
+  next label gone, as at -O 1; none of its own if a line follows the
+  jump already (`return -1; break;`) (ag14_i, ag14_j, ag14_l). NOCSBAB:
+  its break after the jump past the cases takes no label; NORETBRK: nor
+  a switch's break right after a return (ag14_m 0, 3). Ext
+  tcp_client_demo.c and tcp_server_demo.c eventlistener and send now
+  exact at -O 3, -O 4, -K SPEED. NODOSIDE (-O 3 up): a do loop whose
+  test joins by && or || a second test with a side effect or a volatile
+  read is made late (ag14_o 2, 5, ag14_p 4, 9, ag14_q); NODOENDTST: its
+  end numbered after the test's own labels (ag14_q). NODOWINC (-O 1
+  up): a word post-stepped in a later operand of a do's test takes its
+  label too, a byte's still not (ag14_s at -O 1; corpus iic_init keeps
+  the byte). Ext D1Ware.c OWWriteByte, OWReset, DS2482_search_triplet
+  now exact at -O 3, -O 4, -K SPEED. NODOCOND (-O 3 up): a do loop with
+  a `?:` in its body or test, or an && or || in its body, is made late
+  too (ag14_v; ext util.c ctobits, putBIN and putBIN_int after it now
+  exact). NOOWETAIL (-O 3 up): a tail call made a loop (NOTAILREC): its
+  label more (NOTAILN) taken after the first pass, before the late one,
+  so the later functions' first-pass labels are not moved (ag14_u; ext
+  Timer.c getTime exact). NOAWLEFT (-O 3 up): a loop without a test
+  (`while (1)`, `for (;;)`, `do .. while (1)`) left by exactly one break
+  or return is not made late, only what its body holds, unless the
+  function has a return outside such loops (`if (g) return;` before it:
+  late) (ag14_c 0, 1, 9, ag14_f 6, ag14_w, ag14_x, ag14_z; two ways out:
+  late, ag14_aa 4; pa13 ag13_i f2; ext uart.c receive_line);
+  NOAWONUM: such a loop numbered as -O 1's, a label fewer, the first
+  (ag14_aa against ag14_ab at -O 1). NODOW1END (-O 3 up, late): a do
+  whose test is always true takes no end label unless a jump needs one,
+  then numbered at the end (ag14_ac 0, 1, 4; ext uart.c getkey's own
+  numbering now right). Left: `case 1: h(); case 2:
+  break;` (fallen into) gold puts case 2's line after the next case's
+  (ag14_k f8); a case or default that only returns (`default: return;`)
+  takes no label in gold either, its jumps to the exit, but the exit's
+  numbering after it did not follow (ag14_g 6, ag14_h 0-4); a `while`
+  test of three or more joined by && (CANx_SendMessage, ag14_n: first
+  pass and late counts both differ); a `while (1)` with a continue
+  takes one label fewer in gold (ag14_c 4, ag14_e 7, 8, 10, 11), with
+  `h(); continue;` two more (ag14_e 9); `while (1) h(); if (g) h();`
+  numbered in the first pass by gold (ag14_e 0); such a loop first in
+  the function: gold drops an unused local's ._SYMBOL and the loop's
+  closing line (ag14_aa 0-3, pa13 ag13_i f2); `if (g) h2(1); while (1)
+  { .. return; .. }` (ag14_z 0); `do { h(); if (g) return; if (g2) h();
+  } while (g);` one label in another order (ag14_ac 2);
+  `while (g) { h(); while (1) h(); }` gold one label fewer (ag14_e 2,
+  3); `if (g) h(); while (1) h();` gold merges the if's label into the
+  loop's top (ag14_d 5); if-else arms both `while (1)` (ag14_d 0).
