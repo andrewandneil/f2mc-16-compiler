@@ -5972,3 +5972,37 @@ hollow switch.
   the then arm, overwriting the value the test had just stored. The rule
   checked the test with mentions(), which counts reads only; a test that
   assigns x (or steps it) now stops it. mix6 n9373 (LARGE, MEDIUM).
+## RW6/RW7 beside longs, with the pieces it needs (2026-12-31, agent 35)
+
+Probes pa35 (ag35_f, g, h, k, k2, k4, m, p, q, r, e, s; rt/ag35_rt.c).
+- NOCLNG67: agent 32's rule. In a function with calls that works on a
+  long integer (a long variable, member, deref or call value, not a
+  constant, a discarded call value, the index arithmetic of a far array
+  nor a hoisted far address: NOWOLVAR, mod lcd_draw_sw_beep) or unused,
+  named word and byte locals, parameter stand-ins and `.lh` stay out of
+  RW6/RW7 (local-address temporaries still go there: tcp_listen).
+- NOCL67PNL: not a named pointer in a function with no loop (ext
+  CAN_SendMessage; gold ranks the stand-ins there in a way not found).
+- NOKARGSTEP: `f(c, n++)` with n a known constant is passed the constant
+  and the store comes first as its own statement (ag35_f f3, f4, ag35_g
+  g4-g6: the cs_cnt++ shape).
+- NOWH1LIVE: the head of `while (1)` is not live after the loop (ag35_h
+  h2).
+- NOSWHLOOP: a switch-tested local is not held through the body when the
+  body reads it inside a loop (ag35_k k1-k3, k2 k6-k9, k4 q4, q6).
+- NOLDEFRANK: a named long used in a loop, read and never shifted,
+  multiplied or divided goes to RL0 when it outweighs every named word or
+  stand-in live at its defs (ties go to the word); with none such the old
+  NOLONGRANK test decides; when outweighed, NOLONGRANK still decides
+  (ag35_p, q, r, e; ext sendPDOevent).
+- Ext (exact functions, base → new): O1 615 → 617, O3 540 → 542, KSIZE
+  585 → 585, O4 516 → 516, KSPEED 516 → 516; many large drops (the
+  checksum, tcp, udp and dns listeners, sendPDOevent, ServiceBootloadUpd,
+  tftps_eventlistener, f_can_send). Left worse: ObrCmd (MB96F330) +6 at
+  O1 and O3 (a byte stand-in gold gives RW2 goes to the frame),
+  dns_eventlistener +2 at O3, O4 and KSPEED (dns_nscount gold puts in
+  RW6), canRcvHardMB90591 +2 at O4 and KSPEED (gold copies the byte
+  parameter into RW2 then ranks pM RW0). Mod: no function lost (1626/1632
+  at O1-KSPEED, as before).
+- Open: ag35_c c5 (a long set only in the loop) comes out with every
+  local in the frame at -O 1 before and after this; gold uses registers.
