@@ -185,6 +185,22 @@ void a6(void) { ba[uw] |= gf(); }   /* gf() may change uw */
   `ba[um]` before the call and stores at `ba` plus `um` read again after
   it. Ours keeps the index at every level. Probe pa23 ag23_a.
 
+### 16. A call through a static function pointer does not assemble (COMPACT, LARGE)
+
+```c
+static int (*fp)(int);
+int k(int x) { return fp(x); }
+```
+
+- **Wrong:** in COMPACT and LARGE the original calls through the pointer
+  with `CALL @ADB:LI_n`, a form the assembler rejects (E4535A), so the
+  file does not build.
+- **Right:** load the far pointer and call through it, as for a global
+  function pointer.
+- **Ours:** the same as the original (matched), so such a file does not
+  build with ours either. Found 2026-12-31 by the nested-call work's
+  runtime generator (its generator no longer uses function pointers).
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

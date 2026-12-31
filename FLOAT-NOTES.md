@@ -6539,3 +6539,136 @@ r6, r8, r15; -O 1 right, plain globals right: r7, r13), likely what
 leaves pul debug and main off; ag41_bn 0, 2 and bootpc_run (estimate);
 tcp_check_cs and ip_checksum_buf (CSE labels). Items 2-6 of agent 41's
 list untouched.
+## -O 3 unrolled counted loops: factor two, pointer steps, inlined bounds (2026-12-31, agent 49)
+
+Gold probes in mg/pa49 (ag49_a-j); run-time tests pa49/rt/ag49_rta-d.c
+(all four models, six levels, against gcc).
+- NOCSBSTALE (wrong code, -O 3 and up): the NOCSBLD4TWICE record of a
+  kept scaled index whose symbol was added in place is keyed by line, and
+  an unrolled loop's copies share their statement's line: in `for (i = 0;
+  i < 21; i++) { a[i + 1] = b[i]; f(); }` the second and later copies set
+  the index again and read b[i] at the bare index. Now a set of the
+  index drops its record (ag49_j j2, j4; ag49_h kb14). Present before for
+  any constant count unrolled with a call and a store at `i + k`.
+- NOUNRK2: a constant count, even, of no divisor 3, 4 or 5, is unrolled
+  by two (14, 22, 26, 34, 38, 46, 58, 62; ag49_a n5-n64). The rest as
+  before: 5, then 4, else 3 with copies left over.
+- NOREMIN: the one copy left over steps the counter only when it is read
+  after the loop; a read on the loop's last line now counts only if it
+  is outside the loop (`for (..) g[i] = h[i];` on one line, or the body
+  on the last line: no step, ag49_b b1, b4, b6, b7; b3 read after it).
+- NOUNRINP: a counted for whose bound is an inlined copy's parameter
+  (`.inp`) is unrolled as the caller's own (ag49_c c1, c2; ext PakUart.c
+  CreateAndSend_Pkt_UART0 198 -> 155 lines at -O 3). What is left is the
+  allocator's (gold reads the parameter's slot, not a register copy).
+- NOUNRKPINC: in a constant-count unrolled loop, pointers stepped by
+  `p++` once in the body are read at p + j in the copies and stepped once
+  after them, after a folded index's step (ag49_d d1-d3, ag49_e e1-e8,
+  ag49_f f4; ext bootloader.c CopyLoaderToRam 76 -> 6 at -O 3). One copy
+  left over is made so too, unstepped, only when no such pointer is read
+  after the loop and the loop is in no other (f1-f3, a pointer read
+  after: as before). A parameter or its stand-in, not in var_lines, is
+  judged by its last mention's line.
+No new temporary kind, so no NOINNERDEF entry.
+Ext exact counts unchanged at every level (O0 846, O1 627, O3 575, O4
+532, -K SIZE 597, -K SPEED 532 of 846/780/780/764/780/764); only
+CopyLoaderToRam and CreateAndSend_Pkt_UART0 changed (O4 and -K SPEED
+76 -> 10, 203 -> 160), no function worse.
+Open (from the -O 3 survey of the ext functions exact at -O 1, 45 now):
+almost all first hunks are register or frame choice; the loop ones left:
+- putdec (uart.c): gold unrolls `for (i = len; i > 0; i--)` with i read
+  in the body (`buf[i - 1]`) by eight as a while, count in a frame word,
+  copies at i - j; not made here.
+- the `.uc` counter takes a lower register than a pointer or the
+  counter (ag49_e e3, e5, ag49_f f4, ag49_g g3) and `.g` addresses kept
+  across five copies (ag49_a n10): the allocator's.
+- a full unroll (count up to 5) does not fold `*p++` into displacements
+  (ag49_g g4); an unbraced body's per-copy closing marks go to the end
+  when the copies read `.g` registers (ag49_a n5).
+- gold sinks a constant pointer's set past other statements to the loop
+  (CopyLoaderToRam's last 6 lines); `*p++ = k` in a plain loop is a store
+  then an add in gold (ag49_g g7).
+- Compile stop (miscgen m20073 f1, SMALL and MEDIUM at -O 1, -O 3, -O 4,
+  -K SPEED, MEDIUM -K SIZE too; in master as well): `tab[t & 3].f.a =
+  isum(2, tab[t & 3].x, isum(2, u, tab[t & 3].x))`. The first pass gave
+  the field's address and its other bits the same register (RW7) in the
+  allocator, refused (NOALLOCCHK); the retries made f1 as at -O 0, where
+  NOBFT4 puts the value at rt 4, so the outer call's kept argument went
+  into RW4, written and unread over the inner call: check_rl2 refused it
+  as pending, though hold_over moves such a word to RW7 in the finished
+  code. A kept argument in RW4 or RW5 with a calling argument after it is
+  no longer counted pending (NOARGHELD); over_call still refuses one that
+  hold_over could not move (probe pa50 ag50_i, ag50_k; ag50_i's gold at
+  -O 3 is quite another shape, the index kept in RW6, the base in RW7).
+- Wrong code at -O 1 up (an old one, found by pa50's runtime generator,
+  rt/r27 g1; seen wrong in SMALL and MEDIUM, w3 ran right in COMPACT
+  and LARGE): a kept argument read through an element's
+  address (`f3(p->y, tab[s % 4].y, isum(1, ..))`) whose address took the
+  register below the planned one was left there (RW2) and the planned
+  register (RW4, holding the index) pushed. Copied to the planned one as
+  NOARGRT does for computed values (NOMEMARGRT; gold -O 1 runs right).
+- Not ours: a static function pointer called in COMPACT and LARGE is
+  `CALL @ADB:LI_n` in gold too, which the assembler rejects (E4535A).
+## Rows kept in one arm, stepped pointer stand-ins, value-first stores, and a long's zero test (2026-12-31, agent 48)
+Probes in pa48 (ag48_a-ag48_r, rt/ag48_rt.c), flags:
+- NOLLDFLAGS (wrong code fixed, it was in the base too): `if (g == p) { if
+  (g != 0) ... }`, g a long kept in RL0. The reload `MOVL A, RL0` was
+  dropped after `MOVL RL0, A; CMPL A, ..; BNE` because A still held the
+  value, so the BEQ that followed tested the compare's Z and the inner if
+  was never taken. The reload is now kept when the next instruction is a
+  conditional branch (ag48_o o1, arp.c arp_add, arp_alloc).
+- NOXIFCSB, NOXIFSHR: a `.csb` made in one arm of an if and not in a loop
+  goes first (it is not ordered as an else-made one), and it does not
+  interfere with every local (ag48_b f1, ag48_c g2, g3; canRcvHardMB90591).
+- NOROWOFF: a scaled row temporary whose every read is `&sym + t + c`
+  with the same c is set as `var*k + c` (ag48_f h1-h6).
+- NOPSROWW: a parameter's stand-in that a depth-0 `.csb` read n times is
+  made from is weighted n-1 more.
+- NOVOLELO1: an element at a computed address given a volatile element
+  at a computed address: the value first, in the next low temporary (or
+  RW4), then the address (ag48_k m1, ag48_l m6, m10, m11).
+- NOPINCFIRST: the same for a byte `*p++`, p a register pointer, when RW0
+  and RW1 both hold locals: read, `MOVW RW4, A`, then the step (ag48_p p1,
+  p5; ag43_l l4; arp_add `q->hw[j] = *hw++`).
+- NOPSINC1: a pointer stand-in stepped by `p++` where it is read, in a
+  loop node with no call, counts once there instead of as a read and a set.
+  This applies only when a named non-parameter local counter is tested in
+  a loop, the stand-in is live across a call, and the pointer is not the
+  target of a `*p++ =` store. Each limit has its own probe: ag48_n, ag43_k,
+  ag43_l, ag48_r w1 / iic.c iic_write_pll, ip.c ip_checksum_buf at -O 3,
+  system.c atoi, bootloader.c puts_count, variahw.c hex_convert.
+- NOPXSTEP: the PX rule (a stand-in across a call before a local not
+  across one) is skipped for a stepped pointer stand-in against a
+  loop-tested counter, unless the stand-in is live across a call inside a
+  loop (ag48_n r1-r8, ag48_q q1-q3, bootloader.c SendCanBuf).
+- Ext exact, base to new: O0 846 to 846, O1 626 to 628, O3 575 to 577,
+  O4 532 to 534, -K SIZE 596 to 598, -K SPEED 532 to 534. arp_add and
+  arp_alloc are now exact at every level, none lost, no diff count higher.
+  canRcvHardMB90591 186/220/204/196 to 32/54/46/46 (O1/O3/O4/KSIZE),
+  SendCanBuf(_R) 51 to 41 at O1 (also lower at the other levels), and
+  f_can_receive down by 2. dio.c _main shows 28 or 32 from run to run,
+  the base binary too (non-determinism that was already there).
+- Left: canRcvHard's bitfield unit read through a row at byte offset 1
+  (gold `MOVEA RWt, @RW0+_cm0; MOV A, @RWt+1`, ours `.csb` in RW6 by the
+  DTB form). Word `d[j] = *s++` (ag48_p p4) and ag48_q's
+  buf/i/len order (gold buf, i, len) are also open. Not reached: ag43_v v1,
+  ag46_f f1, ag46_b b9.
+Checks: corpus 4x 1659/1659, r955 1734/1734, r967 1875/1875, modgate no
+LOST (same as base), rt/ag48_rt.c 24/24, mg 640/640, mgd 800/800, localgen
+and arrgen 51001-51060 960/960, longgen 54900-54959 960/960, vgen
+(pa48/vgen.py, 16-bit safe) 51101-51200 1200/1200.
+
+- NOARGHELD (agent 50) is OFF by default (on only with ARGHELD=1): treating a
+  kept RW4/RW5 argument as not pending over a later argument's call gave wrong
+  code in csh17 (agent 28's runtime test) in SMALL and MEDIUM at every level,
+  -O 0 included: the function had been refused and made by the simple pass,
+  correctly; with the rule it passed and the held word was not moved
+  (hold_over does not cover that case). miscgen m20073 stops again at -O 1 up
+  in SMALL/MEDIUM (a refusal, not wrong code); the real fix is still open.
+  NOMEMARGRT (the pushed-register wrong code) stays on.
+
+- NOROWOFF (agent 48's fold_row_off) is OFF by default (on only with
+  ROWOFF=1): wrong code in cg c163 f5 (MEDIUM -O 1): `for (; k < 8; k++)
+  ti[i] = r * 2; .. ti[i + 2] = tb[i];` folded the +4 into the `.csb` row
+  temporary although the loop's store reads it with no offset; the scan did
+  not see that read. Open: find which form the scan misses.

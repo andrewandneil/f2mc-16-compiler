@@ -5968,7 +5968,13 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                 let ok = matches!(it.next(), Some(Line::Br(o, p, _)) if o != "BRA" && p.is_empty() && !o.starts_with("BB") && !o.starts_with("CB") && !o.starts_with("CW"))
                     && matches!(it.next(), Some(Line::Ins(o, p)) if o == "CMPL" && p.starts_with("A, ") && &p[3..] != r || std::env::var("NORLLCC").is_err() && o == "AND" && p == "CCR, #124")
                     && matches!(it.next(), Some(Line::Ins(o, p)) if o == "MOVL" && (*p == format!("A, {}", r) || *p == format!("{}, A", r)));
-                if ok {
+                // (not when a branch tests the load's own flags: the compare's
+                // are another's (NOLLDFLAGS; wrong code before: `if (g == p)
+                // { if (g != 0) ... }`, g a long kept in RL0, its zero test
+                // branched on the compare's equal; gold probe pa48 ag48_o o1,
+                // ext arp.c arp_add))
+                let flags = std::env::var("NOLLDFLAGS").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o != "BRA" && o != "BRA16" && !o.starts_with("CB") && !o.starts_with("CW") && !o.starts_with("BB") && !o.starts_with("DB") && !o.starts_with("DW"));
+                if ok && !flags {
                     continue;
                 }
             }
@@ -11816,6 +11822,43 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
     }
     LC_XW.with(|m| for (k, x) in m.borrow().iter() { if let Some(q) = w.get_mut(k) { *q += x; } });
+    // (a pointer parameter's stand-in stepped by `p++` where it is read: one
+    // reference there, not a read and a set (NOPSINC1; gold probes pa48
+    // ag48_n r1-r8, pa43 ag43_k, ag43_l: `*hw++` in a loop after the
+    // loop counter and the kept address; ext arp.c arp_add)
+    // (only with a named local counter tested in a loop (ext ip.c
+    // ip_checksum_buf at -O 3: `while (len > 1)`, the stand-in first))
+    let ctr = fl.nodes.iter().any(|n| n.depth >= 1 && n.succ.len() >= 2 && n.uses.iter().any(|k| live.iter().any(|x| vkey(x) == *k && !x.borrow().param && !x.borrow().name.starts_with('.'))));
+    if std::env::var("NOPSINC1").is_err() && ctr {
+        for n in &fl.nodes {
+            let Some(e) = n.expr else { continue };
+            let e: &Expr = unsafe { &*e };
+            let f = 10u64.pow(n.wdepth.min(6));
+            // (in a loop only: outside, a read and a set (ag48_n s1, s2, s4);
+            // not as a call's argument (ext system.c atoi, bootloader.c
+            // puts_count))
+            if n.depth == 0 || n.call {
+                continue;
+            }
+            // (and live across a call: one dead before any keeps both
+            // (corpus iic.c iic_write_pll, pa48 ag48_r w1))
+            for v in n.uses.iter().filter(|v| n.defs.contains(v) && PSTAND.with(|m| m.borrow().contains(v)) && (0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(v))) {
+                let mut hit = 0usize;
+                crate::ast::walk_expr(e, &mut |x| if let ExprKind::IncDec(_, false, y) = &x.kind { if matches!(&strip_casts(y).kind, ExprKind::Var(z) if vkey(z) == *v && z.borrow().ty.is_ptr()) { hit += 1; } });
+                // (a read through it only: not a store `*p++ = x` (ext
+                // variahw.c hex_convert))
+                let mut st = 0usize;
+                crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) = &x.kind {
+                    if let ExprKind::Deref(p) = &strip_casts(l).kind {
+                        if matches!(&strip_casts(p).kind, ExprKind::IncDec(_, false, y) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if vkey(z) == *v)) { st += 1; }
+                    }
+                });
+                if hit > 0 && st == 0 {
+                    if let Some(q) = w.get_mut(v) { *q = q.saturating_sub(f); }
+                }
+            }
+        }
+    }
     // (a post-increment or -decrement used as a value inside && or ||: its
     // old value's copy counted too (NOPOSTVAL; ext D1Ware.c OWReset, gold probe gl78))
     if std::env::var("NOPOSTVAL").is_err() {
@@ -11983,6 +12026,26 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         for k in PSTAND.with(|m| m.borrow().clone()) {
             if let Some(x) = w.get_mut(&k) {
                 *x = x.saturating_sub(1);
+            }
+        }
+    }
+    // (a parameter's stand-in read by a block's kept row outside loops: each
+    // of the row's reads after the first a read of it too (NOPSROWW; gold
+    // probe pa48 ag48_b f2: `box`, read through two rows in each arm, before
+    // the first arm's hoisted row, RW2; ext canRcvHardMB90591))
+    if std::env::var("NOPSROWW").is_err() {
+        let uses = CSEB_USES.with(|m| m.borrow().clone());
+        for t in live.iter().filter(|v| &*v.borrow().name == ".csb") {
+            let tk = vkey(t);
+            let Some(&n) = uses.get(&tk) else { continue };
+            if n < 2 || fl.nodes.iter().any(|x| x.depth >= 1 && (x.defs.contains(&tk) || x.uses.contains(&tk))) {
+                continue;
+            }
+            let srcs: Vec<VKey> = fl.nodes.iter().filter(|x| x.defs.contains(&tk)).flat_map(|x| x.uses.iter().copied()).filter(|o| *o != tk && PSTAND.with(|m| m.borrow().contains(o))).collect();
+            if let [s] = srcs[..] {
+                if let Some(x) = w.get_mut(&s) {
+                    *x += (n - 1) as u64;
+                }
             }
         }
     }
@@ -12559,6 +12622,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 // (one kept across a break: as other temporaries, live only
                 // where it is (NOJBRKALL))
                 if std::env::var("NOJBRKALL").is_err() && IFL_T.with(|m| m.borrow().contains(k)) {
+                    continue;
+                }
+                // (nor a row carried into the if after its run, outside any
+                // loop: it shares a register with a local live elsewhere
+                // (NOXIFSHR; gold probe pa48 ag48_b f1: the row in RW1 with
+                // the loop's counter after it, ext canRcvHardMB90591))
+                if std::env::var("NOXIFSHR").is_err() && CSB_XIF.with(|m| m.borrow().contains(k)) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(k) || n.defs.contains(k))) {
                     continue;
                 }
                 for v in live.iter() {
@@ -13633,7 +13703,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a block's kept scaled index: after the rest)
         let hi = std::env::var("NOCSBHI").is_err();
         // (a row kept from an if's test for its else arm: first)
-        let csbif = |v: &VarRef| std::env::var("NOCSBIFE").is_err() && CSB_ELSE.with(|m| m.borrow().contains(&vkey(v)));
+        // (not a row carried into the if after its run outside any loop:
+        // ranked with the rest (NOXIFCSB; gold probes pa48 ag48_b f1,
+        // ag48_c g2, g3, ext canOpenDriver.c canRcvHardMB90591; in a loop
+        // first, ag48_d t1-t7, corpus kernel.c timer_tick))
+        let xifl = |v: &VarRef| std::env::var("NOXIFCSB").is_err() && CSB_XIF.with(|m| m.borrow().contains(&vkey(v))) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
+        let csbif = |v: &VarRef| std::env::var("NOCSBIFE").is_err() && CSB_ELSE.with(|m| m.borrow().contains(&vkey(v))) && !xifl(v);
         let la = hi && &*a.1.borrow().name == ".csb" && !csbif(a.1) || &*a.1.borrow().name == ".pa";
         let lb = hi && &*b.1.borrow().name == ".csb" && !csbif(b.1) || &*b.1.borrow().name == ".pa";
         let (efa, efb) = (csbif(a.1), csbif(b.1));
@@ -13763,7 +13838,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // live past a call; a pointer's, or one read in a loop (NOPXNP;
         // probe sp w1, i2c_write))
         let pxm = std::env::var("NOPACROSS").err();
-        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))
+        // (not a pointer parameter's stand-in stepped in a loop (NOPXSTEP;
+        // gold probes pa48 ag48_n r1-r4, pa43 ag43_l l1, l4: the loop
+        // counter first, ext arp.c arp_add))
+        // (against a loop's tested counter only (ext ip.c ip_checksum_buf:
+        // the stand-in first before a plain local))
+        // (nor live across a call in a loop: before it all the same (pa48
+        // ag48_q q1-q3, ext bootloader.c SendCanBuf))
+        let pxstep = |v: &VarRef, o: &VarRef| std::env::var("NOPXSTEP").is_err() && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.succ.len() >= 2 && n.uses.contains(&vkey(o))) && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(v)) && n.uses.contains(&vkey(v)));
+        let px = |v: &VarRef, o: &VarRef| pxm.is_some() && !pxstep(v, o) && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))
             // (not one read in loops only by its own `x--` test (NOPXPD;
             // ext system.c atoi `while (buflen--)`))
             && !(std::env::var("NOPXPD").is_err() && fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))).all(|n| n.expr.map_or(false, |e| matches!(&strip_casts(unsafe { &*e }).kind, ExprKind::IncDec(_, false, y) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if vkey(z) == vkey(v))))))
@@ -21498,6 +21581,8 @@ thread_local! {
     pub static CSB_IFT: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a row kept from an if's test for its else arm
     pub static CSB_ELSE: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (of those, the rows carried into the if right after their run)
+    pub static CSB_XIF: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// a conditional's word temporary for a bit field
     pub static LVB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// Logical values' pointers put aside for a bit-field's store.
@@ -23790,12 +23875,101 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
     out
 }
 
+/// A kept scaled index whose every read is `&g + t + c`, one constant c
+/// (an array member's offset in a struct): the constant kept in it,
+/// `t = v * k + c`, each read `&g + t` (NOROWOFF; gold probes pa48 ag48_f
+/// h2-h4, ag48_h v1, ext canOpenDriver.c canRcvHardMB90591's
+/// `_canm0.dlcr[box]`).
+pub fn fold_row_off(body: &mut Stmt, ts: &[VarRef]) {
+    // (OFF unless ROWOFF is set: wrong code with it, a read of the row
+    // temporary in a loop (`for (..) ti[i] = ..; .. ti[i + 2] = ..`) not seen
+    // by the scan, so the loop's store took the folded offset too; cg c163
+    // f5, MEDIUM -O 1)
+    if std::env::var("ROWOFF").is_err() || std::env::var("NOROWOFF").is_ok() {
+        return;
+    }
+    for t in ts {
+        let tk = vkey(t);
+        if !matches!(&*t.borrow().name, ".csb" | ".cse") || t.borrow().ty.size(&Default::default()) != 2 {
+            continue;
+        }
+        if CSB_DERIV.with(|m| m.borrow().iter().any(|p| p.0 == tk || p.1 == tk)) || CSB_COPY.with(|m| m.borrow().contains(&tk)) || CSB_LOFF.with(|m| m.borrow().contains(&tk)) || CSB_IDX.with(|m| m.borrow().contains_key(&tk)) || FLD_T.with(|m| m.borrow().contains(&tk)) {
+            continue;
+        }
+        // (its sets: one, `t = v * k`)
+        let mut sets = 0usize;
+        let mut set_ok = true;
+        // (its reads: each `&g + t + c`)
+        let mut c: Option<i64> = None;
+        let mut bad = false;
+        let mut reads = 0usize;
+        fn scan(x: &Expr, tk: VKey, sets: &mut usize, set_ok: &mut bool, c: &mut Option<i64>, bad: &mut bool, reads: &mut usize) {
+            match &x.kind {
+                ExprKind::Assign(op, l, r) if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == tk) => {
+                    *sets += 1;
+                    if op.is_some() || !matches!(&r.kind, ExprKind::Bin(BinOp::Mul, a, k) if matches!(k.kind, ExprKind::Const(_)) && matches!(&strip_casts(a).kind, ExprKind::Var(_))) {
+                        *set_ok = false;
+                    }
+                    scan(r, tk, sets, set_ok, c, bad, reads);
+                    return;
+                }
+                ExprKind::Bin(BinOp::Add, a, k) if x.ty.is_ptr() => {
+                    if let (ExprKind::Bin(BinOp::Add, pp, q), Some(kv)) = (&a.kind, const_val(k)) {
+                        if matches!(&q.kind, ExprKind::Var(v) if vkey(v) == tk) {
+                            let g = matches!(&strip_casts(pp).kind, ExprKind::Addr(y) if matches!(&y.kind, ExprKind::Var(gv) if { let b = gv.borrow(); b.global || matches!(b.storage, Storage::Extern | Storage::Static) }));
+                            if !g || kv == 0 || c.map_or(false, |c0| c0 != kv) {
+                                *bad = true;
+                            }
+                            *c = Some(kv);
+                            *reads += 1;
+                            return;
+                        }
+                    }
+                }
+                ExprKind::Var(v) if vkey(v) == tk => {
+                    *bad = true;
+                    return;
+                }
+                _ => {}
+            }
+            crate::ast::walk_children(x, &mut |y| scan(y, tk, sets, set_ok, c, bad, reads));
+        }
+        each_expr(body, &mut |e| scan(e, tk, &mut sets, &mut set_ok, &mut c, &mut bad, &mut reads));
+        let Some(cv) = c else { continue };
+        if bad || sets != 1 || !set_ok || reads < 1 {
+            continue;
+        }
+        let ty = t.borrow().ty.clone();
+        stmt_exprs_mut(body, &mut |e| {
+            walk_mut(e, &mut |x| {
+                if let ExprKind::Assign(None, l, r) = &mut x.kind {
+                    if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == tk) {
+                        let line = r.line;
+                        let old = std::mem::replace(&mut **r, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                        **r = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(old), Box::new(konst(cv, &ty))), ty: ty.clone(), line };
+                        return true;
+                    }
+                }
+                if let ExprKind::Bin(BinOp::Add, a, _) = &x.kind {
+                    if matches!(&a.kind, ExprKind::Bin(BinOp::Add, _, q) if matches!(&q.kind, ExprKind::Var(v) if vkey(v) == tk)) {
+                        let ExprKind::Bin(BinOp::Add, a, _) = std::mem::replace(&mut x.kind, ExprKind::Const(0)) else { unreachable!() };
+                        x.kind = a.kind;
+                        return true;
+                    }
+                }
+                false
+            })
+        });
+    }
+}
+
 pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     IFL_T.with(|m| m.borrow_mut().clear());
     CSB_GLOB.with(|m| m.borrow_mut().clear());
     CSB_GVAR.with(|m| m.borrow_mut().clear());
     CSEB_USES.with(|m| m.borrow_mut().clear());
     CSB_ELSE.with(|m| m.borrow_mut().clear());
+    CSB_XIF.with(|m| m.borrow_mut().clear());
     CSB_IDX.with(|m| m.borrow_mut().clear());
     CSB_IFT.with(|m| m.borrow_mut().clear());
     CSEB_LAST.with(|m| m.borrow_mut().clear());
@@ -24245,6 +24419,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     }
                     if ext {
                         CSB_ELSE.with(|m| m.borrow_mut().insert(tk));
+                        CSB_XIF.with(|m| m.borrow_mut().insert(tk));
                         each_expr(&v[j], &mut |e| crate::ast::walk_expr(e, &mut |y| {
                             if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == tk) {
                                 lastp = Some((tk, y.line as u32));
