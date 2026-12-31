@@ -6153,3 +6153,51 @@ probes: 53 of 141 before, 86 after.
   retry (a `.csgm` long with no register, not removable) reallocates
   with no stand-ins at all. dns_eventlistener and canRcvHardMB90591 not
   reached.
+
+## Wrong code: values set inside an expression made out of source order; conditional sets as kills (2026-12-31, agent 42)
+
+Probes pa42 (rt/ag42_nm1, ag42_nm2_0..10, ag42_tk, ag42_ck, ag42_g17797,
+ag42_or; vgen.py, 200 generated programs in vg/).
+- NOUNSEQ (opt.rs allocate_w0, the inner-def interference): any local
+  set inside a node's expression (named or a rule's temporary) now
+  interferes with every local the expression reads before it in source
+  order too, unless that read is sequenced before the set: inside the
+  set's own value, the left of &&, || or a comma, a ?:'s test. order()
+  is walked again (order_seq) keeping each event's sequencing ancestors.
+  Wrong code before, at every level from -O 1 and in all four models:
+  `r = k + (x = (g & 15) + 1)` with k dying there gave x k's register;
+  the code makes the right first and then `ADDW A, RW4` read x (gold
+  makes the right first too, x in RW5). The same held for most word
+  operators with a plain local on the left, the call `sink(k, (x =
+  ..))` (arguments made right to left), word / and % with any left,
+  `(unsigned char)k == / * (..)`, and long division (DIVL makes the
+  divisor first: longgen g17797, which NOARALL fixed for .ar alone).
+  Orders found by probes (ours, NOUNSEQ=1, runtime ag42_nm2_*): right
+  first for word ops with a plain local on the left, word DIVU/MODU
+  whatever the left, a byte-cast left with == * / %, long helpers, and
+  call arguments; left first for a computed word left (k + 1, k * 3,
+  k & g, k >> 1, k ^ g, ?:) with + - * & | ^.
+- NOUNSEQUN: the exception gold needs, `~k op (..)` and `-k op (..)`
+  with op + - & | ^ on words, the right calling nothing: the left made
+  first into a scratch register (u6b u6_rx_discs2, `(~m1 & (.cse2 =
+  u6_slots_lo & 0xF)) || ..`, .cse2 in m1's register; ag42_nm2_1/2 right
+  with the exception).
+- NOCONDKILL (opt.rs flow): a named local set only on some paths through
+  a node's expression (the right of && or ||, one arm of a ?:) is no
+  longer a kill, and stays live into the node; a rule's temporary still
+  is (they are read only where set). Wrong code before, -O 1 and up, all
+  models: `x = 9; r = k || (x = g & 15); return r * 7 + x` dropped
+  `x = 9` (ag42_ck c1-c10; gold keeps it, ag42_or).
+- No temporary kind (.cse2, .ar, .it, .csg, .kd, .km*, .ct*, .lc) was
+  seen sharing a register with an earlier unsequenced read in 540
+  generated programs (longgen, callgen, miscgen, ptrgen, localgen,
+  flowgen, arrgen, structgen, narrowgen 54200-54259, DBGUNSEQ with
+  NOUNSEQ=1), only named locals; the corpus has one such site (u6b).
+- DBGUNSEQ prints each set and earlier unsequenced read not apart
+  (SAME when in one register); DBGCKILL prints conditional-only sets.
+Checks: mg 640/640, mgd 800/800 (LARGE, MEDIUM; -O 0, -O 1, -O 3, -K SIZE);
+longgen 54200-54319 and callgen 45001-45060 3600/3600 (four models, -O 0,
+-O 1, -O 3, -K SIZE, -O 4); rt and vg 5160/5160 (four models, six levels).
+Ext output unchanged at every level (O0 846, O1 617, O3 551, O4 521,
+-K SIZE 587, -K SPEED 521); corpus, r955, r967 unchanged; modgate no
+LOST.

@@ -11037,6 +11037,66 @@ pub fn flow(body: &Stmt) -> Flow {
             });
         }
     }
+    // (a named local set only on some paths through the node's expression,
+    // the right of && or ||, one arm of a ?:: no kill there, still live into
+    // the node (NOCONDKILL; wrong code before: `x = 9; r = k || (x = g &
+    // 15); return r * 7 + x` dropped `x = 9`; gold probe ag42_or keeps it))
+    let ckill = std::env::var("NOCONDKILL").is_err();
+    fn sure_defs(e: &Expr, out: &mut Vec<VKey>) {
+        match &e.kind {
+            ExprKind::Assign(_, l, r) => {
+                sure_defs(r, out);
+                match &strip_casts(l).kind {
+                    ExprKind::Var(v) => out.push(vkey(v)),
+                    _ => sure_defs(l, out),
+                }
+            }
+            ExprKind::IncDec(_, _, x) => match &strip_casts(x).kind {
+                ExprKind::Var(v) => out.push(vkey(v)),
+                _ => sure_defs(x, out),
+            },
+            ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, _) => sure_defs(a, out),
+            ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => {
+                sure_defs(a, out);
+                sure_defs(b, out);
+            }
+            ExprKind::Cond(a, b, c) => {
+                sure_defs(a, out);
+                let (mut x, mut y) = (vec![], vec![]);
+                sure_defs(b, &mut x);
+                sure_defs(c, &mut y);
+                out.extend(x.into_iter().filter(|k| y.contains(k)));
+            }
+            ExprKind::Un(_, x) | ExprKind::Cast(x, _) | ExprKind::Deref(x) | ExprKind::Member(x, ..) | ExprKind::Addr(x) => sure_defs(x, out),
+            ExprKind::Call(f, args) => {
+                sure_defs(f, out);
+                args.iter().for_each(|a| sure_defs(a, out));
+            }
+            ExprKind::Builtin(_, args) => args.iter().for_each(|a| sure_defs(a, out)),
+            _ => {}
+        }
+    }
+    let kills: Vec<Vec<VKey>> = g.nodes.iter().map(|nd| match nd.expr {
+        Some(e) if ckill => {
+            let mut sd = vec![];
+            sure_defs(unsafe { &*e }, &mut sd);
+            // (a temporary a rule made: read only where set, its set a kill)
+            nd.defs.iter().copied().filter(|d| sd.contains(d) || unsafe { (&**d).borrow().name.starts_with('.') }).collect()
+        }
+        _ => nd.defs.clone(),
+    }).collect();
+    if ckill {
+        for (k, nd) in g.nodes.iter().enumerate() {
+            if std::env::var("DBGCKILL").is_ok() && nd.defs.iter().any(|d| !kills[k].contains(d)) {
+                eprintln!("CKILL {:?} | {}", nd.defs.iter().filter(|d| !kills[k].contains(d)).map(|d| unsafe { (&**d).borrow().name.to_string() }).collect::<Vec<_>>(), sx(unsafe { &*nd.expr.unwrap() }));
+            }
+            for d in &nd.defs {
+                if !kills[k].contains(d) && nd.uses.contains(d) && !ue[k].contains(d) {
+                    ue[k].push(*d);
+                }
+            }
+        }
+    }
     let mut live_in: Vec<std::collections::HashSet<VKey>> = vec![Default::default(); n];
     let mut live_out: Vec<std::collections::HashSet<VKey>> = vec![Default::default(); n];
     loop {
@@ -11046,7 +11106,7 @@ pub fn flow(body: &Stmt) -> Flow {
             for s in &g.nodes[k].succ {
                 out.extend(live_in[*s].iter().copied());
             }
-            let mut inn: std::collections::HashSet<VKey> = out.iter().filter(|v| !g.nodes[k].defs.contains(v)).copied().collect();
+            let mut inn: std::collections::HashSet<VKey> = out.iter().filter(|v| !kills[k].contains(v)).copied().collect();
             inn.extend(ue[k].iter().copied());
             if inn != live_in[k] || out != live_out[k] {
                 live_in[k] = inn;
@@ -11411,6 +11471,9 @@ thread_local! {
     pub static NAMED_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// The registers of parameters' register stand-ins (PSTAND).
     pub static PSTAND_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
+    /// (DBGUNSEQ) a temporary set inside an expression and a local read
+    /// before it in source order but not sequenced before it, with the text
+    pub static UNSEQ_PAIRS: std::cell::RefCell<Vec<(VKey, VKey, String)>> = Default::default();
     /// a pointer plus an index less a constant summed into a second
     /// scratch (PRIXK at rt 1): the sites made so far, those to be made the
     /// old way, and one that found no register (the function made again)
@@ -12021,6 +12084,82 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
             let mut ev = vec![];
             order(e, &mut ev);
+            // (each event's sequencing ancestors, as order() walks: the
+            // node and which part (&&, ||, a comma, ?:'s test, a local's
+            // stored value before its setting))
+            fn order_seq(e: &Expr, path: &mut Vec<(usize, u8)>, ev: &mut Vec<Vec<(usize, u8)>>) {
+                let id = e as *const Expr as usize;
+                let mut sub = |x: &Expr, part: u8, path: &mut Vec<(usize, u8)>, ev: &mut Vec<Vec<(usize, u8)>>| {
+                    path.push((id, part));
+                    order_seq(x, path, ev);
+                    path.pop();
+                };
+                match &e.kind {
+                    ExprKind::Var(_) => ev.push(path.clone()),
+                    ExprKind::Assign(op, l, r) => {
+                        if let ExprKind::Var(_) = &strip_casts(l).kind {
+                            if op.is_some() {
+                                path.push((id, 0));
+                                ev.push(path.clone());
+                                path.pop();
+                            }
+                            sub(r, 0, path, ev);
+                            path.push((id, 1));
+                            ev.push(path.clone());
+                            path.pop();
+                        } else {
+                            order_seq(l, path, ev);
+                            order_seq(r, path, ev);
+                        }
+                    }
+                    ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) | ExprKind::Comma(a, b) => {
+                        sub(a, 0, path, ev);
+                        sub(b, 1, path, ev);
+                    }
+                    // (a word's `~k op (..)` or `-k op (..)`, op + - & | ^, the
+                    // right calling nothing: the left made first, kept in a
+                    // scratch register (NOUNSEQUN; gold u6b u6_rx_discs2
+                    // `(~m1 & (.cse2 = u6_slots_lo & 0xF)) || ..`, .cse2 in m1's
+                    // register; runtime ag42_nm2_1, ag42_nm2_2))
+                    ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, a, b)
+                        if std::env::var("NOUNSEQUN").is_err() && e.ty.is_integer() && e.ty.size(&Default::default()) == 2
+                            && matches!(&strip_casts(a).kind, ExprKind::Un(UnOp::Not | UnOp::Neg, x) if matches!(strip_casts(x).kind, ExprKind::Var(_)))
+                            && { let mut c = false; crate::ast::walk_expr(b, &mut |y| c |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Builtin(..))); !c } => {
+                        sub(a, 0, path, ev);
+                        sub(b, 1, path, ev);
+                    }
+                    ExprKind::Bin(_, a, b) => {
+                        order_seq(a, path, ev);
+                        order_seq(b, path, ev);
+                    }
+                    ExprKind::Un(_, a) | ExprKind::IncDec(_, _, a) | ExprKind::Cast(a, _) | ExprKind::Deref(a) | ExprKind::Addr(a) | ExprKind::Member(a, ..) => order_seq(a, path, ev),
+                    ExprKind::Cond(a, b, c) => {
+                        sub(a, 0, path, ev);
+                        sub(b, 1, path, ev);
+                        sub(c, 1, path, ev);
+                    }
+                    ExprKind::Call(g, args) => {
+                        order_seq(g, path, ev);
+                        args.iter().for_each(|x| order_seq(x, path, ev));
+                    }
+                    ExprKind::Builtin(_, args) => args.iter().for_each(|x| order_seq(x, path, ev)),
+                    _ => {}
+                }
+            }
+            let mut evp = vec![];
+            order_seq(e, &mut vec![], &mut evp);
+            // (x's event sequenced before y's: their lowest sequencing
+            // ancestor in common has x in an earlier part)
+            let seq_before = |x: usize, y: usize| -> bool {
+                let (a, b) = (&evp[x], &evp[y]);
+                for (p, q) in a.iter().zip(b.iter()) {
+                    if p == q {
+                        continue;
+                    }
+                    return p.0 == q.0 && p.1 < q.1;
+                }
+                false
+            };
             // (a split local's copy read past a loop's setting: live with
             // what the setting sets before (cse_lsplit))
             for (i, (isdef, d)) in ev.iter().enumerate() {
@@ -12044,7 +12183,31 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // return x + y + k`, folded to one statement by x kept in A, y
             // given k's register; callgen c12214))
             let named = std::env::var("NOINNERNAMED").is_err();
+            let unseq = std::env::var("NOUNSEQ").is_err() && evp.len() == ev.len();
+            let dbgu = std::env::var("DBGUNSEQ").is_ok();
             for (i, (isdef, d)) in ev.iter().enumerate() {
+                // (any local set inside the expression: live with what the
+                // expression reads before it too, short of what is
+                // sequenced before it (its own value, the left of &&, ||,
+                // a comma, a ?:'s test), as code may make a later operand
+                // first: the right of `k + (x = g & 15)` made first put x
+                // in k's register, ADDW A, RW4 then reading x (NOUNSEQ;
+                // gold probe ag42_nm1 w0, c0: x apart from k); wrong code
+                // before)
+                if (unseq || dbgu && evp.len() == ev.len()) && *isdef && n.defs.contains(d) {
+                    for (j, (_, o)) in ev[..i].iter().enumerate() {
+                        if o != d && !seq_before(j, i) && live.iter().any(|v| vkey(v) == *o) {
+                            if dbgu {
+                                UNSEQ_PAIRS.with(|m| m.borrow_mut().push((*d, *o, sx(e))));
+                            }
+                            if !unseq {
+                                continue;
+                            }
+                            inter.insert((*d, *o));
+                            inter.insert((*o, *d));
+                        }
+                    }
+                }
                 if named && *isdef && n.defs.contains(d) && live.iter().any(|v| vkey(v) == *d && !v.borrow().name.starts_with('.')) {
                     for (od, o) in &ev[i + 1..] {
                         if o != d && !*od && live.iter().any(|v| vkey(v) == *o) {
@@ -15101,6 +15264,14 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let (Some(n), Some(r)) = (it.next(), it.next()) else { continue };
             if let Some(v) = live.iter().find(|v| &*v.borrow().name == n) {
                 if let Ok(r) = r.parse::<u8>() { out.insert(vkey(v), r); } else { out.remove(&vkey(v)); }
+            }
+        }
+    }
+    if std::env::var("DBGUNSEQ").is_ok() {
+        for (d, o, t) in UNSEQ_PAIRS.with(|m| std::mem::take(&mut *m.borrow_mut())) {
+            let nm = |k: &VKey| live.iter().find(|v| vkey(v) == *k).map(|v| format!("{}:{}", v.borrow().name, format!("{:?}", v.borrow().ty).chars().take(12).collect::<String>())).unwrap_or_default();
+            if !inter.contains(&(d, o)) {
+                eprintln!("UNSEQ{} {} {} {:?} {:?} | {}", if out.get(&d).is_some() && out.get(&d) == out.get(&o) { " SAME" } else { "" }, nm(&d), nm(&o), out.get(&d), out.get(&o), t);
             }
         }
     }
