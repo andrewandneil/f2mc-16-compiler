@@ -161,6 +161,23 @@ while (x > 0) { x -= 2; g++; }
   steps differently from -O 4 up). Found by the -O 3 unrolling work,
   2026-12-31; probe pa9 ag9_o.
 
+### 15. A byte element's compound assignment with a call reads the index twice (-K SIZE)
+
+```c
+unsigned char ba[8]; unsigned int uw;
+void a6(void) { ba[uw] |= gf(); }   /* gf() may change uw */
+```
+
+- **Wrong:** at -K SIZE the original reads `ba[uw]` before the call, then
+  reads `uw` again after it to make the address it stores to. If `gf()`
+  changes `uw`, the value of one element, or-ed with `gf()`, is stored into
+  another. At -O 1 the original keeps the index in RW0 across the call.
+- **Right:** one address for the read and the store, as at -O 1.
+- **Ours:** correct; we keep the index at -K SIZE too, so these functions
+  differ from the original there. Found 2026-12-31 by the single-subscript
+  compound operations work; probes pa19 ag19_a a6, ag19_b bbwo, bbws,
+  ag19_c c5, c9.
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

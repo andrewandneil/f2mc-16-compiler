@@ -365,28 +365,58 @@ pub fn index_plus(body: &mut Stmt, md: &Model) {
         }
     }));
     let twice: std::collections::HashSet<String> = if std::env::var("NOIXPLUS2").is_err() { seen.into_iter().filter(|(_, n)| *n >= 2).map(|(k, _)| k).collect() } else { Default::default() };
+    // (-O 1 up, in a loop's body: a pointer's constant kept a
+    // displacement, `(p + x * k) + c` (NOPXLOOP; gold probes pa16 ag16_r,
+    // ag16_s s2, s3, s5-s8, pa15 ag15_r r3))
+    let mut lexp: std::collections::HashSet<usize> = Default::default();
+    if std::env::var("NOPXLOOP").is_err() {
+        fn walk(s: &Stmt, inl: bool, out: &mut std::collections::HashSet<usize>) {
+            let mut add = |e: &Expr, out: &mut std::collections::HashSet<usize>| if inl { out.insert(e as *const Expr as usize); };
+            match s {
+                Stmt::Expr(e) => add(e, out),
+                Stmt::Return(Some(e), _) => add(e, out),
+                Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, inl, out)),
+                Stmt::If(c, a, b, _) => {
+                    add(c, out);
+                    walk(a, inl, out);
+                    if let Some(b) = b {
+                        walk(b, inl, out);
+                    }
+                }
+                Stmt::Switch(c, b, _) => {
+                    add(c, out);
+                    walk(b, inl, out);
+                }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => walk(b, true, out),
+                _ => {}
+            }
+        }
+        walk(body, false, &mut lexp);
+    }
     stmt_exprs_mut(body, &mut |e| {
+        let inl = lexp.contains(&(e as *const Expr as usize));
         walk_mut(e, &mut |x| {
             // (only an element read or written: an address as a value,
             // `&tab[i + 1]`, matched already, and the store beside it
             // shares the row (NOIXPLUSA; corpus af.c rds_decoder_init))
             if std::env::var("NOIXPLUSA").is_err() {
                 if let ExprKind::Deref(p) = &mut x.kind {
-                    ix_plus(p, md, &twice);
+                    ix_plus(p, md, &twice, inl);
                 }
             } else {
-                ix_plus(x, md, &twice);
+                ix_plus(x, md, &twice, inl);
             }
             false
         })
     });
 }
 
-fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>) {
+fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>, inl: bool) {
     let fx = far_any(x, md);
     // (`&p[x] + c` with p a pointer in a variable likewise:
     // `p + (x * k + c)` (NOIXPLUSP; gold u69 mj.c j6))
-    if std::env::var("NOIXPLUSP").is_err() {
+    // (not in a loop's body (NOPXLOOP))
+    if std::env::var("NOIXPLUSP").is_err() && !inl {
         if let ExprKind::Bin(BinOp::Add, a, c) = &mut x.kind {
             if let (ExprKind::Bin(BinOp::Add, base, m), ExprKind::Const(_)) = (&mut a.kind, &strip(c).kind) {
                 let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
@@ -423,7 +453,7 @@ fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>) 
     // (a pointer in a variable: the constant added to the scaled index,
     // then the pointer (NOIXPLUSP; gold u69 mk.c k6, mj.c j6))
     let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
-    if !sym && std::env::var("NOIXPLUSP").is_err() {
+    if !sym && std::env::var("NOIXPLUSP").is_err() && !inl {
         let ix2 = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), Box::new(off)), ty: mty, line };
         **m = ix2;
         return;

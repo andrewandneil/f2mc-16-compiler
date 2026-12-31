@@ -5186,3 +5186,246 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   `while (g) { h(); while (1) h(); }` gold one label fewer (ag14_e 2,
   3); `if (g) h(); while (1) h();` gold merges the if's label into the
   loop's top (ag14_d 5); if-else arms both `while (1)` (ag14_d 0).
+- -O 1 up: the open items of the entry above (pa16). A compound
+  assignment on a two-subscript element outside a loop is worked like one
+  subscript, the summed index in RW0, `MOVEA RW1, @RW0+_a` (NORSUMSYM;
+  the old Q_ROWSUM hold of `#_a` stays for -O 0 and loops, probes ag16_a
+  f1-f20, ag15_a s3, ag15_b c2). Seen beside it, true of one subscript
+  too: `x -= y` with y simple reads y after the element, `SUBW A`, a word
+  under a cast as the operand (NOIXSUBS, NOIXSUBM; ag16_c h1-h5, ag16_d);
+  a byte's postfix `x++` at a summed index as `+= 1` (NOIXBINCX; h10,
+  h12, h13); the index sum's left kept in the index register, `ADDW RW0,
+  A`, not a leaf's RW4 (NOIXT4; ag16_e e1). A frame element's sum kept in
+  RW4 the same, `ADDW RW4, A` before `MOVEA A, @RW3+d` (NOT4HELD; ag16_f
+  d1, d3, d5, ag15_c d18). In a loop's body index_plus leaves a
+  pointer's constant a displacement, `(p + x*k) + c`, `@RW5+6` (NOPXLOOP;
+  ag16_s, ag16_r, ag15_r r3). A local pointer set once to a static's
+  address and read in no loop is put in as a variable index's base too
+  (NOLCIXBASE; ag16_t, ag16_q; t4, in a loop, keeps it in RW2); one set
+  to the address plus constants (`&sv[1]`) only when read once, there as
+  that base (NOLCSYMK; ag16_u, ag16_p; not u1 `*q`, u8, v1-v6, two
+  reads); a constant on the index then joins the symbol's, `#_sv+13`.
+  A pointer in memory (frame or static) at a summed index, `p[i+j] +=
+  2`, `p->m[j] += 2` (gold: the index into RW0, the pointer read and
+  added each time, `MOVW A, @RW3+6; ADDW A, RW0`; ag16_w, ag16_d k1, k9,
+  ag16_x, ag15_p p13) was tried as NOIXPMEM and taken out again: it gave
+  wrong code (gate sets mg m57 -K SIZE, mgd m370 and m399 at -O 1 up,
+  MEDIUM; in m399 the loaded value was put in RW4, the register holding
+  the index, and the next `ADDW A, RW4` used it as the index). No ext
+  function had changed with it. Left as a lead, with: d6 (gold drops a
+  dead local array store), ag16_c h6/h15 (a loop-invariant element
+  address hoisted), ag16_w w1/w7, ag16_r/s loops allocator-only, byte
+  `a + b` returned as `ADD A, mem` (v3, v5).
+- Indexed stores with the index in a register (pa18). NOPSIX (-O 1 up):
+  a parameter's register stand-in (PSTAND, a `.cse` by name) is not a
+  kept common index: a constant stored at it is not addressed first
+  (ix_cse), and at -O 1 the dead-index passes (dead_index_movea,
+  dead_index_any) leave `MOV @RWn+sym, A` as for a named local, where we
+  made `MOVEA RWn, @RWn+sym` (ag18_a f1, f4, f6, f7, f10, ag18_c c1, c2,
+  c4, c6, c7, ag18_t t2-t4; pa12 ag12_rl3 f3). NODXNMHI: the same at -O 3
+  up, and dead_index_movea's named-local exemption widened from -O 1
+  (ag18_d d1, d2; a named local is still taken by dead_index_any: corpus
+  tuner.c tuner_pty_preset_store at -O 3). NOSTEPAFT (-O 4, -K SIZE, -K
+  SPEED): `a[i++] = v` and `x = a[i++]`, i a word local or parameter
+  (not a byte, not global, address not taken), byte or scaled index, the
+  step not in a call's argument: no `~pi` copy, the statement through i
+  as it is, the step after it (`MOV @RW0+_b, A; INCW RW0`; ag18_p p1, p2,
+  p7, p8, p11, p13, ag18_q q6, q7, q9, q10; pa12 ag12_rl, ag12_rl3; ext
+  uart.c receive_line 28 to 22 lines off, variahw.c hex_convert). -O 3
+  still copies (gold too). Left: a byte i still copied at -O 4 (gold
+  too, ag18_p p12); the step in a call's argument (gold: after the
+  argument, before the call, ag18_r r1) and in an if's test (gold: after
+  the load, before the branch, ag18_q q4); a parameter index given RW4
+  where gold has RW0 (allocator: ag18_p p3, p4, ag18_q q2, q3, q8); at
+  -O 4 a `do .. while (1)` left by break keeps its closing line after
+  the jump back (receive_line, ag12_rl f2: `._LINE 0, 24` after BRA);
+  `b[i + j]` twice not kept as a common value (ag18_c c3); `b[i + 1]`
+  after `b[i]` (i a named local) through MOVEA where gold stores `@RW0+
+  _b+1` (ag18_d d3); a frame array's dead `~pi` copy register not reused
+  for the address (ag18_a f9); unrolled loops with a call (ag18_p p10,
+  ag18_q q1).
+- -O 3 label numbering, continued (pa17). NOAND3N (-O 3 up): a while
+  whose test is a plain chain of three or more tests, all && or all ||,
+  takes its first-pass labels as the late pass will (the owed count
+  measured, taken at the next function or before the late pass);
+  NOCHPRE: late, the guard's and the bottom copy's node labels numbered
+  ahead of the loop's own; NOSPAREROT: a byte or memory second
+  operand's spare label numbered after the node labels (rotation);
+  NOINC2DUP: a word or long post-step in the second test takes one
+  label more in each copy (ag17_n, ag17_p-ag17_y; ext global.c
+  CAN0/1/2_SendMessage_R exact at -O 3, -O 4, -K SPEED). NOSTEP3RD
+  (-O 1 up): a post-step past a chain's second test takes no label.
+  NOCSRETX (-O 3 up, late): a case or default that only returns takes
+  no number of its own after a jump; when labels after it are in use,
+  the exit is numbered after them (ag17_h 0-4, 7; with none, ext
+  bootp.c bootpc_run, the exit kept where it was). NOIFMAPCS: an if's
+  renumbering renames the cases' labels too (ag17_i 6). NOCSFALLN (-O 1
+  up): a case that only breaks, fallen into from code (not from a jump
+  table), puts its line just before the next case's label, after that
+  case's own line (ag17_k, ag17_l at -O 1, -O 3, -O 4, -K SIZE, ag17_m;
+  a jump table before it: ext tcp.c tcp_poll keeps its place).
+  NOAWLMRG (-O 3 up): a `while (1)` or `for (;;)` right after an if's
+  end label, only its own lines between, takes that label into its top
+  and the lines go (ag17_o, ag17_p 0, 2, 3, 5, ag17_q2 4; all on one
+  line it is left, ag17_o 2). Ext ObrCmd_R in global.c is 24 lines
+  worse at -O 3, -O 4, -K SPEED: a code-diff function whose earlier
+  +1 (parse_cmd's for loop, hoisted, two tests) an old -6 offset used
+  to hide. Left: a constant store just before `while (1)` goes after
+  the loop's lines in gold, the lines at a block start then one
+  (ag17_p 1, ag17_q2 1, 2); `while (1)` with a continue (gold one label
+  fewer, `h(); continue;` two more; its line records differ too);
+  mixed chains `g && (g2 || g3)`, `(g && g2) || g3`; `while (g && g2
+  && g3) { if (g4) break; h(); }` (ag17_y 5); the one-line forms of
+  ag17_o.
+- Wrong code, -O 3 up (NOUCSPAN): an unrolled loop's counter (`.uc`)
+  was given the same register as a `~pi` copy in the loop body. The tree
+  still holds the original test, so liveness saw the counter read only by
+  its own step and dead after its setting; nothing interfered with it.
+  The counter now interferes with every variable set or live from its
+  setting to its last step. Found by csh13 t1, `for (k = 0; k < n; k++) {
+  b[i++] = v + k; wv[i++] = k * 300; }` at -O 3 (RW6 both the counter
+  and `i`'s copy). Gold uses RW4 for the copy and RW6 for the counter.
+- Byte elements at a register index plus a constant, kept index sums
+  (pa20). NOKSYMOUT (-O 1 up): `b[i + k]`, i a local or parameter in a
+  register, k > 0, outside a loop: the constant folded into the symbol,
+  `MOV @RW0+_b+1, A`, where we made `MOVEA RW1, @RW0+_b` and `@RW1+1`; in
+  a loop gold keeps the MOVEA (ag20_a a1, a3, a7-a10, ag20_c c3, c9;
+  loops c1, c5, c7, c10; pa18 ag18_d d3). NOIXNEGK: `b[i - k]` with i a
+  named local's register: no MOVEA, `MOVW A, RW0; MOVN A, #k; SUBW A;
+  ADDW A, #_b` (a word's in a loop or not, a byte's outside loops; a
+  byte's in a loop keeps `@RW1+-1`: ag20_f h1, h2, h4, ag20_j n1-n5,
+  corpus lcd.c lcd_send_text). NOCSEIJ (cse_bsum): the sum of two locals
+  or parameters never written, a byte element's index at least once,
+  reached twice or more (either order, also as a plain value): kept in a
+  `.cse` set at its first use (ag20_g g1, g5, g7, g9-g12, pa18 ag18_c
+  c3). NOBSUMST: a store at that kept sum outside loops, the address made
+  first whatever the value short of a call (`MOVEA RW1, @RW0+_b; MOV A,
+  _g; MOV @RW1, A`, ag20_i m1-m4). No ext function changed at any level.
+  Left: a call's value stored there (gold keeps the value in RW1, the
+  address in RW4, m5); loads at the kept sum (gold gives it RW4 and adds
+  the symbol, g2: allocator); `b[i + 1]` twice and a sum of two written
+  locals (gold keeps i + 1 / folds it into j's register, a12, g3, g4); a
+  local set from a call and read once at `b[i + k]`, `w[i]`, `b[i + j]`
+  (gold carries it in A, the address made there: ag20_e f3, f4, f6, f7,
+  ag20_a a2, ag20_c c3, c4); `(&b[1])[i]` still MOVEA (ag20_b b1); `g =
+  i` right after `i = x()` reloads A from the register in gold (ag20_b,
+  ag20_d e2). Item 3 (a frame array's address made in place in a dying
+  index register, pa18 ag18_a f9, ag20_h, ag20_k): gold picks the
+  address temporary's register as its allocator would (in place in the
+  dying index in k4, p6, the ~pi copy in f9/k1, but RW4 in p4 with
+  another register local live, a new pushed RW1 in p1): left to the
+  allocator.
+- Single-subscript compound operations (pa19 ag19_a-ag19_m; pa8 d20, d24,
+  f19). Wrong code fixed: `ba[um] op= f()` at -O 1 up (byte_call_store's
+  late form) read the element at the index before the call and stored it
+  at the index read again after it; a wanted value (`un = (ba[um] |=
+  f())`, `uw = (wa[um] -= gw())`) was read once more after the store, at
+  every level; a frame array at a byte index after a call did not
+  assemble (`ADDW A, #@RW3+-4`, NOBCFRB). Gold keeps the index: NOIXCKEEP
+  (-O 1 to -O 3, -K SIZE; NOKEEPO0 the same at -O 0), `sym[i] op= r` with
+  r calling, a byte or word element (members too): the index into RW0,
+  the element read into RW1 (a byte at displacement 0 at the address
+  summed again from the variable), r made, `MOVEA RW0, @RW0+sym` after
+  it; a call alone the right side: kept in RW4, `MOVW A, RW1; op A, RW4`
+  (shifts `LSLW A, R0`, unsigned `*` MULUW); a wanted value: r then `op
+  A, RW1` (a word's `op RW1, A`), a byte's ZEXT/EXT, kept in RW1 over the
+  store. A byte at displacement 0 whose index a call cannot change (a
+  parameter or local, address not taken) keeps byte_call_store's late
+  form (NOBCKEEPIX marks the rest; NOBCKSZ: so at -K SIZE too; NOIXCLATE:
+  its wanted value, ag19_c c10). NOIXDIVT: a byte `sym[i] /= r`, `%=`
+  (i, r plain): the element read at the summed address, DIVW/MODW, the
+  quotient in RW0, the address summed again into RW1; an unsigned word
+  divisor `MOVW RW1, r; ZEXTW; DIVUW` with the address kept in RW0 first.
+  NOUPOW2 (every level): an unsigned word `x %= 2^n` as `x &= 2^n - 1`,
+  `x /= 2^n` as `x >>= n` (was DIVUW). NOCEVSTEP: NOELVAL's region, the
+  element itself stepped (`if (ia[i] > 0) ia[i]--;`, `op= r`) as `x =
+  .cev op r` (ag10_d p3, ag19_l; left: the allocator's order of .cev
+  against the index). NOIFIXMEM: a near pointer element at a `.cse`
+  scaled index set in an if's test is a memory operand `@RWn+sym`, so a
+  store through it is the value, then `MOVW A, @RW0+_tm; MOVW @AL, AH`
+  (ag10_d p1, p4, p8, ag19_l l16-l20, ag19_m m5-m12). Gold bug (for
+  docs/ORIGINAL-BUGS.md): at -K SIZE only, `ba[uw] op= f()` with uw a
+  global word reads uw again after the call (ag19_a a6, ag19_b bbw*,
+  ag19_c c5, c9); ours keeps the index (as gold at -O 1). Left: pointer
+  bases `pb[um] op= f()`, `p[um]` (ag19_a a19, a20, a25) and long
+  elements (a15) (ours right, another form); a register index (ag19_b
+  bbl*); byte shifts at a parameter index (ag19_h h1, h2); a call inside
+  a larger right side (h12, h16, h17); plain stores `ba[um] = f()` at -O 1
+  (gold the index first, ag19_d); `wa[um] /= vw` wanted (ag19_j j18),
+  long `/=` (j19); a frame or pointer base `/=` (ag19_k k3, k4); `%=
+  256` (k6); the statement-level `.cse` pointer register reuse (ag19_m
+  m1-m4, ag19_l l21).
+- Wrong code, -O 1 up (NOARGRT): a call's argument kept in a register
+  before the pushes (another argument calling) was left in another
+  register than the one planned when its evaluation lowered rt (a near
+  element's address in RW2), and the planned one was pushed. Seen in
+  miscgen ms70 m19056 f2 and m18974 (SMALL and MEDIUM): `isum(4, u.w &
+  0x3FFF, gi[k % 6], (tab[k & 3].f.a & 0x1FFF) + (gi[k % 6] & 0x1FFF),
+  isum(1, gi[t % 6]))`, the sum built in RW2, RW4 (then RW7, by NOHELD7)
+  pushed: `k & 3`. The value is now copied to the planned register. It
+  was already in master before this round (it shows only after the first
+  attempt runs out of registers and the function is made again).
+- NOAWLMBRA (-O 3 up): NOAWLMRG's merge of an if's end label into a
+  following `while (1)` / `for (;;)` top not made when the code before
+  the label ends in a jump (the if's arm returns): gold keeps the label
+  and its lines (mod kernel.c msg_idle, lost at -O 3, -O 4 and -K SPEED
+  with NOAWLMRG). pa17's probes are the same either way.
+- A call's value carried in A into an element's index, a narrowed
+  register store's reload, `b[i + k]` kept (pa22). NOFWDGIX (-O 1 up,
+  first_leaf): a file-level array's or a near pointer's element at a
+  computed index (`b[i + k]`, `b[i - k]`, `b[i + j]`, `b[i + gw]`, `w[i]`,
+  `w[i + k]`, `L[i]`, `p[i + 1]`, not a plain `b[i]`): the index first, so
+  a local set from a call and read once there stays in A (`CALLP _x; ADDW
+  A, #_b+1; MOV A, @A`); stores too when the value has no call
+  (NOFWDGIXST). NOFWDGIXOP: such an element as a file-level word's
+  compound operand (`gw -= w[i]`), with a file-level word or constant
+  (`gw = gw + w[i]`, `w[i] - gw`, `w[i] * 3`, `if (w[i] < gw)`), negated
+  or complemented (ag20_e f3, f4, f6, f7, ag20_a a2, ag20_c c3, c4, ag22_b,
+  ag22_c). NORLNARB: `g = i`, g a file-level byte, i a word register
+  variable: the reload `MOVW A, RWn` after `MOVW RWn, A` kept (ag20_d e2,
+  ag20_b b4, b5, ag22_d, ag22_e; not a member's or an element's store, e2,
+  e3). NOCSEIK (cse_bk): a never-written local or parameter plus or minus a
+  constant, a byte element's index at least once, reached twice or more,
+  all in the function's own straight-line statements: kept as `.cse`, the
+  elements `*(&b + .cse)` (ag22_f k1, k3, k6-k8, k10, k11, k15, ag20_g g3;
+  not two constants k4, written k9, in an arm k12, a loop k16). Wrong code
+  found on the way and fixed: in LARGE/COMPACT the kept word was added to a
+  far array's address as a long without extension; far arrays are left
+  out. No ext function changed at any level. Left: a12 (i set from a call,
+  read twice: gold keeps i + 1 and carries i in A); byte compound
+  `g += b[i + 1]` (gold loads g into RW1 first); `w[i + 1]` twice (gold
+  keeps `i * 2 + 2`, k5); two loads (k2, RW4); `(&b[1])[i]`, `*(b + 1 + i)`
+  (b1-b3, b6); `g2 = i` after `g = i` (gold ZEXT, d7); a frame array's
+  `a[i + 1]` (ag22_b f15); one-line pairs at -O 3 (line heuristics).
+- -O 3 label numbering, continued (pa21). NOGUCNEST (-O 3 up): in a
+  rotated loop's guard copy whose test is joined by && or ||, a
+  constant compared with a widened byte keeps its widening (the
+  compare made as words), as gold does; one label fewer (ag21_b, ag21_c
+  3-8, 10; ext global.c and Terminal.c parse_cmd, ServiceBootloadUpd,
+  conv_hex_R, wait_mks_R, StrHexToLong_R, write_MHX_com_R much closer).
+  `while (1)` or `for (;;)` late: NOAWLCNT, a loop left by one break
+  but with a continue is made late as before; NOAWCLAB, a loop with a
+  break or a continue of its own (a break-only one not inside another
+  loop, NOAWCLNEST, ag21_q) numbers its breaks' end after the body, a
+  continue's label just before it, with no other labels after the body
+  nor a break's label mid-if (ag21_f 0-11, ag21_h 0-7, ag21_m 0-5);
+  NOAWCLINE, its line records: the loop's line before the jump back and
+  the continue's own after it, a bare `if (c) continue;` arm marked so
+  its line goes with the jump when the test is turned to jump back
+  (kept after a bit test, corpus main.c), the pre-top line kept when
+  code comes before the loop (ag21_o). NOAWLMALIAS fixes a wrong
+  branch: a label merged into a `while (1)` top by NOAWLMRG was still
+  the target of an enclosing for loop's jump back, made later, and
+  was never placed (ag21_q: `for (..) { while (1) { h(); if (g)
+  break; } }`); such jumps now go to the top. Ext ObrCmd in
+  bootloader.c is 5 lines worse at -O 3 (3 at -O 4, -K SPEED) and
+  ObrCmd_R in global.c 3: code-diff functions whose label offset
+  moved, bootloader.c having an independent -16 first-pass deficit in
+  its late functions fwait, erase and write. Left: write_MHX_com_R +1;
+  ObrCmd_R's CMD_READ case (`while (1)` in a for, its line 1368
+  repeated); gold dropping an `if (g) continue;` whose two outcomes
+  meet (ag21_f 6, ag21_d 2); dead code kept after a `while (1)` with a
+  continue (ag21_e 2); a continue inside a switch (ag21_i 7); `while
+  (g)` with break or continue arms in an if/else (ag21_i 0-3, ag21_j
+  2, 3, 6); the missing `._LINE` of a while's closing brace after a
+  nested break (ag21_q); the mixed chains (item 3), not started.
