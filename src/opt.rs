@@ -3709,7 +3709,9 @@ fn cond_temp(s: &mut Stmt) {
     // h1, lh2 h5; ext GLOBAL.C GetError))
     if let Stmt::If(c, ..) = s {
         let lvl = OPT_LEVEL.with(|o| o.get());
-        let hit = lvl >= 1 && lvl < 3 && std::env::var("NOCONDIF").is_err() && matches!(&c.kind, ExprKind::Bin(op, x, k) if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) && const_val(k).is_some()
+        // (-O 3 up and -K SIZE too (NOCIFHI; gold probe pa12 ag12_ge f1-f3,
+        // -O 3, -O 4, -K SIZE, -K SPEED))
+        let hit = lvl >= 1 && (lvl < 3 || std::env::var("NOCIFHI").is_err()) && std::env::var("NOCONDIF").is_err() && matches!(&c.kind, ExprKind::Bin(op, x, k) if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) && const_val(k).is_some()
             && matches!(&strip_casts(x).kind, ExprKind::Cond(..)) && strip_casts(x).ty.is_integer() && strip_casts(x).ty.size(&Default::default()) <= 2);
         if hit {
             let line = c.line;
@@ -13494,7 +13496,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // weighing as much: RW0 and RW1 theirs, the long none (NOLPSTWO;
             // gold probe p8 qd2 k1-k4, qd3 l1 with one; ext bootloader.c
             // CAN_buffer_))
-            let clash = clash || std::env::var("NOLPSTWO").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && PSTAND.with(|m| m.borrow().contains(&k)) && {
+            // (-O 3 up and -K SIZE too (NOLP2HI; gold probe pa12 ag12_af f1,
+            // ext arp.c arp_find))
+            let clash = clash || std::env::var("NOLPSTWO").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) > 1 && std::env::var("NOLP2HI").is_err()) && PSTAND.with(|m| m.borrow().contains(&k)) && {
                 let wk = w.get(&k).copied().unwrap_or(0);
                 live.iter().filter(|x| { let xk = vkey(x); xk != k && (PSTAND.with(|m| m.borrow().contains(&xk)) || std::env::var("NOLPSTWOL").is_err() && !x.borrow().name.starts_with('.') && !x.borrow().param) && x.borrow().ty.size(&Default::default()) <= 2 && w.get(&xk).copied().unwrap_or(0) >= wk && inter.contains(&(k, xk)) }).count() >= 2
             };
@@ -13507,7 +13511,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (not in a function with calls, the long live over none
             // (NOLRANKCALL; gold probe p8 qc7 a1 vs a2, ext ip.c
             // ip_checksum_buf))
-            let lrcall = std::env::var("NOLRANKCALL").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && fl.nodes.iter().any(|n| n.call) && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k) && !n.defs.contains(&k))
+            // (-K SIZE too, not -O 3 or -O 4 (NOLRCHI; gold probe pa12 ag12_cs
+            // f1; ext ip.c ip_checksum at -O 3, ip_checksum_buf at -O 4 not so))
+            let lrcall = std::env::var("NOLRANKCALL").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOLRCHI").is_err()) && fl.nodes.iter().any(|n| n.call) && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k) && !n.defs.contains(&k))
                 // (a running sum in the loop, `temp += dat` (not util.c
                 // putBIN_lword's shifted bit))
                 && fl.nodes.iter().any(|n| n.depth >= 1 && n.expr.map_or(false, |e| matches!(&unsafe { &*e }.kind, ExprKind::Assign(Some(BinOp::Add), l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k))));
@@ -13545,7 +13551,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (ranked out of RL0 but never shifted itself and live over no
             // call: RL2, RL0 left to the words (NOLRANKRL2; ext util.c
             // putBIN_lword `bit = 1UL << (n - 1)`, gold probe p8 qe))
-            if !out.contains_key(&k) && !clash1 && !lps && std::env::var("NOLRANKRL2").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fptr && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
+            // (-O 3 up and -K SIZE too (NOLRKHI; gold probe pa12 ag12_pb f1))
+            if !out.contains_key(&k) && !clash1 && !lps && std::env::var("NOLRANKRL2").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) > 1 && std::env::var("NOLRKHI").is_err()) && !fptr && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
                 && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k))
                 && !fl.nodes.iter().any(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| h |= match &y.kind {
                     ExprKind::Assign(Some(_), l, _) => matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k),
@@ -18135,6 +18142,82 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
+thread_local! {
+    /// The functions made again without NOSCLOOP's rule, the registers not
+    /// doing for them with it (NOSCLRETRY).
+    pub static SCLOOP_OFF: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// The current function one of them.
+    pub static SCLOOP_NO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// As stmt_exprs_mut, with the loops each expression is in (outermost
+/// first, numbered in walk order).
+fn stmt_exprs_loops_mut(s: &mut Stmt, path: &mut Vec<usize>, nl: &mut usize, f: &mut dyn FnMut(&mut Expr, &[usize])) {
+    match s {
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => f(e, path),
+        Stmt::Block(v, ..) => v.iter_mut().for_each(|x| stmt_exprs_loops_mut(x, path, nl, f)),
+        Stmt::If(c, a, b, _) => {
+            f(c, path);
+            stmt_exprs_loops_mut(a, path, nl, f);
+            if let Some(b) = b {
+                stmt_exprs_loops_mut(b, path, nl, f);
+            }
+        }
+        // (a loop's test and step taken as outside it (NOSCLTEST; ext
+        // https_callbacks.c https_loadbuffer))
+        Stmt::While(c, b, ..) => {
+            let t = std::env::var("NOSCLTEST").is_err();
+            if t { f(c, path); }
+            *nl += 1;
+            path.push(*nl);
+            if !t { f(c, path); }
+            stmt_exprs_loops_mut(b, path, nl, f);
+            path.pop();
+        }
+        Stmt::DoWhile(b, c, ..) => {
+            let t = std::env::var("NOSCLTEST").is_err();
+            *nl += 1;
+            path.push(*nl);
+            stmt_exprs_loops_mut(b, path, nl, f);
+            if !t { f(c, path); }
+            path.pop();
+            if t { f(c, path); }
+        }
+        Stmt::For(i, c, st, b, ..) => {
+            let t = std::env::var("NOSCLTEST").is_err();
+            if let Some(i) = i {
+                f(i, path);
+            }
+            if t {
+                if let Some(c) = c {
+                    f(c, path);
+                }
+            }
+            *nl += 1;
+            path.push(*nl);
+            if !t {
+                if let Some(c) = c {
+                    f(c, path);
+                }
+            }
+            if let Some(st) = st {
+                f(st, path);
+            }
+            stmt_exprs_loops_mut(b, path, nl, f);
+            path.pop();
+        }
+        Stmt::Switch(e, b, _) => {
+            f(e, path);
+            stmt_exprs_loops_mut(b, path, nl, f);
+        }
+        Stmt::Decl(v, _) => {
+            if let Some(Init::Expr(e)) = &mut v.borrow_mut().init {
+                f(e, path);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A frame array's address as a value (not under a dereference).
 fn frame_addr(e: &Expr) -> Option<VKey> {
     if let ExprKind::Addr(x) = &e.kind {
@@ -19165,14 +19248,20 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
             }
         }
     }
-    let mut n: Vec<((VKey, i64, bool), usize, Expr)> = vec![];
-    stmt_exprs_mut(body, &mut |e| {
+    // (-O 4 and -K SIZE: not reused within a loop the first one is not in,
+    // the scaled index made again there (NOSCLOOP; gold probe pa12 ag12_mr4
+    // h1, h3, ag12_mr f1, f2; ext nmtMaster.c masterReadNodeState); not in
+    // a function the registers then did not do for (SCLOOP_OFF))
+    let scloop = OPT_LEVEL.with(|l| l.get()) >= 4 && std::env::var("NOSCLOOP").is_err() && !SCLOOP_NO.with(|c| c.get());
+    // (each key's finds: the expression and the loops it is in)
+    let mut n: Vec<((VKey, i64, bool), Vec<(Expr, Vec<usize>)>)> = vec![];
+    stmt_exprs_loops_mut(body, &mut vec![], &mut 0, &mut |e, path| {
         walk_mut(e, &mut |x| {
             if let Some(k) = key_of(x) {
                 if !written.contains(&k.0) {
                     match n.iter_mut().find(|y| y.0 == k) {
-                        Some(y) => y.1 += 1,
-                        None => n.push((k, 1, x.clone())),
+                        Some(y) => y.1.push((x.clone(), path.to_vec())),
+                        None => n.push((k, vec![(x.clone(), path.to_vec())])),
                     }
                     return true;
                 }
@@ -19184,10 +19273,36 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("NOSCREV").is_err() && OPT_LEVEL.with(|l| l.get()) >= 4 {
         n.reverse();
     }
-    for (k, c, a) in n {
+    // (the finds kept together: all of them; with NOSCLOOP's rule the first
+    // left and those not in a loop it is not in, then so again with the
+    // rest, a loop's own kept in it (NOSCLGRP; ext https_callbacks.c
+    // https_loadbuffer))
+    let mut groups: Vec<((VKey, i64, bool), Vec<usize>, Expr, usize)> = vec![];
+    for (k, f) in &n {
+        if !scloop {
+            groups.push((*k, (0..f.len()).collect(), f[0].0.clone(), f.len()));
+            continue;
+        }
+        let mut left: Vec<usize> = (0..f.len()).collect();
+        while let Some(&j) = left.first() {
+            let p0 = &f[j].1;
+            let g: Vec<usize> = left.iter().copied().filter(|&m| p0.starts_with(&f[m].1)).collect();
+            left.retain(|m| !g.contains(m));
+            groups.push((*k, g, f[j].0.clone(), f.len()));
+            if std::env::var("NOSCLGRP").is_ok() {
+                break;
+            }
+        }
+    }
+    // (each key's finds already replaced)
+    let mut taken: Vec<((VKey, i64, bool), Vec<usize>)> = vec![];
+    for (k, g, a, total) in groups {
+        let c = g.len();
         if c < 2 {
             continue;
         }
+        let gone: Vec<usize> = taken.iter().find(|y| y.0 == k).map(|y| y.1.clone()).unwrap_or_default();
+        let rest: Vec<usize> = (0..total).filter(|i| !gone.contains(i)).collect();
         let ExprKind::Var(av) = &strip_casts(match &a.kind { ExprKind::Bin(_, x, _) => x, _ => unreachable!() }).kind else { continue };
         let b = av.borrow();
         let t = Var {
@@ -19215,12 +19330,16 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
         let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         let mut b2 = body.clone();
+        let mut at = 0usize;
         stmt_exprs_mut(&mut b2, &mut |e| {
             walk_mut(e, &mut |x| {
                 if key_of(x) == Some(k) {
-                    let line = x.line;
-                    *x = tvar.clone();
-                    x.line = line;
+                    if rest.get(at).map_or(false, |i| g.contains(i)) {
+                        let line = x.line;
+                        *x = tvar.clone();
+                        x.line = line;
+                    }
+                    at += 1;
                     return true;
                 }
                 false
@@ -19229,6 +19348,10 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(a.clone())), ty: a.ty.clone(), line: a.line };
         if insert_first_cond(&mut b2, &tv, &set) {
             *body = b2;
+            match taken.iter_mut().find(|y| y.0 == k) {
+                Some(y) => y.1.extend(g.iter().copied()),
+                None => taken.push((k, g.clone())),
+            }
             if FLD_T.with(|m| !m.borrow().is_empty()) {
                 FLD_S.with(|m| m.borrow_mut().push(vkey(&tv)));
             }
@@ -22003,6 +22126,9 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
     fn gl_ok() -> bool {
         std::env::var("CSBG").is_ok()
     }
+    fn csb_loop() -> bool {
+        OPT_LEVEL.with(|l| l.get()) >= 4 && std::env::var("NOCSBXLP").is_err() && !SCLOOP_NO.with(|c| c.get())
+    }
     fn writes(e: &Expr, k: VKey) -> bool {
         let mut w = false;
         crate::ast::walk_expr(e, &mut |x| {
@@ -22069,7 +22195,11 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     if !wrote && j < v.len() && std::env::var("NOCSBXIF").is_err() && matches!(v[j], Stmt::If(..)) {
                         let mut w = false;
                         let mut c = 0;
-                        each_expr(&v[j], &mut |e| { w |= writes3(e, k); crate::ast::walk_expr(e, &mut |y| c += (key3_off(y).map(|z| z.0) == Some(k)) as usize); });
+                        // (-O 4 and -K SIZE: not those in a loop there, as
+                        // in cse_scaled (NOCSBXLP; gold probe pa12 ag12_mr
+                        // f1, f2))
+                        let mut vj = v[j].clone();
+                        stmt_exprs_loops_mut(&mut vj, &mut vec![], &mut 0, &mut |e, path| { w |= writes3(e, k); if !csb_loop() || path.is_empty() { crate::ast::walk_expr(e, &mut |y| c += (key3_off(y).map(|z| z.0) == Some(k)) as usize); } });
                         if !w && c > 0 {
                             n += c;
                             ext = true;
@@ -22175,7 +22305,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         }
                     }
                     if ext {
-                        stmt_exprs_mut(&mut v[j], &mut |e| walk_mut(e, &mut |y| {
+                        stmt_exprs_loops_mut(&mut v[j], &mut vec![], &mut 0, &mut |e, path| if !csb_loop() || path.is_empty() { walk_mut(e, &mut |y| {
                             if let Some((kk, off)) = key3_off(y) {
                                 if kk == k {
                                     let line = y.line;
@@ -22190,7 +22320,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                                 }
                             }
                             false
-                        }));
+                        }) });
                     }
                     // (the row read plain, then at one constant offset at
                     // least twice: the offset row made from it in its place

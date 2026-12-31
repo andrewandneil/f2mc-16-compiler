@@ -5038,3 +5038,59 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   @RW0+_tm; MOVW @AL, AH` (ag10_d p1, p4, p8); a plain statement pair
   with no if, `g = tm[i]; h = tm[i]` (gold no kept index, `MOVW A,
   #_tm; ADDW A, RW4` each, ag10_d p7).
+- -O 3 line records (pa13). NOEMPTYJB (-O 3 up, loops made late): a
+  for loop's trailing empty statements (`;`, a macro's `(c); {};`) entered
+  at its body: their lines after the jump back, ahead of the closing and
+  test markers there, not before the step as at -O 1 (NOEMPTYSTEP) (pa13
+  ag13_b f1, f3; ext arp.c arp_init, udp.c udp_init, Slugebn.c chek_tem).
+  NOW1NEST (-O 3 up): `while (1)` made a for set w1_for for every loop in
+  its body too, so NOFORW1INS doubled an inner for's line after a call
+  (`h(); for (i = 0; i < 18; i++) b(i);`); now only the while's own (pa13
+  ag13_d f1, ag13_e f1; ext Main.c main of both alex262 trees).
+  NOSINKCOMMA (-O 3 up): pre_loop_sinks' "the body's own statement sets
+  it" missed a statement made a comma chain (a `?:` read into `.ct`
+  first), so `s = 0` was sunk past the loop's setting (pa13 ag13_j f2,
+  f3; ext NDD21.c Convert_n). NOKTPREO3: NOKTPRELN/NOKTSWLN (a known-true
+  if's lines before it gone, a hollow switch's own and first arm's lines
+  set aside for the block's end) at every optimised level, not -O 1 only;
+  gold agrees at -O 3, -O 4, -K SIZE and -K SPEED (pa13 ag13_k; ext
+  nsc_api.c NSCDataTransfer). Of the triage's 16 "line markers only"
+  ext functions, 7 are now exact at -O 3 and udp_init label-only; the rest
+  were allocator-only (appLED main, ResetCan, fifo_*, tcp_initseq,
+  onCANTransmit_0/1 with label drift). Left: gold at -O 3 takes one more
+  label in the late pass for each `while (1)` (pa13 ag13_g, ag13_h: 5
+  per function where ours takes 4), and numbers a `while (1)` left by a
+  break with code after it in the first pass where we do it late (ag13_i
+  f2); gold drops the ._SYMBOL of a local when the function body starts
+  with `while (1)` (ag13_d f1, f4); a constant global store before a for
+  sunk past its setting in gold (ag13_d f5, `g = 2` not a local, so
+  pre_loop_sinks passes it over); unrolled copies' empty-statement lines
+  (ag13_a f1: gold "9, 10, 6" per copy after the jump back).
+- -K SIZE / -O 4 against -O 1 (pa12). Widened -O 1 gates where gold
+  agrees: NOCIFHI (-O 3 up and -K SIZE: an if comparing a ?:'s word with
+  a constant, the ?: through a register temporary, not the frame; ext
+  GLOBAL.C GetError x2); NOLRKHI (-O 3 up: a ranked-out long never
+  shifted and live over no call in RL2; util.c putBIN_lword); NOLP2HI
+  (-O 3 up: a long parameter's stand-in met by two narrower ones, the long
+  none; arp.c arp_find); NOLRCHI (-K SIZE only, not -O 3 or -O 4: the
+  running sum in a loop with calls kept in RL0; ip.c ip_checksum_buf,
+  ip_checksum). NOSCLOOP (-O 4 and -K SIZE): a scaled index (`v * k`) is
+  not reused inside a loop its first use is not in, it is made again
+  there (gold: `NMTable[b][i]` in a loop after `NMTable[b][n]`); a loop's
+  test and step count as outside it (NOSCLTEST); the finds left over are
+  grouped again, a loop's own kept within it (NOSCLGRP); NOCSBXLP the same
+  for cse_block's `if` after a run. NOSCLRETRY: a function the registers
+  then do not do for (SDOmGR) is made again without NOSCLOOP's rule
+  before the hold retry (SCLOOP_OFF). Gold probes pa12 ag12_ge, ag12_pb,
+  ag12_cs, ag12_af, ag12_mr, ag12_mr4; ext nmtMaster.c
+  masterReadNodeState/masterSendNMTnodeguard x2 now exact. Open: the sum
+  order of a member array's element when not kept (gold joins a member's
+  offset to the next subscript: `(cnt * 8 + 25) + i + &program`,
+  `(b * 80 + n * 40) + (i + 7) + &t`, the right side first; ours folds
+  it into the symbol or onto the last index: D1Ware.c GetDataWare,
+  sdo.c resetSDOline, ag12_gd, ag12_ix); at -O 4 and -K SIZE `a[i++] =
+  v` with i in a register is stored `MOV @RWi+_a, A` then `INCW RWi`, no
+  `~pi` copy (cse_postidx; uart.c receive_line, ag12_rl, ag12_rl3), and
+  `a[i] = 0` with i dead after is stored `@RWi+_a`, not by `MOVEA` into
+  RWi (also -O 1, ag12_rl3 f3); https_loadbuffer two lines further off
+  at -K SIZE (gold keeps the row's member from the test in the frame).

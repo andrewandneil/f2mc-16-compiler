@@ -1717,9 +1717,20 @@ impl<'a> Gen<'a> {
                 }
                 walk_s(body, &mut count);
                 // (nor one a statement of the body's own sets)
+                // (a statement made a comma's chain, a `?:` read into a
+                // temporary first: its parts looked at too (NOSINKCOMMA;
+                // gold probe pa13 ag13_j f2, f3, ext NDD21.c Convert_n))
+                let comma = std::env::var("NOSINKCOMMA").is_err();
+                fn sets_top(e: &Expr, is_v: &dyn std::ops::Fn(&Expr) -> bool, comma: bool) -> bool {
+                    match &e.kind {
+                        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l) => true,
+                        ExprKind::Comma(a, b) if comma => sets_top(a, is_v, comma) || sets_top(b, is_v, comma),
+                        _ => false,
+                    }
+                }
                 let top = match &**body {
-                    Stmt::Block(w, ..) => w.iter().any(|x| matches!(x, Stmt::Expr(e) if matches!(&e.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l)))),
-                    Stmt::Expr(e) => matches!(&e.kind, ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if is_v(l)),
+                    Stmt::Block(w, ..) => w.iter().any(|x| matches!(x, Stmt::Expr(e) if sets_top(e, &is_v, comma))),
+                    Stmt::Expr(e) => sets_top(e, &is_v, comma),
                     _ => false,
                 };
                 // (or one, when nothing after the loop in the block reads
@@ -5132,6 +5143,7 @@ impl<'a> Gen<'a> {
 
     fn func(&mut self, f: &Func) {
         float::HOLD_ALL.with(|c| c.set(float::HOLD_FNS.with(|h| h.borrow().contains(&*f.var.borrow().name))));
+        crate::opt::SCLOOP_NO.with(|c| c.set(crate::opt::SCLOOP_OFF.with(|h| h.borrow().contains(&*f.var.borrow().name))));
         // (nor that: its expressions taken apart as well (NOSIMPLE))
         if crate::simple::wanted(&f.var.borrow().name) {
             let g = crate::simple::split(f, &self.m);
@@ -9788,7 +9800,10 @@ impl<'a> Gen<'a> {
                 // (-O 1: the line records just before it, no code since,
                 // gone with it (NOKTPRELN; gold probe p8 zp s1, s2, s4))
                 // (a local's symbol among them too (NOKTPRESYM; p8 zp s4))
-                if std::env::var("NOKTPRELN").is_err() && self.level() == 1 {
+                // (every level above -O 0 (NOKTPREO3; ext nsc_api.c
+                // NSCDataTransfer at -O 3, -O 4, -K SIZE, -K SPEED, gold
+                // probe pa13 ag13_k))
+                if std::env::var("NOKTPRELN").is_err() && (self.level() == 1 || std::env::var("NOKTPREO3").is_err() && self.level() >= 1) {
                     let mut i = self.out.len();
                     while i > 0 && matches!(&self.out[i - 1], Line::Dbg(_)) { i -= 1; }
                     let sym = std::env::var("NOKTPRESYM").is_err();
@@ -10640,6 +10655,10 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::For(init, c, step, body, line, cline, bend) if self.level() >= 1 => {
+                // (`while (1)` made a for: only its own, not a loop in its
+                // body (NOW1NEST; gold probe pa13 ag13_d f1, f4, ext Main.c
+                // main))
+                let w1_own = if std::env::var("NOW1NEST").is_err() { std::mem::replace(&mut self.w1_for, false) } else { self.w1_for };
                 let mut at0 = self.out.len();
                 let ifne0 = std::mem::take(&mut self.prev_ifne);
                 // (-O 3, late: a known-true if's closing line just before:
@@ -10753,7 +10772,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 // (`while (1)` after an instruction: likewise (NOFORW1INS; ext DefaultIRQHandler))
-                let w1ins = self.w1_for && std::env::var("NOFORW1INS").is_err() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(..)));
+                let w1ins = w1_own && std::env::var("NOFORW1INS").is_err() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(..)));
                 if w1ins || ifne && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
                     let want = format!("._LINE\t0, {}", line);
                     if let Some(i) = (at0..self.out.len()).take_while(|&i| matches!(self.out[i], Line::Dbg(_))).find(|&i| matches!(&self.out[i], Line::Dbg(d) if d.trim_start_matches('\u{0}') == want)) {
@@ -13163,6 +13182,15 @@ impl<'a> Gen<'a> {
         // (NOINFSTEP; gold probes y2d f13, lblret v9))
         let mut inf_step = false;
         let mut ct_late: Option<Line> = None;
+        let mut o3_moved: Vec<Line> = vec![];
+        // (the body's last if joined right before the step: no markers; NOO3SJ)
+        // (nor when the body ends in a loop made unrolled (NOUNRLAST))
+        let unr_last = std::env::var("NOUNRLAST").is_err() && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::For(i, ..)) if unr_of(i.as_ref()).is_some())
+            // (or unrolled whole (NOUNRLASTW; gold probe m07un))
+            || std::env::var("NOUNRLASTW").is_err() && crate::funroll::ends_unrolled(body);
+        // (-O 1 and up: a for with a step and an empty body: no markers, no
+        // closing line again (NOEMPTYST; gold probe ela))
+        let empty_step = std::env::var("NOEMPTYST").is_err() && step.is_some() && stmt_empty(body);
         let x = if let Some(ln) = cont_tail {
             self.line(cline);
             if let Some(st) = step {
@@ -13197,7 +13225,11 @@ impl<'a> Gen<'a> {
                 // the step (NOEMPTYSTEP; ext arp.c arp_init, gold probe em
                 // e1, e4))
                 let mut moved: Vec<Line> = vec![];
-                if self.level() >= 1 && !self.loops_late() && self.cfg.inf.is_none() && std::env::var("NOEMPTYSTEP").is_err() {
+                // (-O 3 and up, entered at its body: after the jump back,
+                // ahead of the markers there (NOEMPTYJB; gold probe pa13
+                // ag13_b f1, f3, ext arp.c arp_init, udp.c udp_init))
+                let o3_late = o3_skip && self.loops_late() && std::env::var("NOEMPTYJB").is_err() && !unr_last && !(step_join && std::env::var("NOO3SJ").is_err()) && !os_reuse && !empty_step;
+                if self.level() >= 1 && (!self.loops_late() || o3_late) && self.cfg.inf.is_none() && std::env::var("NOEMPTYSTEP").is_err() {
                     let mut ls: Vec<u32> = vec![];
                     if let Stmt::Block(v, ..) = body {
                         for x in v.iter().rev() {
@@ -13223,7 +13255,11 @@ impl<'a> Gen<'a> {
                 if !self.step_plus1(st) {
                     self.effect(st);
                 }
-                self.out.extend(moved);
+                if o3_late {
+                    o3_moved = moved;
+                } else {
+                    self.out.extend(moved);
+                }
                 // (entered at the test: no markers between, unless the
                 // loop is left by a break)
                 inf_step = c.is_none() && self.level() >= 1 && !self.loops_late() && std::env::var("NOINFSTEP").is_err();
@@ -13337,15 +13373,8 @@ impl<'a> Gen<'a> {
             }
             _ => self.br("BRA", &lbody),
         }
-        // (the body's last if joined right before the step: no markers; NOO3SJ)
-        // (nor when the body ends in a loop made unrolled (NOUNRLAST))
-        let unr_last = std::env::var("NOUNRLAST").is_err() && matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::For(i, ..)) if unr_of(i.as_ref()).is_some())
-            // (or unrolled whole (NOUNRLASTW; gold probe m07un))
-            || std::env::var("NOUNRLASTW").is_err() && crate::funroll::ends_unrolled(body);
-        // (-O 1 and up: a for with a step and an empty body: no markers, no
-        // closing line again (NOEMPTYST; gold probe ela))
-        let empty_step = std::env::var("NOEMPTYST").is_err() && step.is_some() && stmt_empty(body);
         if o3_skip && step.is_some() && !cont_used && !unr_last && !(step_join && std::env::var("NOO3SJ").is_err()) && !os_reuse && !empty_step {
+            self.out.extend(std::mem::take(&mut o3_moved));
             if !nb_if {
                 self.line(bend);
             }

@@ -424,6 +424,13 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         bad
     };
     let mut hold = failed(&asm);
+    // (first again without NOSCLOOP's rule for them (NOSCLRETRY; ext sdo.c
+    // SDOmGR at -K SIZE and -O 4))
+    if !hold.is_empty() && cfg.level() >= 4 && std::env::var("NOSCLRETRY").is_err() && std::env::var("NOSCLOOP").is_err() {
+        crate::opt::SCLOOP_OFF.with(|h| *h.borrow_mut() = hold.clone());
+        asm = codegen::generate(cfg, &unit, &files, &modname, &model);
+        hold = failed(&asm);
+    }
     if !hold.is_empty() && std::env::var("NOHOLDRETRY").is_err() {
         codegen::retry_fns(hold.clone(), Default::default());
         asm = codegen::generate(cfg, &unit, &files, &modname, &model);
