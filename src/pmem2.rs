@@ -411,6 +411,17 @@ pub fn index_plus(body: &mut Stmt, md: &Model) {
     });
 }
 
+/// (outside a loop, a frame array as a pointer in a variable: the
+/// constant added to the scaled index, then the array's address
+/// (NOFRIXPL; gold probe ag25_h h6, h11, ag25_q q4, q5))
+fn frame_arr(base: &Expr) -> bool {
+    std::env::var("NOFRIXPL").is_err() && match &strip(base).kind {
+        ExprKind::Addr(y) => matches!(&strip(y).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.is_array() }),
+        ExprKind::Var(v) => { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.is_array() }
+        _ => false,
+    }
+}
+
 fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>, inl: bool) {
     let fx = far_any(x, md);
     // (`&p[x] + c` with p a pointer in a variable likewise:
@@ -420,6 +431,7 @@ fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>, 
         if let ExprKind::Bin(BinOp::Add, a, c) = &mut x.kind {
             if let (ExprKind::Bin(BinOp::Add, base, m), ExprKind::Const(_)) = (&mut a.kind, &strip(c).kind) {
                 let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
+                let sym = sym && !frame_arr(base);
                 if base.ty.is_ptr() && base.ty.q & Q_FAR == 0 && x.ty.q & Q_FAR == 0 && !fx && !sym && matches!(&m.kind, ExprKind::Bin(BinOp::Mul, _, k) if matches!(strip(k).kind, ExprKind::Const(_))) {
                     let (mty, line) = (m.ty.clone(), m.line);
                     let ix2 = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), c.clone()), ty: mty, line };
@@ -453,6 +465,7 @@ fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>, 
     // (a pointer in a variable: the constant added to the scaled index,
     // then the pointer (NOIXPLUSP; gold u69 mk.c k6, mj.c j6))
     let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
+    let sym = sym && !frame_arr(base);
     if !sym && std::env::var("NOIXPLUSP").is_err() && !inl {
         let ix2 = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), Box::new(off)), ty: mty, line };
         **m = ix2;

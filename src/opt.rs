@@ -9142,6 +9142,7 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
     // a call's value read once, first thing, by the next statement: left in A
     let mut in_a = std::collections::HashSet::new();
     MULTI.with(|m| m.borrow_mut().clear());
+    FWD_IXB.with(|m| m.borrow_mut().clear());
     if std::env::var("NOFWDMULTI").is_err() {
         let mut pairs = std::collections::HashMap::new();
         let mut defs = std::collections::HashMap::new();
@@ -9737,6 +9738,10 @@ fn gix_index<'a>(p: &'a Expr, el: &Expr) -> Option<&'a Expr> {
     let gvar = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Addr(y) if matches!(&strip_casts(y).kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && b.ty.is_array() }));
     let lptr = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.q & Q_VOLATILE == 0 && !b.addr_taken && b.ty.is_ptr() && b.ty.size(&d) == 2 });
     // (0: plain base, 1: base plus a constant)
+    // (a frame array too (NOFWDFIX; gold probe ag25_h h1, h3, h5-h11,
+    // ag22_b f15))
+    let fvar = |x: &Expr| std::env::var("NOFWDFIX").is_err() && matches!(&strip_casts(x).kind, ExprKind::Addr(y) if matches!(&strip_casts(y).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && b.ty.is_array() }));
+    let gvar = |x: &Expr| gvar(x) || fvar(x);
     let base = |x: &Expr| -> Option<u8> {
         if gvar(x) || lptr(x) {
             return Some(0);
@@ -9826,6 +9831,11 @@ pub(crate) fn stmt_first_leaf(s: &Stmt) -> Option<&Expr> {
 thread_local! {
     /// (locals set more than once, each value read once by the next statement)
     static MULTI: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (locals set from a call, read once by the next statement but not
+    /// first there: not carried in A, yet no register variable of their
+    /// own to gold: an element they index is made, not a memory operand
+    /// (NOFWDIXB; gold probe ag25_a a3, a12, ag25_d d8, ag25_e f5))
+    pub static FWD_IXB: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 
 /// Each `x = v;` followed by a statement reading x once, first: counted.
@@ -10228,6 +10238,10 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     l.ty.is_integer() && c.ty.is_integer() && l.ty.size(&d) == 1 && c.ty.size(&d) == 1 && l.ty.is_signed() != c.ty.is_signed()
                                 };
                                 if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && (x.borrow().ty.size(&Default::default()) <= 2 || std::env::var("NOFWDLONG").is_err() && x.borrow().ty.size(&Default::default()) == 4 && x.borrow().ty.is_integer()) && !tree && !sw_val {
+                                    if std::env::var("NOFWDIXB").is_err() && n.get(&key).copied() == Some(1) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && matches!(&v[j], Stmt::Expr(_)) && stmt_mentions(&v[j], key)
+                                        && !matches!(stmt_first_leaf(&v[j]).map(|u| &u.kind), Some(ExprKind::Var(y)) if vkey(y) == key) {
+                                        FWD_IXB.with(|m| m.borrow_mut().insert(key));
+                                    }
                                     if let Some(u) = stmt_first_leaf(&v[j]).or(if row_keep_w { Some(&**l) } else { None }) {
                                         if matches!(&u.kind, ExprKind::Var(y) if vkey(y) == key) || row_keep_w {
                                             if copied_dead {

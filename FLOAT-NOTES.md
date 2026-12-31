@@ -5449,3 +5449,37 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   ag23_a). Runtime probes pa23 rt/ag23_r*.c (every integer type, seven
   operators, global, static, frame, `.g`-placed and pointer bases,
   members): 408/408 right in four models at six levels.
+- Byte operations with an element, `g = i; g2 = i;`, frame and
+  `(&b[1])[i]` elements (pa25). NOBPREL (-O 1 up): two bytes under + -
+  & | ^, a plain byte variable in memory on the left (file-level,
+  static, frame, `b[3]`), on the right a byte element whose address is
+  made (a computed or frame index, `*p`, `p->n` through a pointer in
+  memory, MOVEA in a loop): the left read first into a register, then
+  the element, `OPW A, RWn` (NEGW after SUBW), for `g op= e`, `g = g op
+  e` and `x = g op e` alike; a leaf with a variable in RW4 set in the
+  block uses RW5 (ag25_a, ag25_c, ag25_e, ag25_g; not an element on the
+  left, a product or a shift, a6, a17, a19). NOBRIXS: an element read as
+  `@RWn+_b(+k)` (a register index, `+ k` outside a loop) is a memory
+  operand there: `MOV A, @RW0+_b; ADD _g, A`, else left then right,
+  `OPW A` (ag25_d, ag25_e). NOFWDIXB: a local set from a call and read
+  once by the next statement but not first is no register variable to
+  gold there: its element is made (ag25_a a3, a12, ag25_d d8). NOZXNARB:
+  `g = i; g2 = i;` (file-level unsigned bytes, i a local word): the
+  second ZEXT from A, a third read from g, a word `w = (unsigned char)i`
+  so too (ag25_z, ag22_d d7; not a signed byte, an element, a member, a
+  file-level word). NOFWDFIX: a frame array's element at a computed
+  index carries a call's value in A as a file-level one's (NOFWDGIX);
+  NOFRIXPL, NOFRKOUT: outside a loop a frame array's constant is added
+  to the (scaled) index, not folded into the MOVEA or a displacement
+  (ag25_h, ag25_q, ag22_b f15; in a loop folded, q3). NOIXDOUT:
+  `*((&b + i) + k)` outside a loop and not storing a call's value as
+  `@RW0+_b+k`; NOCSTIXK: `(T *)(&b + k) + i` the same (ag20_b b1-b3,
+  b6). Runtime test ag25_rt in all four models at -O 0, -O 1, -O 3, -K
+  SIZE. No ext function changed at any level. Left: `w[i + 1]` twice
+  (gold keeps `i * 2 + 2` in RW0, ag22_f k5) and the two loads of k2
+  (the common value in RW4 to gold): register choices; a12 (i from a
+  call read twice: gold keeps i + 1 and carries i in A, cse_bk runs
+  after the forwarding decision); z11 (the second read CSE'd away, i
+  then carried in A); h2 (a dead index register reused in place); a
+  frame element read twice (gold keeps `i + 1`); `g += b[x()]` (g kept
+  over the call in RW0, c18); `ps[i].n` (c24).
