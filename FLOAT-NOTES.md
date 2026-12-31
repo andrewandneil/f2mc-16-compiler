@@ -5881,3 +5881,94 @@ Probes pa37 (longgen g17028, ag37_r3, ag37_r9, ag37_z1, var/ag37_v*).
   does not place (gold's own code gives the same wrong output there);
   longgen 41001-41120 1440/1440 (COMPACT, LARGE, six levels). Corpus,
   r955, r967 unchanged.
+
+## -O 3 folded copies, sinks into a then arm, two wrong codes (2026-12-31, agent 34)
+
+Probes in mg/pa34 (ag34_*.c); runtime test rt/ag34_rt.c.
+- NOCNTCASE (wrong code, -O 3 and up): the previous function's
+  NOFIRSTCNT saving was taken back after this function's case labels
+  were numbered, so a later label got a case's number again; a switch
+  lost whole arms (ext Terminal.c build_cmd lost its ABORT and default
+  arms; ag34_z, ag34_z3). Now taken before them, as NOMIXCH's is.
+- NOUNRKFOLD, NOTCLSEG: a constant-count loop whose variable is read
+  only as an index, `p[v]` or `p[v +- k]`, unrolled with the index
+  folded into the address (`p + v + (k + j*step)`) and one step of
+  k*step after the copies (putdec_, conv_dec exact; ag34_a-c). A word
+  index only: one widened for a far pointer's sum (-model LARGE) stays
+  as before (ag34_lg; that version left the index unextended, wrong
+  code caught by rt/ag34_rt.c before it went in). NOTCLSEG: a
+  temporary placed by its segments no longer forces the rolled rebuild.
+- NOUNRKEIF, NOUNRKORD: the line marks of folded copies whose body ends
+  with an if, and the order of a mark pair at the same jump (ag34_d,
+  ag34_f).
+- NOXORPINC, NOPNBODY: `s ^= *p++` / `s += *p++` unrolled, also with a
+  body that is just the statement (ag34_p p3, ag34_q).
+- NOLHD2O3: NOLHDISP2's two rows from one product at -O 3 too
+  (InitNDD21 exact at -O 3).
+- NOSINKXRET, NOSINKTARM: a constant set not sunk past a return; `x =
+  k; if (c) {..} else { x = e; }` sinks into the then arm so the arms
+  share the store (dhcpc_run; ag34_k, ag34_m).
+- NOUCMP0: an unsigned word or long tested `< 0` or `>= 0` is known
+  from -O 3 (demo main; ag34_u); NOEHSWCMP puts that test's line after
+  the switch compares that follow it.
+- NOCMPSHB: a compare of unsigned bytes cast to short then int reads its
+  operands as written, like the cast to int (scan_line; ag34_t).
+- NOESWLN: a hollow switch just after code gives its own line and its
+  first arm's before the break's, set aside like an empty if's: after
+  the block's next branch, before its next label, or in place; at an
+  arm's end, its own line before the jump and its arm's line after
+  (ag34_sw q1-q7, ag34_sm, ag34_sl, ag34_w; NSCDataStore).
+- NOBOCSCLR: brk_only_cs cleared per function (pointer-keyed).
+No new temporary kind, so no NOINNERDEF entry. Checks: corpus 4x
+1659/1659, r955 1734/1734, r967 1875/1875, modgate no LOST, mg 960/960,
+mgd 1200/1200, flowgen 360/360, callgen 360/360, longgen 960/960, rt
+72/72 (the base got build_cmd's switch wrong at run time).
+Ext: O3 540 -> 542 exact (label 31 -> 35), O4 and -K SPEED 516 -> 517
+(29 -> 33), -K SIZE 585 -> 587, O0 and O1 unchanged; no function worse.
+Open: `.g` addresses kept in a register across unrolled copies (5 uses
+or more) and msDelay's address CSE (both the allocator's); ip_checksum_buf
+frame order; the unroll factor for 34; else-label numbering beside a
+hollow switch.
+- Agent 36 (-O 1 survey classes 1-4, probes pa36). NOLPZX (codegen
+  cast, -O 1 and up): a long read through a pointer or a register
+  pointer's member narrowed to a byte is loaded whole and EXT/ZEXT'd,
+  not read as its low byte (ag36_a, b, v; arp_send_req). NOUBCZX: a
+  register local just set from an unsigned-char call's value needs no
+  ZEXT when passed on (ag36_c, d; tcp_init). NOARGLCALL (NOFARLCALL in
+  far data): a single long argument that is a call, or a sign-changed
+  long call, is made in its turn, not first into RL0 (ag36_o, p, r, s).
+  NOARGLSGN (NOFARLSGN): one sign-changed long argument that is not the
+  last and is worked out (Bin, Un or a widened non-plain value) is made
+  first and held in RL0; in far data not over a Deref or Member, whose
+  address gold makes first (ag36_t; PrintTimerService). NOCMPLKA: a
+  long member or deref against a non-zero constant is `CMPL A, @RWn`
+  with the constant in A and the branch swapped, the member offset
+  folded into the symbol (ag36_w, x; https_loadbuffer). NOEIFIO: an
+  empty `if` whose test is pure apart from volatile or IO reads inside
+  a bit-field member is dropped like a pure one, its lines placed late
+  (ag36_ae, af, ah; tem). NOOPRWA (opt.rs, -O 1 and up): `MOVW RWn, A;
+  MOVW A, RWm; OPW A, RWn; MOVW RWn, A` for ADDW, ORW, XORW and ANDW is
+  `OPW RWn, A`, with `MOVW A, RWn` only if A is read after (ag36_ai;
+  tem). Runtime test rt/ag36_rt.c 24/24 right (four models, six
+  levels). Ext exact counts unchanged at every level. Better: tem,
+  PrintTimerService, arp_send_req, https_loadbuffer, tcp_init and
+  process_udp_in at every level. Worse by 1-2 lines: ip_construct_cs,
+  ip_check_cs, tcp_check_cs and process_tcp_out, all from NOLPZX's ZEXT
+  before a register-saved argument; gold has that same ZEXT in those
+  statements, and ag36_v x1 is exact only with it. Left open: the
+  induction temporary (gold makes `i + 1` once at the loop top and
+  sets i from it at the end, ag36_ak h1-h3, h5, h6; heartbeatMGR); a
+  known-first-test BRA kept in an inner loop through a struct pointer
+  after an earlier loop (ag36_aa-ac; arp_get_response); gold splitting
+  `cmd = f(); cmd += f()` into its own temporary (smtpc_eventlistener);
+  gold dropping dead stores to local arrays (ag36_ab k9-k11) and
+  volatile bit-field statements (ag36_af f2); an empty `if` on a plain
+  volatile read kept as its read alone (f4-f6, f10, f11); MULUL for a
+  long index (m2); class 2 address forms (onCANReceive, resetSDOline,
+  https_init/run, GetPak_Uart) not reached.
+
+- Wrong code, -O 3 and -K SIZE (from NOSINKTARM, caught before merging):
+  `x = k; if ((x = e) != c) { .. } else { x = f; }` had `x = k` moved into
+  the then arm, overwriting the value the test had just stored. The rule
+  checked the test with mentions(), which counts reads only; a test that
+  assigns x (or steps it) now stops it. mix6 n9373 (LARGE, MEDIUM).

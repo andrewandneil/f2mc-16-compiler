@@ -15,6 +15,7 @@ use crate::codegen::Line;
 
 const MARK: &str = "\u{0}ehmv";
 const LIT: char = '\u{2}';
+const SW: char = '\u{3}';
 thread_local! {
     static START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// After these lines (index and text): a store gone later in the
@@ -153,6 +154,23 @@ pub fn moved(lines: &[String]) -> Line {
     Line::Dbg(m)
 }
 
+/// A hollow switch's own line and its first arm's, just after code: set
+/// aside as an empty `if`'s, kept in place when nothing follows to put
+/// them after (NOESWLN).
+pub fn moved_sw(lines: &[String]) -> Line {
+    let mut m = format!("{MARK}{SW}");
+    for d in lines {
+        m.push('\u{1}');
+        m.push_str(d);
+    }
+    Line::Dbg(m)
+}
+
+/// A mark made by moved_sw.
+pub fn is_sw_mark(l: &Line) -> bool {
+    matches!(l, Line::Dbg(d) if d.strip_prefix(MARK).is_some_and(|r| r.starts_with(SW)))
+}
+
 /// A constant `if`'s line, given at `at` after its live arm: set aside.
 pub fn set_aside(out: &mut Vec<Line>, at: usize) {
     let mut m = format!("{MARK}{LIT}");
@@ -233,15 +251,68 @@ pub fn place(body: &mut Vec<Line>, exit: &str) {
             Some(r) => (true, r),
             None => (false, rest),
         };
-        let lines: Vec<Line> = rest.split('\u{1}').filter(|x| !x.is_empty()).map(|x| Line::Dbg(x.to_string())).collect();
+        let (sw, rest) = match rest.strip_prefix(SW) {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let mut lines: Vec<Line> = rest.split('\u{1}').filter(|x| !x.is_empty()).map(|x| Line::Dbg(x.to_string())).collect();
         body.remove(i);
+        if sw {
+            // (an arm's last, its jump to the join next: its own line before
+            // that jump, its first arm's after, the break's gone (gold probe
+            // pa34 ag34_w w2, w4, ag34_sl l2))
+            let k = body[i..].iter().position(|l| !matches!(l, Line::Dbg(_)));
+            if let Some(k) = k.filter(|&k| matches!(&body[i + k], Line::Br(o, a, _) if (o == "BRA" || o == "BRA16") && a.is_empty())) {
+                if lines.len() == 2 && k == 1 && !body[i..i + k].iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with(MARK))) {
+                    let cl = lines.pop().unwrap();
+                    let sl = lines.pop().unwrap();
+                    body[i] = sl;
+                    body.insert(i + 2, cl);
+                    i += 3;
+                    continue;
+                }
+            }
+            // (else after the next branch, or before the next label; with
+            // neither, left in place (gold probe pa34 ag34_sm p1-p4, ag34_sw
+            // q1-q7))
+            let next = body[i..].iter().position(|l| matches!(l, Line::Label(_) | Line::Br(..)));
+            let j = match next {
+                None => i,
+                Some(k) => i + k + matches!(body[i + k], Line::Br(..)) as usize,
+            };
+            let n = lines.len();
+            body.splice(j..j, lines);
+            if j == i {
+                i += n;
+            }
+            continue;
+        }
         // (the block's end: before a label, or after a branch (gold u84
         // vk.c k4))
-        let next = body[i..].iter().position(|l| matches!(l, Line::Label(_) | Line::Br(..)));
+        // (a known false if's, a switch's compares next: past them, the
+        // case lines after its jump to the end too, up to the first
+        // case's label (NOEHSWCMP; ext main_demo.c main at -O 3 up))
+        let swcmp = lit && std::env::var("NOEHSWCMP").is_err() && matches!(body.get(i..).and_then(|r| r.iter().position(|l| matches!(l, Line::Label(_) | Line::Br(..))).map(|k| &r[..=k])), Some(r) if matches!(r.last(), Some(Line::Br(o, ..)) if o == "BEQ") && r.iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CMP"))));
+        let next = if swcmp {
+            // (the first label, or the first jump but a BEQ)
+            let k = body[i..].iter().position(|l| match l {
+                Line::Label(_) => true,
+                Line::Br(o, ..) => o != "BEQ",
+                _ => false,
+            });
+            match k {
+                Some(k) if matches!(&body[i + k], Line::Br(o, ..) if o.starts_with("BRA")) => {
+                    Some(body[i + k + 1..].iter().position(|l| !matches!(l, Line::Dbg(_))).map_or(body.len() - i, |m| k + 1 + m))
+                }
+                Some(k) if matches!(&body[i + k], Line::Br(..)) => Some(k + 1),
+                k => k,
+            }
+        } else { None };
+        let next = if swcmp { next } else { body[i..].iter().position(|l| matches!(l, Line::Label(_) | Line::Br(..))) };
         let j = match next {
             None if lit && !exit => i,
             None => body.len(),
-            Some(k) => i + k + matches!(body[i + k], Line::Br(..)) as usize,
+            Some(k) => i + k + (!swcmp && matches!(body[i + k], Line::Br(..))) as usize,
         };
         if j > 0 && matches!(&body[j - 1], Line::Br(o, ..) if o.starts_with("BRA"))
             && matches!(body[j..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_)))
