@@ -6775,7 +6775,8 @@ pure speed-ups, no output byte changed, no new flag:
 - opt::flow liveness: HashSet per node per pass; now bit rows over the
   variables read anywhere, same order, same fixed point, turned into the
   same HashSets at the end (main of 2880 nodes: 150 ms to a few ms per
-  call, about 50 calls).
+  call, about 50 calls). Undone: it made output vary from run to run,
+  see the next entry.
 - set_banks rl_live / rw_live: a forward scan to the end per line; now
   one backward sweep per register, kept.
 - allocate_w0's ordering (an insertion sort, so quadratic comparisons):
@@ -6796,6 +6797,39 @@ identical). Ext at -O 3, CPU total: 18.7 s before, 16.1 s after.
 Left: -O 3 on g3200/g6400 still grows about n^1.6 (allocate_w0's
 comparisons, bankchk alloc's joins building BTreeMaps of string keys,
 cond_temps); nothing cubic seen.
+
+## Output varying from run to run: a stale pointer key (2026-12-31, agent 52)
+
+After the entry above, ext pop3_client.c at -K SIZE gave `"event", P, 1,
+A, 8` for the parameter instead of `R, "RW2"` in about 1 compile in 100;
+the binary before it, never in 400. Cause: CTW (opt.rs, the loop counters
+widened in place, put low) is a set of variable addresses, filled in
+optimize() and cleared only at the next call. A temporary it names can be
+dropped and its memory given to a later variable, which then counts as
+one: in pop3c_eventlistener a kept global address (`.g`) did, was put
+first in the order, and the parameter lost RW2. Which address is reused
+depends on the order of earlier frees, and that on hash-set iteration
+orders (random per run); the bit-row liveness changed the heap's pattern
+enough to make the hit happen in some runs. Fix: liveness back to the
+HashSet loop (the other speed-ups kept): 1000 compiles of the file all
+RW2.
+- Not fixed: keeping CTW's variables alive (so that no address is reused)
+  changes ext output at -O 1 to -K SPEED (udp.c, tcp.c, pdo.c, Slugebn.c,
+  Terminal.c, global.c and others; at -K SIZE 3 more functions right
+  against gold, udp_getfreeport's labels moved): the matches today rely in
+  part on reused addresses hitting by chance, the same way in every run.
+  Worth a task of its own (with the other pointer-keyed sets that are not
+  cleared per function).
+- tools/detext.py: every ext file at all six levels compiled N times
+  (default 20) plus pop3_client at -K SIZE 300 times; any output that
+  varies is listed (__DATE__/__TIME__ masked: NDD21.c and NDD22.c print
+  them, which looks like variation). The gate's det.sh compiles only the
+  corpus four times, and missed this. It finds the old binary's flip;
+  with the fix: 1025 file-levels, all the same every time.
+- Proof: b11f521 with the fix against 10437ba, and this tree against its
+  parent, every ext/r955/r967/mod output at all levels byte-identical
+  (1348 each). -O 3 on m160 SMALL 2.2 s with the bit rows, 3.3 s without
+  (27.9 s before the entry above).
 
 ## Agent 51: -O 3, -O 4 and -K SPEED label numbering, continued (pa51)
 Probes in pa51 (ag51_*), gold from probes only. All behind flags:
@@ -6844,3 +6878,237 @@ ct 7), `if (0)` in a case (ag41_c2: the loop's exit value is not known
 after the dropped break and its labels are not counted), empty switches
 (ag41_ns 1, 9), appLED and pop3c_parsestat; pul main still 1 label
 short.
+## A field set from a call: the call first, then the unit (2026-12-31, agent 54)
+Wrong code at every level and in every model: `g.a = f()` (a bit-field,
+and the call setting another field of the same unit) read the unit's other
+bits before the call and stored them back after it, so the call's store
+was lost. The original makes the value first and reads the unit after it
+(gold probes pa54 ag54_bf2 s1-s9, ag54_c c1-c8). NOBFCALL (store_bitfield_in,
+bf_call_store): the unit's address as reached (kept in a register calls
+keep, else refused and made more simply), the value into the next
+register, the other bits into the one after (RW5 for RW4 when R0 counts
+the shift), merged and stored. As the original does: `x op call()` and
+`f op= call()` keep both operands and combine them after the unit is read
+(c1, c2, c8); `call() op v` reads v in the combining (c5); a whole byte
+is a byte store (s9); an element's address made by `ADDW A, #sym` keeps
+the index alone over the call and adds the symbol and displacement after
+it (s1, near and far). A long unit's field with a call is refused and made
+more simply.
+This was also the real cause of agent 50's NOARGHELD case (pa50 ag50_i f0,
+miscgen 20073 f1 at -O 3 MEDIUM): `tab[t & 3].f.a = isum(2, .., isum(..))`
+held the other bits in RW4 over the call and was refused down to the
+simple pass. With NOBFCALL, ag50_i f0 at -O 0 is exact (241 diff lines
+before) and m20073 f1 goes from 637 to 43; ARGHELD changes neither now.
+ARGHELD stays off. csh17's "wrong code" with it is not a held word left
+unmoved: `printf(.., g1(..), g2(..), pv.state)` with g1 setting pv.state.
+The original makes the calls first and reads pv.state after them, as
+ARGHELD does; gcc reads it first. Softune's own build of csh17, assembled
+and run with our tools, prints the same values as ours with ARGHELD
+(MEDIUM and LARGE, -O 0 and -O 1). The test depends on unspecified
+argument order. With ARGHELD off csh17 matches gcc; COMPACT and LARGE
+make that statement in gcc's order either way, which is not the original's
+order (left open).
+NOBFOB5: a word field's other bits in RW4 while R0 counts the shift (R0
+is RW4's low byte) were refused ("MOV R0, #15 overwrites a pending
+RW4/RW5"), and so was ext MB96F330 dma.c in LARGE at every optimised
+level. They now go in RW5, as the original's (gold probe ag54_d d1, exact
+at -O 0 for those lines). dma.c in LARGE compiles at all six levels. Gold
+for it in LARGE was made once (-O 1), with run.py's `-T p,-B`.
+NOLFOB3: wrong code before, a long unit's field whose address is in RW0 or
+RW1 (`tab[n & 3].l.b = tab[n & 3].l.b + 1000UL`): the other bits went to
+RL0 over the address. Now RL3, the value made from RW1 (RW4 when RW1 is
+used), as gold probe ag54_lb u1 does. A far address in RL0 is read through
+RW1's bank, so RL0 stays whole for the store. A bank left in ADB with a
+value that could change it is refused.
+Runtime tests: pa54/rt (ag54_bf, ag54_bf2, ag54_bf3, ag54_lb, ag54_c17f,
+the last a copy of csh17 with pv.state read first), all right at six
+levels in four models, and ag54_bf3 right under Softune's own build too.
+Checks: ext exact unchanged at every level (O0 846, O1 629, O3 577, O4
+538, KSIZE 599, KSPEED 538; same function lists). In LARGE at O1 and O4
+only dma.c changed (it compiles now). Corpus r1001 4x 1659/1659, r955
+1734/1734, r967 1875/1875. Whole programs at -O 0, -O 1, -O 3, -K SIZE and
+-O 4 in all four models: csh 1200/1200, cg 4020/4020, mg 1600/1600, mgd
+2000/2000, miscgen 60001-60200 4000/4000, longgen 60601-60700 2000/2000;
+rt 120/120 at six levels; longgen 55400-55459 960/960 at four levels.
+Open: gold's other shapes for indexed and pointer fields (c3: the array's
+address and the index in two registers over the call; long fields in far
+data) are not made. A long unit's field set from a call is refused (made
+by the simple pass).
+
+## -O 1 dead steps, kept jumps, ?: frames, `d[j] = *s++` and stand-in order with calls (2026-12-31, agent 55)
+
+Seven rules, each with its own off switch; gold probes are in pa55
+(ag55_a, ag55_b, ag55_d, ag55_e) and pa48 ag48_p.
+- NOSTEPDROP (opt.rs locals): a local's step or compound assignment
+  whose value is never read again, such as `ind++; return 0xFF;`, is
+  dropped like a dead plain store. Only for non-volatile integer or
+  pointer locals in registers or the frame, not parameters (gold keeps
+  `p++` before a return on a parameter's stand-in, ag55_e f3).
+- NOBACKDEAD (opt.rs thread_jumps): an unreachable block holding only a
+  jump back up, which follows a BRA to the next block and is the target
+  of a conditional branch, leaves a dead marker and its ._LINE lines, so
+  the BRA before it stays as gold has it (pdo.c sendPDOevent).
+- NORLEMPTY (opt.rs drop_reload): a reload dropped right before a label
+  marks the spot kept and dead, so the jump to that label is not
+  threaded away (ag55_b b1-b5).
+- NOQFR0 (codegen.rs prologue): at -O 1 and above, a frame made only of
+  ?: temporaries that the body never addresses takes no room; gold
+  never reserves it when the value is made in A (Slugebn.c tem).
+- NOSIXPINC (codegen.rs assign_in): `d[j] = *s++` with s a register word
+  pointer: the scaled index into RW4, the value into RW5, s stepped, the
+  base added to RW4, then the store.
+- NOPSTEPAC (opt.rs allocate_w0): at -O 1 the rule placing a stepped
+  word pointer's stand-in after a plain local at equal weight also
+  applies with calls, when the stand-in is not live across a call in a
+  loop and the other local is a named one not live across a call. A
+  byte pointer's stand-in keeps the old order (ag48_p p1, p2, p6).
+- NOPXFIN (opt.rs allocate_w0, NOPXSTEP): a loop test that is the
+  function's last node, with only its way out of the function, counts as
+  a test, so the stand-in goes after the counter (ag55_e e2).
+Gains on ext: -O 1 629 -> 632 and -K SIZE 599 -> 602 (sendPDOevent in
+both MB90F591 and MB96F330, Slugebn.c tem), no losses at any level.
+Runtime test: pa55/rt/ag55_rt.c, which every rule changes.
+Open: `d[j] = *s++` with the index already in a register (a CSE, ag55_a
+a8, a9, a17), with `+ 1` or `& 0xff` on the value (a10, a12), `*--s`
+(a19) and long elements (a18). A ?: value spilled to the frame where gold
+keeps a register (ag55_d g1, g8, g9). Loop-entry BRA to the test kept by
+gold (d1, d3). An inner loop with a break, one label number off (tcp.c
+and udp.c getfreeport, code otherwise exact; ag55_e h1, h4 show it and
+more). The allocator order in ag48_q, ag43_v v1, ag46_f f1 and ag46_b b9
+is untouched.
+
+## Agent 56: once loops, do-break lines, copies' late labels (pa56)
+Probes in pa56 (ag56_*), gold from probes only. All behind flags:
+- NODJNAGAIN (opt.rs): a jump left by the dead code just dropped, to the
+  label next, goes too; when it has no code of its own since a label no
+  one jumps to, its line and those after it go with it (ag51_br4,
+  ag56_d3, d4, d7).
+- NOWLNOTEST: a do's closing line is not given again when its test was
+  never reached (the body left by its last break) (ag56_d4, d6).
+- NODOTOPLN, NODOTOPREN, NOFOREVTOPLN: a do (or `while (1)`, `for (;;)`)
+  whose top no one jumps to, with nothing since a label or the
+  function's start, has no line of its own; a label just before takes
+  the top's number (ag56_db, dd, d4-d7, d9, de, p6).
+- NORETLASTLN, NOSTEPDEADLN: -O 1, a tested loop whose body ends in a
+  return has no line after its test; a step never reached (body ending
+  in break or return) has no closing line before it (ag51_br3, ag56_f3,
+  f5, f6).
+- NOONCENEXT, NOONCEENT: -O 1, a loop straight before a loop run once
+  at most is entered at its test, its exit test sent to the once loop's
+  test and the jump back after it; a once loop's entry is a plain jump,
+  jumps to it sent on (ag51_pq2, ag56_p1, q1, q4, q5, e3).
+- NOONCEBRKN: -O 3, not late, a once loop with a break of its own
+  before the last: the break's label is the exit's, after the test's
+  (ag51_br6). NOONCERETN: late, a once loop with a return in it: its
+  bottom test's label not numbered at all (ag41_pq_2, ag56_r1, r3, r6).
+- NOINLEMITLB: a non-static inline function also emitted and copied
+  somewhere: its own late labels a number lower, the later functions'
+  unchanged (ag47_i3, ag41_pv_3, ag56_i4, i5; ag41_pu_4 now code-only).
+- NOBRACECOPY: late, an if's arm in braces holding a copy with a loop: a
+  label more at the arm's start (ag51_kk1-kk3, kk5, ag56_k2; not an arm
+  that is the copy itself, ag56_k1).
+- NODOCONTPH, NODOBRKPH: late, a do with a continue numbers the
+  continue's label after the body and its end after that; one left by
+  `if (c) break;` (no break in an if with an else, ag24_e, q, u) numbers
+  its end after the body and the break's label after it (ag41_cd_0,
+  cd_3, ct_7).
+allchk over every pa* probe (same probe set, base binary vs this): 66
+better, 0 worse, no MISSING or DUP. Ext unchanged at every level (O0
+846, O1 629, O3 577 + 9 label-only, O4 and K SPEED 538 + 19, K SIZE 599
++ 3). No new temporary kind, so no NOINNERDEF entry.
+Open: ag51_br3 at -O 3; not-late -O 3 once loops before more labels
+(ag56_r2, r8, r9: gold numbers one more after the loop and the return's
+label one later); ag47_i2 (two copies), i6; ag41_cd_1 (do with continue
+and break); ag41_ns_1 (gold keeps an empty switch without a default in
+an if with an else, ag56_s1; ours drops it, and with it kept our switch
+code differs), ag41_ns_9 not looked at; ag56_s5 (such an if without an
+else: gold drops its test too).
+## Calls among the arguments in far data: the calls first, as near (2026-12-31, agent 57)
+Agent 54's open item: in COMPACT and LARGE, `printf(fmt, f1(), .., f5())`
+and `printf(.., g1(..), g2(..), pv.state)` made each argument in its turn,
+right to left, where the original makes the arguments up to the last that
+calls left to right first (each kept in a register), then pushes right to
+left, the rest made at their push. Gold probes pa57 ag57_a-f, -O 0 and
+-O 1 in all four models: the order is the same in every model; constants,
+string and static addresses are pushed in their turn, not kept; words go
+RW0, RW1, then RW7 (RW4 moved), the last call's value, kept over no call,
+in RW4; a long or far pointer before a later call in RL0.
+NOARGFK: the cause was the far format string, a four-byte argument, which
+made the near rule (words only) give up. A far string's or static
+object's address is now pushed in its turn like a near one (t1-t4, u1,
+u5-u7, u10).
+NOARGHL: a long or far pointer before a later argument's real call (not a
+volatile read: ext flash.c WriteFlashBuff), the others constants or
+static addresses, made first and kept in RL0 (u2, u3, u9 `q3(gp, f4())`,
+t5 `printf("..", f6(), f4())` at -O 0); -O 1 up not a long local, which
+is pushed in its turn (u9).
+NOARGVPROM: a word variable promoted to int, sign kept, pushed in its turn
+as the variable is (f r2 `printf("..", a, f4(), gx)` at -O 1; not r3, a
+sign changed, which gold keeps).
+ARGHELD is now ON (NOARGHELD turns it off): a third word kept over the
+last call goes RW4, moved to RW7 by hold_over, as gold (d w4, c4, csh17's
+`printf("..", f1(), f3(), f4(), f5())`). Without it such a statement was
+refused and made by the simple pass, right to left. NOHELD54: RW4 so
+freed, a word set in RW5 after the call and read before the moved one's
+last read goes back to RW4 (w4, c4 exact).
+NOSIMORD: the simple pass (last resort) made every call's arguments right
+to left; now those up to the last that calls left to right, as the
+original. NOSIMCONV: wrong code, found by csh15 in COMPACT/LARGE once its
+main went to the simple pass (base too with SIMPLE_ALL): a ?: arm `0` set
+into a far pointer temporary as `MOVN A, #0; MOVL`, the high word what A
+held. Converted to the ?:'s type (MOVN; ZEXTW, as gold).
+Run order checked against Softune's own build (pa54/gt): pa57 ag57_ord
+(order-dependent calls, every case above) prints Softune's value at -O 0,
+-O 1, -O 3, -K SIZE and -O 4 in all four models; before, all 20 differed.
+The original csh17 likewise (differs from gcc on line 2 only). csh17 and
+csh47 depended on argument order (Softune's build prints what ours does,
+gcc reads the other way); fixed to make the calls into locals first, the
+originals kept as gold probes pa57 ag57_csh17.c, ag57_csh47.c.
+Open: four or more values kept over calls (d w5-w7, c5-c7; gold RW0, RW1,
+RW7, RW2, RW6, then the frame, the first spilled) and longs with words
+(c v1-v5, v9-v11: RL0, RL3, words in what is left) are still refused and
+made by the simple pass (now in the original's order); a register
+variable's own register at -O 1 (f r6) is the allocator's.
+## -O 1 kept members beside longs, empty loops in files with asm, a step label after a later loop, byte steps before a loop (2026-12-31, agent 58)
+
+Gold probes are in pa58 (ag58_a, ag58_b, ag58_c, ag58_q, ag58_o, ag58_s,
+ag58_t2, ag58_v, ag58_z, ag58_n2, ag58_r2, ag58_m2, ag58_k).
+- NOPMLONG (pmem2.rs, opt.rs allocate_w0): a kept member (`.pm`) is now
+  made beside a long local too when the function calls nothing, and it
+  takes RW4/RW5 first there (ext fifo.c fifo_pull_uint32_nocheck).
+- NOPMLINE (codegen.rs): a kept member set before its statement gives no
+  second line record for that statement (ag58_c c1).
+- NOT4LDTWO (opt.rs finalize_regs): an RW4 local set once by a load and
+  read twice, with no byte of RW4 or RL2 the code's own in between, stays
+  in RW4; the code's temporary moves to RW5 (ag58_b b5).
+- NOASMEMPTY (opt.rs peephole, drop_unused_labels; codegen.rs): at -O 1
+  and -K SIZE, in a file with asm text anywhere, an empty loop's jump to
+  its test goes, and the body's label and its lines merge into the
+  test's; a bit test keeps the body's label and the lines on both sides
+  of the test's dropped label; no closing line again; a for with a step
+  and an empty body takes the step's label, one line before the step and
+  none after (ext bootloader.c putch_).
+- NOPRELOOP (codegen.rs): at -O 1 and -K SIZE, a for with a step whose
+  body starts with an if and holds a later loop takes its step's label
+  after the body (ext tcp.c and udp.c getfreeport).
+- NOBLKBYTE (codegen.rs): at -O 1 and up, a byte local in a register that
+  is stepped or worked from its own value in the loop's block, and read
+  after the loop or in a loop around it, means the loop is entered at its
+  test. A plain load (`d = *p`) does not count.
+Gains on ext: -O 1 632 -> 637, -O 3 577 -> 579, -O 4 538 -> 540,
+-K SIZE 602 -> 605, -K SPEED 538 -> 540, no losses.
+Found: the near misses agent 55 listed by `._SYMBOL` (Getch2,
+HighDensByteWrite, udp_close, fifo_pull_uint16, https_findfile, and also
+CanSendMsg, fwait, InitCanFifoBuf, DMA_change_BAP, putbytehex, CAN2_buffer,
+CAN2_SendMessage, CanSendMsg_R) are the next function's `._FPARAM`
+lines. A chunk holds the next function's parameter records, so each one
+is really a register allocation difference in the next function
+(Send_Pkt, SendCanBuf, erase, and so on).
+Open: DrawDMAStatus's duplicated line comes from Softune's limit on the
+size of a straight run. A call statement seems to cost 2 plus 1 for each
+variable argument, and the line is repeated once a run passes about 256
+(ag58_u, ag58_w). Our block_line_128 counts statements, and even
+ag58_u u1 is one statement off. A bit-test empty loop nested in another
+loop in a file with asm (ag58_s s3). The allocator order for Send_Pkt
+(ag58_d: gold puts the length stand-in in RW6 and the named sum low), for
+a leaf's loop counter in RW5 (ag58_x x1, x2, x4, x5) and for ag48_q.

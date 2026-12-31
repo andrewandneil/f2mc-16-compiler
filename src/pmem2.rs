@@ -77,10 +77,14 @@ pub fn cse_pmem2(body: &mut Stmt) -> Vec<VarRef> {
     }
     let whole = body.clone();
     // (not beside a long local: its registers placed otherwise (gold u62
-    // l3.c, ext fifo.c fifo_pull_uint32_nocheck: open))
+    // l3.c); at -O 1 in a leaf the member now kept in RW4 there too
+    // (NOPMLONG; ext fifo.c fifo_pull_uint32_nocheck, gold probe pa58
+    // ag58_a a2))
     let mut long = false;
     crate::opt::each_expr(&whole, &mut |e| walk_expr(e, &mut |x| long |= matches!(&x.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && b.ty.size(&Default::default()) == 4 })));
-    if long {
+    let mut call = false;
+    crate::opt::each_expr(&whole, &mut |e| walk_expr(e, &mut |x| call |= matches!(x.kind, ExprKind::Call(..))));
+    if long && !(std::env::var("NOPMLONG").is_err() && !call) {
         return out;
     }
     let Stmt::Block(v, ..) = body else { return out };

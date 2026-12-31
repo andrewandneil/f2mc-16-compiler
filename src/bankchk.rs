@@ -817,6 +817,40 @@ pub fn hold_over(v: &mut [Line]) -> Option<usize> {
             *a = a.replace(r, &to);
         }
     }
+    // (RW4 so freed: a word set in RW5 after the call and read before the
+    // moved one's last read, over no call, in RW4 (NOHELD54; gold probe
+    // pa57 ag57_d w4, c4: `qd(gx, gy, gx, f4(), 3, ..)`, f4's value in RW4)
+    if r == "RW4" && std::env::var("NOHELD54").is_err() {
+        let sets5 = |l: &Line| matches!(l, Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV") && a.starts_with("RW5, ") && !a[4..].contains("RW5"));
+        if let Some(k) = (c + 1..last).find(|&k| sets5(&v[k])) {
+            let mut l5 = k;
+            let mut ok = true;
+            let mut q = k + 1;
+            while q < v.len() {
+                if matches!(v[q], Line::Label(_) | Line::Br(..)) || sets5(&v[q]) {
+                    break;
+                }
+                if has(&v[q], "RW5") {
+                    l5 = q;
+                }
+                q += 1;
+            }
+            // (read nowhere past a label or branch it stopped at)
+            if l5 == k || l5 > last || q < v.len() && !sets5(&v[q]) && v[q..].iter().any(|l| has(l, "RW5") || has(l, "RL2") || has(l, "R2") || has(l, "R3")) {
+                ok = false;
+            }
+            if ok && v[k..=l5].iter().any(|l| ["RW4", "RL2", "R0", "R1", "R2", "R3"].iter().any(|b| has(l, b)) || matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+                ok = false;
+            }
+            if ok {
+                for l in &mut v[k..=l5] {
+                    if let Line::Ins(_, a) | Line::Br(_, a, _) = l {
+                        *a = a.replace("RW5", "RW4");
+                    }
+                }
+            }
+        }
+    }
     Some(n)
 }
 

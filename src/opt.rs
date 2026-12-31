@@ -5540,7 +5540,12 @@ fn drop_unused_labels(body: Vec<Line>) -> Vec<Line> {
         // its closing lines and its test label all on one line; probe pr1 p2
         // c; an empty while body after its own label still once, ext
         // (NOLINE3))
-        if dropped && is_line(&l) && out.last() == Some(&l) && !(std::env::var("NOLINE3").is_err() && out.len() >= 3 && is_line(&out[out.len() - 2]) && (matches!(&out[out.len() - 3], Line::Ins(..)) || matches!(&out[out.len() - 3], Line::Dbg(d) if d == "\u{0}smg"))) && !(std::env::var("NODUPKEEP").is_err() && out.len() >= 2 && matches!(&out[out.len() - 2], Line::Label(m) if body[..i].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == m)))
+        // (an empty loop's dropped test label before a bit test, in a file
+        // with asm text: the lines on both sides kept (NOASMEMPTY; gold
+        // probe pa58 ag58_q q1, q2, q7, q8, ext bootloader.c putch_))
+        let asm_bit = ASM_EMPTY.with(|c| c.get()) && matches!(out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(_)))
+            && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Br(o, _, _)) if o.starts_with("BB"));
+        if dropped && is_line(&l) && out.last() == Some(&l) && !asm_bit && !(std::env::var("NOLINE3").is_err() && out.len() >= 3 && is_line(&out[out.len() - 2]) && (matches!(&out[out.len() - 3], Line::Ins(..)) || matches!(&out[out.len() - 3], Line::Dbg(d) if d == "\u{0}smg"))) && !(std::env::var("NODUPKEEP").is_err() && out.len() >= 2 && matches!(&out[out.len() - 2], Line::Label(m) if body[..i].iter().any(|x| matches!(x, Line::Br(_, _, t) if t == m)))
             // (not when a plain jump comes next: that label's jumps go on
             // past it (NODUPKBRA; gold probe fe a1, ie m1))
             && !(std::env::var("NODUPKBRA").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_) | Line::Label(_))), Some(Line::Br(o, a, _)) if o == "BRA" && a.is_empty()))) {
@@ -5787,6 +5792,88 @@ fn merge_labels(body: Vec<Line>) -> Vec<Line> {
 }
 
 /// A jump to the label that follows: gone.
+/// A loop's exit test falling into the entry jump of a loop run once at
+/// most (marked by codegen): the test sent to that jump's target, the jump
+/// back to the loop's top after it (NOONCENEXT).
+fn once_next(mut body: Vec<Line>) -> Vec<Line> {
+    while let Some(m) = body.iter().position(|l| matches!(l, Line::Dbg(d) if d == "\u{0}oncent")) {
+        body.remove(m);
+        let Some(j) = (m..body.len()).find(|&k| !matches!(&body[k], Line::Dbg(_))) else { continue };
+        let Line::Br(o, a, y) = body[j].clone() else { continue };
+        if o != "BRA" || !a.is_empty() {
+            continue;
+        }
+        let mut labs = vec![];
+        let mut c = None;
+        for k in (0..m).rev() {
+            match &body[k] {
+                Line::Dbg(_) => {}
+                Line::Label(n) => labs.push(n.clone()),
+                Line::Br(o, a, _) if a.is_empty() && o != "BRA" && invert(o).is_some() && !o.starts_with("BB") => { c = Some(k); break; }
+                _ => break,
+            }
+        }
+        let Some(c) = c else { continue };
+        if labs.iter().any(|n| body.iter().any(|l| matches!(l, Line::Br(_, _, t) if t == n))) {
+            continue;
+        }
+        let Line::Br(o, _, x) = body[c].clone() else { unreachable!() };
+        body[c] = Line::Br(invert(&o).unwrap().into(), String::new(), y);
+        body[j] = Line::Br("BRA".into(), String::new(), x);
+    }
+    body
+}
+
+fn drop_jump_next_again(body: Vec<Line>) -> Vec<Line> {
+    let used = used_labels(&body);
+    let mut out: Vec<Line> = Vec::with_capacity(body.len());
+    let mut skip: std::collections::HashSet<usize> = Default::default();
+    for (i, l) in body.iter().enumerate() {
+        if skip.contains(&i) {
+            continue;
+        }
+        if let Line::Br(op, a, t) = l {
+            if op == "BRA" && a.is_empty() {
+                let mut j = i + 1;
+                let mut hit = false;
+                while let Some(x) = body.get(j) {
+                    match x {
+                        Line::Dbg(d) if d == "\u{0}dead" => break,
+                        Line::Dbg(_) => {}
+                        Line::Label(n) if n == t => { hit = true; break; }
+                        Line::Label(_) => {}
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if hit {
+                    // (its own block: lines only, after a label no one
+                    // jumps to; the label kept for drop_unused_labels)
+                    let p = out.iter().rposition(|x| !matches!(x, Line::Dbg(_)));
+                    let bare = matches!(p.map(|p| &out[p]), Some(Line::Label(n)) if !used.contains(n));
+                    if bare {
+                        let p = p.unwrap();
+                        let mut k = out.len();
+                        while k > p + 1 && is_line(&out[k - 1]) {
+                            k -= 1;
+                        }
+                        let keep: Vec<Line> = out.drain(k..).filter(|x| !is_line(x)).collect();
+                        out.extend(keep);
+                        for k in i + 1..j {
+                            if is_line(&body[k]) {
+                                skip.insert(k);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(l.clone());
+    }
+    out
+}
+
 fn drop_jump_next(body: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(body.len());
     let mut skip: std::collections::HashSet<usize> = Default::default();
@@ -6012,6 +6099,11 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                         let ok = conditional && matches!(it.next(), Some(Line::Ins(o, p)) if o == cmp && p.starts_with("A, ")) && matches!(it.next(), Some(Line::Ins(o, p)) if o == op && p == a);
                         let _ = src;
                         if ok {
+                            // (the block left empty: as below (NORLEMPTY))
+                            if std::env::var("NORLEMPTY").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(_))) {
+                                out.push(Line::Dbg("\u{0}keep".into()));
+                                out.push(Line::Dbg("\u{0}dead".into()));
+                            }
                             continue;
                         }
                     }
@@ -6288,6 +6380,15 @@ fn drop_reload(body: Vec<Line>) -> Vec<Line> {
                                 continue;
                             }
                             a_at.insert(lab.clone(), r.to_string());
+                            // (the block left empty, its label next to the
+                            // one after it: both kept and the jump over it, as
+                            // gold drops the load only after the jumps are
+                            // done (NORLEMPTY; gold probe pa55 ag55_b b1, b2,
+                            // b5; ext tcp.c, udp.c getfreeport))
+                            if std::env::var("NORLEMPTY").is_err() && matches!(body[i + 1..].iter().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(_))) {
+                                out.push(Line::Dbg("\u{0}keep".into()));
+                                out.push(Line::Dbg("\u{0}dead".into()));
+                            }
                             continue;
                         }
                     }
@@ -7030,6 +7131,22 @@ fn thread_jumps(mut body: Vec<Line>) -> Vec<Line> {
                     if std::env::var("NODEADENTRY").is_err() && blk.iter().any(|l| matches!(l, Line::Dbg(d) if d == "\0entry")) && blk.iter().all(|l| matches!(l, Line::Dbg(_) | Line::Br(..))) && blk.iter().filter(|l| matches!(l, Line::Br(..))).count() == 1 {
                         out.extend(blk.iter().filter(|l| matches!(l, Line::Dbg(d) if d.starts_with("._LINE"))).cloned());
                     }
+                    // (a loop's jump back to its top alone, after a jump to
+                    // the label just past it: that jump kept, as gold drops
+                    // the block only after the jumps to the next label
+                    // (NOBACKDEAD; gold probe pa55 ag55_b c1-c3, ext pdo.c
+                    // sendPDOevent `while (1) { ..; if (s == 8) { ..; return 0; } }`))
+                    if std::env::var("NOBACKDEAD").is_err() && blk.iter().all(|l| matches!(l, Line::Dbg(_) | Line::Br(..))) && {
+                        let brs: Vec<&Line> = blk.iter().filter(|l| matches!(l, Line::Br(..))).collect();
+                        brs.len() == 1 && matches!(brs[0], Line::Br(o, a, t) if o == "BRA" && a.is_empty() && body[..b0].iter().any(|x| matches!(x, Line::Label(m) if m == t)))
+                    } && matches!((out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))), body.get(i)), (Some(Line::Br(o, a, t)), Some(Line::Label(m))) if o == "BRA" && a.is_empty() && t == m)
+                        // (the block's label a test's, sent on to the top: not
+                        // an arm's end jumped to (ext uart.c getkey))
+                        && body_prev.iter().any(|x| matches!(x, Line::Br(o, _, t) if o != "BRA" && t == n)) {
+                        out.push(Line::Dbg("\u{0}dead".into()));
+                        // (its lines kept, the loop's closing ones)
+                        out.extend(blk.iter().filter(|l| matches!(l, Line::Dbg(d) if d.starts_with("._LINE"))).cloned());
+                    }
                     changed = true;
                     continue;
                 }
@@ -7100,7 +7217,7 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
         if let Line::Label(n) = &body[i] {
             if n.starts_with("L_") && !jumped.contains(n) {
                 let mut j = i + 1;
-                while matches!(body.get(j), Some(l) if is_line(l) || matches!(l, Line::Dbg(d) if d.starts_with("\u{0}elb"))) {
+                while matches!(body.get(j), Some(l) if is_line(l) || matches!(l, Line::Dbg(d) if d.starts_with("\u{0}elb") || d.starts_with("\u{0}dotop"))) {
                     j += 1;
                 }
                 if j > i + 1 {
@@ -7135,7 +7252,7 @@ fn drop_empty_blocks(body: Vec<Line>) -> Vec<Line> {
         if let Line::Label(n) = &body[i] {
             if n.starts_with("L_") && !used.contains(n) {
                 let mut j = i + 1;
-                while matches!(body.get(j), Some(Line::Dbg(d)) if is_line(&Line::Dbg(d.clone())) || d.starts_with("\u{0}elb") || d == "\u{0}keepln") {
+                while matches!(body.get(j), Some(Line::Dbg(d)) if is_line(&Line::Dbg(d.clone())) || d.starts_with("\u{0}elb") || d.starts_with("\u{0}dotop") || d == "\u{0}keepln") {
                     j += 1;
                 }
                 // (a loop's own line marked kept: only the label goes)
@@ -7283,6 +7400,7 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
             eprintln!("PRE {:?}", l);
         }
     }
+    let body = once_next(body);
     let body = r3_keep_a(body);
     let body = if std::env::var("NOIXDIST").is_err() { index_distribute(body) } else { body };
     let body = hold_same_copies(body);
@@ -7333,7 +7451,61 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = merge_bits(body);
     ptrace(5, &body);
     // (an empty loop's jump to its test, over the body's label: gone first)
-    let body = if std::env::var("NOJNEARLY").is_err() {
+    // (not in a file with asm text, without a late pass: the jump goes as
+    // any jump to the next label, the body's label then the test's
+    // (NOASMEMPTY; gold probes pa58 ag58_q q3-q6, q9, ag58_o p3, p5))
+    // (there: the jump gone, the body's label with its lines merged into
+    // the test's, unless bit branches reach it (gold probes pa58 ag58_q q3,
+    // ag58_s s4))
+    let body = if std::env::var("NOJNEARLY").is_err() && ASM_EMPTY.with(|c| c.get()) {
+        let mut body = body;
+        let mut i = 0;
+        while i < body.len() {
+            if let Line::Br(op, a, t) = &body[i] {
+                if op == "BRA" && a.is_empty() {
+                    let t = t.clone();
+                    let mut j = i + 1;
+                    let mut labs = vec![];
+                    let mut hit = None;
+                    while let Some(x) = body.get(j) {
+                        match x {
+                            Line::Dbg(_) => {}
+                            Line::Label(n) if *n == t => { hit = Some(j); break; }
+                            Line::Label(n) => labs.push(n.clone()),
+                            _ => break,
+                        }
+                        j += 1;
+                    }
+                    let bit = labs.iter().any(|n| body.iter().any(|x| matches!(x, Line::Br(o, _, u) if u == n && o.starts_with("BB"))));
+                    // (bit branches reaching it: the jump alone gone (ag58_s s3))
+                    if let (Some(_), false, true) = (hit, labs.is_empty(), bit) {
+                        let k0 = body[..i].iter().rposition(|x| !matches!(x, Line::Dbg(d) if d.starts_with('\u{0}'))).map_or(0, |k| k + 1);
+                        let keep: Vec<Line> = body[k0..i].iter().filter(|x| !matches!(x, Line::Dbg(d) if d == "\u{0}entry")).cloned().collect();
+                        let n = keep.len();
+                        body.splice(k0..=i, keep);
+                        i = k0 + n;
+                        continue;
+                    }
+                    if let (Some(h), false, false) = (hit, labs.is_empty(), bit) {
+                        let k0 = body[..i].iter().rposition(|x| !matches!(x, Line::Dbg(d) if d.starts_with('\u{0}'))).map_or(0, |k| k + 1);
+                        // (the jump and its entry marker, the labels and lines up to the test's label)
+                        let keep: Vec<Line> = body[k0..i].iter().filter(|x| !matches!(x, Line::Dbg(d) if d == "\u{0}entry")).cloned().collect();
+                        let n = keep.len();
+                        body.splice(k0..h, keep);
+                        for x in body.iter_mut() {
+                            if let Line::Br(_, _, u) = x {
+                                if labs.contains(u) { *u = t.clone(); }
+                            }
+                        }
+                        i = k0 + n + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        body
+    } else if std::env::var("NOJNEARLY").is_err() {
         let mut out: Vec<Line> = Vec::with_capacity(body.len());
         for (i, l) in body.iter().enumerate() {
             if let Line::Br(op, a, t) = l {
@@ -7397,6 +7569,11 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
     let body = drop_empty_blocks(body);
     ptrace(12, &body);
     let body = drop_after_jump(body);
+    // (a jump left by the dead code just dropped going to the label next:
+    // gone too; a jump with no code of its own since the last label, no
+    // one jumping there, its line and those after it with it (NODJNAGAIN;
+    // gold probes pa56 ag56_d3, d4, d7, d9, pa51 ag51_br4))
+    let body = if std::env::var("NODJNAGAIN").is_err() { drop_jump_next_again(body) } else { body };
     ptrace(13, &body);
     let body = merge_labels(body);
     ptrace(14, &body);
@@ -9938,6 +10115,26 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
                     }
                 }
             }
+            // (a step or an op= of a local never read after it: so too,
+            // `ind++; return 0xFF;` (NOSTEPDROP; gold probe pa55 ag55_b
+            // c1-c5, ag55_e f1, f4, ext pdo.c sendPDOevent))
+            if std::env::var("NOSTEPDROP").is_err() {
+                let tgt = match &e.kind {
+                    ExprKind::IncDec(_, _, x) => Some((&**x, None)),
+                    ExprKind::Assign(Some(_), l, r) => Some((&**l, Some(&**r))),
+                    _ => None,
+                };
+                if let Some((x, r)) = tgt {
+                    if let ExprKind::Var(v) = &strip_casts(x).kind {
+                        let b = v.borrow();
+                        let ok = !b.global && !b.addr_taken && matches!(b.storage, Storage::Auto | Storage::Register) && (b.ty.q | x.ty.q) & (Q_VOLATILE | Q_IO) == 0 && (b.ty.is_integer() || b.ty.is_ptr());
+                        let kept = KOPKEEP.with(|m| m.borrow().contains(&(vkey(v), e.line)));
+                        if ok && !kept && cands.contains(&vkey(v)) && !fl.live_out[k].contains(&vkey(v)) && r.map_or(true, |r| !side_effects(r)) && &*b.name != ".pa" {
+                            gone.insert(e as *const Expr);
+                        }
+                    }
+                }
+            }
         }
     }
     drop_stores(body, &gone);
@@ -11257,47 +11454,23 @@ pub fn flow(body: &Stmt) -> Flow {
             }
         }
     }
-    // (the sets as bit rows over the variables read anywhere, the only ones
-    // ever live: the same least fixed point, computed in the same order, for
-    // compile time; long functions spent most of it here)
-    let mut idx: std::collections::HashMap<VKey, usize> = std::collections::HashMap::new();
-    let mut keys: Vec<VKey> = vec![];
-    for u in ue.iter().flatten() {
-        idx.entry(*u).or_insert_with(|| { keys.push(*u); keys.len() - 1 });
-    }
-    let w = keys.len().div_ceil(64);
-    let mut uem = vec![0u64; n * w];
-    let mut keep = vec![!0u64; n * w];
-    for k in 0..n {
-        for u in &ue[k] {
-            let i = idx[u];
-            uem[k * w + i / 64] |= 1 << (i % 64);
-        }
-        for d in &kills[k] {
-            if let Some(&i) = idx.get(d) {
-                keep[k * w + i / 64] &= !(1u64 << (i % 64));
-            }
-        }
-    }
-    let mut live_in = vec![0u64; n * w];
-    let mut lout = vec![0u64; n * w];
-    let mut out = vec![0u64; w];
-    let mut inn = vec![0u64; w];
+    // (kept as hash sets: a bit-row version (FLOAT-NOTES 2026-12-31) changed
+    // the heap's pattern of reuse, which a stale pointer key elsewhere can
+    // see; CTW)
+    let mut live_in: Vec<std::collections::HashSet<VKey>> = vec![Default::default(); n];
+    let mut live_out: Vec<std::collections::HashSet<VKey>> = vec![Default::default(); n];
     loop {
         let mut changed = false;
         for k in (0..n).rev() {
-            out.iter_mut().for_each(|x| *x = 0);
+            let mut out = std::collections::HashSet::new();
             for s in &g.nodes[k].succ {
-                for (o, x) in out.iter_mut().zip(&live_in[*s * w..*s * w + w]) {
-                    *o |= *x;
-                }
+                out.extend(live_in[*s].iter().copied());
             }
-            for i in 0..w {
-                inn[i] = out[i] & keep[k * w + i] | uem[k * w + i];
-            }
-            if inn[..] != live_in[k * w..k * w + w] || out[..] != lout[k * w..k * w + w] {
-                live_in[k * w..k * w + w].copy_from_slice(&inn);
-                lout[k * w..k * w + w].copy_from_slice(&out);
+            let mut inn: std::collections::HashSet<VKey> = out.iter().filter(|v| !kills[k].contains(v)).copied().collect();
+            inn.extend(ue[k].iter().copied());
+            if inn != live_in[k] || out != live_out[k] {
+                live_in[k] = inn;
+                live_out[k] = out;
                 changed = true;
             }
         }
@@ -11305,19 +11478,6 @@ pub fn flow(body: &Stmt) -> Flow {
             break;
         }
     }
-    let live_out: Vec<std::collections::HashSet<VKey>> = (0..n).map(|k| {
-        let row = &lout[k * w..k * w + w];
-        let mut h = std::collections::HashSet::with_capacity(row.iter().map(|x| x.count_ones() as usize).sum());
-        for (j, x) in row.iter().enumerate() {
-            let mut x = *x;
-            while x != 0 {
-                let b = x.trailing_zeros() as usize;
-                h.insert(keys[j * 64 + b]);
-                x &= x - 1;
-            }
-        }
-        h
-    }).collect();
     Flow { nodes: g.nodes, live_out, fin }
 }
 
@@ -13973,9 +14133,13 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let cta = l4a && &*a.1.borrow().name == ".ct";
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
+        // (-O 1: so too with calls, a word pointer's stand-in not live
+        // across one in a loop (NOPSTEPAC; gold probe pa55 ag55_a a14-a16,
+        // ag55_e e2, pa48 ag48_p p4; not a byte pointer's, ag48_p p1, p2,
+        // p6))
         // (-O 4 and -K SIZE: not one stepped only by tested `*p++`, done in
         // place (NOPINCTST; gold probe gl160 s1, s2))
-        let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !(std::env::var("NOPINCTST").is_err() && (OPT_LEVEL.with(|l| l.get()) >= 4 || KSIZE_ON.with(|c| c.get())) && pto(vkey(v))) && !fl.nodes.iter().any(|n| n.call) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
+        let sp = |v: &VarRef| std::env::var("NOPSTEPLAST").is_err() && !(std::env::var("NOPINCTST").is_err() && (OPT_LEVEL.with(|l| l.get()) >= 4 || KSIZE_ON.with(|c| c.get())) && pto(vkey(v))) && (!fl.nodes.iter().any(|n| n.call) || std::env::var("NOPSTEPAC").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && n.depth >= 1 && fl.live_out[i].contains(&vkey(v))) && v.borrow().ty.pointee().map_or(false, |t| t.size(&Default::default()) == 2)) && v.borrow().name.starts_with(".cse") && v.borrow().ty.is_ptr() && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() >= 2 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() <= 2;
         // (a kept value live across a call before a local that is not; not
         // a stand-in read only in conditional code outside loops, never
         // live past a call; a pointer's, or one read in a loop (NOPXNP;
@@ -13988,7 +14152,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // the stand-in first before a plain local))
         // (nor live across a call in a loop: before it all the same (pa48
         // ag48_q q1-q3, ext bootloader.c SendCanBuf))
-        let pxstep = |v: &VarRef, o: &VarRef| std::env::var("NOPXSTEP").is_err() && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.succ.len() >= 2 && n.uses.contains(&vkey(o))) && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(v)) && n.uses.contains(&vkey(v)));
+        // (a loop's test last in the function, its way out the end alone:
+        // a test all the same (NOPXFIN; gold probe pa55 ag55_e e2))
+        let pxstep = |v: &VarRef, o: &VarRef| std::env::var("NOPXSTEP").is_err() && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.nodes[i].depth >= 1 && fl.live_out[i].contains(&vkey(v))) && (0..fl.nodes.len()).any(|i| { let n = &fl.nodes[i]; n.depth >= 1 && (n.succ.len() >= 2 || std::env::var("NOPXFIN").is_err() && n.succ.len() == 1 && fl.fin.contains(&i)) && n.uses.contains(&vkey(o)) }) && v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(v)) && n.uses.contains(&vkey(v)));
         // (its part of v alone kept per variable (compile time))
         let px1 = |v: &VarRef| memo_b(&px1_m, vkey(v), || pxm.is_some() && !(std::env::var("NOPXC").is_err() && !topuse(vkey(v)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) && !(0..fl.nodes.len()).any(|i| fl.nodes[i].call && fl.live_out[i].contains(&vkey(v)))) && (v.borrow().ty.is_ptr() || std::env::var("NOPXNP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)))
             // (not one read in loops only by its own `x--` test (NOPXPD;
@@ -14117,7 +14283,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if nl(a.1) && ps(b.1) { return std::cmp::Ordering::Less; }
             if nl(b.1) && ps(a.1) { return std::cmp::Ordering::Greater; }
         }
-        efb.cmp(&efa).then(dead0(b.1, a.1).cmp(&dead0(a.1, b.1))).then(sfb.cmp(&sfa)).then(la.cmp(&lb)).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| sp(a.1).cmp(&sp(b.1))).then(wb.cmp(&wa)).then_with(|| {
+        efb.cmp(&efa).then(dead0(b.1, a.1).cmp(&dead0(a.1, b.1))).then(sfb.cmp(&sfa)).then(la.cmp(&lb)).then(l4b.cmp(&l4a)).then(ctb.cmp(&cta)).then(gb.cmp(&ga)).then(pxb.cmp(&pxa)).then(cb.cmp(&ca)).then_with(|| {
+            // (with calls, only against a named local not live across one)
+            let calls = fl.nodes.iter().any(|n| n.call);
+            let ok = |o: &VarRef| !calls || !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o));
+            (sp(a.1) && ok(b.1)).cmp(&(sp(b.1) && ok(a.1)))
+        }).then(wb.cmp(&wa)).then_with(|| {
             // (at equal weight, with calls: of two parameters' stand-ins over
             // them, a pointer after (NOPSTIEPTR; mod i2c_write))
             let pp = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v));
@@ -15101,6 +15272,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 let first = |q: VKey| fl.nodes.iter().position(|n| n.defs.contains(&q) || n.uses.contains(&q));
                 matches!((first(k), first(vkey(x))), (Some(a), Some(b)) if a < b)
             }) { &[0, 1, 2, 6, 7] } else { regs };
+        // (a kept member beside a long in a leaf (pmem2 NOPMLONG): RW4/RW5
+        // first, as without the long (gold probe pa58 ag58_a a2))
+        let regs: &[u8] = if std::env::var("NOPMLONG").is_err() && &*v.borrow().name == ".pm" && has_long && !fl.nodes.iter().any(|n| n.call) && !across_call.contains(&k) { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if std::env::var("NOLEAFGN").is_err() && (regs == &[4, 5, 2, 1, 0, 6, 7] || std::env::var("NOLEAFGN2").is_err() && regs == &[4, 5, 1, 2, 0, 6, 7]) && !v.borrow().name.starts_with('.') && !(std::env::var("NOBRHI").is_err() && BRL.with(|m| m.borrow().contains(&k))) && (live.iter().filter(|x| &*x.borrow().name == ".g").count() == 1 || std::env::var("NOLEAFGN2").is_err() && live.iter().any(|x| &*x.borrow().name == ".g")) && live.iter().filter(|x| &*x.borrow().name == ".g").all(|x| fl.nodes.iter().filter(|n| n.uses.contains(&vkey(x))).count() < 7) { &[0, 1, 2, 6, 7] } else { regs };
         // (a leaf function with a nested loop, no pointer or common value
         // about: RW6/RW7 before RW1/RW0)
@@ -16778,6 +16952,13 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
         if busy && !indexes && v == 4 && !hi && std::env::var("NOT4SEG").is_err() && !vars.contains(&5) && keep4.is_none() {
             let vpos: Vec<usize> = (0..body.len()).filter(|&i| matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::V(4)))).collect();
             let short = vpos.len() == 2 && !body[vpos[0]..=*vpos.last().unwrap()].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)));
+            // (or set once by a load then read twice, nothing else writing
+            // it (NOT4LDTWO; gold probe pa58 ag58_b b5)
+            let short = short || std::env::var("NOT4LDTWO").is_err() && vpos.len() == 3 && !body[vpos[0]..=vpos[2]].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..)))
+                && matches!(&body[vpos[0]], Line::Ins(o, a) if o == "MOVW" && a.starts_with("VW4, ") && !a[5..].contains("VW4"))
+                && vpos[1..].iter().all(|&i| matches!(&body[i], Line::Ins(o, a) if !a.starts_with("VW4") && !o.starts_with("INC") && !o.starts_with("DEC") && !o.starts_with("XCH")))
+                // (no byte of RW4 the code's within: a shift's R0 stays (ext CAN.c set_boxmask_0))
+                && !body[vpos[0]..=vpos[2]].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| matches!(t.2, Reg::B(0) | Reg::B(1) | Reg::L(2)))));
             if std::env::var("DBGCSB").is_ok() { eprintln!("t4seg short={} {:?}", short, vpos); }
             if short {
                 continue;
@@ -26814,6 +26995,9 @@ pub fn dump_globals(fname: &str, body: &Stmt) {
 }
 
 thread_local! {
+    /// -O 1 or -K SIZE (no late pass), in a file with asm text anywhere:
+    /// an empty loop's jumps and lines as gold has them there (NOASMEMPTY)
+    pub static ASM_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// the optimization level the function is made at
     pub static OPT_LEVEL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// -K SIZE in effect

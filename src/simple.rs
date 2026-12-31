@@ -174,10 +174,15 @@ impl<'a> S<'a> {
                     return mk(ExprKind::Cond(Box::new(c2), a.clone(), b.clone()), &e.ty, e.line);
                 }
                 let t = self.temp(&e.ty, e.line);
+                // (an arm of another type, the null pointer's int 0 into a
+                // far pointer: converted to the ?:'s type (NOSIMCONV; wrong
+                // code before, csh15 COMPACT/LARGE: `MOVN A, #0` stored as a
+                // long, its high word what A held))
+                let conv = |x: Expr, m: &Model| if std::env::var("NOSIMCONV").is_err() && !x.ty.is_struct() && (x.ty.size(m) != e.ty.size(m) || x.ty.is_ptr() != e.ty.is_ptr() || x.ty.is_float() != e.ty.is_float()) { mk(ExprKind::Cast(Box::new(x), false), &e.ty.unqual(), e.line) } else { x };
                 let a2 = self.val(a, &mut va);
-                va.push(set(t.clone(), a2));
+                va.push(set(t.clone(), conv(a2, self.m)));
                 let b2 = self.val(b, &mut vb);
-                vb.push(set(t.clone(), b2));
+                vb.push(set(t.clone(), conv(b2, self.m)));
                 out.push(Stmt::If(c2, Box::new(Stmt::Block(va, e.line, e.line)), Some(Box::new(Stmt::Block(vb, e.line, e.line))), e.line));
                 return t;
             }
@@ -213,8 +218,21 @@ impl<'a> S<'a> {
             ExprKind::IncDec(i, p, l) => ExprKind::IncDec(*i, *p, Box::new(self.lv(l, out))),
             ExprKind::Call(g, args) => {
                 // (right to left, as the original's)
-                let mut v: Vec<Expr> = args.iter().rev().map(|a| if a.ty.is_struct() { self.lv(a, out) } else { self.leaf(a, out) }).collect();
-                v.reverse();
+                // (but those up to the last that calls left to right, then
+                // the rest, as the original makes them (NOSIMORD; gold
+                // probe pa57 ag57_ord, ag57_d w5: `qd(gx, gy, gx, gy, f4(), ..)`
+                // read gx first))
+                let lastc = if std::env::var("NOSIMORD").is_err() { args.iter().rposition(|a| { let mut c = false; walk_expr(a, &mut |x| c |= matches!(x.kind, ExprKind::Call(..))); c }) } else { None };
+                let mut v: Vec<Option<Expr>> = vec![None; args.len()];
+                let mut order: Vec<usize> = (0..args.len()).rev().collect();
+                if let Some(c) = lastc {
+                    order = (0..=c).chain((c + 1..args.len()).rev()).collect();
+                }
+                for i in order {
+                    let a = &args[i];
+                    v[i] = Some(if a.ty.is_struct() { self.lv(a, out) } else { self.leaf(a, out) });
+                }
+                let v: Vec<Expr> = v.into_iter().map(|x| x.unwrap()).collect();
                 let mut s: &Expr = g;
                 while let ExprKind::Cast(x, _) | ExprKind::Addr(x) = &s.kind {
                     s = x;

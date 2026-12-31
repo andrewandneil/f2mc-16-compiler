@@ -65,6 +65,11 @@ pub fn copy(n: u32) -> Copy {
     COPIES.with(|c| c.borrow().get(n as usize).cloned().unwrap_or_default())
 }
 
+/// Whether a copy of the function (its var's address) was put in anywhere.
+pub fn is_copied(f: usize) -> bool {
+    COPIES.with(|c| c.borrow().iter().any(|x| x.from == f))
+}
+
 /// The copy's exit label's number.
 pub fn copy_base(n: u32) -> u32 {
     COPY_BASE + n * COPY_LABS
