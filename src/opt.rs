@@ -23881,11 +23881,11 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
 /// h2-h4, ag48_h v1, ext canOpenDriver.c canRcvHardMB90591's
 /// `_canm0.dlcr[box]`).
 pub fn fold_row_off(body: &mut Stmt, ts: &[VarRef]) {
-    // (OFF unless ROWOFF is set: wrong code with it, a read of the row
-    // temporary in a loop (`for (..) ti[i] = ..; .. ti[i + 2] = ..`) not seen
-    // by the scan, so the loop's store took the folded offset too; cg c163
-    // f5, MEDIUM -O 1)
-    if std::env::var("ROWOFF").is_err() || std::env::var("NOROWOFF").is_ok() {
+    // (a read of the temporary the scan does not see refuses: every
+    // mention counted, a set only as a statement, and the fold made after
+    // the passes that copy or merge temporaries (cg c163 f5, MEDIUM -O 1:
+    // wrong code before, a loop's hoisted copy took the offset))
+    if std::env::var("NOROWOFF").is_ok() {
         return;
     }
     for t in ts {
@@ -23903,14 +23903,25 @@ pub fn fold_row_off(body: &mut Stmt, ts: &[VarRef]) {
         let mut c: Option<i64> = None;
         let mut bad = false;
         let mut reads = 0usize;
-        fn scan(x: &Expr, tk: VKey, sets: &mut usize, set_ok: &mut bool, c: &mut Option<i64>, bad: &mut bool, reads: &mut usize) {
+        fn scan(x: &Expr, top: bool, tk: VKey, sets: &mut usize, set_ok: &mut bool, c: &mut Option<i64>, bad: &mut bool, reads: &mut usize) {
             match &x.kind {
+                // (a statement's comma list: each part a statement)
+                ExprKind::Comma(a, b) if top => {
+                    scan(a, true, tk, sets, set_ok, c, bad, reads);
+                    scan(b, true, tk, sets, set_ok, c, bad, reads);
+                    return;
+                }
                 ExprKind::Assign(op, l, r) if matches!(&l.kind, ExprKind::Var(v) if vkey(v) == tk) => {
                     *sets += 1;
+                    // (its value used, `x = (t = ..)`: x would carry the
+                    // folded offset unseen (cg c163 f5))
+                    if !top {
+                        *bad = true;
+                    }
                     if op.is_some() || !matches!(&r.kind, ExprKind::Bin(BinOp::Mul, a, k) if matches!(k.kind, ExprKind::Const(_)) && matches!(&strip_casts(a).kind, ExprKind::Var(_))) {
                         *set_ok = false;
                     }
-                    scan(r, tk, sets, set_ok, c, bad, reads);
+                    scan(r, false, tk, sets, set_ok, c, bad, reads);
                     return;
                 }
                 ExprKind::Bin(BinOp::Add, a, k) if x.ty.is_ptr() => {
@@ -23932,9 +23943,35 @@ pub fn fold_row_off(body: &mut Stmt, ts: &[VarRef]) {
                 }
                 _ => {}
             }
-            crate::ast::walk_children(x, &mut |y| scan(y, tk, sets, set_ok, c, bad, reads));
+            crate::ast::walk_children(x, &mut |y| scan(y, false, tk, sets, set_ok, c, bad, reads));
         }
-        each_expr(body, &mut |e| scan(e, tk, &mut sets, &mut set_ok, &mut c, &mut bad, &mut reads));
+        // (a statement's own expression, a for's first and third: sets
+        // there are statements; a test's, a return's: their value used)
+        fn stmts(s: &Stmt, f: &mut dyn FnMut(&Expr, bool)) {
+            match s {
+                Stmt::Expr(e) => f(e, true),
+                Stmt::Block(v, ..) => v.iter().for_each(|x| stmts(x, f)),
+                Stmt::If(c, a, b, _) => { f(c, false); stmts(a, f); if let Some(b) = b { stmts(b, f); } }
+                Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) | Stmt::Switch(c, b, _) => { f(c, false); stmts(b, f); }
+                Stmt::For(i, c, st, b, ..) => {
+                    if let Some(e) = i { f(e, true); }
+                    if let Some(e) = c { f(e, false); }
+                    if let Some(e) = st { f(e, true); }
+                    stmts(b, f);
+                }
+                Stmt::Return(Some(e), _) => f(e, false),
+                Stmt::Decl(v, _) => { if let Some(Init::Expr(e)) = &v.borrow().init { f(e, false); } }
+                _ => {}
+            }
+        }
+        stmts(body, &mut |e, top| scan(e, top, tk, &mut sets, &mut set_ok, &mut c, &mut bad, &mut reads));
+        // (and every mention counted the same as the scan saw it: a read
+        // the scan missed refuses (cg c163 f5))
+        let mut all = 0usize;
+        each_expr(body, &mut |e| walk_expr(e, &mut |x| all += matches!(&x.kind, ExprKind::Var(v) if vkey(v) == tk) as usize));
+        if all != sets + reads {
+            continue;
+        }
         let Some(cv) = c else { continue };
         if bad || sets != 1 || !set_ok || reads < 1 {
             continue;

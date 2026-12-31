@@ -6672,3 +6672,25 @@ and arrgen 51001-51060 960/960, longgen 54900-54959 960/960, vgen
   ti[i] = r * 2; .. ti[i + 2] = tb[i];` folded the +4 into the `.csb` row
   temporary although the loop's store reads it with no offset; the scan did
   not see that read. Open: find which form the scan misses.
+
+## fold_row_off wrong code fixed, NOROWOFF back on by default (2026-12-31, agent 48)
+Case: cg c163 f5 at MEDIUM -O 1, `for (; k < 8; k++) ti[i] = r * 2; ...
+ti[i + 2] = tb[i];`. The fold ran straight after cse_scaled. Afterwards
+lh_cse_merge merged the loop's hoisted `.lh = i*2` with the `.cse`, giving
+`.lh = (.cse = i*2 + 4)`, so the loop's store went to ti[i+2]. Fixes:
+- the fold now runs once, after lh_cse_split, on the temporaries from
+  cse_scaled and cse_block together;
+- a set of t counts only as a statement (one in a for's first or third
+  part counts too). A set whose value is used refuses: `x = (t = ..)`, a
+  test or a return;
+- every mention of t is counted, and the fold refuses unless that count
+  equals sets + reads.
+Probes: rt/ag48_rt.c gains c5 (the c163 shape) and c6. The fold's probe
+gains still hold (ag48_f h2-h4, ag48_h v1, canRcvHardMB90591 52 to 32 at
+-O 1 against NOROWOFF).
+Checks with the rule on: ext no function lost at any level, and only
+canRcvHardMB90591 changed (O1 52 to 32, O3 74 to 54, O4, -K SIZE and -K
+SPEED 66 to 46). Corpus 4x 1659/1659, r955 1734/1734, r967 1875/1875,
+modgate no LOST. rt 24/24, cg 2412/2412, mg 640/640, mgd 800/800,
+localgen and arrgen 51001-51060 960/960, arrgen and structgen 59001-59200
+4800/4800, longgen 54900-54959 960/960, vgen 51101-51200 1200/1200.

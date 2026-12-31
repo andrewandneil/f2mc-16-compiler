@@ -6347,7 +6347,7 @@ impl<'a> Gen<'a> {
                         tmps.extend(crate::opt::cse_elemval(&mut b2));
                     }
                     let sc = crate::opt::cse_scaled(&mut b2);
-                    crate::opt::fold_row_off(&mut b2, &sc);
+                    let mut rowoff_ts = sc.clone();
                     tmps.extend(sc);
                     if self.level() >= 1 {
                         tmps.extend(crate::opt::cse_bsum(&mut b2));
@@ -6363,7 +6363,7 @@ impl<'a> Gen<'a> {
                     crate::opt::lh_cse_merge(&mut b2);
                     tmps.extend(crate::opt::cse_rowsum(&mut b2));
                     let cb = crate::opt::cse_block(&mut b2);
-                    crate::opt::fold_row_off(&mut b2, &cb);
+                    rowoff_ts.extend(cb.iter().cloned());
                     tmps.extend(cb);
                     tmps.extend(crate::opt::cse_gprod(&mut b2));
                     tmps.extend(crate::opt::cse_ifgprod(&mut b2));
@@ -6389,6 +6389,11 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_rowskip(&mut b2));
                     tmps.extend(crate::opt::cse_ikrow(&mut b2));
                     crate::opt::lh_cse_split(&mut b2);
+                    // (the row offset folded last, after every pass that
+                    // copies or merges the temporaries (cg c163 f5: a loop's
+                    // hoisted copy merged with it after the fold took the
+                    // offset too))
+                    crate::opt::fold_row_off(&mut b2, &rowoff_ts);
                     for k in crate::opt::FE_GONE.with(|m| m.borrow().clone()) {
                         self.dead_locals.insert(k);
                     }
