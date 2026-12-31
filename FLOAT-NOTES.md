@@ -6491,3 +6491,51 @@ locals (ag45_p w2, ag45_q w5).
   byte assignment, `(int)(UC)a` (NOBWBFOLD); the word itself is kept, as gold
   keeps it in RW0 (r955 kernel `t = kind = (int)unit_variant`: dropping the
   widening lost that function).
+
+## Agent 47: -O 3, -O 4 and -K SPEED label numbering (pa47)
+
+- NOBLKNONE: at -O 3 the first pass's block-full labels are never taken
+  off for the late pass (all 8 of ag41_bl 0-3 and ag41_bm 0-3, ext ip.c
+  ip_check_cs). NOBLKPOS no longer acts at -O 3.
+- NOBLKO4: block-full estimates now also run at -O 4 and -K SPEED (every
+  function, not only late ones), and a read or store through a pointer
+  is one node fewer there. With it NOBLKNONE holds at -O 4 too, and
+  NORUNO4 turns NOLITRUN's single label for a run of gone literal tests
+  on at -O 4. Gold probes pa47 b4 ag47_o4bl 0-2, ag47_o4bm_0,
+  ag47_o4bk_2, ag47_bf 1-3; ext tcp_newstate, tcp_sendcontrol,
+  tcp_sendreset and udp_init now exact at -O 4 and -K SPEED.
+- NONDLAW: a switch with no default whose last statement is a loop with
+  no test, or a test always true, and no break, numbers its unused
+  no-default label like one that ends in break or return (ag47_w3, w9,
+  w10, w13, w15-w19, w23; not inside a loop, ag47_w11). Fixes ext
+  tcp_mapsocket (process_tcp_in's RESET_SYSTEM()).
+- NODOAWE: `do ; while (1);` nested in an if, switch or loop makes its
+  function late (ag47_d4, d9, d10, w15; not at the top of the function).
+- NODWAEND, NOLDWLINE: a late-pass do loop with a test always true that
+  is last in an if's arm numbers its end like NODOW1END's and has no
+  ._LINE for the while (ag47_d4-d6, d9, d10; not at the top, ag14_w 2,
+  5; not when left by return or break, ag14_ac 1, 4, ag14_z 2).
+- NOINLFLOOP, NOINLLPX, NOINLDOL: loops inside inline copies are not
+  counted in the first pass's "a label fewer per loop"; a late copy with
+  a loop places its exit label only when a branch uses it; a copy with a
+  loop makes the function late (ag41_pv 0, 1, 2, 4, ag41_pu 0, 2, 5,
+  ag47_i5, j1, j4, j5, k2).
+- NOUNREFST: at -O 1 and above an unreferenced static function is not
+  emitted (its labels are still counted); self-reference counts as a
+  reference (ag47_s1, s2, i7; -O 0 keeps it, ag47_s1o). Ext dio.c main
+  at -O 1 closer.
+Node calibration (gold -O 1 nodes per statement, pa47 nb/thr.py): j=K 2;
+nb[j]=K 3; nw[j]=K 3; nb[10+j] 3; ns[j].a=K 4; ns[j].b=K 5; j=i++ 5;
+nb[i++]=K 5; nb[10+i++]=K 6; *bp++=K 6; sp->b=K 3; nb[j]=nb[k] 5;
+k=nb[i++] 7; k=fn(j,K) 4 (ours 6); k=fn(j,i++) 7 (ours 8). nodes_est
+was left alone at -O 1 and -O 3.
+No new temporary kind, so no NOINNERDEF entry.
+Open: loop last in an inline copy (ag47_j2, j3: gold exit a label
+later); a do loop in a copy (ag41_pv_2 now code-only); two copies
+(ag47_i2); a non-static inline function also emitted (ag41_pv_3,
+ag41_pu_4, ag47_i3; PakUart CRC, AddDataToSend0); `while (!(a && b))`
+on volatile reads at -O 3 is 1-2 labels short in the first pass (ag47_r1-
+r6, r8, r15; -O 1 right, plain globals right: r7, r13), likely what
+leaves pul debug and main off; ag41_bn 0, 2 and bootpc_run (estimate);
+tcp_check_cs and ip_checksum_buf (CSE labels). Items 2-6 of agent 41's
+list untouched.

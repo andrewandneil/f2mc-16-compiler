@@ -383,6 +383,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
     if cfg.level() >= 1 {
         opt::OPT_LEVEL.with(|l| l.set(cfg.level()));
         opt::inline_pragma(&mut unit);
+        opt::unref_static(&unit);
     }
     // (the module name: lower case, each character but a letter, digit or
     // `_` made `_`, as a leading digit; FCC907S warns W1003D for each such

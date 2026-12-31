@@ -583,6 +583,8 @@ pub struct Gen<'a> {
     loop_brk: std::collections::HashSet<*const Stmt>,
     /// (loops a break directly follows, a case's last statement too: NOAWNBRK)
     loop_brk2: std::collections::HashSet<(u32, u32)>,
+    /// (do loops last in an if's arm, by their lines: NODWAEND)
+    do_arm_end: std::collections::HashSet<(u32, u32)>,
     brk_ph: u32,
     /// -O 3, late: where the output stood after a known false if, gone, and
     /// the label count then (NOLITRUN)
@@ -1010,6 +1012,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             brk_next: Default::default(),
             loop_brk: Default::default(),
             loop_brk2: Default::default(),
+            do_arm_end: Default::default(),
             brk_ph: 0,
             lit_gone_at: None,
             esw_pre: Default::default(),
@@ -2231,6 +2234,14 @@ impl<'a> Gen<'a> {
                 busy |= matches!(x, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::If(..) | Stmt::Switch(..));
             });
             crate::ast::walk_stmt(s, &mut |e| busy |= matches!(e.kind, ExprKind::Call(..)));
+            // (-O 3, late, a copy with a loop in it: no numbers of its own
+            // there, its exit numbered where placed if a jump needs it
+            // (NOINLLPX; gold probes pa41 ag41_pv 0-4, ag41_pu 0, 2, 4, 5,
+            // pa47 ag47_i2-i6, ag47_j1-j5; ext pul.c main))
+            if self.in_late && lp && self.level() >= 1 && std::env::var("NOINLLPX").is_err() {
+                self.inl_exit.insert(n, format!("L_ILX{}", n));
+                return None;
+            }
             let l = self.new_label();
             if self.in_late {
                 if self.inl_depth > 0 {
@@ -4813,7 +4824,11 @@ impl<'a> Gen<'a> {
                             // after it long (NOSECFAR: always kept))
                             let secmp = count_loops_x(&f.body, false) - count_loops(&f.body);
                             let keep = if std::env::var("NOSECFAR").is_ok() { secmp } else { secmp.min(self.pd_far_n) };
-                            self.label_n -= count_loops(&f.body) + secmp - keep;
+                            // (not for a loop in an inlined copy: the copy's
+                            // labels are numbered apart (NOINLFLOOP; gold
+                            // probes pa41 ag41_pv 0-4, pa47 ag47_i2, i3, i5, i6))
+                            let inl_loops = if std::env::var("NOINLFLOOP").is_err() { loops_in_copies(&f.body) } else { 0 };
+                                                    self.label_n -= count_loops(&f.body) - inl_loops + secmp - keep;
                             // (a tail call made a loop: a label more (NOTAILN))
                             // (taken after the first pass, before the late
                             // one: the later functions' first-pass labels not
@@ -4960,8 +4975,17 @@ impl<'a> Gen<'a> {
         // (-O 3 only: at -O 4 the old way still (ext ip.c process_ip_in,
         // tcp.c tcp_mapsocket at -O 4))
         let o3 = self.cfg.level() == 3 && !self.cfg.kopts.iter().any(|k| k == "SPEED");
-        let blk_pos = o3 && !late.is_empty() && std::env::var("NOBLKLATE").is_err() && std::env::var("NOBLKKEEP").is_err() && std::env::var("NOLITRUN").is_err() && std::env::var("NOBLKPOS").is_err();
-        if !late.is_empty() && std::env::var("NOBLKLATE").is_err() && (!o3 || std::env::var("NOBLKKEEP").is_ok() || std::env::var("NOLITRUN").is_ok()) {
+        // (now none at all at -O 3: a block filled in the first pass keeps
+        // its number for the late pass too, in a late function or not
+        // (NOBLKNONE; gold probes pa41 ag41_bl 0-3, ag41_bm 0-3, ext ip.c
+        // ip_check_cs; tcp.c tcp_mapsocket was 1 label high from
+        // process_tcp_in's RESET_SYSTEM, NONDLAW, not from a block))
+        // (-O 4 and -K SPEED so too, with NOBLKO4's counts and NORUNO4
+        // (gold probes pa47 b4 ag47_o4bl 0-2, ag47_o4bm_0, ag47_bf 1-3))
+        let o4b = self.cfg.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOBLKO4").is_err();
+        let blk_none = (o3 || o4b) && std::env::var("NOBLKNONE").is_err();
+        let blk_pos = o3 && !blk_none && !late.is_empty() && std::env::var("NOBLKLATE").is_err() && std::env::var("NOBLKKEEP").is_err() && std::env::var("NOLITRUN").is_err() && std::env::var("NOBLKPOS").is_err();
+        if !late.is_empty() && std::env::var("NOBLKLATE").is_err() && (!o3 && !blk_none || o3 && !blk_none && (std::env::var("NOBLKKEEP").is_ok() || std::env::var("NOLITRUN").is_ok())) {
             self.label_n -= std::mem::take(&mut self.blk_taken);
         }
         // (but only from the late functions after the block's own
@@ -6111,9 +6135,18 @@ impl<'a> Gen<'a> {
             // (where Softune's blocks fill, from the source as written
             // (NOBLKSPLIT))
             self.blk_split.clear();
-            if matches!(self.level(), 1 | 3) && !self.cfg.kopts.iter().any(|k| k == "SIZE" || k == "SPEED") && std::env::var("NOBLKSPLIT").is_err() {
+            // (-O 4 and -K SPEED too, every function, a read or store
+            // through a pointer a node fewer (NOBLKO4; gold calibration
+            // pa47 nb thr.py at -O 4: `*bp = k`, `sp->b = k`, `nb[j] = k`,
+            // `*bp++ = k`, `k = fn(sp->b, i++)` one fewer than at -O 1;
+            // ext ip.c ip_check_cs fills at -O 3, not at -O 4; tcp.c
+            // process_tcp_out fills at both)
+            let o4 = self.cfg.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOBLKO4").is_err();
+            if (o4 || matches!(self.level(), 1 | 3) && !self.cfg.kopts.iter().any(|k| k == "SIZE" || k == "SPEED")) && std::env::var("NOBLKSPLIT").is_err() {
                 let mut n = 0;
+                BLK_O4.with(|c| c.set(o4));
                 blk_splits(&b0, &mut n, &mut self.blk_split);
+                BLK_O4.with(|c| c.set(false));
                 self.blk_split.sort();
                 if std::env::var("DBGNODES").is_ok() && !self.blk_split.is_empty() { eprintln!("SPLITS {:?}", self.blk_split); }
             }
@@ -7332,6 +7365,21 @@ impl<'a> Gen<'a> {
             }
             self.loop_brk2.clear();
             walk2(&f.body, false, &mut self.loop_brk2);
+            // (a do loop that ends an if's arm (NODWAEND))
+            fn walk4(s: &Stmt, last: bool, set: &mut std::collections::HashSet<(u32, u32)>) {
+                match s {
+                    Stmt::Block(v, ..) => {
+                        let li = v.iter().rposition(|y| !matches!(y, Stmt::Empty(_)));
+                        for (i, x) in v.iter().enumerate() { walk4(x, last && Some(i) == li, set); }
+                    }
+                    Stmt::DoWhile(b, _, l, wl) => { if last { set.insert((*l, *wl)); } walk4(b, false, set); }
+                    Stmt::If(_, a, b, _) => { walk4(a, true, set); if let Some(b) = b { walk4(b, true, set); } }
+                    Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => walk4(b, false, set),
+                    _ => {}
+                }
+            }
+            self.do_arm_end.clear();
+            walk4(&f.body, false, &mut self.do_arm_end);
         }
         self.ne_none.clear();
         self.elj_arm.clear();
@@ -10628,7 +10676,10 @@ impl<'a> Gen<'a> {
                 // udp_init))
                 // (-O 3 only: at -O 4 the blocks' labels, not counted there,
                 // keep ext tcp.c and ip.c right as they were)
-                let run = gone && self.level() == 3 && std::env::var("NOLITRUN").is_err() && self.lit_gone_at.map_or(false, |(at, ln)| ln == self.label_n && self.out[at.min(self.out.len())..].iter().all(|l| matches!(l, Line::Dbg(_))));
+                // (now at -O 4 and -K SPEED too, with NOBLKO4's block counts
+                // (NORUNO4; ext udp.c udp_init, tcp.c tcp_getsocket at -O 4))
+                let run4 = self.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOBLKO4").is_err() && std::env::var("NORUNO4").is_err();
+                let run = gone && (self.level() == 3 || run4) && std::env::var("NOLITRUN").is_err() && self.lit_gone_at.map_or(false, |(at, ln)| ln == self.label_n && self.out[at.min(self.out.len())..].iter().all(|l| matches!(l, Line::Dbg(_))));
                 for _ in 0..if run { 0 } else if gone { 1 } else { n } {
                     lit_end = self.new_label();
                 }
@@ -12014,8 +12065,16 @@ impl<'a> Gen<'a> {
                 // end numbered after the test's own (NODOENDTST; gold probe
                 // pa14 ag14_q 0, 1, 4-7))
                 let end_tst = end_late && self.in_late && std::env::var("NODOENDTST").is_err() && matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, _, r) if crate::opt::side_effects(r));
+                // (late, a test always true: its end numbered only when a
+                // jump needs it, as dw1's, when it ends an if's arm (NODWAEND;
+                // gold probes pa47 ag47_d4-d6, d9, d10; not ag14_w 2, 5 in
+                // the function's own body))
+                let dw1e = end_late && !end_tst && self.in_late && std::env::var("NODWAEND").is_err() && const_of(strip_casts(c)).map_or(false, |k| k != 0) && self.do_arm_end.contains(&(*line, *wline));
+                let dw1 = dw1 || dw1e;
                 if end_tst {
                     lend = "L_67990".to_string();
+                } else if end_late && dw1 {
+                    lend = "L_67991".to_string();
                 } else if end_late {
                     lend = self.new_label();
                 }
@@ -12053,7 +12112,10 @@ impl<'a> Gen<'a> {
                 // (NODOWL; gold probe dw2 e4, e5))
                 // (not for `while (1)`: the loop's BRA back, nothing tested
                 // (NODOWLK; gold probe p8 qj j1, j2, ext uart.c receive_line))
-                if self.level() >= 1 && std::env::var("NODOWL").is_err() && !(std::env::var("NODOWLK").is_err() && self.level() == 1 && const_of(strip_casts(c)).map_or(false, |k| k != 0)) {
+                // (nor late at -O 3 for NODWAEND's (NOLDWLINE; gold probes
+                // pa47 ag47_d4-d6, d9, d10; not one left by a return or a
+                // break, ag14_ac 1, 4, ag14_z 2))
+                if self.level() >= 1 && std::env::var("NODOWL").is_err() && !(std::env::var("NODOWLK").is_err() && (self.level() == 1 || dw1e && std::env::var("NOLDWLINE").is_err()) && const_of(strip_casts(c)).map_or(false, |k| k != 0)) {
                     let mark = if self.dbg_on { "" } else { "\u{0}" };
                     self.out.push(Line::Dbg(format!("\u{0}dowl{}._LINE\t0, {}", mark, wline)));
                 }
@@ -12427,7 +12489,17 @@ impl<'a> Gen<'a> {
                             _ => Some(s),
                         }
                     }
-                    std::env::var("NONDLAST").is_err() && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) && matches!(last(body), Some(Stmt::Break(_) | Stmt::Return(..) | Stmt::Continue(_)))
+                    // (or by a loop without a test that no break leaves
+                    // (NONDLAW; gold probes pa47 ag47_w3, w9, w10, w13, w15,
+                    // w16-w19, w23; ext tcp.c process_tcp_in's RESET_SYSTEM;
+                    // in a loop, ag47_w11, not so))
+                    let aw_last = std::env::var("NONDLAW").is_err() && match last(body) {
+                        Some(Stmt::While(c, b, ..)) => const_of(strip_casts(c)).map_or(false, |k| k != 0) && !has_break(b),
+                        Some(Stmt::For(_, c, _, b, ..)) => c.as_ref().map_or(true, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0)) && !has_break(b),
+                        Some(Stmt::DoWhile(b, c, ..)) => const_of(strip_casts(c)).map_or(false, |k| k != 0) && !has_break(b),
+                        _ => false,
+                    };
+                    std::env::var("NONDLAST").is_err() && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) && (aw_last || matches!(last(body), Some(Stmt::Break(_) | Stmt::Return(..) | Stmt::Continue(_))))
                 } || {
                     fn flat<'a>(s: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                         match s {
@@ -12763,7 +12835,17 @@ impl<'a> Gen<'a> {
             // (a dropped case's place: its number taken, nothing made)
             Stmt::Label(n, _) if crate::inlbody::exit_no(n).is_some() => {
                 let l = self.user_label(n);
-                self.label(&l);
+                // (NOINLLPX's: numbered here when jumped to, else not placed)
+                if l.starts_with("L_ILX") {
+                    if self.out.iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == l)) {
+                        let m = self.new_label();
+                        self.rename_labels(0, &[(l.as_str(), m.clone())]);
+                        if let Some(k) = crate::inlbody::exit_no(n) { self.inl_exit.insert(k, m.clone()); }
+                        self.label(&m);
+                    }
+                } else {
+                    self.label(&l);
+                }
             }
             Stmt::Label(n, _) if &**n == "\u{0}take2" => {
                 for _ in 0..2 {
@@ -47653,7 +47735,21 @@ fn late_body(b: &Stmt) -> bool {
     AWLEFT_OK.with(|c| c.set(!ret_out(b)));
     let r = late_loop(b);
     AWLEFT_OK.with(|c| c.set(true));
-    r
+    // (`do ; while (1);`, an empty body and no test, in an if, a switch or
+    // a loop: made late as a while is; not in the function's own body
+    // (NODOAWE; gold probes pa47 ag47_d4, d9, d10, ag47_w15; not d7, d8,
+    // d11, d12, nor d1, d2 with a body))
+    fn doaw(s: &Stmt, nested: bool) -> bool {
+        let empty = |b: &Stmt| matches!(b, Stmt::Empty(_)) || matches!(b, Stmt::Block(v, ..) if v.iter().all(|x| matches!(x, Stmt::Empty(_))));
+        match s {
+            Stmt::DoWhile(b, c, ..) => nested && empty(b) && const_of(strip_casts(c)).map_or(false, |k| k != 0) || doaw(b, true),
+            Stmt::Block(v, ..) => v.iter().any(|x| doaw(x, nested)),
+            Stmt::If(_, a, b, _) => doaw(a, true) || b.as_ref().map_or(false, |b| doaw(b, true)),
+            Stmt::While(_, b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => doaw(b, true),
+            _ => false,
+        }
+    }
+    r || std::env::var("NODOAWE").is_err() && doaw(b, false)
 }
 
 fn late_loop(s: &Stmt) -> bool {
@@ -47688,6 +47784,10 @@ fn late_loop(s: &Stmt) -> bool {
             x
         } => true,
         Stmt::DoWhile(b, ..) => std::env::var("NODOPLAIN").is_ok() || late_loop(b) || { fn br(s: &Stmt) -> bool { match s { Stmt::If(..) | Stmt::Continue(_) | Stmt::Break(_) | Stmt::Switch(..) => true, Stmt::Block(v, ..) => v.iter().any(br), _ => false } } br(b) },
+        // (an inlined copy with any loop in it, a plain do loop too
+        // (NOINLDOL; gold probes pa41 ag41_pv 2, pa47 ag47_k2; not ag47_k1,
+        // the same loop in the function itself))
+        Stmt::Block(..) if std::env::var("NOINLDOL").is_err() && crate::inlbody::copy_of(s).is_some() && stmt_has_loop(s) => true,
         Stmt::Block(v, ..) => v.iter().any(late_loop),
         Stmt::If(_, a, b, _) => late_loop(a) || b.as_ref().map_or(false, |b| late_loop(b)),
         Stmt::Switch(_, b, _) => late_loop(b),
@@ -47702,6 +47802,19 @@ fn stmt_has_loop(s: &Stmt) -> bool {
         Stmt::If(_, a, b, _) => stmt_has_loop(a) || b.as_ref().map_or(false, |b| stmt_has_loop(b)),
         Stmt::Switch(_, b, _) => stmt_has_loop(b),
         _ => false,
+    }
+}
+
+/// The loops inside inlined copies in the statement (NOINLFLOOP).
+fn loops_in_copies(s: &Stmt) -> u32 {
+    if crate::inlbody::copy_of(s).is_some() {
+        return count_loops(s);
+    }
+    match s {
+        Stmt::Block(v, ..) => v.iter().map(loops_in_copies).sum(),
+        Stmt::If(_, a, b, _) => loops_in_copies(a) + b.as_ref().map_or(0, |b| loops_in_copies(b)),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => loops_in_copies(b),
+        _ => 0,
     }
 }
 
@@ -50330,6 +50443,11 @@ fn chain_bit2(c: &Expr) -> bool {
     matches!(&x.kind, ExprKind::Member(_, _, _, Some((_, 1))))
 }
 
+thread_local! {
+    /// -O 4 node counts (NOBLKO4)
+    static BLK_O4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Softune's tree nodes for a statement (NOBLKSPLIT; gold probes p8 cal):
 /// a constant none, named memory at a fixed place one, a read through a
 /// pointer two, a narrowing cast only over such a read, an argument one
@@ -50365,6 +50483,7 @@ pub(crate) fn nodes_est(e: &Expr, top: bool) -> u32 {
         ExprKind::Call(f, a) => 1 + a.iter().map(|x| 1 + nodes_est(match &x.kind { ExprKind::Cast(y, _) if !has_ptr_read(y) => y, _ => x }, false)).sum::<u32>() + if matches!(strip_casts(f).kind, ExprKind::Addr(_)) { 0 } else { nodes_est(f, false) },
         ExprKind::IncDec(_, _, x) => if top { 3 + 2 * nodes_est(x, false) - 1 } else { 1 + nodes_est(x, false) + u32::from(x.ty.is_ptr()) },
         ExprKind::Assign(Some(_), l, r) => 2 + 2 * nodes_est(l, false) + nodes_est(r, false),
+        ExprKind::Deref(p) if BLK_O4.with(|c| c.get()) => nodes_est(p, false),
         _ => {
             let mut n = 1;
             crate::ast::walk_children(e, &mut |x| n += nodes_est(x, false));

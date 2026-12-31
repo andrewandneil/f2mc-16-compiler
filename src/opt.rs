@@ -33215,6 +33215,57 @@ pub fn inline_pragma(unit: &mut crate::parse::Unit) {
 }
 
 
+/// -O 1 and up: a static function nothing in the file names (its own body
+/// does) is made, for its labels, but not written (NOUNREFST; gold probes
+/// pa47 ag47_s1, ag47_s2, ag47_i7; not at -O 0, ag47_s1o).
+pub fn unref_static(unit: &crate::parse::Unit) {
+    if std::env::var("NOUNREFST").is_ok() {
+        return;
+    }
+    let mut named: std::collections::HashSet<usize> = Default::default();
+    fn init_refs(i: &crate::ast::Init, f: &mut dyn FnMut(&Expr)) {
+        match i {
+            crate::ast::Init::Expr(e) => crate::ast::walk_expr(e, f),
+            crate::ast::Init::List(v) => v.iter().for_each(|x| init_refs(x, f)),
+            crate::ast::Init::Str(_) => {}
+        }
+    }
+    let mut see = |e: &Expr| {
+        if let ExprKind::Var(v) = &e.kind {
+            named.insert(Rc::as_ptr(v) as usize);
+        }
+    };
+    for it in &unit.items {
+        match it {
+            TopItem::Func(f) => {
+                each_expr(&f.body, &mut |e| crate::ast::walk_expr(e, &mut see));
+                for l in f.locals.iter().chain(f.params.iter()) {
+                    if let Some(x) = &l.borrow().init {
+                        init_refs(x, &mut see);
+                    }
+                }
+            }
+            TopItem::Var(v) => {
+                if let Some(x) = &v.borrow().init {
+                    init_refs(x, &mut see);
+                }
+            }
+            _ => {}
+        }
+    }
+    NOEMIT.with(|m| {
+        let mut m = m.borrow_mut();
+        for it in &unit.items {
+            if let TopItem::Func(f) = it {
+                let k = Rc::as_ptr(&f.var) as usize;
+                if f.var.borrow().storage == Storage::Static && !named.contains(&k) {
+                    m.insert(k);
+                }
+            }
+        }
+    });
+}
+
 /// Optimized: a `#pragma inline` function whose body is `return E;` (no
 /// locals): each call replaced by its parameters' copies (new locals, set
 /// from the arguments in order) and E on them, cast to the return type;
