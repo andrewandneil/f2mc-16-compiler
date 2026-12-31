@@ -5429,3 +5429,23 @@ fixes already give the right values (probe bz1, wrong on wt-ctl).
   (g)` with break or continue arms in an if/else (ag21_i 0-3, ag21_j
   2, 3, 6); the missing `._LINE` of a while's closing brace after a
   nested break (ag21_q); the mixed chains (item 3), not started.
+- Wrong code, every level and model (NORMWSTV): a compound assignment's
+  wanted value (`x = (ba[um] |= gf())`, `x = (wa[um] -= gf())`) whose
+  right side calls (or has side effects) and whose target's address is
+  made from memory was the target read again after the store, the
+  address summed again from the index the call had changed. Seen where
+  NOIXCKEEP does not take it: -O 4 and -K SPEED, -O 0 far data, and an
+  index reached through the `.g` address register (pa23 csh14 t1, um
+  read around the statement). Now the value is the one stored: still in
+  A after `MOV @RWn, A` (a byte ZEXT/EXT), or read back through the same
+  operand after a step in memory (`SUBW @RW0+10, A`; s.w[gi] at -O 0).
+  NOGIXKEEP (-O 1 up, where NOIXCKEEP runs): an index `*.g` (a global
+  through its address register) taken by ix_call_keep as a global's, so
+  gold's shape (index kept, `ADDW A, @RW1` for the element, the address
+  summed from the kept index after the call); left: register choices
+  (gold's RW2/RW5 for our RW6/RW7, as for a plain global index). Gold
+  bug (docs/ORIGINAL-BUGS.md ### 15): at -O 4 and -K SPEED too, `x =
+  (ba[um] |= gf())` reads um again after the call for the store (pa23
+  ag23_a). Runtime probes pa23 rt/ag23_r*.c (every integer type, seven
+  operators, global, static, frame, `.g`-placed and pointer bases,
+  members): 408/408 right in four models at six levels.

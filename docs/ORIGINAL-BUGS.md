@@ -177,6 +177,10 @@ void a6(void) { ba[uw] |= gf(); }   /* gf() may change uw */
   differ from the original there. Found 2026-12-31 by the single-subscript
   compound operations work; probes pa19 ag19_a a6, ag19_b bbwo, bbws,
   ag19_c c5, c9.
+- **Also at -O 4 and -K SPEED**, the value wanted too: `x = (ba[um] |=
+  gf())` (um a global word, reached through its address register) reads
+  `ba[um]` before the call and stores at `ba` plus `um` read again after
+  it. Ours keeps the index at every level. Probe pa23 ag23_a.
 
 ## C library
 

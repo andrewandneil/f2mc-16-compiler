@@ -3895,8 +3895,20 @@ impl<'a> Gen<'a> {
         if !(0..=0x7fff).contains(&disp) || off.ty.size(&self.m) > 2 || const_of(off).is_some() {
             return false;
         }
+        // (a global index reached through the .g address register,
+        // `@RW1`: as a global's (NOGIXKEEP; pa23 ag23_a, csh14 t1)
+        let gon = std::env::var("NOGIXKEEP").is_err() && self.level() >= 1;
+        let isg = |x: &Expr| matches!(&x.kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")) && x.ty.q & Q_VOLATILE == 0;
+        let gdx = gon && strip_casts(off).ty.size(&self.m) == 2 && isg(strip_casts(off));
+        let gdm = if gdx { self.mem_operand(strip_casts(off)).filter(|m| matches!(m, Mem::Vp(_, 0))) } else { None };
+        if gdx && gdm.is_none() {
+            return false;
+        }
         let mut ok = true;
         crate::ast::walk_expr(off, &mut |x| {
+            if gon && (isg(x) || matches!(&x.kind, ExprKind::Var(v) if &*v.borrow().name == ".g")) {
+                return;
+            }
             ok &= !matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Deref(_) | ExprKind::Cond(..));
             if let ExprKind::Var(v) = &x.kind {
                 ok &= !self.reg_vars.contains_key(&Rc::as_ptr(v)) && x.ty.q & Q_VOLATILE == 0;
@@ -3910,7 +3922,9 @@ impl<'a> Gen<'a> {
         let so = strip_casts(off);
         // (-O 0 (NOKEEPO0): every such index, the element read at
         // `@RW0+sym` (gold probes ag19_c c7-c13, ag19_a a9))
-        let xm = if sz == 1 && disp == 0 && self.level() >= 1 {
+        let xm = if gdx && sz == 1 && disp == 0 {
+            gdm.clone()
+        } else if sz == 1 && disp == 0 && self.level() >= 1 {
             let ExprKind::Var(v) = &so.kind else { return false };
             let b = v.borrow();
             let vis = b.global || b.storage == Storage::Static || b.addr_taken;
@@ -3970,7 +3984,9 @@ impl<'a> Gen<'a> {
         if self.level() == 0 && disp != 0 {
             return false;
         }
-        let w0 = if sz == 1 && disp == 0 && so.ty.size(&self.m) == 2 && matches!(so.kind, ExprKind::Var(_)) {
+        let w0 = if gdx && sz == 1 && disp == 0 {
+            gdm.clone()
+        } else if sz == 1 && disp == 0 && so.ty.size(&self.m) == 2 && matches!(so.kind, ExprKind::Var(_)) {
             self.mem_operand(so).filter(|m| matches!(m, Mem::Sym(_, _, Space::Near) | Mem::Frame(_)))
         } else {
             None
@@ -34471,7 +34487,41 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         self.emit("???", "compound assignment value through a pointer with side effects");
                         return;
                     }
+                    let n0 = self.out.len();
                     self.assign(Some(bop), l, r, false);
+                    // (r calling or with side effects, l at an address
+                    // made from memory: the value is the one just stored,
+                    // still in A, not l read again (NORMWSTV; was the
+                    // address made again after the call, at the index the
+                    // call changed: wrong code at every level; pa23
+                    // csh14 t1, ag23_a; gold keeps the index itself))
+                    let moves = !matches!(strip_casts(l).kind, ExprKind::Var(_)) && (has_call(r) || crate::opt::side_effects(r));
+                    if moves && (l.ty.is_integer() || l.ty.is_ptr()) && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) && std::env::var("NORMWSTV").is_err() {
+                        let st = match sz { 1 => "MOV", 2 => "MOVW", 4 => "MOVL", _ => "" };
+                        let last = self.out[n0..].iter().rev().find(|x| !matches!(x, Line::Dbg(_))).cloned();
+                        // (stepped in memory, `SUBW @RW0+10, A`: read back
+                        // through the same operand)
+                        let w = if sz == 1 { "" } else if sz == 2 { "W" } else { "L" };
+                        let rmw = ["ADD", "SUB", "AND", "OR", "XOR"].map(|x| format!("{}{}", x, w));
+                        if let Some(Line::Ins(o, a)) = last.clone() {
+                            if let Some(dst) = a.strip_suffix(", A").filter(|d| d.contains('@') && !d.contains("@A") && !st.is_empty()) {
+                                if o == st {
+                                    if sz == 1 {
+                                        self.emit0(if l.ty.is_signed() { "EXT" } else { "ZEXT" });
+                                    }
+                                    return;
+                                }
+                                if rmw.contains(&o) {
+                                    let ld = if sz == 1 && l.ty.is_signed() { "MOVX" } else { st };
+                                    self.emit(ld, &format!("A, {}", dst));
+                                    return;
+                                }
+                            }
+                        }
+                        if std::env::var_os("FCC_RMWSTV").is_some() {
+                            eprintln!("RMWSTV unmatched: {:?}", last);
+                        }
+                    }
                     self.ev(l);
                     return;
                 }
