@@ -316,6 +316,7 @@ pub fn optimize(mut body: Stmt) -> Stmt {
         LH_AFTCP.with(|m| m.borrow_mut().clear());
         LH_LW.with(|m| m.borrow_mut().clear());
         LH_WID.with(|m| m.borrow_mut().clear());
+        LH_WHS.with(|m| m.borrow_mut().clear());
         loop_hoist(&mut body);
         if std::env::var("NOLHDISP").is_err() {
             lh_fold_disp(&mut body);
@@ -2501,6 +2502,8 @@ thread_local! {
     static LH_LW: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
     /// (NOWIDLH's kept widenings, for NOWIDRANK)
     pub(crate) static LH_WID: std::cell::RefCell<Vec<VKey>> = Default::default();
+    /// (NOWIDWH's kept widenings set before a while or a do loop)
+    pub(crate) static LH_WHS: std::cell::RefCell<Vec<VKey>> = Default::default();
 }
 
 /// A store to the local `v` (or its address taken) anywhere in `s`.
@@ -3071,6 +3074,20 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 _ => {}
             }
         }
+        // (-O 1: a widened local's long product by a power of two, or its
+        // shift left by a constant: kept whole, no widened copy
+        // (NOLHP2L; gold probe pa62 ag62_d f7, f8))
+        if let ExprKind::Bin(op @ (BinOp::Mul | BinOp::Shl), a, k) = &e.kind {
+            if std::env::var("NOLHP2L").is_err() && OPT_LEVEL.with(|l| l.get()) < 3 && e.ty.size(&Default::default()) == 4 && e.ty.is_integer() {
+                if let (Some(k), ExprKind::Cast(..), ExprKind::Var(v)) = (const_val(k), &a.kind, &strip_casts(a).kind) {
+                    let b = v.borrow();
+                    let ok = if *op == BinOp::Mul { k >= 2 && k & (k - 1) == 0 } else { (1..=31).contains(&k) };
+                    if ok && b.ty.size(&Default::default()) <= 2 && b.ty.is_integer() && !b.global && !b.addr_taken && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !b.name.starts_with('.') {
+                        return Some((vkey(v), k + if *op == BinOp::Mul { 1 << 42 } else { 1 << 43 }));
+                    }
+                }
+            }
+        }
         if let ExprKind::Bin(BinOp::Mul, a, k) = &e.kind {
             let k = const_val(k)?;
             let pw = std::env::var("NOLHPOW2").is_err() && k >= 4 && matches!(&strip_casts(a).kind, ExprKind::Var(v) if v.borrow().global || std::env::var("NOLHPOWL").is_err());
@@ -3177,6 +3194,27 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
         walk_mut(e, &mut |x| {
             if (key.1 == -500 || key.1 == -3_000_000) && lh_wstore(x) {
                 return true;
+            }
+            // (`k op= y`, y a long: the widening of k it makes read from the
+            // kept value, `k = (T)(.lh op y)` (NOLHCASG; gold probe pa68
+            // ag68_i; ext system.c itoa, ltoa))
+            if (key.1 == -500 || key.1 == -3_000_000) && std::env::var("NOLHCASG").is_err() {
+                let d: crate::ast::Model = Default::default();
+                if let ExprKind::Assign(Some(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)), l, r) = &x.kind {
+                    if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == key.0) && l.ty.is_integer() && !l.ty.is_ptr() && l.ty.size(&d) <= 2 && r.ty.is_integer() && !r.ty.is_ptr() && r.ty.size(&d) == 4 {
+                        *n += 1;
+                        if let Some(t) = t {
+                            let (op, l, r) = (*op, (**l).clone(), (**r).clone());
+                            let line = x.line;
+                            let mut tv = t.clone();
+                            tv.line = line;
+                            let b = Expr { kind: ExprKind::Bin(op, Box::new(tv), Box::new(r.clone())), ty: r.ty.clone(), line };
+                            let c = Expr { kind: ExprKind::Cast(Box::new(b), true), ty: l.ty.clone(), line };
+                            *x = Expr { kind: ExprKind::Assign(None, Box::new(l.clone()), Box::new(c)), ty: x.ty.clone(), line };
+                        }
+                        return false;
+                    }
+                }
             }
             if cand(x) == Some(key) {
                 *n += 1;
@@ -3699,7 +3737,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 }
                 // (a long product's widened local: kept too, for reads
                 // after the loop (NOLHLW))
-                if std::env::var("NOLHLW").is_err() && k >= (1 << 40) && !stmt_clobbers(b, v, false) {
+                if std::env::var("NOLHLW").is_err() && k >= (1 << 40) && k < (1 << 42) && !stmt_clobbers(b, v, false) {
                     if let ExprKind::Bin(BinOp::Mul, a, kk) = &m.kind {
                         let mut w = atemp(&a.ty);
                         if let ExprKind::Var(x) = &w.kind { x.borrow_mut().name = ".lw".into(); LH_LW.with(|l| l.borrow_mut().push((vkey(x), v))); }
@@ -3778,6 +3816,73 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
             LH_LEND.with(|x| x.set(None));
         }
         Stmt::Block(v, ..) => {
+            // (-O 1: a local's or parameter's widening read in a while or a
+            // do loop and set in none: kept in a long of its own set before
+            // the loop, as a for loop's (NOWIDWH; gold probes pa62 ag62_c
+            // f8, ag62_d f6))
+            if std::env::var("NOWIDWH").is_err() && OPT_LEVEL.with(|l| l.get()) < 3 && std::env::var("NOWIDLH").is_err() {
+                let mut i = 0;
+                while i < v.len() {
+                    let (c, b, line) = match &mut v[i] {
+                        Stmt::While(c, b, line, ..) => (c, b, *line),
+                        Stmt::DoWhile(b, c, line, _) => (c, b, *line),
+                        _ => { i += 1; continue; }
+                    };
+                    // (no loop inside: its copies not made here)
+                    let mut inner = false;
+                    stmts_ref(b, &mut |x| inner |= matches!(x, Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..)));
+                    if inner { i += 1; continue; }
+                    let mut keys: Vec<(VKey, i64, Expr)> = vec![];
+                    let mut look = |e: &Expr| {
+                        let mut e2 = e.clone();
+                        walk_mut(&mut e2, &mut |x| match cand(x) {
+                            None if lh_wstore(x) => true,
+                            Some(k) => {
+                                // (NOLHP2L's products too (gold probe pa68 ag68_y y8))
+                                if (k.1 == -500 || k.1 >= (1 << 42) && std::env::var("NOLHP2L").is_err()) && !keys.iter().any(|(a, b, _)| (*a, *b) == k) {
+                                    keys.push((k.0, k.1, x.clone()));
+                                }
+                                true
+                            }
+                            None => false,
+                        });
+                    };
+                    look(c);
+                    each_expr(b, &mut look);
+                    let mut sets: Vec<Stmt> = vec![];
+                    for (vk, k, m) in keys {
+                        LH_LOAD.with(|x| x.set(false));
+                        LH_GWID.with(|x| x.set(false));
+                        LH_MOFF.with(|x| x.set(None));
+                        if clobbers(c, vk, false) || stmt_clobbers(b, vk, false) {
+                            continue;
+                        }
+                        let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                        { let mut e2 = c.clone(); repl(&mut e2, (vk, k), None, &mut st.n); }
+                        go(b, (vk, k), false, None, &mut st);
+                        if st.bad || st.clob || st.n == 0 {
+                            continue;
+                        }
+                        let mut t = atemp(&m.ty);
+                        if let ExprKind::Var(x) = &t.kind {
+                            x.borrow_mut().name = ".lh".into();
+                            if k == -500 { LH_WID.with(|l| l.borrow_mut().push(vkey(x))); }
+                            LH_WHS.with(|l| l.borrow_mut().push(vkey(x)));
+                        }
+                        t.line = line;
+                        let mut n = 0;
+                        repl(c, (vk, k), Some(&t), &mut n);
+                        let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                        go(b, (vk, k), false, Some(&t), &mut st);
+                        sets.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(Expr { line, ..m.clone() })), ty: m.ty.clone(), line }));
+                    }
+                    let n = sets.len();
+                    for (j, st) in sets.into_iter().enumerate() {
+                        v.insert(i + j, st);
+                    }
+                    i += n + 1;
+                }
+            }
             v.iter_mut().for_each(|x| loop_hoist_x(x, 0));
             // (a loop's kept product of a local: read so after the loop too,
             // until the local is set (NOLHAFT); a later loop's own kept product
@@ -5507,7 +5612,9 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         // p4, p6, p7, ag64_q q1, q4, q6, q7; a line before
                         // the last test: inverted, p5, q2, q5; ext system.c
                         // ltoa `if ((i==0) && (multiple > 2)) continue;`))
-                        if std::env::var("NOINVCHLN").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !op.starts_with('C') && !op.starts_with("BB") && body[i + 1..k].iter().any(is_line) && {
+                        // (-K SIZE too (NOINVCHKS; gold probe pa68 ag68_u c1,
+                        // c3, c4; ext system.c itoa, ltoa))
+                        if std::env::var("NOINVCHLN").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOINVCHKS").is_err()) && !op.starts_with('C') && !op.starts_with("BB") && body[i + 1..k].iter().any(is_line) && {
                             let mut hit = false;
                             for l in out.iter().rev() {
                                 match l {
@@ -14735,7 +14842,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (NOCTLLOOP; gold probe pa65 ag65_c c4, ext timers.c
         // decrement_timers: the row and the counter first, the value left
         // in the frame))
-        let ctloop = |v: &VarRef| std::env::var("NOCTLLOOP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*v.borrow().name == ".ct" && fl.nodes.iter().all(|n| !(n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))) || n.depth >= 1) && ct_stepped(&fl, vkey(v));
+        let ctloop = |v: &VarRef| std::env::var("NOCTLLOOP").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOCTLALL").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1) && &*v.borrow().name == ".ct" && fl.nodes.iter().all(|n| !(n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))) || n.depth >= 1) && ct_stepped(&fl, vkey(v));
         // (a test's kept function pointer (NOKFNPTR): first whatever it
         // weighs (NOKFNFIRST; ext canOpenDriver.c receiveMsgHandler_: RL0,
         // the stand-in of `m` then RW2))
@@ -15045,7 +15152,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     CT_LFR.with(|m| {
         let mut m = m.borrow_mut();
         m.clear();
-        if std::env::var("NOCTLFR").is_err() && std::env::var("NOCTLLOOP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        if std::env::var("NOCTLFR").is_err() && std::env::var("NOCTLLOOP").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOCTLALL").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1) {
             for (_, v) in &order {
                 if &*v.borrow().name == ".ct" && v.borrow().ty.size(&Default::default()) == 4 && v.borrow().ty.is_integer() && fl.nodes.iter().all(|n| !(n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))) || n.depth >= 1) && ct_stepped(&fl, vkey(v)) {
                     m.insert(vkey(v));
@@ -15968,9 +16075,26 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a leaf's named local read in a loop beside a kept scaled index
         // live with it: low registers, RW1 first (NOCSBLOOPR; gold probe cl,
         // cs2, kp k7))
-        let regs: &[u8] = if std::env::var("NOCSBLOOPR").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.call)
+        // (a word one RW0 first, a byte one RW1 (NOLPCWORD); a byte one RW1
+        // too when a long about kept all low (NOLPCLONG; gold probes pa69
+        // ag69_r h1-h28, ag69_d d1-d6; ext timers.c decrement_timers))
+        let csbl = std::env::var("NOCSBLOOPR").is_err() && !v.borrow().name.starts_with('.') && !fl.nodes.iter().any(|n| n.call)
             && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&k) || n.defs.contains(&k)))
-            && live.iter().any(|x| &*x.borrow().name == ".csb" && CSB_IFT.with(|m| m.borrow().contains(&vkey(x))) && inter.contains(&(k, vkey(x))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(x)))) { &[1, 0, 2, 6, 7] } else { regs };
+            && live.iter().any(|x| &*x.borrow().name == ".csb" && (CSB_IFT.with(|m| m.borrow().contains(&vkey(x))) && inter.contains(&(k, vkey(x))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(x)))
+                // (or a row set and read within one loop test (NOLPCROW;
+                // gold probes pa69 ag69_r h5, h12, h19, h26, ag65_e2))
+                || std::env::var("NOLPCROW").is_err() && !fl.nodes.iter().any(|n| n.uses.contains(&vkey(x))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(x)))));
+        let vsz = v.borrow().ty.size(&Default::default());
+        // (the word one only while the row, counted 10 a reference, its
+        // setting's too, weighs no more than it (gold probes pa69 ag69_t
+        // t1-t7, ag69_w w3-w5: three reads of the row after its setting put
+        // the row first); a row heavier so too where it was kept low
+        // (NOLPCHEAVY; t2, t4, t9))
+        let row_w = || { let mut n = 0u64; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Var(t) = &y.kind { if &*t.borrow().name == ".csb" && live.iter().any(|x| vkey(x) == vkey(t) && inter.contains(&(k, vkey(x)))) { n += 1; } })); 10 * n };
+        let wk = w.get(&k).copied().unwrap_or(0);
+        let regs: &[u8] = if csbl && regs == &[4, 5, 2, 1, 0, 6, 7] { if vsz == 2 && std::env::var("NOLPCWORD").is_err() && row_w() <= wk { &[0, 1, 2, 6, 7] } else { &[1, 0, 2, 6, 7] } }
+            else if csbl && regs == &[0, 1, 2, 6, 7] && vsz <= 2 && std::env::var("NOLPCHEAVY").is_err() && row_w() > wk { &[1, 0, 2, 6, 7] }
+            else if csbl && has_long && vsz == 1 && regs == &[0, 1, 2, 6, 7] && std::env::var("NOLPCLONG").is_err() { &[1, 0, 2, 6, 7] } else { regs };
         let regs: &[u8] = if regs == &[4, 5, 2, 1, 0, 6, 7] && &*v.borrow().name == ".lv" && std::env::var("NOLVLOOP").is_err() && fl.nodes.iter().any(|n| n.depth >= 1) { &[0, 1, 2, 6, 7] } else { regs };
         // (not a named local held to a branch's target (NOBRHI))
         // (in a leaf function with one kept global address, read fewer than
@@ -32047,7 +32171,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         // (a signed `--` only: `x -= 5` stays, ext pop3_client.c
         // pop3c_eventlistener; an unsigned long's `SUBL A, #1`, ext
         // timers.c decrement_timers, gold probe pa65 ag65_d d1, d2)
-        let lneg = step < 0 && std::env::var("NOCTLNEG").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && CT_INLOOP.with(|c| c.get()) > 0 && matches!(e1.kind, ExprKind::IncDec(..)) && ty.is_signed();
+        let lneg = step < 0 && std::env::var("NOCTLNEG").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOCTLALL").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1) && CT_INLOOP.with(|c| c.get()) > 0 && matches!(e1.kind, ExprKind::IncDec(..)) && ty.is_signed();
         let k = Expr { kind: ExprKind::Const(if lneg { step } else { step.abs() }), ty: it.clone(), line };
         let sum = Expr { kind: ExprKind::Bin(if step > 0 || lneg { BinOp::Add } else { BinOp::Sub }, Box::new(tv_int), Box::new(k)), ty: it.clone(), line };
         let rhs = Expr { kind: ExprKind::Cast(Box::new(sum), true), ty: f.ty.clone(), line };

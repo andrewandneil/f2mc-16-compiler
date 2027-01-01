@@ -7530,3 +7530,94 @@ repeated reads. DIOv2/PIN main's `.g` order is allocator work. Label
 numbering after `if (1)` whose live arm ends in an if is open (ag67_l,
 ag67_e e2, e3). ag67_b b7: gold keeps a struct member it has just tested
 in RW4 for the next statement, and ours reads it again.
+## -O 1 loop labels and entry: a lone if in a stepped loop, loops after loops, kept widenings in while and do loops, long products kept whole, `buf[i - k]` (2027-01-01, agent 68)
+Probes in pa68 (ag68_*.c; ag68_p62*.c are copies of pa62's).
+- NOIFSTEPEND: -O 1 and -K SIZE, a stepped loop whose body is one if
+  without an else (falling through, no continue) and whose step label
+  was taken before the body: gold numbers the if's labels from that
+  number and the step's after them, the if's end label being the step's
+  (ag68_e f2-f4, f6, ag68_a, ag62_e f7). Not with arms that return
+  (ext GetError, font_getChar, https_searchsession).
+- NOINNESTPRI: a loop inside the outermost loop of a function where
+  another loop came before that outermost loop is entered at its test,
+  whatever it calls or stands behind (ag68_l fa1, fc1, fd1, fe1, wa, wc,
+  we, ag68_k, ag68_j p1, p3, p4, ag68_i). The enclosing loop counts only
+  at the outermost level (counting each enclosing loop spoilt ObrCmd).
+- NOBRKSTEP: a stepped loop led by `if (c) break;` numbers the then's
+  label first, as a braced break does (ag68_s a2, a6, ag68_t k1-k4,
+  ag68_r, ag68_q, ag68_o). Setting brk_aft there instead lost corpus
+  functions.
+- NOLASTIFSTEP: a later loop whose body ends in an if without an else
+  gives that if's end label to the step (ag68_i).
+- NONESTIF: a block with an if or a switch before its first loop is not
+  "nested" for loop entry (ag68_v, ag68_l fa0, fe0, ag68_m q4, q5).
+- NOLHCASG: `k op= y`, k a short integer and y a long, reads the kept
+  widening: `k = (T)(.lh op y)` (ag68_i).
+- NOINVCHKS: NOINVCHLN at -K SIZE too (ag68_u c1, c3, c4).
+- NOFRIDXSUB: a local array's `buf[i - k]` folds -k into the frame
+  displacement, as NOFRIDXK does for `+ k` (ag68_x d1, d3, d4).
+- NOWIDWH: -O 1, a local's widening read in a while or do loop (no loop
+  inside) and set nowhere in it is kept in `.lh` set before the loop,
+  the loop's line not given again (ag62_c f8, ag62_d f6). No ext change.
+- NOLHP2L (loop_hoist_x cand): -O 1, a widened local's long product by a
+  power of two, or its shift left by a constant, is kept whole, with no
+  widened copy (ag62_d f7, f8, ag68_y y1, y2, y5, y7, y8 in a while
+  loop). No ext change. Open: with the plain widening also read in the
+  loop, gold keeps both, the product in the frame; ours drops the
+  product's keep somewhere after loop_hoist (ag68_y y3, y4), and nested
+  loops differ (y9).
+Gains on ext (base 01c88c2): -O 1 656 -> 658 (system.c itoa, ltoa); -O 0
+846, -O 3 588, -O 4 548, -K SIZE 619, -K SPEED 548 unchanged; no losses.
+conv_dec_R and putdec are 3 lines closer.
+Open: itoa at -K SIZE is a parameter stand-in choice (gold `ch` in RW2).
+conv_dec_R/putdec: gold evaluates a helper-call right side (`x % 10`,
+MODUL) before the element's address (ag68_x d5, ag68_w c1). ag68_w c2,
+c4: our allocation fails and falls back to -O 0 code (PLAIN_FNS).
+NOLHNEST: gold reads the outer `.lh` in an inner loop with no RL0 copy
+(ag68_j p1). DrawDMAStatus: one repeated `._LINE` in gold, probably a
+preprocessor artefact. Not started: the dead store after `m = k` (ag62_c f3), readNetworkDict and
+writeNetworkDict rows, SendCanBuf/SendCanBuf_R and erase allocator items.
+## -O 1 loop rows: the counter's register, a member through MOVEA, the spare label's place; frame `.ct` at every level (2027-01-01, agent 69)
+Gold probes in pa69 (ag69_*.c; ag69_d, ag69_e* and ag69_f are copies of agent 65's).
+- NOSPSWAP (codegen If): a stepped loop's last if, no else, its test an
+  `&&`/`||` chain whose labels (a chain's spare) are taken after the
+  else's, the step label taken just before the if: the else takes the
+  last number the test took and the spare the else's; the then takes the
+  step's number and the step the then's (ag69_l1 f2, f3, f6, f8, f10,
+  ag69_d d1, d2, d5, ag65_e2, e3). Not when a `continue` earlier in the
+  body already jumps to the step (wrong code in mg m34 in a first try).
+- NOLPCWORD, NOLPCHEAVY, NOLPCLONG, NOLPCROW (allocate_w0, the NOCSBLOOPR
+  rule): a leaf's loop counter beside a kept row `.csb`. A word counter
+  takes RW0 while the row, counted 10 a reference, the setting too,
+  weighs no more than the counter (about three reads of the row after its
+  setting put the row first); otherwise, and for a byte counter, RW1
+  (ag69_r h1-h28, ag69_t t1-t9, ag69_w w3, w4). NOLPCHEAVY: so too where
+  the counter was kept low. NOLPCLONG: a byte counter with a long about
+  (a frame `.ct`) RW1 too (ext timers.c decrement_timers). NOLPCROW: a
+  row set and read only within one test counts as a kept row (ag69_r h5,
+  h12).
+- NOIXMLOOP (codegen mem_operand, Member): in a loop, a word or long
+  member at a nonzero offset from an element at a kept row in RW0-RW3 is
+  reached by `MOVEA RW4, @RWn+sym; @RW4+off`, whatever was read through
+  the row before (ag69_m m1-m3, m7, ag69_r h2, h6, ag69_d d3). Asked twice
+  in a row (a store after its read) the MOVEA is made once.
+- NOCTLALL: agent 65's NOCTLLOOP, NOCTLFR, NOCTLNEG and NOCTLSUB, -O 1
+  only before, now at every optimising level (ext decrement_timers at
+  -O 3, -O 4, -K SIZE, -K SPEED).
+Gains on ext (base e0bc3e1): -O 1 657 -> 658, -O 3 589 -> 590, -O 4 549
+-> 550, -K SIZE 620 -> 621, -K SPEED 549 -> 550 (timers.c
+decrement_timers), no losses; -O 0 846 unchanged.
+Open: resetSDOline and receiveMsgHandler differ for other reasons now
+(resetSDOline: gold keeps the straight-line row in RW4 and copies it to
+RW0 for the loop; receiveMsgHandler: frame layout and RL0 for the
+callee). ag65_f f2 (gold `fc` in RW4: set, read once by the next node,
+no call there) was tried as a rule and lost a corpus function; not kept.
+SendFifoCanMsg (lead 3) now differs in more than the product (parameter
+copy, pM in the frame), not done. Still open in the probes: ag69_w w5
+(a long product through MULL: gold's counter RW1), ag69_t t10 (row read
+only in a test, counter RW5 in ours), ag69_n n1/n8/n9 (`tc[i].v--` in a
+loop: gold adds -1 with MOVX/EXTW/ADDL, ours DECL), n4-n7 (rows outside
+kept rows), ag69_l1 f8 (gold computes the row after the first, non-row
+test), ag69_w w4 (gold reads the member at offset 0 through the RW4
+MOVEA just made, `@RW4`). ext DrawDMAStatus: gold repeats `._LINE 0, 166` once after the
+sixth sprintf only; no rule found.
