@@ -8003,3 +8003,52 @@ there, not in gold), pa68 ag68_w c2, c4.
   the end. The renumbering only changes the if's own labels (n0..n1), so
   it now starts at `start.min(self.out.len())`. l82667 now compiles and
   runs right in all four models at every level (24/24).
+## -O 1 receiveMsgHandler: a member read kept for its statement, a loop-only function pointer in the frame (2027-01-01, agent 77, probes pa77 ag77_*)
+
+Lead 1 from agent 75 (ext canOpenDriver.c receiveMsgHandler, MB96F330
+copy). Gold probes: ag77_q (a copy of ag75_q), ag77_q1, q2, q4, ag77_b
+(`&m` kept across a loop's call), ag77_c, ag77_d, ag77_f (member reads
+kept within a statement), ag77_e and ag77_i (the same through a
+pointer).
+- NOCMLREAD (opt.rs cse_mread, before cse_xload): in `l = r` or
+  `f(r)`, with r pure and its leftmost operand a word or long member of
+  a local struct read two or more times in r (never under `&`), the read
+  is kept in a new `.cml`, set first: `(.cml = s.m, l = r')`. A long
+  `.cml` takes RL0 unless something clashes: the group of `.cml` temps
+  for the same member, or a named local whose span contains a def of the
+  group. Otherwise it goes in the frame, past the locals (bflast). There
+  the store is wrapped in `MOVL RL3, A; ...; MOVL A, RL3`, and the
+  reload just after it is dropped. `.cml` is on the NOINNERDEF and
+  NOCOMMADEF lists. Its own target's def does not interfere with it.
+- NOCMLPTR: the same through a local near pointer, `p->w`. This applies
+  only when the pointer is read nowhere else in the function, and the
+  read is an operand of the top operator or of a shift under it (not
+  `p->w | 7`, e5; not when p is also an index, i2, i4, or used in other
+  statements, i1, i5; ext CAN.c can_transmit_0 lost without this).
+  Codegen loads the pointer into the kept register itself:
+  `MOVW RWn, @RW3+d; MOVW A, @RWn+o; MOVW RWn, A` (e1, e3).
+- NOCMLR0: a `.cml` defined in a statement that shifts through R0 takes
+  the low registers, RW0 first, not RW4/RW5 (e1, e3). e2 and e4 keep RW4.
+- NOCSEATEST (opt.rs insert_first): cse_addrs' kept address is set in
+  the test of an if or while that mentions it. For a while this is
+  done at -O 1 and -K SIZE only. At -O 3 gold makes the address
+  again at each test (ag77_b b2).
+- NOKFNLOOP (opt.rs kfn, CT_LFR): at -O 1 and -K SIZE, a kept function
+  pointer used only inside loops is left in the frame. The null test
+  compares against its slot, `CMPL A, @RW3+-4` (codegen NOCMPLSETR
+  widened).
+- NOPDEAREG (opt.rs param_direct): `MOVEA RWn, @...` counts as leaving
+  A dead, for the stray `MOVW A, RWn` after a parameter's load (lead 5).
+Gains on ext (base 9df1007): -O 1 673 -> 674 and -K SIZE 630 -> 631
+(receiveMsgHandler, MB96F330). Other levels unchanged (-O 0 846, -O 3
+595, -O 4 555, -K SPEED 555). No losses. Corpus functions unchanged.
+A rule (NOR0SET4, no RW4/RW5 for a named local set in an R0-shift
+statement) was tried and dropped: it lost puthex, conv_hex and others.
+Open: the MB90F591 receiveMsgHandler copy differs only in
+f_can_receive's parameter records (that function's own allocation). q3
+(`&m` in RW0 across the call with fc) and q4 (fc RW4 against gold RW0)
+still differ, and so do b7, b8 and the c/f cases. Gold gives no home to
+a local used only by the next statements (the ag26 case): ours emits the
+next `._LINE` early and drops a ZEXT in merged `gg = fc`. e4
+(`p->w * 3 + p->w`, gold `MOVW RW4, @RW4+6`) is not done. Leads 2
+(erase), 3 (byte counter weights) and 4 (SendFifoCanMsg) were not tried.

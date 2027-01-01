@@ -6686,6 +6686,7 @@ impl<'a> Gen<'a> {
                 tmps.extend(crate::opt::cse_lhprev(&mut b2));
                 tmps.extend(crate::opt::cse_addrs(&mut b2, &skip));
                 if self.level() >= 1 {
+                    tmps.extend(crate::opt::cse_mread(&mut b2));
                     tmps.extend(crate::opt::cse_saddrs(&mut b2));
                     tmps.extend(crate::opt::cse_laddrs(&mut b2));
                     tmps.extend(crate::opt::cse_callstore(&mut b2));
@@ -6961,7 +6962,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::CT_LFR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::CT_LFR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -7167,7 +7168,7 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     let ctf = std::env::var("NOCTF").is_err();
-                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp" | ".ust" | ".fc") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct" || crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct" || crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (an if's kept far row offset: past the others)
                     self.frame_tmps.sort_by_key(|t| &*t.borrow().name == ".ilr");
                     // (kept widened locals: the most deeply nested first (NOLROWBFD))
@@ -7554,7 +7555,13 @@ impl<'a> Gen<'a> {
         let mut frame: i32 = if late_ct { temps[nct..].iter().sum::<u32>() as i32 } else { temps.iter().sum::<u32>() as i32 };
         // (kept rows over the ?: temporaries' space)
         // (a bit-field's kept row (cse_bfrow): past all the locals (NOBFROWLAST))
-        let bflast: Vec<VarRef> = if std::env::var("NOBFROWLAST").is_err() { self.frame_tmps.iter().filter(|t| crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).cloned().collect() } else { vec![] };
+        let mut bflast: Vec<VarRef> = if std::env::var("NOBFROWLAST").is_err() { self.frame_tmps.iter().filter(|t| crate::opt::BFROW_T.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).cloned().collect() } else { vec![] };
+        // (a member read kept for a statement (cse_mread): past all the
+        // locals too, the last made nearest (NOCMLREAD; gold probes pa75
+        // ag75_q q1, pa77 ag77_c c5))
+        if std::env::var("NOCMLREAD").is_err() {
+            bflast.extend(self.frame_tmps.iter().rev().filter(|t| &*t.borrow().name == ".cml").cloned());
+        }
         locs.retain(|l| !bflast.iter().any(|t| std::rc::Rc::ptr_eq(t, l)));
         // (not over them when one of the kept values is live across a
         // statement with a ?:, its temporaries then written over it (NOLCOVLIVE;
@@ -21020,7 +21027,10 @@ impl<'a> Gen<'a> {
                     let mut novar = true;
                     crate::ast::walk_expr(b, &mut |y| novar &= !matches!(y.kind, ExprKind::Var(_) | ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Deref(_) | ExprKind::Member(..)));
                     if novar && matches!(&t.kind, ExprKind::Var(v) if &*v.borrow().name == ".ct") {
-                        if let Some(mt @ Mem::RvL(_)) = self.mem_operand(t) {
+                        // (or its frame slot (NOKFNLOOP; gold probe pa75 ag75_q
+                        // q1, ext canOpenDriver.c receiveMsgHandler `CMPL A,
+                        // @RW3+-4`))
+                        if let Some(mt @ (Mem::RvL(_) | Mem::Frame(_))) = self.mem_operand(t).filter(|m| matches!(m, Mem::RvL(_)) || std::env::var("NOKFNLOOP").is_err() && t.ty.is_ptr()) {
                             self.ev(a);
                             self.ev(b);
                             self.emit("CMPL", &format!("A, {}", mt.fmt()));
@@ -22370,8 +22380,56 @@ impl<'a> Gen<'a> {
                 }
             }
             ExprKind::Comma(a, b) => {
+                // (a long member read kept for the statement (cse_mread) in
+                // the frame: A put by in RL3 about its store, `MOVL RL3, A;
+                // MOVL @RW3+d, A; MOVL A, RL3` (NOCMLREAD; gold probes pa75
+                // ag75_q q1, pa77 ag77_c c5))
+                let cmlf = std::env::var("NOCMLREAD").is_err() && matches!(&a.kind, ExprKind::Assign(None, l, _) if matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".cml") && l.ty.size(&self.m) == 4 && matches!(self.mem_operand(l), Some(Mem::Frame(_))))
+                    && !self.reg_vars.values().any(|r| *r >= 5 && *r <= 7);
+                // (a word member read through a pointer in the frame kept in
+                // a register: the pointer loaded into that register itself,
+                // `MOVW RWn, @RW3+d; MOVW A, @RWn+o; MOVW RWn, A` (NOCMLPTR;
+                // gold probe pa77 ag77_e e1, e3))
+                if std::env::var("NOCMLPTR").is_err() {
+                    if let ExprKind::Assign(None, l, x) = &a.kind {
+                        if let (ExprKind::Var(t), ExprKind::Member(pb, _, off, None)) = (&l.kind, &x.kind) {
+                            if &*t.borrow().name == ".cml" && l.ty.size(&self.m) == 2 && (0..=255).contains(off) {
+                                if let (Some(Mem::Rv(r)), ExprKind::Deref(pe)) = (self.mem_operand(l), &pb.kind) {
+                                    if let Some(Mem::Frame(d)) = self.mem_operand(pe).filter(|_| matches!(pe.kind, ExprKind::Var(_)) && !pe.ty.is_far_ptr(&self.m)) {
+                                        self.emit("MOVW", &format!("VW{}, @RW3+{}", r, d));
+                                        self.emit("MOVW", &format!("A, {}", Mem::Vp(r, *off as i32).fmt()));
+                                        self.emit("MOVW", &format!("VW{}, A", r));
+                                        self.effect(b);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let n0 = self.out.len();
                 self.effect(a);
+                let mut reload: Option<(usize, String)> = None;
+                if cmlf {
+                    let n = self.out.len();
+                    if n > n0 && matches!(&self.out[n - 1], Line::Ins(o, x) if o == "MOVL" && x.starts_with("@RW3+") && x.ends_with(", A")) {
+                        let Line::Ins(_, x) = &self.out[n - 1] else { unreachable!() };
+                        reload = Some((n + 2, format!("A, {}", &x[..x.len() - 3])));
+                        self.out.insert(n - 1, Line::Ins("MOVL".into(), "RL3, A".into()));
+                        self.out.push(Line::Ins("MOVL".into(), "A, RL3".into()));
+                        self.use_reg(6);
+                        self.use_reg(7);
+                    }
+                }
                 self.effect(b);
+                // (A still the value: its first read not made again)
+                if let Some((at, ld)) = reload {
+                    if let Some(j) = (at..self.out.len()).find(|&j| !matches!(self.out[j], Line::Dbg(_))) {
+                        if matches!(&self.out[j], Line::Ins(o, x) if o == "MOVL" && *x == ld) {
+                            self.out.remove(j);
+                        }
+                    }
+                }
             }
             // (-O 0: a ?: whose value is not used: its temporary set, not
             // read (NOCONDEFF0; ext appLED.c LED_POS_1..5))
