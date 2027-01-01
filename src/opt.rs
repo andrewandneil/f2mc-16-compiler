@@ -12437,13 +12437,23 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
     }
     let fl = fl;
+    // (-O 1 and -K SIZE, loops nested two deep, no deeper: gold weighs a
+    // reference in the inner loop twice one in a loop, not ten times
+    // (NOD2LIN; gold probes pa66 ag66_y/ag66_z A1-A14, B1-B14: an inner
+    // counter i = 60, a value read there once 21, read and set 41, against
+    // one read k times in the outer loop, 1 + 10k; ag66_w x, y, ag66_u u1;
+    // ext i2c_Func.c HighDensPageWrite `add`, pdo.c proceedPDO `m`. Not
+    // deeper: corpus af.c af_demote_freq's hoisted rows rank otherwise;
+    // nor -O 3 and up, whose loop tests read more: ext pdo.c proceedPDO
+    // keeps `m` there)
+    D2LIN.with(|c| c.set(std::env::var("NOD2LIN").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get())) && fl.nodes.iter().map(|n| n.wdepth).max() == Some(2)));
     // weights: references, ten times over per loop level
     let mut w: std::collections::HashMap<VKey, u64> = Default::default();
     // (the weights with a read only inside a call's arguments counted at
     // three tenths: for NOLDEFRANK's weighing (NOLDARGW))
     let mut w_arg: std::collections::HashMap<VKey, u64> = Default::default();
     for n in &fl.nodes {
-        let f = 10u64.pow(n.wdepth.min(6));
+        let f = lw(n.wdepth);
         // (a variable read in the node only inside call arguments)
         let argonly = |v: &VKey| -> bool {
             let Some(e) = n.expr else { return false };
@@ -12470,7 +12480,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         for n in &fl.nodes {
             let Some(e) = n.expr else { continue };
             let e: &Expr = unsafe { &*e };
-            let f = 10u64.pow(n.wdepth.min(6));
+            let f = lw(n.wdepth);
             // (in a loop only: outside, a read and a set (ag48_n s1, s2, s4);
             // not as a call's argument (ext system.c atoi, bootloader.c
             // puts_count))
@@ -12503,7 +12513,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let Some(e) = n.expr else { continue };
             let e = unsafe { &*e };
             let top = strip_casts(e) as *const Expr;
-            let f = 10u64.pow(n.wdepth.min(6));
+            let f = lw(n.wdepth);
             // (only inside an operand of && or ||)
             let mut inl: std::collections::HashSet<*const Expr> = Default::default();
             crate::ast::walk_expr(e, &mut |x| if let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) = &x.kind {
@@ -12551,7 +12561,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let mut vtops: std::collections::HashSet<*const Expr> = Default::default();
     void_tops(body, &mut vtops);
     for n in &fl.nodes {
-        let f = 10u64.pow(n.wdepth.min(6));
+        let f = lw(n.wdepth);
         let Some(e) = n.expr else { continue };
         let e: &Expr = unsafe { &*e };
         // (a step, or a setting from itself and a constant: `a -= 4`, `a =
@@ -12609,7 +12619,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     }
     let mut dw: std::collections::HashMap<VKey, u64> = Default::default();
     for n in &fl.nodes {
-        let f = 10u64.pow(n.wdepth.min(6));
+        let f = lw(n.wdepth);
         for v in n.defs.iter().filter(|v| !n.uses.contains(v)) {
             *dw.entry(*v).or_insert(0) += f;
         }
@@ -12621,7 +12631,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if !n.defs.iter().any(|d| live.iter().any(|v| vkey(v) == *d && &*v.borrow().name == ".pd")) {
                 continue;
             }
-            let f = 10u64.pow(n.wdepth.min(6));
+            let f = lw(n.wdepth);
             let mut seen: Vec<VKey> = vec![];
             for u in &n.uses {
                 if seen.contains(u) {
@@ -12646,7 +12656,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         for (c, src) in LH_NEST.with(|m| m.borrow().clone()) {
             for n in &fl.nodes {
                 if n.defs.contains(&c) && n.uses.contains(&src) {
-                    if let Some(x) = w.get_mut(&src) { *x = x.saturating_sub(10u64.pow(n.depth.min(6))); }
+                    if let Some(x) = w.get_mut(&src) { *x = x.saturating_sub(lw(n.depth)); }
                 }
             }
         }
@@ -12712,7 +12722,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     eprintln!("stw {}", unsafe { &*e }.line);
                 }
                 if let Some(x) = w.get_mut(&k) {
-                    *x = x.saturating_sub(10u64.pow(n.wdepth.min(6)));
+                    *x = x.saturating_sub(lw(n.wdepth));
                 }
             }
         }
@@ -12778,7 +12788,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k));
             let spancall = matches!((f, l), (Some(f), Some(l)) if fl.nodes[f..=l].iter().any(|n| n.call));
             if !spancall && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k)) && !fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k)) {
-                let r: u64 = fl.nodes.iter().filter(|n| n.uses.contains(&k)).map(|n| 10u64.pow(n.wdepth.min(6))).sum();
+                let r: u64 = fl.nodes.iter().filter(|n| n.uses.contains(&k)).map(|n| lw(n.wdepth)).sum();
                 w.insert(k, r);
             }
         }
@@ -12807,7 +12817,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (ext PakUart.c AddDataToSend0, `Len--`))
             if given.contains_key(&k) || !live.iter().any(|v| vkey(v) == k && !v.borrow().ty.is_ptr()) || fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k)) { continue; }
             let Some(n) = fl.nodes.iter().find(|n| n.wdepth >= 1 && n.uses.contains(&k)) else { continue };
-            let f = 10u64.pow(n.wdepth.min(6));
+            let f = lw(n.wdepth);
             if let Some(x) = w.get_mut(&k) {
                 if std::env::var("DBGSTLW").is_ok() { eprintln!("STLW {:?} {} -> {}", k, *x, x.saturating_sub(f - f * 3 / 10)); }
                 *x = x.saturating_sub(f - f * 3 / 10);
@@ -12834,7 +12844,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                         if x.ty.is_integer() && x.ty.size(&Default::default()) == 4 && matches!(&y.kind, ExprKind::Var(z) if vkey(z) == k) { long += 1; }
                     }
                 });
-                if tot > 0 && tot == long { cut += 10u64.pow(n.wdepth.min(6)); }
+                if tot > 0 && tot == long { cut += lw(n.wdepth); }
             }
             if cut > 0 {
                 if let Some(x) = w.get_mut(&k) { *x = x.saturating_sub(cut) + 1; }
@@ -12848,7 +12858,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     let sw_node = |e: *const Expr| fl.nodes.iter().position(|n| n.expr == Some(e));
     for (k, e, n) in &swt {
         let d = sw_node(*e).map_or(0, |i| fl.nodes[i].depth);
-        w.insert(*k, n * 10u64.pow(d.min(6)));
+        w.insert(*k, n * lw(d));
     }
     if std::env::var("DBGNODES").is_ok() {
         for (i, n) in fl.nodes.iter().enumerate() { eprintln!("NODE {} d={} call={} succ={:?} {}", i, n.depth, n.call, n.succ, n.expr.map_or(String::new(), |e| sx(unsafe { &*e }))); }
@@ -14501,7 +14511,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a named pointer never read through, only passed or copied: not
         // weighted up (NOPMULNDR; gold probe r9 v1, ext pdo.c sendPDOevent
         // `pSize = &size`))
-        let no_deref = |v: &VarRef| std::env::var("NOPMULNDR").is_err() && !v.borrow().name.starts_with('.') && {
+        // (so too a local array's kept address only passed to calls, in a
+        // function NOD2LIN weighs (NOFAXARG; gold probe pa66 ag66_sr s1, ext
+        // ser.c main, `count` before `message`))
+        let no_deref = |v: &VarRef| std::env::var("NOPMULNDR").is_err() && (!v.borrow().name.starts_with('.') || std::env::var("NOFAXARG").is_err() && D2LIN.with(|c| c.get()) && faddr.contains(&vkey(v))) && {
             let k = vkey(v);
             !fl.nodes.iter().any(|n| n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; crate::ast::walk_expr(e, &mut |y| if let ExprKind::Deref(q) = &y.kind { h |= mentions(q, k); }); h }))
         };
@@ -15165,8 +15178,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     }
     // (a long parameter's stand-in: first, RL0 before the word locals
     // (NOLPSFIRST; gold u64 lp.c p1, p2, ext dma.c DMA_change_BAP))
+    // (one written too, `x = x / 10`, `x >>= 4`, also before a counter
+    // live across a call (NOLPSWR; gold probe pa66 ag66_p p1-p7, ext
+    // uart.c putdec))
     if std::env::var("NOLPSFIRST").is_err() {
-        if let Some(p) = order.iter().position(|(_, x)| { let b = x.borrow(); b.name.starts_with(".cse") && b.ty.size(&Default::default()) == 4 && b.ty.is_integer() && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))) }) {
+        if let Some(p) = order.iter().position(|(_, x)| { let b = x.borrow(); b.name.starts_with(".cse") && b.ty.size(&Default::default()) == 4 && b.ty.is_integer() && PSTAND.with(|m| m.borrow().contains(&vkey(x))) && (PSTAND_RO.with(|m| m.borrow().contains(&vkey(x))) || std::env::var("NOLPSWR").is_err()) }) {
             if p > 0 && order[..p].iter().all(|(_, x)| x.borrow().ty.size(&Default::default()) <= 2) {
                 let it = order.remove(p);
                 order.insert(0, it);
@@ -36954,3 +36970,11 @@ pub(crate) fn run_reset() {
     SW_HEAD.with(|m| m.borrow_mut().clear());
     G_REGKEYS.with(|m| m.borrow_mut().clear());
 }
+thread_local! {
+    /// allocate_w0 of this function weighs a reference in a loop within a
+    /// loop 20, not 100 (NOD2LIN)
+    static D2LIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// a loop level's weight for the register ranking: ten times over per
+/// level, but a loop within a loop twice a loop's (NOD2LIN)
+fn lw(d: u32) -> u64 { if d == 2 && D2LIN.with(|c| c.get()) { 20 } else { 10u64.pow(d.min(6)) } }

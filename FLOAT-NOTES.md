@@ -7396,3 +7396,35 @@ ltoa: after NOINVCHLN, gold has a loop-entry `BRA` and keeps `found` in
 the frame and `ch` in RW2 (ag64_o o1). bufsearch: gold loads the
 position once into RW4. ag59_b f1: gold folds the struct parameter's
 element into MOVEA.
+## -O 1 register order: long stand-ins first when written, depth-two loops weigh linearly, a call-only array address (2027-01-01, agent 66)
+Probes in pa66 (ag66_*.c). allocate_w0 only.
+- NOLPSWR (NOLPSFIRST block): a long integer parameter's stand-in goes
+  first into RL0 even when written (`x = x / 10`, `x >>= 4`), also ahead
+  of a counter live across a call (ag66_p p1-p7; ext uart.c putdec).
+- NOD2LIN: at -O 1 and -K SIZE, in a function whose deepest loop is two
+  deep, a reference at depth two weighs 20, not 100 (function `lw`):
+  gold's inner counter is about 60, an invariant read at depth two about
+  21, read and set about 41 (ag66_y, ag66_z A/B, ag66_w, ag66_u; ext
+  HighDensPageWrite, proceedPDO's `m` now in the frame). Not deeper
+  loops: depth three looks linear too (about 30) but corpus
+  af_demote_freq's hoisted rows break with it. Not -O 3: gold keeps
+  proceedPDO's `m` in RW2 there.
+- NOFAXARG: in such a function a local array's kept address only passed
+  to calls is not weighted three times (ag66_sr s1, s3-s5; ext ser.c main).
+Gains on ext (base f9651f7): -O 1 650 -> 654 (sendPDOrequest in both
+projects, HighDensByteWrite, putbytehex), -K SIZE 613 -> 618 (the same
+and InitNDD); -O 3 588, -O 4 548, -K SPEED 548 unchanged; no losses.
+Open: SendCanBuf/SendCanBuf_R (CanSendMsg, CanSendMsg_R): a stepped
+pointer stand-in and a length stand-in, both across a call, and an
+inner counter: gold gives buf RW0, i RW1, len RW2 while len is lighter,
+i RW0, len RW1, buf RW2 when heavier (ag66_a-n); no pairwise rule with
+thresholds under an insertion sort fits (pa66 fit.py, fit2.py).
+erase (fwait): gold gives the far pointer parameter's stand-in RL0 ahead
+of the named far pointer seq_AAAA (weight 4), which NOLONGFIRST/NOFPLFIRST
+put first; ag66_e e1-e4 disagree on simple variants, not solved.
+https_loadbuffer, udp_send, SendFifoCanMsg, CAN_ReceiveMessage: parameter
+lines inside CSE-heavy functions (agent 65's area). readNetworkDict
+(lead 3): gold makes no stand-in for bus_id (six reads) and keeps a row
+`@RW1+_readNetworkDictWaited`; not done. Agent 62's widening items not
+started. Gold drops a repeated identical store (`a[0] = b; a[0] = b;`),
+which spoilt probes ag66_v.
