@@ -2534,6 +2534,16 @@ impl<'a> Parser<'a> {
                         let c = self.mk(ExprKind::Const(total as i64), self.moff_ty(), line);
                         return self.mk(ExprKind::Bin(BinOp::Add, Box::new(base), Box::new(c)), ty, line);
                     }
+                    // (an element's member at offset 0, the element reached by
+                    // a pointer sum ending in a member's offset: the sum
+                    // itself (NOELEMM0; gold probe pa87 ag87_i i1, i5,
+                    // ag87_h; ext CAN.c GetCan0Data `_canm0.dtr[box].bytes[pos]`;
+                    // not a plain array's element, corpus af.c; not at -O 0))
+                    if let (ExprKind::Deref(p), true) = (&x.kind, total == 0 && !self.o.o0_memarr && !std::ptr::eq(x, &e) && std::env::var_os("NOELEMM0").is_none() && matches!(&x.kind, ExprKind::Deref(p) if p.ty.is_ptr() && matches!(&p.kind, ExprKind::Bin(BinOp::Add, _, c) if matches!(c.kind, ExprKind::Const(_))))) {
+                        let mut base = (**p).clone();
+                        base.ty = ty.clone();
+                        return base;
+                    }
                     // p->m at offset 0: the pointer itself (NOMEMB0)
                     if let (ExprKind::Deref(p), true) = (&x.kind, total == 0 && !std::ptr::eq(x, &e) && std::env::var_os("NOMEMB0").is_none() && matches!(&x.kind, ExprKind::Deref(p) if matches!(p.kind, ExprKind::Var(_)))) {
                         let mut base = (**p).clone();
@@ -2801,7 +2811,10 @@ impl<'a> Parser<'a> {
     fn ga_split(&self, e: &Expr) -> Option<GaAddr> {
         let stat = |v: &VarRef| {
             let vb = v.borrow();
-            (vb.global || vb.storage == Storage::Static) && vb.ty.q & (Q_FAR | Q_IO | Q_DIRECT | Q_NEAR) == 0
+            // (an I/O object's too (NOGAIO; gold probe pa87 ag87_h h1, h4;
+            // ext CAN.c GetCan0Data `_canm0.dtr[box].bytes[pos]`))
+            let io = if std::env::var_os("NOGAIO").is_none() { 0 } else { Q_IO };
+            (vb.global || vb.storage == Storage::Static) && vb.ty.q & (Q_FAR | io | Q_DIRECT | Q_NEAR) == 0
         };
         match &e.kind {
             ExprKind::Addr(x) => {

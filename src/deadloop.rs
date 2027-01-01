@@ -273,6 +273,18 @@ fn drop_loops(s: &mut Stmt, total: &HashMap<*const std::cell::RefCell<Var>, usiz
     }
 }
 
+/// `body` as run would leave it, nothing it notes kept (codegen's
+/// late_fbody, NODLNOLATE).
+pub fn trial(body: &Stmt) -> Stmt {
+    let gone = GONE.with(|m| m.borrow().clone());
+    let next = NEXT_FOR.with(|m| m.borrow().clone());
+    let mut c = body.clone();
+    run(&mut c);
+    GONE.with(|m| *m.borrow_mut() = gone);
+    NEXT_FOR.with(|m| *m.borrow_mut() = next);
+    c
+}
+
 pub fn run(body: &mut Stmt) {
     NEXT_FOR.with(|m| m.borrow_mut().clear());
     if std::env::var("NODEADLOOP").is_ok() {

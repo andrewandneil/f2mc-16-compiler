@@ -8396,3 +8396,170 @@ parameter records. setODentry needs the allocator to rank the `.cse`
 with no step) and ag85_t t1 (RW4/RW5 order) still differ, as do ag85_u u3
 and ag85_y y6 (these two already differed at base). erase,
 CAN_ReceiveMessage and receiveMsgHandler were not reached.
+
+## Agent 87: -K SIZE leaf orders, join reloads, element member offsets, kept test sums, stores sunk into returning arms (2027-01-01, probes pa87 ag87_*)
+- NOKLEAFNL (opt.rs leafnl_lvl): NOLEAFNLPS holds at -K SIZE too (ext
+  util.c ctobits, p8 qh). NOKPSWALK: so does NOPSWALK (p8 qs, qt).
+- NOLNLTEST: the NOLEAFNLPS named local must be a word read in a loop's
+  test, not a byte counter nor a word only counted (ag87_f f1, f2, f7, f8
+  at -O 1 and -K SIZE; ext bootloader.c _strlen at -K SIZE).
+- NOLABPST (opt.rs, beside NOKEEPRLGP): a `?:` value stored to a register
+  at the join's label and then stored through a pointer register keeps A;
+  the reload is kept only after a call's arguments are dropped (ag87_d d4,
+  d6, ag87_c c3; ctobits at -K SIZE). A global's store keeps it (d1, d5).
+- NOMEMDSE4 (global_dse): a plain member's overwritten store goes at -O 4,
+  -K SIZE and -K SPEED too; bit fields stay -O 3 and below (ag87_g; ext
+  NDD21.c InitNDD21).
+- NOELEMM0 (parse.rs decay): an element's member at offset 0, the element
+  reached by a pointer sum ending in a member's offset, is the sum itself,
+  so NOGADDR sums `g.a[i].m[j]` as `&g + ((i * n + off) + j)` (ag87_i i1,
+  i4, i5, i7; not a plain array's element, corpus af.c; not at -O 0).
+  NOGAIO: NOGADDR takes I/O objects too (ag87_h h1, h4; ext CAN.c
+  GetCan0Data, GetCan1Data at -K SIZE).
+- NOGSUMT (cse_gsumst): with no step after it, a global's sum read twice
+  in an exiting if's test is kept as `.gsm` for the test and for the next
+  plain statement. The first must be sure within its operand of a flat
+  `||` or `&&` chain. Its reads of the parameter are not added back
+  (ag85_b b3, ag87_l l1-l5). NOGSMARITH: the setting counts as the sum
+  for the chain's line and label (ag87_l l4).
+- NOSRCPK: a `.pk` goes before the stand-in it copies (ag85_t t1: `.pk`
+  RW4, the stand-in RW5).
+- NOSINKRET (sink_to_else, -O 3 and up): `g = e; if (c) { ..; return; }
+  ..; g = f;`, g a global, c not `&&` or `||` and writing nothing, the arm
+  straight, the statements after the if plain, reading no memory through
+  pointers and calling nothing: the store moves to the arm's top with no
+  line of its own (after a bare return's line) (ag85_q c8, ag87_m m1-m4, m6,
+  ag87_n; not n1, n4, n6, n7).
+Gains on ext (base 285b5ae): -K SIZE 645 -> 651 (ctobits, GetCan0Data,
+GetCan1Data, InitNDD21, and the records of HexToBinD and SetupCAN), -O 4
+and -K SPEED 582 -> 583 (InitNDD21). -O 0 846, -O 1 681, -O 3 621 are
+unchanged. Nothing is lost. Corpus functions unchanged at every variant.
+Open: erase, CAN_ReceiveMessage, receiveMsgHandler and setODentry (a
+probe copy of setODentry does not reproduce gold's frame choice for
+ptrTable). bufsearch keeps `position` in RW4 across two statements and
+jumps past the for's line; tcp.c's labels drift from process_tcp_in.
+-O 3 and -K SIZE fold `t > k1 && t != k2` over a kept unsigned sum when
+k2 <= k1 (ag87_l l2). ag87_f f3-f6 and ag87_b still differ (register
+order with byte counters).
+## Agent 83: empty ifs' lines, block fill by calls, dead loops at -O 4, sinks in loops (2027-01-01, probes pa83 ag83_*)
+
+- NOEHNORET: an empty `if`'s set-aside lines stay where they are when
+  nothing (no label, no branch) follows and the function has no return
+  statement at all (ag83_y3 z6, z7; with `return;` they move, ag83_y4 n4).
+  A bit-field's or an I/O object's empty if (eif_late) is now set aside as
+  a plain one when the function has a return, or in -O 3's late pass
+  (ag83_y2 y5-y7, ag83_y3 z3; ext Slugebn.c tem).
+- NOEHLOOP: outside the late pass, a loop's top label next (a label only
+  jumped to from below), or a loop's entry jump: the lines stay in place
+  rather than moving before it or being dropped (ag83_y5 x1, x2, ag83_y
+  y1, ag83_y4 n5).
+- NOEHLTOP: in the late pass, the lines go ahead of the loop's own line
+  given just before its top label (ag83_y6 t1; Slugebn.c tem).
+- NODLNOLATE: at -O 4 and -K SPEED, a late function whose loops deadloop
+  drops entirely takes no label numbers in its late pass (ag83_c1 clok;
+  Slugebn.c chek_tem and tem).
+- NOBLKCALL: for the 255-node block fill, a call whose arguments are all
+  names, constants, strings or named addresses (maybe cast) counts two
+  plus its arguments' own nodes, a widening cast one more and a string
+  one (ag83_nt1-t9, nu1-u7; calls with pointer reads or steps keep the
+  old count, nv1, nv3, nv5; ip.c ip_construct_cs).
+- NOBLKDUP: with -g, the statement that fills the block has its line
+  given again after its code (dma.c DrawDMAStatus, ag83_dm, dna, dnd).
+  NOKSFILL: at -K SIZE the fill is counted so too, for that line only; no
+  label number is taken there.
+- NOKOPIFRV: `x = k; if (c) return K; ...; x op= v`: an if that returns a
+  constant is passed too; at -O 1 the local keeps its register
+  (ag83_kk = ag74_k k4, ag83_kr r1-r3).
+- NOXJRLNAR: cross_jump keeps the reload of a word register that is
+  stored narrowed next (the NORLNARB mark) (ag83_r r2-r5, ag83_e c7).
+- NOSINKEARM: `x = e; if (c) {..; x = f;} else {..}` with x set in the
+  then arm before any use: the store is sunk into the else arm (ag83_a
+  a1-a4, a6-a8, a11, a12; ag81_m m2, m3).
+- NOLELOOP: at -O 3, LATE_ELSE elses inside loops are counted once at the
+  start of the late pass, not in place (ag83_e, mml, bml probes).
+- NOINLND: a switch's last statement a break or continue inside a loop:
+  its "none" label is not numbered (ag83_f p2, p3, p6, q4-q6, s1, s2,
+  s5, s6). NOANDXSAME: the and2 step join is not made when the right
+  test reads only what the left reads (ag83_h m2, k2-k4, l2).
+- NOBRMWX: at -O 1 and up (not far data), `p[i] op= k` and `p[i]++` on a
+  byte element are done as a word operation and narrowed (ag83_w, v,
+  u8d probes). Not for subtraction at -K SIZE.
+
+Gains on ext against 24610e8: -O 1 674 -> 675, -O 3 608 -> 610, -O 4 564
+-> 567, -K SIZE 632 -> 633, -K SPEED 564 -> 567 (dma.c DrawDMAStatus,
+Slugebn.c tem, chek_tem). -O 0 846 is unchanged. There are no losses.
+Corpus r1001 1659/1659 in all four variants; r955 and r967 unchanged.
+
+Open:
+- ag83_y5 x4, ag83_y4 n2 (a store sunk into an arm at -O 3) and
+  ag36_af f2-f12 still differ. Calls with a widened `k++` argument
+  (ag83_nv2, v4, v6) do not follow either node count.
+- `for` loops over a variable count that gold unrolls (ag83_h h1, h3,
+  l5), the bootloader `while (x >= 10) x -= 10` loops gold turns into a
+  DIVUL trip count at -O 4, ag81_m m6, and ag83_r r1 (the `?:` value kept
+  in the frame) are not done.
+- ag78_d d2 differs only in register naming. u8/u8b/u8c, v2, w4 and v8
+  need allocator work, as do most remaining small ext misses (FPARAM).
+
+### Coordinator: agent 83 merged over agent 85's block fills
+
+Agent 83 (base 24610e8) and agent 85 (in master) both fixed DrawDMAStatus's
+repeated `._LINE` and both recounted a call's block-fill nodes. On merging,
+agent 85's versions (NOBLKARGS, NOBLKDUP, NOBLKKDUP) were kept and agent 83's
+(its NOBLKDUP, NOKSFILL, the call count under NOBLKCALL and the string
+address's count) left out. Agent 83's other rules are as in its entry.
+
+## Agent 86: -O 3 while widening hoists, -O 4 summed unrolled steps, member DSE at -O 4 (2027-01-01, probes pa86 ag86_*)
+
+- NOWIDWO3: the NOWIDWH hoist of a word local's widening to a long out
+  of a while loop now runs at -O 3 too (not -K SIZE; do loops as at
+  -O 1). NOWO3KEEP keeps the widened local in its register (the value
+  copied before the widening), NOWO3LINE gives the loop's line before
+  the hoisted widening, NOWO3FOR puts the hoist after the rotated
+  guard (the loop made as a for). NOWO3INNER and NOWH1INNER allow a
+  hoist out of a loop holding inner loops, the widenings the inner loops
+  make excluded (ag84_e h1, h4, h6; ag86_a, ag86_b3).
+- NOFWDDLH: a declaration without an initialiser just before a `.lh`
+  setting is not forwarded into (ag86_b b3 at -O 1).
+- NOMIDIFLN: a function's body ending in an if gives no mid line after
+  the if's statement (ag86_w, ag86_w2; ext ServiceBootloadUpd).
+- NOUCTIE: at equal weight a named local goes before an unrolled loop's
+  counter (ag86_k k3, ag86_k2 m1).
+- NOMEMDSE4: the NOGDSEMEM first-store removal of a plain member of a
+  global struct runs at -O 4 and -K too (bit fields stay below -O 4;
+  ext InitNDD21 `Ndd.Timer = 0` twice; ag86_ds).
+- NOO4WSUB: the while unrolled by a counted subtraction (NOSUBUNR) is made
+  at -O 4 too. There the original sums the copies' steps of the counted
+  variable: each copy keeps only the step's line, the last copy's step
+  is eight steps. NOUNRGSUM does the same for a global word or long that
+  is the only global stepped, stepped by constants only and named
+  nowhere else in the body, with no call, pointer access or volatile
+  access there (ag86_u, ag86_u2, ag86_u3: two globals stepped, a store
+  through a pointer or the global read stop it). NOSTEPW4 leaves the
+  summed steps out of the register weights (gold then gives the counter
+  the long register, ag86_u l1).
+Gains on ext (base 4ae4df1): -O 1 678 -> 679 and -O 3 618 -> 619
+(ServiceBootloadUpd), -K SIZE 643 -> 645 (ServiceBootloadUpd,
+InitNDD21), -O 4 and -K SPEED 580 -> 596 (InitNDD21, bootloader.c
+OstatokDiv10, Div10 and the functions after them, which had label
+drift). -O 0 is 846. Nothing is lost at any level.
+Open: gold at -O 4 sums a lone global's steps in unrolled for loops too
+(ag86_u2 f1, f2, ag86_u3 v7, v8, v10); not made. At -O 4 gold puts an
+unrolled while's counter in RW5 when RW4 holds the DIVUW divisor (ag86_u
+w1, u4, ag86_u2 f5); ours uses RW0. Gold -O 1/-O 3 hoists the int
+promotion of a byte parameter read in a loop (call arguments, b + 1,
+an index), not for comparisons. Gold sinks constant inits past other
+statements to a loop's preheader at -O 3 (ag86_k, ag86_k2 m5, m7).
+proceedPDO/sendSDO's entry test shape follows where the bank load goes
+against an init (ag86_g3 g10). ag86_e h2, h3, h5 still differ.
+
+### Coordinator: -O 4 summed steps only for a straight body (NOO4WBR)
+
+Agent 86's NOO4WSUB summed the counted variable's steps in every -O 4
+unrolled while. That lost a mod-corpus -O 4/-K SPEED function whose
+`while (h > 0) { ...if...; h--; }` body branches. Gold probe
+pq300 p.c at -O 4: `while (x > 0) { g++; x--; }` is summed (p1), but the
+same loop with an if in its body is not (p2, p3). The counted variable is
+now summed only when every statement of the body is a plain expression.
+Still open: subtract-counted loops with an if in the body (p4, p5) differ
+from gold with or without this rule.

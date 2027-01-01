@@ -200,7 +200,7 @@ fn each_stmt(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
     }
 }
 
-fn has_return(s: &Stmt) -> bool {
+pub(crate) fn has_return(s: &Stmt) -> bool {
     let mut r = false;
     each_stmt(s, &mut |x| r |= matches!(x, Stmt::Return(..)));
     r

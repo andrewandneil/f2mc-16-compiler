@@ -23,6 +23,8 @@ thread_local! {
     /// went (gold u84 vk.c k1, k4 at -O 4). Kept aside: a mark among the
     /// lines would change the code.
     static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// No return statement in the function (NOEHNORET).
+    static NORET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static JOIN: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     static BARS: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -70,6 +72,18 @@ pub fn join(out: &[Line], to: &str) {
     if let Some(n) = n {
         JOIN.with(|j| j.borrow_mut().push((n.clone(), to.to_string())));
     }
+}
+
+/// The function has no return statement at all.
+pub fn set_noret(v: bool) {
+    NORET.with(|a| a.set(v));
+}
+
+/// (a bit-field's or an I/O object's empty if is set aside so too when
+/// the function has a return, or in -O 3's late pass (NOEHNORET; gold
+/// probes pa83 ag83_y2 y5-y7, ag83_y3 z3; ext Slugebn.c tem))
+pub fn noret() -> bool {
+    NORET.with(|a| a.get())
 }
 
 /// A function's body starts at `at` in the output.
@@ -321,15 +335,54 @@ pub fn place(body: &mut Vec<Line>, exit: &str) {
             }
         } else { None };
         let next = if swcmp { next } else { body[i..].iter().position(|l| matches!(l, Line::Label(_) | Line::Br(..))) };
+        // (a function with no return at all, nothing after them but code
+        // to its end or a loop's entry jump: left where they are
+        // (NOEHNORET; gold probes pa83 ag83_y3 z6, z7, ag83_y4 n5; with a
+        // `return;` they move, n4))
+        let noret = !lit && NORET.with(|a| a.get()) && std::env::var("NOEHNORET").is_err();
+        // (not a known false if's: a loop's top next, a label jumped to
+        // only from below: left where they are (NOEHLOOP; gold probes pa83
+        // ag83_y5 x1, x2, ag83_y y1, ag83_y4 n5 at -O 1))
+        // (not in -O 3's late pass: moved before it there, ag83_y5 x1,
+        // ext Slugebn.c tem)
+        let lp_top = !lit && std::env::var("NOEHLOOP").is_err() && !crate::opt::IN_LATE.with(|l| l.get()) && next.is_some_and(|k| matches!(&body[i + k], Line::Label(n) if {
+            let refs: Vec<usize> = body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Br(_, _, t) if t == n)).map(|(q, _)| q).collect();
+            !refs.is_empty() && refs.iter().all(|&q| q > i + k)
+        }));
         let j = match next {
             None if lit && !exit => i,
+            None if noret => i,
+            Some(_) if lp_top => i,
             None => body.len(),
             Some(k) => i + k + (!swcmp && matches!(body[i + k], Line::Br(..))) as usize,
         };
+        // (in -O 3's late pass, a loop's top label next: ahead of the loop's
+        // own line given before it (NOEHLTOP; gold probe pa83 ag83_y6 t1;
+        // ext Slugebn.c tem))
+        let j = if !lit && !swcmp && std::env::var("NOEHLTOP").is_err() && crate::opt::IN_LATE.with(|l| l.get()) && j > i && j < body.len() && matches!(&body[j], Line::Label(n) if {
+            let refs: Vec<usize> = body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Br(_, _, t) if t == n)).map(|(q, _)| q).collect();
+            !refs.is_empty() && refs.iter().all(|&q| q > j)
+        }) {
+            let mut q = j;
+            while q > i && matches!(&body[q - 1], Line::Dbg(d) if d.starts_with("._LINE")) { q -= 1; }
+            q
+        } else { j };
         if j > 0 && matches!(&body[j - 1], Line::Br(o, ..) if o.starts_with("BRA"))
             && matches!(body[j..].iter().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_)))
             && std::env::var("NOEHBRA").is_err()
         {
+            // (a loop's entry jump, its body's label jumped to from below
+            // only: so too (NOEHLOOP))
+            let lab = body[j..].iter().position(|l| !matches!(l, Line::Dbg(_))).map(|m| j + m);
+            let body_top = lab.is_some_and(|m| matches!(&body[m], Line::Label(n) if {
+                let refs: Vec<usize> = body.iter().enumerate().filter(|(_, l)| matches!(l, Line::Br(_, _, t) if t == n)).map(|(q, _)| q).collect();
+                !refs.is_empty() && refs.iter().all(|&q| q > m)
+            }));
+            if !lit && body_top && (noret || std::env::var("NOEHLOOP").is_err()) {
+                let n = lines.len();
+                body.splice(i..i, lines);
+                i += n;
+            }
             continue;
         }
         let n = lines.len();
