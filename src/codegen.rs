@@ -898,6 +898,8 @@ pub struct Gen<'a> {
     bl_cuts: Vec<(usize, u32)>,
     /// (storing into a bit-field)
     in_bf_store: bool,
+    /// (storing into a volatile bit-field: its unit's reads marked)
+    bf_vol: bool,
     /// the model's far code (a __near function is made with near code)
     far_code0: bool,
     static_labels: HashMap<u32, String>,
@@ -1373,6 +1375,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             bl_own: None,
             bl_cuts: vec![],
             in_bf_store: false,
+            bf_vol: false,
             far_code0: m.far_code,
         static_labels: HashMap::new(),
         static_arrays: Default::default(),
@@ -28662,6 +28665,33 @@ impl<'a> Gen<'a> {
                         self.ev(b);
                         self.emit("MOVW", "RW4, A");
                         self.ev(a);
+                    } else if let Some(m) = {
+                        // (a long read through a computed near address, the
+                        // count computed: the address into a register first,
+                        // then the count into RW4, then the long read through
+                        // the address, at every level (NOLSHADDR; gold probe
+                        // pa79 ag79_h s1-s3, s5-s10, at -O 0 and -O 1))
+                        let sa = strip_casts(a);
+                        let ok = std::env::var("NOLSHADDR").is_err() && sa.ty.size(&self.m) == 4 && sa.ty.is_integer() && sa.ty.q & (Q_VOLATILE | crate::ast::Q_IO) == 0
+                            && matches!(sa.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && self.mem_operand(sa).is_none()
+                            && ptr_disp(sa).map_or(false, |(pb, _)| !pb.ty.is_far_ptr(&self.m) && !has_call(pb) && !calls_helper(pb))
+                            && !has_call(b) && !calls_helper(b) && (self.rt <= 1 || self.rt >= 6);
+                        if ok {
+                            let n0 = self.out.len();
+                            let rt0 = self.rt;
+                            match self.reg_address(sa) {
+                                Some(Mem::Reg(r, d)) if r != 4 && r != 5 && r < 8 => Some((Mem::Reg(r, d), rt0, r as usize == rt0)),
+                                _ => { self.out.truncate(n0); self.rt = rt0; None }
+                            }
+                        } else { None }
+                    } {
+                        let (m, _rt0, own) = m;
+                        if own { self.bump(1); }
+                        self.ev(b);
+                        if own { self.unbump(1); }
+                        self.use_reg(4);
+                        self.emit("MOVW", "RW4, A");
+                        self.load_mem(&m, &strip_casts(a).ty);
                     } else {
                         self.ev(a);
                         // (never RL1, RW2:RW3 over the frame pointer, nor
@@ -29361,6 +29391,39 @@ impl<'a> Gen<'a> {
                         // row first (NOROWFIRST; mod gold))
                         let scaled = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, _, k) if const_of(k).is_some());
                         let (a, b) = if op == BinOp::Add && self.level() >= 1 && scaled(b) && !scaled(a) && matches!(&a.kind, ExprKind::Cast(..)) && matches!(&strip_casts(a).kind, ExprKind::Var(_)) && std::env::var("NOROWFIRST").is_err() { (b, a) } else { (a, b) };
+                        // (a narrower value in memory widened on the left, a
+                        // long computed on the right: the right first, kept
+                        // in RL0, then the left and `OPL A, RL0`, at every
+                        // level (NOWIDELR; gold probes pa79 ag79_e e1-e6,
+                        // ag79_f f1, f3-f5, f7-f12 at -O 0 and -O 1: also a
+                        // subtraction; not a shift, f13, nor a computed
+                        // left, f6). Nothing volatile, no store or step.
+                        {
+                            // (explicit integer conversions too)
+                            let mut sa = a;
+                            while let ExprKind::Cast(x, _) = &sa.kind { if !x.ty.is_integer() || x.ty.is_ptr() { break; } sa = x; }
+                            let quiet = |x: &Expr| { let mut ok = true; crate::ast::walk_expr(x, &mut |e| match &e.kind {
+                                ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Cond(..) | ExprKind::Comma(..) => ok = false,
+                                _ => if e.ty.q & (Q_VOLATILE | crate::ast::Q_IO) != 0 { ok = false; },
+                            }); ok };
+                            let wlr = std::env::var("NOWIDELR").is_err() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)
+                                && !std::ptr::eq(sa, a) && a.ty.size(&self.m) == 4 && sa.ty.size(&self.m) < 4 && sa.ty.is_integer() && !sa.ty.is_ptr()
+                                && matches!(sa.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_)) && self.mem_operand(sa).is_some() && quiet(a)
+                                && std::ptr::eq(strip_casts(b), b) && b.ty.size(&self.m) == 4 && b.ty.is_integer() && !b.ty.is_ptr()
+                                && matches!(b.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) | ExprKind::Un(UnOp::Neg | UnOp::Not, _))
+                                && quiet(b) && !calls_helper(b) && !needs_r0(b);
+                            if wlr {
+                                self.ev(b);
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                self.rt = 4;
+                                self.ev(a);
+                                self.rt = 0;
+                                self.emit(&format!("{}L", ins), "A, RL0");
+                                return;
+                            }
+                        }
                         self.ev(a);
                         self.use_reg(0);
                         self.use_reg(1);
@@ -41078,6 +41141,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             (_, true) => Base::Int,
             _ => Base::UInt,
         });
+        if self.bf_vol {
+            self.out.push(Line::Dbg("\u{0}volrd".into()));
+        }
         self.read_mem(&f.mem, &ty);
     }
 
@@ -41254,7 +41320,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
 
     fn store_bitfield(&mut self, l: &Expr, op: Option<BinOp>, r: &Expr) {
         let save = std::mem::replace(&mut self.in_bf_store, true);
+        // (a volatile unit: its read for the other bits marked, so that
+        // the byte just stored there is read again, not reused from A
+        // (NOBFVOLRD; wrong code before: `p->cs.bit.a = x; p->cs.bit.b = y`
+        // through a volatile pointer took the second read from A; gold
+        // probe pa79 ag79_v v1, v2, ag79_w w5; ext dma.c InitDAM_ch))
+        let vsave = std::mem::replace(&mut self.bf_vol, std::env::var("NOBFVOLRD").is_err() && l.ty.q & (Q_VOLATILE | crate::ast::Q_IO) != 0);
         self.store_bitfield_in(l, op, r);
+        self.bf_vol = vsave;
         self.in_bf_store = save;
     }
 

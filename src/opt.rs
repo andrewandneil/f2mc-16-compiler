@@ -9054,6 +9054,11 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                                 // A loaded after (NOPDEAREG; gold probe pa77
                                 // ag77_a g6, pa75 ag75_g g2, g6))
                                 || std::env::var("NOPDEAREG").is_err() && o == "MOVEA" && (a.starts_with("RW") || a.starts_with("VW")) && a.contains(", @") && !a.contains('A') && a_dead_past(&mut ins2.clone())
+                                // (or loaded from a global, A loaded after
+                                // (NOPDRWSYM; gold probe pa79 ag79_e e1: `r = k`
+                                // before `r += gq[0] - gq[-1]`, the sum's right
+                                // made first, NOWIDELR))
+                                || std::env::var("NOPDRWSYM").is_err() && o == "MOVW" && (a.starts_with("RW") || a.starts_with("VW")) && a.as_bytes().get(3) == Some(&b',') && a[5..].starts_with('_') && !a.contains('A') && !a.contains('@') && a_dead_past(&mut ins2.clone())
                                 || matches!(o.as_str(), "CALLP" | "CALL") && !a.starts_with('A') && !a.contains(", A")
                                     // (a helper reads A: ITOF and the like
                                     // (NOHELPA; wrong code before: fuzz seed
@@ -9073,6 +9078,13 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                         Some(Line::Br(o, p, _)) => o == "BRA" && p.is_empty(),
                         _ => false,
                     };
+                    // (a long shift's count into RW4, the long read next
+                    // and shifted by R0: through A, as gold has it
+                    // (NOPDLSHC; gold probe pa79 ag79_t t1, t2, t4, t5, ag79_h
+                    // s7))
+                    let lshc = std::env::var("NOPDLSHC").is_err() && r == "RW4" && matches!(next, Some(Line::Ins(o, a)) if o == "MOVL" && a.starts_with("A, "))
+                        && matches!(ins2.clone().next(), Some(Line::Ins(o, a)) if matches!(o.as_str(), "ASRL" | "LSRL" | "LSLL") && a == "A, R0");
+                    let a_dead = a_dead && !lshc;
                     // (a local's slot too (NOPDNEG))
                     if reg && a_dead && (src.parse::<u32>().is_ok() || std::env::var("NOPDNEG").is_err() && src.parse::<i32>().is_ok()) {
                         out.push(Line::Ins("MOVW".into(), format!("{}, @RW3+{}", r, src)));
@@ -9083,7 +9095,7 @@ fn param_direct(body: Vec<Line>) -> Vec<Line> {
                     // (NOPDBOTHR; gold probe brk n2, n3); A read at all
                     // (NOPDRELOAD; gold probe brk n1; the corpus' gold never
                     // copies a parameter through A))
-                    if reg && (then_both && std::env::var("NOPDBOTHR").is_err() || !a_dead && std::env::var("NOPDRELOAD").is_err()) && src.parse::<u32>().is_ok() {
+                    if reg && !lshc && (then_both && std::env::var("NOPDBOTHR").is_err() || !a_dead && std::env::var("NOPDRELOAD").is_err()) && src.parse::<u32>().is_ok() {
                         out.push(Line::Ins("MOVW".into(), format!("{}, @RW3+{}", r, src)));
                         out.push(Line::Ins("MOVW".into(), format!("A, {}", r)));
                         i += 2;

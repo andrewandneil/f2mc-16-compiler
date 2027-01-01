@@ -8103,3 +8103,59 @@ Open:
 - csh71 panics at -O 3 and -O 4 (codegen.rs if-label remap, `out[start..]`
   out of range). This predates this work: the main checkout binary panics
   too, with every flag here set.
+
+## Agent 79: a volatile bit-field reread, widened long operands, long shifts through an address (2027-01-01, probes pa79 ag79_*)
+
+- NOBFVOLRD (store_bitfield/load_unit, every level): **wrong code
+  before**. Two stores into bit-fields of one volatile unit
+  (`p->cs.bit.a = x; p->cs.bit.b = y` through a volatile pointer) took
+  the second read-modify-write's read from A (the peephole's
+  reuse_stored_byte), not from memory. The unit's read in a volatile
+  bit-field store is now marked like any volatile read, so it is read
+  again, as gold does (ag79_v v1, v2, ag79_w w5; ext dma.c InitDAM_ch,
+  whose remaining difference is only the RW0/RW1 order).
+- NOWIDELR (binop_body, every level): `x + (long expr)` with x a narrower
+  integer in memory widened (also by an explicit cast), the right a
+  computed long sum, difference, logic op, negation or complement, with
+  nothing volatile and no store, step, call or helper on either side:
+  the right is made first and kept in RL0, then the left and `OPL A,
+  RL0` (ag79_e e3-e5, ag79_f f1-f8, f11; not a shift, f13, nor a
+  computed left, f6).
+- NOPDRWSYM (opt.rs param_direct): `MOVW A, @RW3+n; MOVW RWm, A` folds to
+  `MOVW RWm, @RW3+n` also when a word load from a global comes next,
+  then A is loaded (ag79_e e1).
+- NOLSHADDR (shift, sz 4, count computed): a long read through a near
+  computed address (`ga[k & 3] >> (gc & 15)`, `*p << n`): the address into
+  its register first, then the count into RW4, then `MOVL A, @RWn` and
+  the shift, at every level, with no RL0 copy (ag79_h s1-s3, s5-s10).
+  Not while the target is RW2-RW5.
+- NOPDLSHC (opt.rs param_direct): a parameter count loaded into RW4
+  for a long `ASRL/LSRL/LSLL A, R0`, the long loaded next, goes through A
+  as gold has it (`MOVW A, @RW3+n; MOVW RW4, A`; ag79_t t1, t2, t4, t5).
+
+Ext is unchanged at all six levels (no gains, no losses). Fallbacks
+(hold = plain) over the 200 generated and 100 longgen programs of this
+agent (seeds 85001-85700): -O 1 230 -> 223, -O 3 219 -> 213, -K SIZE
+227 -> 220, -O 4 218 -> 212.
+
+Findings, not implemented:
+- InitDAM_ch's RW0/RW1 order (gold: the named pointer RW0, the
+  stand-in RW1). In leaf functions, if any allocated variable is
+  dereferenced through RW0-RW2, the others take low registers too;
+  between two locals the heavier goes first, the later-defined on a tie.
+  A stand-in c against a dereferenced local p: p first when K <= T(B),
+  T(0) = 1, T(B) = B + 3 for B bit-field stores; ag79_m1, m2, m5 and
+  ag79_i1 (c->ch read three times) do not fit, and o5 gives p RW6.
+- "a register set over a live local" (47 at -O 1): in ptrgen leaves gold
+  keeps r/b/d in the frame; ag79_p p6 shows gold gives RW4/RW5, then
+  spills them when RL2 is needed as a long temporary.
+- MODW/MULL "live over", "held register", MOVSI twice: the functions that
+  fall back (mi85154 f0, lo85020, structgen main) are far from gold for
+  other reasons (CSE of scaled indices, copies kept in the frame), so the
+  allocation alone would not make them match.
+Checks on the final binary: corpus r1001 1659/1659 at four levels,
+r955 1734/1734, r967 1875/1875; detext 10: 1025/1025 deterministic;
+whole programs right: csh1-71 all, cg 4020/4020, gen 4000/4000, lg
+2000/2000, mg 1600/1600, mgd 2000/2000, longgen 57900-57959 960/960.
+csh72 (agent 78's NOEXITMID case, added after this base) is wrong at -O 3
+and -O 4 here, identically to the base.
