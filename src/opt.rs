@@ -364,6 +364,18 @@ pub fn optimize(mut body: Stmt) -> Stmt {
             for_init_const(&mut body);
         }
         local_const(&mut body);
+        // (-O 1 up: so too a local set to a constant in an if's arm, read
+        // in a loop there and mentioned nowhere else (NOLCARM; gold probes
+        // pa74 ag74_w w1, ag74_x x1-x3, x7, ag74_y y2; ext global.c
+        // write_MHX_com_R `ofs`))
+        if std::env::var("NOLCARM").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 {
+            let mut tot = std::collections::HashMap::new();
+            lc_var_counts(&body, &mut tot);
+            lc_arms(&mut body, &tot);
+        }
+        if std::env::var("NOIXLBLC").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && LC_DONE.with(|m| !m.borrow().is_empty()) {
+            crate::pmem2::index_byte_loop(&mut body);
+        }
         if std::env::var("NOIFKLOC").is_err() {
             stmts_ref(&body, &mut |x| if let Stmt::If(c, _, _, l) = x {
                 if pre.contains(l) && kcmp(c) { LOCK_IF.with(|m| m.borrow_mut().insert(*l)); }
@@ -697,6 +709,72 @@ thread_local! {
     /// The lines of statements with a ?: it folded (emptyhead).
     static LC_CONDS: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
     static LC_NEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (NOLCARM: the locals an if's arm may take as constants)
+    static LC_ALLOW: std::cell::RefCell<Option<std::collections::HashSet<VKey>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every mention of each local, read or written.
+fn lc_var_counts(s: &Stmt, m: &mut std::collections::HashMap<VKey, usize>) {
+    each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(w) = &x.kind { *m.entry(vkey(w)).or_default() += 1; }));
+}
+
+fn lc_has_loop(s: &Stmt) -> bool {
+    let mut h = false;
+    stmts_ref(s, &mut |x| h |= matches!(x, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..)));
+    h
+}
+
+/// (NOLCARM) local_const on each if's arm that is a block, for the integer
+/// locals mentioned nowhere else, set there once to a constant, read in a
+/// loop of the arm and in no statement after it.
+fn lc_arms(s: &mut Stmt, tot: &std::collections::HashMap<VKey, usize>) {
+    match s {
+        Stmt::Block(v, ..) => v.iter_mut().for_each(|x| lc_arms(x, tot)),
+        Stmt::If(_, a, b, _) => {
+            for arm in std::iter::once(&mut **a).chain(b.as_deref_mut()) {
+                if let Stmt::Block(v, ..) = &*arm {
+                    let mut m = std::collections::HashMap::new();
+                    for x in v.iter() {
+                        lc_var_counts(x, &mut m);
+                    }
+                    let mut ok: std::collections::HashSet<VKey> = Default::default();
+                    for (i, x) in v.iter().enumerate() {
+                        let Stmt::Expr(e) = x else { continue };
+                        let ExprKind::Assign(None, l, r) = &e.kind else { continue };
+                        let ExprKind::Var(w) = &l.kind else { continue };
+                        let k = vkey(w);
+                        {
+                            let b = w.borrow();
+                            if b.global || b.param || b.init.is_some() || !b.ty.is_integer() || b.ty.is_ptr() || b.ty.size(&Default::default()) > 2 || const_val(strip_casts(r)).is_none() {
+                                continue;
+                            }
+                        }
+                        if m.get(&k) != tot.get(&k) {
+                            continue;
+                        }
+                        let Some(j) = (i + 1..v.len()).find(|&j| lc_has_loop(&v[j])) else { continue };
+                        let mut in_loop = false;
+                        each_expr(&v[j], &mut |e| in_loop |= mentions(e, k));
+                        let mut after = false;
+                        for x in v[j + 1..].iter() {
+                            each_expr(x, &mut |e| after |= mentions(e, k));
+                        }
+                        if in_loop && !after && matches!(v[j], Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..)) {
+                            ok.insert(k);
+                        }
+                    }
+                    if !ok.is_empty() {
+                        let was = LC_ALLOW.with(|c| c.replace(Some(ok)));
+                        local_const1(arm);
+                        LC_ALLOW.with(|c| *c.borrow_mut() = was);
+                    }
+                }
+                lc_arms(arm, tot);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => lc_arms(b, tot),
+        _ => {}
+    }
 }
 
 /// A local local_const handled.
@@ -724,11 +802,47 @@ thread_local! {
     pub static KOPAC: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// (a store kept past its constant's forwarding over an if: local, line)
     pub static KOPKEEP: std::cell::RefCell<std::collections::HashSet<(VKey, u32)>> = Default::default();
+    /// (NOKOPARM: the locals whose op= in an arm took the store's constant,
+    /// the store kept: not carried from there in A)
+    pub static KOPARMK: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 
 fn const_opassign(body: &mut Stmt) {
     KOPAC.with(|m| m.borrow_mut().clear());
     KOPKEEP.with(|m| m.borrow_mut().clear());
+    KOPARMK.with(|m| m.borrow_mut().clear());
+    const_opassign_b(body, None);
+    // (so too in an if's arm, for the locals mentioned nowhere else
+    // (NOKOPNEST; gold probes pa74 ag74_j j1-j4; ext global.c
+    // write_MHX_com_R `crc`))
+    if std::env::var("NOKOPNEST").is_err() {
+        let mut tot = std::collections::HashMap::new();
+        lc_var_counts(body, &mut tot);
+        fn arms(s: &mut Stmt, tot: &std::collections::HashMap<VKey, usize>) {
+            match s {
+                Stmt::Block(v, ..) => v.iter_mut().for_each(|x| arms(x, tot)),
+                Stmt::If(_, a, b, _) => {
+                    for arm in std::iter::once(&mut **a).chain(b.as_deref_mut()) {
+                        if matches!(arm, Stmt::Block(..)) && !has_label(arm) {
+                            let mut m = std::collections::HashMap::new();
+                            lc_var_counts(arm, &mut m);
+                            let ok: std::collections::HashSet<VKey> = m.iter().filter(|(k, n)| tot.get(k) == Some(n)).map(|(k, _)| *k).collect();
+                            if !ok.is_empty() {
+                                const_opassign_b(arm, Some(&ok));
+                            }
+                        }
+                        arms(arm, tot);
+                    }
+                }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => arms(b, tot),
+                _ => {}
+            }
+        }
+        arms(body, &tot);
+    }
+}
+
+fn const_opassign_b(body: &mut Stmt, allow: Option<&std::collections::HashSet<VKey>>) {
     let Stmt::Block(v, ..) = body else { return };
     // (a local, plain, unaliased)
     fn plain_local(w: &VarRef) -> bool {
@@ -746,7 +860,14 @@ fn const_opassign(body: &mut Stmt) {
             let Stmt::Expr(e) = &v[i] else { return None };
             let ExprKind::Assign(None, l, r) = &e.kind else { return None };
             let ExprKind::Var(w) = &l.kind else { return None };
-            if !plain_local(w) {
+            // (a long too, set to a constant, the op= a call's value or
+            // another's, + | ^ * or & (NOKOPLONG; gold probes pa74 ag74_d
+            // d3, d4, d7, ag74_e e4-e9))
+            let long = std::env::var("NOKOPLONG").is_err() && { let b = w.borrow(); !(b.global || b.param || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 || !b.ty.is_integer() || b.ty.is_ptr() || b.ty.size(&Default::default()) != 4 || b.name.starts_with('.')) };
+            if !plain_local(w) && !long {
+                return None;
+            }
+            if long && const_val(strip_casts(r)).is_none() {
                 return None;
             }
             // (a constant, or a copy of another such local (NOKOPCOPY;
@@ -758,7 +879,54 @@ fn const_opassign(body: &mut Stmt) {
                 _ => return None,
             };
             let k = vkey(w);
+            if allow.is_some_and(|a| !a.contains(&k)) {
+                return None;
+            }
             let qk = src.as_ref().map(|s| match &strip_casts(s).kind { ExprKind::Var(q) => vkey(q), _ => unreachable!() });
+            // (nested: a copy's source must be its block's own too)
+            if let (Some(a), Some(q)) = (allow, qk) {
+                if !a.contains(&q) {
+                    return None;
+                }
+            }
+            let an = |x: &Expr| -> Option<(BinOp, Expr)> {
+                // (j op= x, or j = j op x, or j = x op j)
+                let (op, rhs) = match &x.kind {
+                    ExprKind::Assign(Some(op), l2, r2) if matches!(&l2.kind, ExprKind::Var(q) if vkey(q) == k) => (*op, (**r2).clone()),
+                    ExprKind::Assign(None, l2, r2) if matches!(&l2.kind, ExprKind::Var(q) if vkey(q) == k) && std::env::var("NOKOPPLAIN").is_err() => {
+                        let ExprKind::Bin(op, a, b) = &strip_casts(r2).kind else { return None };
+                        if !matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor | BinOp::Mul) || strip_casts(r2).ty.size(&Default::default()) != l2.ty.size(&Default::default()) {
+                            return None;
+                        }
+                        let isk = |y: &Expr| matches!(&strip_casts(y).kind, ExprKind::Var(q) if vkey(q) == k);
+                        if isk(a) { (*op, (**b).clone()) } else if isk(b) { (*op, (**a).clone()) } else { return None }
+                    }
+                    _ => return None,
+                };
+                // (not a constant operand: both kept, corpus tuner.c
+                // tuner_af_hold_start `x = 0xE0; x |= 0x12;`)
+                if mentions(&rhs, k) || const_val(strip_casts(&rhs)).is_some() || !(matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor | BinOp::Mul) || long && op == BinOp::And && c != Some(0)) || op == BinOp::Mul && c == Some(0) {
+                    return None;
+                }
+                // (a long's: the value the same size, no store, step or call
+                // but the value's own call at its top)
+                if long && (rhs.ty.size(&Default::default()) != 4 || writes_k(&rhs, k) || {
+                    let mut bad = false;
+                    let top_call = matches!(&strip_casts(&rhs).kind, ExprKind::Call(..));
+                    crate::ast::walk_expr(&rhs, &mut |y| bad |= matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)));
+                    let mut calls = 0;
+                    crate::ast::walk_expr(&rhs, &mut |y| if matches!(y.kind, ExprKind::Call(..)) { calls += 1; });
+                    bad || calls > 1 || calls == 1 && !top_call
+                }) {
+                    return None;
+                }
+                if let Some(q) = qk {
+                    if writes_k(&rhs, q) {
+                        return None;
+                    }
+                }
+                Some((op, rhs))
+            };
             let mut over_if = false;
             for m in i + 1..v.len() {
                 // (an if that only returns, not mentioning it: passed, the
@@ -770,6 +938,37 @@ fn const_opassign(body: &mut Stmt) {
                         if ret && !mentions(cnd, k) && !writes_k(cnd, k) {
                             over_if = true;
                             continue;
+                        }
+                    }
+                }
+                // (an if not mentioning it, the op= in its arm, before it
+                // nothing there mentioning it: that op= made the store, the
+                // first store kept (NOKOPARM; gold probes pa74 ag74_k k1,
+                // k2; ext global.c write_MHX_com_R `crc`))
+                // (a long's, read after the if nowhere, nor in its else: the
+                // store's value then read by that op= only (not so, pa74
+                // ag74_k k5); a word's is put otherwise, k6)
+                if std::env::var("NOKOPARM").is_err() && long && c.is_some() && src.is_none() && !has_label(&v[m]) {
+                    if let Stmt::If(cnd, th, el, _) = &v[m] {
+                        let later = v[m + 1..].iter().any(|y| { let mut h = false; each_expr(y, &mut |e| h |= mentions(e, k) || writes_k(e, k)); h || has_label(y) })
+                            || el.as_ref().is_some_and(|y| { let mut h = false; each_expr(y, &mut |e| h |= mentions(e, k) || writes_k(e, k)); h });
+                        if !later && !mentions(cnd, k) && !writes_k(cnd, k) && qk.is_none() {
+                            if let Stmt::Block(tv, ..) = &**th {
+                                for (j, y) in tv.iter().enumerate() {
+                                    if has_label(y) || !matches!(y, Stmt::Expr(_) | Stmt::Empty(_)) {
+                                        return None;
+                                    }
+                                    let Stmt::Expr(x) = y else { continue };
+                                    if !mentions(x, k) {
+                                        if writes_k(x, k) {
+                                            return None;
+                                        }
+                                        continue;
+                                    }
+                                    let (op, rhs) = an(x)?;
+                                    return Some((m, op, rhs, c, src, true, Some(j)));
+                                }
+                            }
                         }
                     }
                 }
@@ -791,35 +990,21 @@ fn const_opassign(body: &mut Stmt) {
                     }
                     continue;
                 }
-                // (j op= x, or j = j op x, or j = x op j)
-                let (op, rhs) = match &x.kind {
-                    ExprKind::Assign(Some(op), l2, r2) if matches!(&l2.kind, ExprKind::Var(q) if vkey(q) == k) => (*op, (**r2).clone()),
-                    ExprKind::Assign(None, l2, r2) if matches!(&l2.kind, ExprKind::Var(q) if vkey(q) == k) && std::env::var("NOKOPPLAIN").is_err() => {
-                        let ExprKind::Bin(op, a, b) = &strip_casts(r2).kind else { return None };
-                        if !matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor | BinOp::Mul) || strip_casts(r2).ty.size(&Default::default()) != l2.ty.size(&Default::default()) {
-                            return None;
-                        }
-                        let isk = |y: &Expr| matches!(&strip_casts(y).kind, ExprKind::Var(q) if vkey(q) == k);
-                        if isk(a) { (*op, (**b).clone()) } else if isk(b) { (*op, (**a).clone()) } else { return None }
-                    }
-                    _ => return None,
-                };
-                // (not a constant operand: both kept, corpus tuner.c
-                // tuner_af_hold_start `x = 0xE0; x |= 0x12;`)
-                if mentions(&rhs, k) || const_val(strip_casts(&rhs)).is_some() || !matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor | BinOp::Mul) || op == BinOp::Mul && c == Some(0) {
-                    return None;
-                }
-                if let Some(q) = qk {
-                    if writes_k(&rhs, q) {
-                        return None;
-                    }
-                }
-                return Some((m, op, rhs, c, src, over_if));
+                let (op, rhs) = an(x)?;
+                return Some((m, op, rhs, c, src, over_if, None));
             }
             None
         })();
-        if let Some((m, op, rhs, c, src, over_if)) = hit {
-            let Stmt::Expr(x) = &mut v[m] else { unreachable!() };
+        if let Some((m, op, rhs, c, src, over_if, arm)) = hit {
+            let x = match arm {
+                None => { let Stmt::Expr(x) = &mut v[m] else { unreachable!() }; x }
+                Some(j) => {
+                    let Stmt::If(_, th, _, _) = &mut v[m] else { unreachable!() };
+                    let Stmt::Block(tv, ..) = &mut **th else { unreachable!() };
+                    let Stmt::Expr(x) = &mut tv[j] else { unreachable!() };
+                    x
+                }
+            };
             let ExprKind::Assign(_, l2, _) = &x.kind else { unreachable!() };
             let l2 = (**l2).clone();
             let line = x.line;
@@ -827,6 +1012,15 @@ fn const_opassign(body: &mut Stmt) {
             let val = match (c, src) {
                 (Some(c), _) if matches!(op, BinOp::Add | BinOp::Or | BinOp::Xor) && c == 0 || op == BinOp::Mul && c == 1 => rhs,
                 (Some(c), _) => {
+                    // (a long's constant as the local's own (NOKOPLONG; gold
+                    // probe pa74 ag74_e e8 `#-3`))
+                    // (made in the local's type but for a product, whose
+                    // helper goes by the operands)
+                    let lk = l2.ty.size(&Default::default()) == 4 && rty.size(&Default::default()) == 4 && op != BinOp::Mul && std::env::var("NOKOPLONG").is_err();
+                    let (rhs, rty) = if lk && rty.is_signed() != l2.ty.is_signed() {
+                        let t = l2.ty.unqual();
+                        (Expr { kind: ExprKind::Cast(Box::new(rhs), true), ty: t.clone(), line }, t)
+                    } else { (rhs, rty) };
                     let k = Expr { kind: ExprKind::Const(c), ty: rty.clone(), line };
                     Expr { kind: ExprKind::Bin(op, Box::new(rhs), Box::new(k)), ty: rty, line }
                 }
@@ -854,7 +1048,14 @@ fn const_opassign(body: &mut Stmt) {
             // (the store gone, its line kept)
             // (above -O 1 the store goes too (NOKOPIFRET3; gold probe gl155,
             // ext smtp_client.c smtpc_sendbody at -O 3, -K SIZE))
-            if over_if && (OPT_LEVEL.with(|l| l.get()) < 2 || std::env::var("NOKOPIFRET3").is_ok()) {
+            // (an arm's: always kept, the other way reads it)
+            // (above -O 1 both stores go, as NOKOPIFRET3's (gold probe
+            // pa74 ag74_k k1))
+            let arm = arm.filter(|_| OPT_LEVEL.with(|l| l.get()) < 2);
+            if let (Some(_), Some(lk)) = (arm, lk) {
+                KOPARMK.with(|m| m.borrow_mut().insert(lk));
+            }
+            if arm.is_some() || over_if && (OPT_LEVEL.with(|l| l.get()) < 2 || std::env::var("NOKOPIFRET3").is_ok()) {
                 if let (Stmt::Expr(e), Some(lk)) = (&v[i], lk) { KOPKEEP.with(|m| m.borrow_mut().insert((lk, e.line))); }
                 i += 1;
                 continue;
@@ -1171,6 +1372,9 @@ fn local_const1(body: &mut Stmt) {
             continue;
         }
         if LC_NEST.with(|c| c.get()) && !v.iter().any(|x| matches!(x, Stmt::Decl(d, _) if vkey(d) == k)) {
+            continue;
+        }
+        if LC_ALLOW.with(|c| c.borrow().as_ref().is_some_and(|a| !a.contains(&k))) {
             continue;
         }
         // (an address: up to the next statement writing the pointer
@@ -3061,7 +3265,9 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 // parameter's (NOWIDLH) or a scalar global's (NOGWIDLH):
                 // kept, RL0 or the frame (gold probe pa62 ag62_c, ag62_d,
                 // ag62_e; ext sdo.c readNetworkDict `(UNS32)nodeId`))
-                ExprKind::Cast(..) if sz == 4 && e.ty.is_integer() && !e.ty.is_ptr() && OPT_LEVEL.with(|l| l.get()) < 3 && lh_widen(e).is_some() => {
+                // (-O 3 too, not -O 4, -K SPEED nor -K SIZE (NOWIDO3; gold
+                // probes pa74 ag62_c f1-f9, ag62_d, ag68_y at -O 3))
+                ExprKind::Cast(..) if sz == 4 && e.ty.is_integer() && !e.ty.is_ptr() && (OPT_LEVEL.with(|l| l.get()) < 3 || OPT_LEVEL.with(|l| l.get()) == 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOWIDO3").is_err()) && lh_widen(e).is_some() => {
                     let v = lh_widen(e).unwrap();
                     let vb = v.borrow();
                     if vb.global {
@@ -5700,7 +5906,9 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                         // ltoa `if ((i==0) && (multiple > 2)) continue;`))
                         // (-K SIZE too (NOINVCHKS; gold probe pa68 ag68_u c1,
                         // c3, c4; ext system.c itoa, ltoa))
-                        if std::env::var("NOINVCHLN").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOINVCHKS").is_err()) && !op.starts_with('C') && !op.starts_with("BB") && body[i + 1..k].iter().any(is_line) && {
+                        // (-O 3, -O 4 and -K SPEED as well (NOINVCHO3; gold
+                        // probe pa74 ag74_a a2; ext system.c ltoa at -O 3))
+                        if std::env::var("NOINVCHLN").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOINVCHKS").is_err() || OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOINVCHO3").is_err()) && !op.starts_with('C') && !op.starts_with("BB") && body[i + 1..k].iter().any(is_line) && {
                             let mut hit = false;
                             for l in out.iter().rev() {
                                 match l {
@@ -7835,6 +8043,38 @@ pub fn peephole(body: Vec<Line>) -> Vec<Line> {
         }
     }
     let body = once_next(body);
+    // (a step's old value kept in a register, `x = g++`, copied into a
+    // local and read again at once: the copy made from that register and
+    // the value read from it again, not carried in A (NOSTEPCPA; gold
+    // probes pa74 ag74_r r1-r4, ext tcp.c tcp_getfreeport at -O 3))
+    let body = if std::env::var("NOSTEPCPA").is_err() {
+        let mut body = body;
+        let ins = |l: &Line| if let Line::Ins(o, a) = l { Some((o.clone(), a.clone())) } else { None };
+        let mut i = 2;
+        while i + 2 < body.len() {
+            // (line records between the copy and the read again passed over)
+            let j = (i + 2..body.len()).find(|&q| !matches!(body[q], Line::Dbg(_))).unwrap_or(i + 2);
+            if let (Some((o0, a0)), Some((o1, a1)), Some((o2, a2)), Some((o3, a3)), Some((o4, a4))) = (ins(&body[i - 2]), ins(&body[i - 1]), ins(&body[i]), ins(&body[i + 1]), body.get(j).and_then(ins)) {
+                let reg = |r: &str| r.len() == 3 && r.starts_with("RW") && r[2..].parse::<u8>().is_ok_and(|n| n <= 7 && n != 3);
+                let t = a2.strip_prefix("A, ").filter(|t| reg(t)).map(str::to_string);
+                if let Some(t) = t {
+                    let mem = a1.clone();
+                    let hit = o0 == "MOVW" && a0 == format!("{}, {}", t, mem) && (o1 == "INCW" || o1 == "DECW") && !mem.contains(&t) && !mem.starts_with("RW") && !mem.starts_with("VW")
+                        && o2 == "MOVW" && o3 == "MOVW" && a3.ends_with(", A") && { let x = &a3[..a3.len() - 3]; x.starts_with("VW") || reg(x) } && a3[..a3.len() - 3] != *t
+                        && o4 == "MOVW" && a4 == format!("A, {}", &a3[..a3.len() - 3]);
+                    if hit {
+                        let x = a3[..a3.len() - 3].to_string();
+                        body[i] = Line::Ins("MOVW".into(), format!("{}, {}", x, t));
+                        body[i + 1] = Line::Ins("NOP".into(), String::new());
+                        body[j] = Line::Ins("MOVW".into(), format!("A, {}", t));
+                        body.remove(i + 1);
+                    }
+                }
+            }
+            i += 1;
+        }
+        body
+    } else { body };
     let body = r3_keep_a(body);
     let body = if std::env::var("NOIXDIST").is_err() { index_distribute(body) } else { body };
     let body = hold_same_copies(body);
@@ -11454,7 +11694,7 @@ fn forward(s: &Stmt, cands: &std::collections::HashSet<VKey>, n: &std::collectio
                                     let d: crate::ast::Model = Default::default();
                                     l.ty.is_integer() && c.ty.is_integer() && l.ty.size(&d) == 1 && c.ty.size(&d) == 1 && l.ty.is_signed() != c.ty.is_signed()
                                 };
-                                if cands.contains(&key) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && (x.borrow().ty.size(&Default::default()) <= 2 || std::env::var("NOFWDLONG").is_err() && x.borrow().ty.size(&Default::default()) == 4 && x.borrow().ty.is_integer()) && !tree && !sw_val {
+                                if cands.contains(&key) && !KOPARMK.with(|m| m.borrow().contains(&key)) && (n.get(&key).copied() == Some(1) || row_once || copied_dead || MULTI.with(|m| m.borrow().contains(&key)) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && strip_casts(r).ty.size(&Default::default()) < l.ty.size(&Default::default())) && (x.borrow().ty.size(&Default::default()) <= 2 || std::env::var("NOFWDLONG").is_err() && x.borrow().ty.size(&Default::default()) == 4 && x.borrow().ty.is_integer()) && !tree && !sw_val {
                                     if std::env::var("NOFWDIXB").is_err() && n.get(&key).copied() == Some(1) && j == k + 1 && matches!(strip_casts(r).kind, ExprKind::Call(..)) && matches!(&v[j], Stmt::Expr(_)) && stmt_mentions(&v[j], key)
                                         && !matches!(stmt_first_leaf(&v[j]).map(|u| &u.kind), Some(ExprKind::Var(y)) if vkey(y) == key) {
                                         FWD_IXB.with(|m| m.borrow_mut().insert(key));
@@ -21400,12 +21640,78 @@ fn stmt_exprs_noloop_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
 /// loops: kept in a new local, set where the first use's statement
 /// begins; the uses in loops left as they are (NOCSESADDR; ext global.c
 /// msDelay, gold probes ad, ad2). Returns the new locals.
+thread_local! {
+    /// (cse_saddrs' temporaries read by a rotated loop's entry test: the
+    /// temporary, the static's key, its address (NOSAGUARD))
+    static SADDR_G: std::cell::RefCell<Vec<(VarRef, VKey, Expr)>> = Default::default();
+}
+/// (the expressions outside every loop, with the tests of the loops there,
+/// each once for its entry test (NOSAGUARD))
+fn stmt_exprs_noloop_g_mut(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr), g: bool) {
+    match s {
+        Stmt::Block(v, ..) => v.iter_mut().for_each(|x| stmt_exprs_noloop_g_mut(x, f, g)),
+        Stmt::If(c, a, b, _) => {
+            f(c);
+            stmt_exprs_noloop_g_mut(a, f, g);
+            if let Some(b) = b {
+                stmt_exprs_noloop_g_mut(b, f, g);
+            }
+        }
+        Stmt::Switch(e, b, _) => {
+            f(e);
+            stmt_exprs_noloop_g_mut(b, f, g);
+        }
+        Stmt::While(c, ..) | Stmt::For(_, Some(c), ..) if g => f(c),
+        _ => stmt_exprs_noloop_mut(s, f),
+    }
+}
+/// A rotated loop's test read in the loop: the temporaries the entry test
+/// reads put back as their statics' addresses (NOSAGUARD). None: none there.
+pub fn saddr_revert(e: &Expr) -> Option<Expr> {
+    if SADDR_G.with(|m| m.borrow().is_empty()) { return None; }
+    let mut e = e.clone();
+    let mut hit = false;
+    walk_mut(&mut e, &mut |x| {
+        if let ExprKind::Var(v) = &x.kind {
+            if let Some(a) = SADDR_G.with(|m| m.borrow().iter().find(|t| Rc::ptr_eq(&t.0, v)).map(|t| t.2.clone())) {
+                let line = x.line;
+                *x = a;
+                x.line = line;
+                hit = true;
+                return true;
+            }
+        }
+        false
+    });
+    hit.then_some(e)
+}
+/// A rotated loop's entry test: the statics' addresses read from their
+/// temporaries (NOSAGUARD).
+pub fn saddr_guard(mut e: Expr) -> Expr {
+    walk_mut(&mut e, &mut |x| {
+        if let Some(k) = static_addr(x) {
+            if let Some(tv) = SADDR_G.with(|m| m.borrow().iter().find(|t| t.1 == k).map(|t| t.0.clone())) {
+                let (ty, line) = (x.ty.clone(), x.line);
+                *x = Expr { kind: ExprKind::Var(tv), ty, line };
+                return true;
+            }
+        }
+        false
+    });
+    e
+}
 pub fn cse_saddrs(body: &mut Stmt) -> Vec<VarRef> {
+    SADDR_G.with(|m| m.borrow_mut().clear());
     if std::env::var("NOCSESADDR").is_ok() {
         return vec![];
     }
+    // (-O 3, -O 4, -K SPEED, loops rotated: a loop's test outside the other
+    // loops read once for its entry test; that use the temporary's, the
+    // test in the loop left as it is (NOSAGUARD; gold probes pa74 ag74_o
+    // o1-o4, ag74_p p1-p4, ext global.c msDelay))
+    let g = OPT_LEVEL.with(|l| l.get()) >= 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOSAGUARD").is_err();
     let mut n: Vec<(VKey, usize, Expr)> = vec![];
-    stmt_exprs_noloop_mut(body, &mut |e| {
+    stmt_exprs_noloop_g_mut(body, &mut |e| {
         walk_mut(e, &mut |x| {
             if let Some(k) = static_addr(x) {
                 match n.iter_mut().find(|y| y.0 == k) {
@@ -21416,7 +21722,7 @@ pub fn cse_saddrs(body: &mut Stmt) -> Vec<VarRef> {
             }
             false
         })
-    });
+    }, g);
     let mut out = vec![];
     for (k, c, a) in n {
         if c < 2 {
@@ -21450,7 +21756,7 @@ pub fn cse_saddrs(body: &mut Stmt) -> Vec<VarRef> {
         let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         let saved = body.clone();
-        stmt_exprs_noloop_mut(body, &mut |e| {
+        stmt_exprs_noloop_g_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
                 if static_addr(x) == Some(k) {
                     let line = x.line;
@@ -21460,11 +21766,22 @@ pub fn cse_saddrs(body: &mut Stmt) -> Vec<VarRef> {
                 }
                 false
             })
-        });
+        }, g);
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(a.clone())), ty: a.ty.clone(), line: a.line };
         if label_after_first(body, vkey(&tv)) || !insert_first(body, &tv, &set) {
             *body = saved;
             continue;
+        }
+        if g {
+            // (read in a loop's test: the entry test's)
+            let mut in_test = false;
+            stmts_ref(body, &mut |st| match st {
+                Stmt::While(c, ..) | Stmt::For(_, Some(c), ..) => in_test |= mentions(c, vkey(&tv)),
+                _ => {}
+            });
+            if in_test {
+                SADDR_G.with(|m| m.borrow_mut().push((tv.clone(), k, a.clone())));
+            }
         }
         out.push(tv);
     }

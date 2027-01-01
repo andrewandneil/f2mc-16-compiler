@@ -372,31 +372,7 @@ pub fn index_plus(body: &mut Stmt, md: &Model) {
     // (-O 1 up, in a loop's body: a pointer's constant kept a
     // displacement, `(p + x * k) + c` (NOPXLOOP; gold probes pa16 ag16_r,
     // ag16_s s2, s3, s5-s8, pa15 ag15_r r3))
-    let mut lexp: std::collections::HashSet<usize> = Default::default();
-    if std::env::var("NOPXLOOP").is_err() {
-        fn walk(s: &Stmt, inl: bool, out: &mut std::collections::HashSet<usize>) {
-            let mut add = |e: &Expr, out: &mut std::collections::HashSet<usize>| if inl { out.insert(e as *const Expr as usize); };
-            match s {
-                Stmt::Expr(e) => add(e, out),
-                Stmt::Return(Some(e), _) => add(e, out),
-                Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, inl, out)),
-                Stmt::If(c, a, b, _) => {
-                    add(c, out);
-                    walk(a, inl, out);
-                    if let Some(b) = b {
-                        walk(b, inl, out);
-                    }
-                }
-                Stmt::Switch(c, b, _) => {
-                    add(c, out);
-                    walk(b, inl, out);
-                }
-                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => walk(b, true, out),
-                _ => {}
-            }
-        }
-        walk(body, false, &mut lexp);
-    }
+    let lexp = if std::env::var("NOPXLOOP").is_err() { loop_exprs(body) } else { Default::default() };
     stmt_exprs_mut(body, &mut |e| {
         let inl = lexp.contains(&(e as *const Expr as usize));
         walk_mut(e, &mut |x| {
@@ -406,6 +382,10 @@ pub fn index_plus(body: &mut Stmt, md: &Model) {
             if std::env::var("NOIXPLUSA").is_err() {
                 if let ExprKind::Deref(p) = &mut x.kind {
                     ix_plus(p, md, &twice, inl);
+                } else if inl && std::env::var("NOIXLBADDR").is_err() {
+                    // (in a loop, an address as a value likewise (NOIXLBADDR;
+                    // gold probes pa74 ag74_z3 r1, r2, r4-r7))
+                    ix_byte_loop(x, md, false);
                 }
             } else {
                 ix_plus(x, md, &twice, inl);
@@ -446,13 +426,22 @@ fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>, 
             }
         }
     }
-    let ExprKind::Bin(BinOp::Add, base, m) = &mut x.kind else { return };
+    let ExprKind::Bin(BinOp::Add, base, m) = &x.kind else { return };
     if !base.ty.is_ptr() || base.ty.q & Q_FAR != 0 || x.ty.q & Q_FAR != 0 || fx {
         return;
     }
     if twice.contains(&sx(m)) {
         return;
     }
+    // (in a loop, a byte pointer in a variable: its index's constant kept a
+    // displacement too, `(p + x) + c`, as `p[x - c]`'s, `(p + x) + -c`
+    // (NOIXLBYTE; gold probes pa74 ag74_z3 r1, r2, r4-r7, ag74_z4 s3-s5,
+    // s7, ag74_z6 u3, u4, u6-u9; not outside one, ag74_z5; ext global.c
+    // write_MHX_com_R))
+    if inl && ix_byte_loop(x, md, false) {
+        return;
+    }
+    let ExprKind::Bin(BinOp::Add, base, m) = &mut x.kind else { return };
     let ExprKind::Bin(BinOp::Mul, ix, k) = &mut m.kind else { return };
     let ExprKind::Const(kk) = strip(k).kind else { return };
     let ExprKind::Bin(BinOp::Add, xi, c) = &strip(ix).kind else { return };
@@ -477,4 +466,113 @@ fn ix_plus(x: &mut Expr, md: &Model, twice: &std::collections::HashSet<String>, 
     }
     let inner = Expr { kind: ExprKind::Bin(BinOp::Add, base.clone(), m.clone()), ty: x.ty.clone(), line: x.line };
     x.kind = ExprKind::Bin(BinOp::Add, Box::new(inner), Box::new(off));
+}
+
+/// A constant's value, under its casts.
+fn const_v(c: &Expr) -> i64 {
+    match strip(c).kind { ExprKind::Const(v) => v, _ => 0 }
+}
+
+/// (NOIXLBYTE) `p + (x + c)`, p a byte pointer in a variable, made
+/// `(p + x) + c`. True if done.
+fn ix_byte_loop(x: &mut Expr, md: &Model, bare: bool) -> bool {
+    if std::env::var("NOIXLBYTE").is_err() {
+        if x.ty.q & Q_FAR != 0 || far_any(x, md) {
+            return false;
+        }
+        let ExprKind::Bin(BinOp::Add, base, m) = &mut x.kind else { return false };
+        if !base.ty.is_ptr() || base.ty.q & Q_FAR != 0 || !base.ty.pointee().is_some_and(|t| t.size(md) == 1) {
+            return false;
+        }
+        let sym = matches!(&strip(base).kind, ExprKind::Addr(_)) || matches!(&strip(base).kind, ExprKind::Var(v) if v.borrow().ty.is_array());
+        let split = match &m.kind {
+            ExprKind::Bin(BinOp::Add, a, c) if matches!(strip(c).kind, ExprKind::Const(_)) && !matches!(strip(a).kind, ExprKind::Const(_)) => Some(((**a).clone(), const_v(c), false)),
+            ExprKind::Bin(BinOp::Add, c, a) if matches!(strip(c).kind, ExprKind::Const(_)) && !matches!(strip(a).kind, ExprKind::Const(_)) => Some(((**a).clone(), const_v(c), false)),
+            ExprKind::Bin(BinOp::Sub, a, c) if matches!(strip(c).kind, ExprKind::Const(_)) && !matches!(strip(a).kind, ExprKind::Const(_)) => Some(((**a).clone(), const_v(c), true)),
+            _ => None,
+        };
+        // (after local_const: a constant as written only, not a byte
+        // local's widened (gold probe pa74 ag74_w w1, w2))
+        let bare_ok = !bare || matches!(&m.kind, ExprKind::Bin(_, a, c) if matches!(c.kind, ExprKind::Const(_)) || matches!(a.kind, ExprKind::Const(_)));
+        // (-O 3 up, not -K SIZE: not a plain variable's, whose unrolled
+        // copies' constants fold into one (gold probe pa74 ag74_z7 rn4-rn6))
+        let late = crate::opt::OPT_LEVEL.with(|l| l.get()) >= 3 && !crate::opt::KSIZE_ON.with(|c| c.get());
+        if let Some((xi, cc, neg)) = split.filter(|(xi, _, _)| bare_ok && !(late && matches!(strip(xi).kind, ExprKind::Var(_))) && !sym && xi.ty.is_integer() && !xi.ty.is_ptr() && xi.ty.size(md) <= 2 && m.ty.size(md) == 2 && !frame_arr(base)) {
+            let (mty, line) = (m.ty.clone(), m.line);
+            let cc = if neg { -cc } else { cc };
+            // (the value as the index's word)
+            let cc = if mty.is_signed() { cc as i16 as i64 } else { cc & 0xffff };
+            let xi = if xi.ty.size(md) == mty.size(md) { xi } else { Expr { kind: ExprKind::Cast(Box::new(xi), true), ty: mty.clone(), line } };
+            let off = Expr { kind: ExprKind::Const(cc), ty: mty.clone(), line };
+            let inner = Expr { kind: ExprKind::Bin(BinOp::Add, base.clone(), Box::new(xi)), ty: x.ty.clone(), line: x.line };
+            x.kind = ExprKind::Bin(BinOp::Add, Box::new(inner), Box::new(off));
+            return true;
+        }
+    }
+    false
+}
+
+/// (NOIXLBLC) After local_const: the constants it put in a byte pointer's
+/// index in a loop kept displacements (ix_byte_loop), as a constant
+/// written there (gold probes pa74 ag74_z3 r5-r7, ag74_w w3).
+pub fn index_byte_loop(body: &mut Stmt) {
+    let md = crate::ast::cur_model();
+    if md.far_data || std::env::var("NOIXPLUS").is_ok() || std::env::var("NOPXLOOP").is_ok() {
+        return;
+    }
+    let lexp = loop_exprs(body);
+    stmt_exprs_mut(body, &mut |e| {
+        if !lexp.contains(&(e as *const Expr as usize)) {
+            return;
+        }
+        walk_mut(e, &mut |x| {
+            if matches!(x.kind, ExprKind::Bin(BinOp::Add, ..)) {
+                ix_byte_loop(x, &md, true);
+            }
+            false
+        })
+    });
+}
+
+/// The expressions in a loop's body, test or step (NOPXLOOP).
+fn loop_exprs(body: &Stmt) -> std::collections::HashSet<usize> {
+    let mut lexp: std::collections::HashSet<usize> = Default::default();
+    fn walk(s: &Stmt, inl: bool, out: &mut std::collections::HashSet<usize>) {
+        let mut add = |e: &Expr, out: &mut std::collections::HashSet<usize>| if inl { out.insert(e as *const Expr as usize); };
+        match s {
+            Stmt::Expr(e) => add(e, out),
+            Stmt::Return(Some(e), _) => add(e, out),
+            Stmt::Block(v, ..) => v.iter().for_each(|x| walk(x, inl, out)),
+            Stmt::If(c, a, b, _) => {
+                add(c, out);
+                walk(a, inl, out);
+                if let Some(b) = b {
+                    walk(b, inl, out);
+                }
+            }
+            Stmt::Switch(c, b, _) => {
+                add(c, out);
+                walk(b, inl, out);
+            }
+            // (a loop's test and step as well (NOIXLCOND; gold probes
+            // pa74 ag74_z6 u1, u2, u9))
+            Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => {
+                if std::env::var("NOIXLCOND").is_err() {
+                    out.insert(c as *const Expr as usize);
+                }
+                walk(b, true, out)
+            }
+            Stmt::For(_, c, st, b, ..) => {
+                if std::env::var("NOIXLCOND").is_err() {
+                    for e in [c, st].into_iter().flatten() {
+                        out.insert(e as *const Expr as usize);
+                    }
+                }
+                walk(b, true, out)
+            }
+            _ => {}
+        }
+    }
+    walk(body, false, &mut lexp);
+    lexp
 }

@@ -637,6 +637,10 @@ pub struct Gen<'a> {
     ne_none: std::collections::HashSet<*const Stmt>,
     /// statements straight in an if's arm that ends in a jump (NOELJARM)
     elj_arm: std::collections::HashSet<*const Stmt>,
+    /// the last statement of an if's then arm, the if with an else (NOELLASTNE)
+    ell_arm: std::collections::HashSet<*const Stmt>,
+    /// ifs NOELLASTNE gave no end of their own: numbered with the else first
+    ell_ne: std::collections::HashSet<*const Stmt>,
     /// (NOAWCLAB) -O 3, late: the breaks' depth of the loop without a test
     /// whose body is being made, left by a break or with a continue
     awc_depth: Option<(usize, u32, bool)>,
@@ -1107,6 +1111,8 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             pd_far_n: 0,
             ne_none: Default::default(),
             elj_arm: Default::default(),
+            ell_arm: Default::default(),
+            ell_ne: Default::default(),
             awc_depth: None,
             awc_bare: false,
             awl_code: false,
@@ -7764,6 +7770,8 @@ impl<'a> Gen<'a> {
         }
         self.ne_none.clear();
         self.elj_arm.clear();
+        self.ell_arm.clear();
+        self.ell_ne.clear();
         self.awl_alias.clear();
         self.loop_last.clear();
         self.ifr_brk.clear();
@@ -10431,9 +10439,9 @@ impl<'a> Gen<'a> {
                 // number before (NOELJARM; gold probes pa38 ag38_x, ag38_z,
                 // ag38_za, ag38_zb, ag38_zc; corpus rpt.c rpt_send_queued))
                 let elj_ok = std::env::var("NOELJARM").is_ok() || self.elj_arm.contains(&p) && !b.as_ref().map_or(false, |b| match &**b { Stmt::Return(None, _) => true, Stmt::Block(v, ..) => matches!(v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect::<Vec<_>>()[..], [Stmt::Return(None, _)]), _ => false });
-                let elast = elnest || std::env::var("NOELAST").is_err() && elj_ok && !in_loop_e && mid.is_some() && self.brk_next.get(&p) != Some(&5) && self.in_late && stmt_falls(a) && b.as_ref().map_or(false, |b| !stmt_falls(b))
+                let elast = !self.ell_ne.remove(&p) && (elnest || std::env::var("NOELAST").is_err() && elj_ok && !in_loop_e && mid.is_some() && self.brk_next.get(&p) != Some(&5) && self.in_late && stmt_falls(a) && b.as_ref().map_or(false, |b| !stmt_falls(b))
                     // (not an else left by a break; NOELBRK)
-                    && !(std::env::var("NOELBRK").is_err() && b.as_ref().map_or(false, |b| matches!(&**b, Stmt::Break(..)) || matches!(&**b, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Break(..))))));
+                    && !(std::env::var("NOELBRK").is_err() && b.as_ref().map_or(false, |b| matches!(&**b, Stmt::Break(..)) || matches!(&**b, Stmt::Block(v, ..) if matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::Break(..)))))));
                 let awr_if = self.in_awr && std::env::var("NOAWRREV").is_err();
                 if n1 >= n0 + 2 && !ne_none {
                     let map0 = |k: u32| -> u32 {
@@ -12012,6 +12020,10 @@ impl<'a> Gen<'a> {
                         x => { self.elj_arm.insert(x as *const Stmt); }
                     }
                 }
+                if b.is_some() {
+                    let last = match &**a { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), x => Some(x) };
+                    if let Some(x) = last { self.ell_arm.insert(x as *const Stmt); }
+                }
                 self.stmt_t(a, tail && th_tail && matches!(**a, Stmt::Return(..)));
                 if then_aft {
                     self.label_n += 1;
@@ -12067,6 +12079,15 @@ impl<'a> Gen<'a> {
                         // break, NOELBRKNE), the then arm falling: no end of
                         // its own (NORETELSE))
                         None if std::env::var("NORETELSE").is_err() && self.in_late && stmt_falls(a) && !lead && match &**b { Stmt::Return(None, _) => true, Stmt::Break(_) => std::env::var("NOELBRKNE").is_err(), Stmt::Block(v, ..) => matches!(v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect::<Vec<_>>()[..], [Stmt::Return(None, _)]) || std::env::var("NOELBRKNE").is_err() && matches!(v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect::<Vec<_>>()[..], [Stmt::Break(_)]), _ => false } => {
+                            "L_66998".to_string()
+                        }
+                        // (-O 3, late: the else arm leaving, the then arm
+                        // falling, the if the last of another's then arm that
+                        // has an else: no end of its own, the other's taken
+                        // (NOELLASTNE; gold probes pa74 ag74_n2, n11-n17, ext
+                        // global.c write_MHX_com_R at -O 3)
+                        None if std::env::var("NOELLASTNE").is_err() && self.in_late && stmt_falls(a) && !stmt_falls(b) && !lead && self.ell_arm.contains(&(s as *const Stmt)) => {
+                            self.ell_ne.insert(s as *const Stmt);
                             "L_66998".to_string()
                         }
                         // (-O 3, late: the then arm left by a break, the else
@@ -13818,6 +13839,10 @@ impl<'a> Gen<'a> {
         Some((occ, st as *const Expr, r, renorm, e as *const Expr))
     }
     fn rotated_loop_in(&mut self, init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt, cline: u32, bend: u32) {
+        // (a static's address kept for the entry test: the test in the loop
+        // reads the address itself (NOSAGUARD))
+        let c_sa = c.and_then(crate::opt::saddr_revert);
+        let c = if c_sa.is_some() { c_sa.as_ref() } else { c };
         let awl_code = std::mem::take(&mut self.awl_code);
         self.loop_prior = self.fn_loops;
         self.fn_loops += 1;
@@ -14716,6 +14741,7 @@ impl<'a> Gen<'a> {
             g
         });
         let guard = if std::env::var("NOGLHSUB").is_err() && (lh_moved.is_some() || !self.pending_lh.is_empty() || self.lh_after_guard(init, c, step)) { guard.map(lh_sub) } else { guard };
+        let guard = if c_sa.is_some() { guard.map(crate::opt::saddr_guard) } else { guard };
         // (GANDKL: numbered with the loop's last labels)
         let gk_owe = if guard.is_some() && std::env::var("NOGANDKL").is_err() { std::mem::take(&mut self.gandk_owe) } else { 0 };
         // (its variable set to a constant, the test not reading it: set past
@@ -28768,7 +28794,14 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
-                        self.emit(&format!("{}L", ins), &format!("A, #{}", k as u32));
+                        // (the constant written signed, as the original
+                        // writes every long's (NOLIMMSGN; gold probes pa74
+                        // ag74_v v1, v5-v7, ag74_u u1-u4 `ADDL A, #-3`))
+                        if std::env::var("NOLIMMSGN").is_err() {
+                            self.emit(&format!("{}L", ins), &format!("A, #{}", k as u32 as i32));
+                        } else {
+                            self.emit(&format!("{}L", ins), &format!("A, #{}", k as u32));
+                        }
                         return;
                     }
                     // &sym + h1 + h2 + x (h1, h2 calling helpers: a far array
@@ -37982,7 +38015,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             self.emit(&ins, &format!("A, {}", rm.fmt()));
                         } else if let (BinOp::Sub, Some(k)) = (bop, const_of(r)) {
                             self.load_mem(&m, &ty);
-                            self.emit(&ins, &format!("A, #{}", k as u32));
+                            self.emit(&ins, &format!("A, #{}", if std::env::var("NOLIMMSGN").is_err() { (k as u32 as i32) as i64 } else { (k as u32) as i64 }));
                         } else if bop == BinOp::Sub {
                             self.ev_past(&m, r);
                             self.emit("MOVL", "RL2, A");

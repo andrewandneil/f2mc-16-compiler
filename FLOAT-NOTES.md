@@ -7875,3 +7875,82 @@ across the call (q3). Not done. The MB96F330 SendFifoCanMsg: not tried.
   with the constant on either side. Found by narrowgen m22237 f6 (wrong
   at every optimised level in all models). Probe pq237 r2 t9 matches
   Softune; csh70 covers it (master gets 20 of its runs wrong).
+
+## Agent 74: -O 3 ext items, long and arm constants, byte index displacements in loops (2027-01-01, probes pa74 ag74_*)
+
+- NOINVCHO3: the and-chain `continue` inversion (NOINVCHLN) is also done
+  at -O 3, -O 4 and -K SPEED (ag74_a a2; ext system.c ltoa).
+- NOELLASTNE: at -O 3 and above, when the last statement of an if's then
+  arm falls through into a nested if that leaves through its else, that
+  statement gets no end label of its own, and its if does not take the
+  shared else-last end. This fixes the extra label in _write_MHX_com_R that
+  shifted every later label in the file (ag74_n n13).
+- NOWIDO3: the widening loop hoist (`.lh`) is done at -O 3 as at -O 1.
+  It is not done at -O 4, -K SPEED or -K SIZE (ag62_c f1-f9, ag62_d,
+  ag68_y).
+- NOSAGUARD: at -O 3, -O 4 and -K SPEED, when the address of a static is
+  kept in a `.cse` temporary and the loop test reads it, the rotated
+  loop's entry test reads the address itself and the loop's own test
+  reads the temporary (ext global.c msDelay).
+- NOSTEPCPA: the peephole turns `MOVW RWt, M; INCW/DECW M; MOVW A, RWt;
+  MOVW X, A; MOVW A, X` into `MOVW X, RWt; MOVW A, RWt`, skipping any
+  debug lines between (ag74_r r2, r3; ext tcp.c tcp_getfreeport, udp.c
+  udp_getfreeport at -O 3).
+- NOKOPLONG: const_opassign (`x = k; ...; x op= v`) also takes a long
+  local. The op may be + | ^ * or &, v must be a long, and v may contain
+  no store, no step and no call other than one call at its top. The
+  constant takes the local's type, except in a product (ag74_d d3, d4,
+  d7, ag74_e e4-e9).
+- NOLIMMSGN: a long immediate in an `ADDL`, `SUBL`, `ANDL`, `ORL`, `XORL`
+  or `CMPL` is written signed, as gold writes it (`ADDL A, #-3`, not
+  `#4294967293`; ag74_u u1-u4, ag74_v v1, v5-v7).
+- NOKOPARM: at -O 1, a long `x = k` before an if that does not mention x
+  is carried into the first `x op= v` of the if's then arm, provided x is
+  not read after the if or in its else. The first store is kept, and the
+  arm's new value is not carried on in A (KOPARMK). Above -O 1 both
+  stores go (ag74_k k1).
+- NOKOPNEST: const_opassign also runs inside if arms, for locals that are
+  mentioned nowhere else in the function (ag74_j j1-j4).
+- NOLCARM: from -O 1, local_const also runs on an if's arm, for an
+  integer local mentioned nowhere else. The local must be set once there
+  to a constant, read in a loop of the arm, and read in no statement
+  after that loop (ag74_w w1, ag74_x x1-x3, x7, ag74_y y2). Gold keeps
+  the store when there is a read after the loop (x5, y3) or after the if
+  (x4); this rule leaves those cases alone.
+- NOIXLBYTE, NOIXLBADDR, NOIXLBLC, NOIXLCOND: in a loop, `p[x + c]`,
+  `p[c + x]` and `p[x - c]`, with p a near byte pointer held in a
+  variable, become `(p + x) + c`, so c is a displacement. This applies to
+  an element read or written (NOIXLBYTE) and to an address used as a
+  value (NOIXLBADDR). It is done again after local_const for a constant
+  written as is, though not for a byte local's widened constant
+  (NOIXLBLC; ag74_w w1, w2). It covers the loop's test and step as well
+  as its body, and this also applies to the scaled NOPXLOOP form
+  (NOIXLCOND; ag74_z6 u1, u2, u9). It is not done outside a loop
+  (ag74_z5). At -O 3 and above, other than -K SIZE, it is not done for a
+  plain variable index, whose unrolled copies fold their constants
+  (ag74_z7 rn4-rn6) (ag74_z3 r1-r7, ag74_z4 s3, s5, s7, ag74_z6 u3, u4,
+  u6, u7, u9).
+
+Gains on ext, on b4add3b: -O 3 590 -> 596 (conv_dec_R, msDelay, itoa,
+ltoa, tcp_getfreeport, udp_getfreeport), -O 4 550 -> 552 and -K SPEED
+550 -> 552 (conv_dec_R, msDelay). -O 0, -O 1 and -K SIZE are unchanged.
+There are no losses.
+Open:
+- _write_MHX_com_R still differs at -O 1 in register choice (adr, data,
+  crcbyte; allocator work), and ours emits a `BRA` to the loop test that
+  gold does not.
+- At -O 3 and -K SIZE, gold writes the removed store's line at a new
+  label after the if (ag74_k k1).
+- A word `x = k` carried into an arm's op= gets coalesced with the value
+  in gold (ag74_k k6). Not done.
+- Gold folds into both arms (k7) and across an if that returns a value
+  (k4).
+- The stores that NOLCARM leaves alone (x4, x5, y3) and switch cases (x6)
+  are not done.
+- `p[i + k]++` in a loop: gold recomputes the address (ag74_z6 u8).
+- At -O 3, putdec needs gold's unrolling of a counting loop. ASCIItobin
+  and FSMv1 appLED main are label-only drifts of unknown cause.
+- msDelay-style loops whose first use of the address is the loop test
+  (pa74 p2) are not done.
+- Lead 5 (`SUBW A, #-1`) has no ext function that uses it. Lead 4 (the
+  real-call `buf[i +- k] = f(x)`) was not investigated.
