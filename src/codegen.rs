@@ -5533,6 +5533,9 @@ impl<'a> Gen<'a> {
             let ne = crate::inlbody::orig_local(l).map_or(false, |(f, _)| crate::opt::NOEMIT.with(|m| m.borrow().contains(&f)));
             let loc = if std::env::var("NOINLFR0").is_err() && ne && loc.starts_with("A, ") { "A, 0".to_string() } else { loc };
             self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, {}", lb.name, id, loc));
+        } else if self.reg_vars.contains_key(&std::rc::Rc::as_ptr(l)) && crate::opt::BC_VANISH.with(|m| m.borrow().contains(&std::rc::Rc::as_ptr(l))) {
+            // (a byte call's widened value only copied: no home (NOBCVAN))
+            self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, A, 0", lb.name, id));
         } else if let Some(r) = self.reg_vars.get(&std::rc::Rc::as_ptr(l)) {
             self.dbgl(format!("._SYMBOL\t\"{}\", V, {}, R, \"VW{}\"", lb.name, id, r));
         } else {
@@ -13558,6 +13561,10 @@ impl<'a> Gen<'a> {
             // (a call before it: guarded too (NOWFGCALL; gold probe gl49
             // d2, d3, d5, d6))
             std::env::var("NOWFGCALL").is_err() && matches!(strip_casts(i).kind, ExprKind::Call(..)) ||
+            // (a setting left a bare constant, the variable read no more
+            // (NOFORKINIT): guarded too (NOWFGKINIT; gold probe pa62 ag62_f
+            // f2-f4 at -O 3, ext pdo.c sendPDOrequest))
+            std::env::var("NOWFGKINIT").is_err() && const_of(strip_casts(i)).is_some() ||
             matches!(&strip_casts(i).kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(v) if {
                 let mut hit = false;
                 crate::ast::walk_expr(c.unwrap(), &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w))
@@ -13567,7 +13574,7 @@ impl<'a> Gen<'a> {
                 !hit
             }))
         });
-        if std::env::var("DBGWF").is_ok() { eprintln!("WF init={} other={} step={}", init.is_some(), other_init, step.is_some()); }
+        if std::env::var("DBGWF").is_ok() { eprintln!("WF init={} other={} step={} always={} i={:?}", init.is_some(), other_init, step.is_some(), always, init.map(crate::opt::sx)); }
         let w_first = std::env::var("NOWFGUARD").is_err() && self.loops_late() && !always && step.is_none() && (init.is_none() || other_init) && !inv;
         let se_test = std::env::var("NOSEGUARD").is_err() && self.loops_late() && !always && step.is_none() && { let mut x = false; crate::ast::walk_expr(c.unwrap(), &mut |e| x |= matches!(e.kind, ExprKind::IncDec(_, false, _))); x }
             || w_first
@@ -19866,6 +19873,35 @@ impl<'a> Gen<'a> {
             self.emit("CMPW", "A");
             self.br(branch_op(swap(op), uns), target);
             return;
+        }
+        // (a constant on the left, a word operand on the right: the operand
+        // read first, then the constant, MOVN and CMPW A or CMPW A, #k, the
+        // branch swapped (NOKLCMPW; gold probes pa62 ag62_g, ag62_h f1-f7,
+        // ag62_i f6, f7, at -O 0 and -O 1))
+        if std::env::var("NOKLCMPW").is_err() && a.ty.size(&self.m) == 2 && b.ty.size(&self.m) == 2 && a.ty.is_integer() && b.ty.is_integer() && const_of(b).is_none() {
+            // (a constant widened too: a local's constant put in (NOFORKINIT))
+            let ka = const_of(a).or_else(|| match &a.kind { ExprKind::Cast(x, _) if x.ty.is_integer() && !x.ty.is_ptr() && x.ty.size(&self.m) <= a.ty.size(&self.m) => const_of(x), _ => None });
+            // (a far or pointed-to operand, a byte one widened too: read the
+            // same way first (ext pdo.c sendPDOrequest, proceedPDO
+            // `dict_cstes.m`))
+            let mm = self.m.clone();
+            let plain = |x: &Expr| { let mut y = strip_casts(x); while let ExprKind::Cast(z, _) = &y.kind { if !z.ty.is_integer() || z.ty.is_ptr() || z.ty.size(&mm) > 2 { break; } y = z; } let mut se = false; crate::ast::walk_expr(x, &mut |z| se |= matches!(z.kind, ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) | ExprKind::Cond(..) | ExprKind::Comma(..))); !se && y.ty.is_integer() && y.ty.size(&mm) <= 2 && matches!(y.kind, ExprKind::Var(_) | ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && (y.ty.size(&mm) == 2 || matches!(&x.kind, ExprKind::Cast(..))) };
+            // (a byte's constant against an unsigned byte: unsigned, as two
+            // unsigned bytes (NOFORKINIT's `ind < dict_cstes.m`))
+            let ubc = |e: &Expr| matches!(&e.kind, ExprKind::Cast(x, _) if x.ty.size(&mm) == 1 && !x.ty.is_signed() && x.ty.is_integer());
+            let ub2 = ubc(a) && ubc(b);
+            if let (Some(k), true) = (ka, self.mem_operand(b).is_some() || std::env::var("NOKLCMPF").is_err() && ka.is_some() && plain(b) && (strip_casts(b).ty.size(&self.m) == 2 || ka.map_or(false, |k| (0..=15).contains(&k)))) {
+                self.ev(b);
+                // (not equal, past MOVN's reach: CWBNE, as `x != k` (ag62_i f7))
+                if swap(op) == BinOp::Ne && !self.value_cmp && !(0..=15).contains(&k) {
+                    let kk = if a.ty.is_signed() { k as i16 as i64 } else { k as u16 as i64 };
+                    self.out.push(Line::Br("CWBNE".into(), format!("A, #{}, ", kk), target.into()));
+                    return;
+                }
+                self.cmp_const_eq(k, &a.ty);
+                self.br(branch_op(swap(op), uns || ub2), target);
+                return;
+            }
         }
         if self.level() >= 1 && sz <= 2 && std::env::var("NOCMPIX").is_err() && direct(self, a) && direct(self, b) {
             if std::env::var("DBGCMPIX").is_ok() { eprintln!("cmpix"); }

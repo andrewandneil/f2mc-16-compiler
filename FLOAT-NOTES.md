@@ -7232,3 +7232,116 @@ not enough). Two `.ar` values kept over a call may share a register
 in RW1 when the struct is 8 bytes. Gold copy-propagates `nLen + 1` into
 nCRC in ag58_d d4, which is a code difference. GetPak_Uart, after
 Send_Pkt, still has large code differences.
+## -O 1 register order: steps weigh three halves, a byte call's widened copy, a product kept in one run (2027-01-01, agent 63)
+
+Gold probes are in pa63 (ag63_a to ag63_s). Base 8a008cd (agent 60's
+rules in): ext -O 1 648, -O 3 586, -O 4 546, -K SIZE 611, -K SPEED 546.
+- NODEFHALF (opt.rs allocate_w0, the sort's weight step): gold counts a
+  statement that steps a variable, or sets it from itself and a constant
+  (`a++`, `a -= 4`, `a = a & 3`, `a = a + 1`), as three halves of a read
+  where we counted two (a read and a setting), and a post-step whose old
+  value is used (`while (a--)`, `x = a++`, `if (a++ == 7)`) as five halves
+  (ag63_e p1-p11, ag63_f q1-q5, r1-r5, ag63_g c/d/f against e, ag63_r).
+  `b += g` (a memory operand) is not such a setting (ag63_s s1-s16); a
+  pre-step used as a value counts two (p5). Applied to named word and
+  byte locals (not pointers, stand-ins or temporaries) in functions with
+  no loop inside a loop: corpus af.c af_merge_heard ranks its nested
+  counters otherwise. Ext Timer.c PrintTimerService (ag59_d f1, ag63_a).
+  The comma's operands of a `for` step are statements too (corpus misc.c
+  text_check `i++, p++`).
+- NOBCVAN (opt.rs bc_vanish, allocate_w0; codegen.rs local_symbol): a
+  named word set only to a byte call's value widened (`h = get_timer();`)
+  and read only in the plain statements after each setting, in the same
+  straight run, is gold's copy of the widened value: no home of its own
+  (`._SYMBOL "h", V, 5, A, 0`), and its register is chosen as a kept
+  argument value's (NOAREXCL): after the others, RW0, RW1, RW7, RW6, RW2,
+  sharing with no one, at every level from -O 1; not barred from RW6/RW7
+  by a long's work about (ag63_j j1, j4, j5, ag63_k w1, w2, w9-w13; not
+  when set otherwise, w3-w5, w7, read in a loop after a setting outside,
+  w6, in an if's arm, w8, or after the loop, w14). Ext tcp.c tcp_init
+  (-O 1 and -K SIZE; at -O 3 and -O 4 its registers now match, the
+  unrolled copies' lines do not).
+- NOCSERUN (opt.rs allocate_w0): at -O 1 a `.cse` product (set to a
+  multiplication) set and read only in one straight run of two or more
+  nodes goes after the named locals and takes RW0, RW1, then RW4, RW5
+  before RW2 (over a call in its run RW7, RW6); the read of it inside its
+  first node makes it look live over the call before, which does not bar
+  RW4/RW5 (ag63_o o1, o3, ag63_p p1, p3-p5: `s * 6` in RW4 beside a far
+  table pointer in RL0). No ext gain: getODentry, which it was for, makes
+  no such product in ours, because gold first copies the byte parameter
+  into RW2 (a stand-in) and then keeps the product of that (ag63_q q1):
+  parameter stand-in work.
+Gains on ext: -O 1 648 -> 650, -K SIZE 611 -> 613, -O 0 846, -O 3 586,
+-O 4 546, -K SPEED 546 unchanged, no losses.
+Tried and dropped: a pointer stored through only by `p->m = x` left
+unweighted (gold ag63_n n2, n3 and ag63_j j2, j3 put the loop counter
+first) won CAN2_SendMessage but lost arp_init, udp_open,
+udp_releasesocket, tcp_sendcontrol and tcp_sendreset at every level
+(there the pointer is read outside the loop too). In ag63_n n2 the order
+is already counter first; the pointer still lands in RW0 after the sort.
+Open: SendFifoCanMsg: gold keeps the one-statement product `nCAN * 2` in
+RW4 and the volatile read's value in RW5; with a one-node NOCSERUN the
+allocator gives RW4 but the code's temporary then takes RW4 and the
+product moves to RW2. InitNDD (a leaf, the outer counter before the
+heavier inner one) and ip_check_cs (a stand-in before a counter) are loop
+counter and stand-in order (agent 60's). Tie-breaks among named locals:
+gold puts the one set later first (ag63_c t1-t3); ours follows NOACRTIE
+and NOTIEDJ there. Many of the "reg choice" cluster are CSE differences
+(decrement_timers, resetSDOline: gold keeps `i * 6` across an if's test
+and arm).
+
+- NOCSERUN (agent 63) is OFF by default (on only with CSERUN=1): it lets a
+  kept product take RW4/RW5 past the NOX45CALL guard (which exists against
+  wrong code) and gains no ext function; whole-program checks were clean with
+  it on, but the risk is not worth no gain. Turn it on again only with a gain
+  and a wrong-code argument for the guard.
+## -O 1 kept long widenings, a long call value in an if's `&&`, for-loop constant starts, constants on the left (2027-01-01, agent 62)
+
+Gold probes are in pa62 (ag62_a to ag62_l). Cluster worked: which locals
+get a register at all (agent 59's ranking); most of its members turned
+out to hinge on code shape, not on the allocator's weights.
+- NOWIDLH, NOGWIDLH (opt.rs loop_hoist_x's cand): at -O 1 gold keeps a
+  byte or word variable widened to a long, `(long)k`, read in a for loop
+  and set in none, in a long of its own set before the loop (a `.lh`):
+  a local's or parameter's (NOWIDLH), a scalar global's (NOGWIDLH, with
+  the global-read rules: no call, no store to memory). Not where the
+  widening is all of a plain store to a named variable, `gl = k`, `s = k`
+  (ag62_c f4, ag62_d f3, ag62_e f1): that one is made where it stands.
+  A member, an element or a pointer's target stored so reads the kept
+  value (ag62_d f4, ag62_e f2-f4). While and do loops: gold keeps it
+  too (ag62_c f8, ag62_d f6), not done.
+- NOGWIDST: for a global's widening a store to another named scalar
+  global is not a store to it (ag62_c f9, ag62_d f11).
+- NOWIDRANK (allocate_w0, long path): such a `.lh` takes RL0 only when
+  the named locals and stand-ins it meets leave a pair of RW0-RW2 (a long
+  counting two); a named local the forwarding leaves in A counts where a
+  loop reads or sets it (ag62_a f1, f3, ag62_j p1-p7; ext system.c itoa,
+  sdo.c readNetworkDict and writeNetworkDict keep it in the frame).
+- NOFWDANDL: NOIFLAND's first operand of an if's `&&`/`||` now also a
+  long set from a call (`objDict = getODentry(..); if (objDict == 0 &&
+  ..)`: ORW A, no RL0; ag62_a f1, f4).
+- NOFORKINIT (opt.rs for_init_const, before local_const): `for (x = K;
+  ..)`, x a plain integer local set nowhere in the loop: K read for x in
+  the test, the step and the body (gold probes ag62_f f2-f4, all levels
+  from -O 1; ext pdo.c sendPDOrequest `ind`). Widened constants are folded
+  in statements, not in tests, where a byte's constant against an
+  unsigned byte compares unsigned (BHI).
+- NOWFGKINIT (codegen rotated_loop_in): at -O 3 a loop whose setting was
+  left a bare constant by that is guarded as NOWFGINIT's (ag62_f at -O 3).
+- NOKLCMPW, NOKLCMPF (codegen compare_body), at every level: a word
+  compare with a constant on the left, `0 < g`, `5 == x`, reads the
+  operand first, then MOVN and CMPW A (0-15) or CMPW A, #k (CWBNE for
+  `!=`), the branch swapped (ag62_g, ag62_h f1-f7, ag62_i f6, f7 at -O 0);
+  NOKLCMPF: a far or pointed-to operand, a byte one widened, too
+  (ag62_k, ag62_l).
+Gains on ext (base 8a008cd): -O 3 586 -> 588, -O 4 546 -> 548, -K SPEED
+546 -> 548 (sendPDOrequest in both projects), no losses; -O 1 648 and -K
+SIZE 611 unchanged: sendPDOrequest is exact at -O 1 and -K SIZE but its
+chunk ends with proceedPDO's parameter line (`m` in RW2, gold the frame).
+Open: readNetworkDict and writeNetworkDict are nearer in their widening
+but have row temporaries in the frame and a parameter stand-in in RW1;
+`m = k` copied and then only widened (ag62_c f3): gold keeps the dead
+store to RW0; `(long)k << 2` and `* 4` kept whole (ag62_d f7, f8); the
+widening in while and do loops; two kept widenings' labels (ag62_e f7:
+gold skips two numbers); a leaf's counter in RW5 beside a frame widening
+(ag62_j p7, agent 60's open item).
