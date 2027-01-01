@@ -2309,6 +2309,7 @@ thread_local! {
 thread_local! {
     /// the file reads or stores through a parameter or global pointer
     pub static FILE_UDEREF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static AGG_GLOBALS: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     /// (the original's repeated reads not folded here: a volatile object
     /// declared before the function and a plain file-level variable read or
     /// set in a function before it (gold probes gt p11-p47, t6 ro/rs/rx))
@@ -10250,6 +10251,36 @@ pub fn locals(body: &mut Stmt, locals: &[VarRef]) -> (std::collections::HashSet<
         }
     }
     let mut dead: std::collections::HashSet<VKey> = cands.iter().filter(|k| n.get(k).copied().unwrap_or(0) == 0).copied().collect();
+    // (a local stepped or compound-assigned in a loop: kept, its value
+    // carried round the loop all the same (NODEADACC; gold probe pa67
+    // ag67_z z1, z3-z5, z7, z8, z10-z12, ag64_f k5; not outside a loop, z2,
+    // z6))
+    if std::env::var("NODEADACC").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && !dead.is_empty() {
+        fn acc(s: &Stmt, inloop: bool, out: &mut std::collections::HashSet<VKey>) {
+            let mut ex = |e: &Expr, out: &mut std::collections::HashSet<VKey>| if inloop {
+                walk_expr(e, &mut |x| match &x.kind {
+                    ExprKind::Assign(Some(_), l, _) | ExprKind::IncDec(_, _, l) => if let ExprKind::Var(v) = &strip_casts(l).kind { out.insert(vkey(v)); },
+                    _ => {}
+                });
+            };
+            match s {
+                Stmt::Expr(e) => ex(e, out),
+                Stmt::Block(v, ..) => v.iter().for_each(|x| acc(x, inloop, out)),
+                Stmt::If(c, a, b, _) => { ex(c, out); acc(a, inloop, out); if let Some(b) = b { acc(b, inloop, out); } }
+                Stmt::Switch(c, b, _) => { ex(c, out); acc(b, inloop, out); }
+                Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) => { if let Some(c) = Some(c) { let mut t = std::collections::HashSet::new(); acc(&Stmt::Expr(c.clone()), true, &mut t); out.extend(t); } acc(b, true, out); }
+                Stmt::For(_, c, st, b, ..) => {
+                    for e in [c, st].into_iter().flatten() { let mut t = std::collections::HashSet::new(); acc(&Stmt::Expr(e.clone()), true, &mut t); out.extend(t); }
+                    acc(b, true, out);
+                }
+                Stmt::Return(Some(e), _) => ex(e, out),
+                _ => {}
+            }
+        }
+        let mut k = std::collections::HashSet::new();
+        acc(body, false, &mut k);
+        dead.retain(|x| !k.contains(x));
+    }
     // (a call passing a struct by value: its result is stored all the same)
     each_expr(body, &mut |e| {
         if let ExprKind::Assign(None, l, r) = &e.kind {
@@ -12120,6 +12151,7 @@ thread_local! {
     pub static CV_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// The registers of register locals other than common values (.cse*).
     pub static NAMED_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
+    pub static SRC_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// The registers of parameters' register stand-ins (PSTAND).
     pub static PSTAND_REGS: std::cell::RefCell<std::collections::HashSet<u8>> = Default::default();
     /// (DBGUNSEQ) a temporary set inside an expression and a local read
@@ -15612,6 +15644,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
             continue;
         }
+        // (-O 1: a value of locals (cse_arith) that is a long, live out of
+        // no call: RL2 (NOARRL2; gold probe pa67 ag67_n n1, n3, ext
+        // bootloader.c write)
+        if is_long && std::env::var("NOARRL2").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*v.borrow().name == ".ar"
+            && !fl.nodes.iter().enumerate().any(|(i, n)| n.call && fl.live_out[i].contains(&k))
+            && !out.iter().any(|(o, rr)| (*rr == 4 || *rr == 5 || longs.contains(o) && *rr + 1 == 4) && inter.contains(&(k, *o)))
+        {
+            out.insert(k, 4);
+            longs.insert(k);
+            continue;
+        }
         if is_long {
             // (a long: the pair RW0, RW1)
             let clash = out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && inter.contains(&(k, *o)));
@@ -16886,6 +16929,28 @@ fn scratch_rw0(body: &[Line], j: usize, k: usize, e: usize) -> bool {
         Line::Ins(o, a) => o == "MOVW" && a == "A, RW0" && !matches!(body.get(j + 1), Some(Line::Ins(p, q)) if p == "PUSHW" && q == "A"),
         _ => false,
     }
+}
+
+/// A word set afresh from A at `vs0` (`MOVW VWw, A`) in a statement of its
+/// own after `sp1`: that statement's line, no call between `sp1` and it
+/// (NOVCALLSH).
+fn vcall_set(body: &[Line], sp1: usize, vs0: usize, w: u8) -> Option<usize> {
+    if vs0 <= sp1 || !matches!(&body[vs0], Line::Ins(o, a) if o == "MOVW" && *a == format!("VW{}, A", w)) {
+        return None;
+    }
+    // (a switch's value only: not a kept common value, ext nmtMaster.c
+    // masterReadNodeState, mod md_retry)
+    if !matches!(body.get(vs0 + 1), Some(Line::Dbg(d)) if d == "\u{0}swld") {
+        return None;
+    }
+    let l = (sp1 + 1..vs0).rev().find(|&i| matches!(&body[i], Line::Dbg(d) if d.contains("._LINE")))?;
+    if body[sp1 + 1..l].iter().any(|x| matches!(x, Line::Ins(o, _) if o.starts_with("CALL") || o.starts_with("RET") || o.starts_with("JMP"))) {
+        return None;
+    }
+    if body[l..vs0].iter().any(|x| matches!(x, Line::Label(_) | Line::Br(..))) {
+        return None;
+    }
+    Some(l)
 }
 
 pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>) -> (Vec<u8>, std::collections::HashMap<u8, u8>) {
@@ -18325,6 +18390,26 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
                 !body.iter().enumerate().any(|(j, l)| j > vs.0 && j <= vs.1 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= sp.1 && ti < j)))
             };
+            // (a low one too, RW0 as well, set just after from a call's
+            // value, a line between (NOVCALLSH; gold probe pa67 ag67_v v1,
+            // ext DriverCanOpen))
+            let seg_vcall = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
+                if std::env::var("NOVCALLSH").is_ok() || std::env::var("NOSEGUB").is_ok() || w >= 4 || !vars.contains(&w) || SRC_REGS.with(|m| m.borrow().contains(&w)) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                    return false;
+                }
+                let Some(&vs) = span.get(&Reg::V(w)) else { return false };
+                if vs.0 <= sp.1 || !matches!(&body[vs.0], Line::Ins(o, a) if o == "MOVW" && *a == format!("VW{}, A", w)) {
+                    return false;
+                }
+                if vcall_set(body, sp.1, vs.0, w).is_none() {
+                    return false;
+                }
+                if body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
+                    return false;
+                }
+                let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
+                !body.iter().enumerate().any(|(j, l)| j > sp.0 && matches!(l, Line::Br(_, _, t) if labels.get(t.as_str()).map_or(false, |&ti| ti <= sp.1 && ti < j)))
+            };
             // (a local's register past its last mention, it set first by a
             // plain store, no jump back to before its first mention or within it)
             let seg_dead = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
@@ -18381,7 +18466,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 // (held over a call: RW7, then RW6, which the callee keeps)
                 let over_call = std::env::var("NOCALLSEG").is_err() && sp.1 > sp.0 && body[sp.0 + 1..sp.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
                 let seqw: &[u8] = if over_call { &[0, 1, 7, 6, 2] } else { &[0, 1, 4, 5, 6, 7, 2] };
-                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)));
+                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)) || seg_vcall(&held, **w, sp));
                 // (not a word of a deferred long live there, while another
                 // will do: that long is placed later, may find no other
                 // pair and stay (NOSEGDEFER; wrong code before: LARGE -O 4,
@@ -18503,8 +18588,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     let seq = if std::env::var("TMPRW2").is_ok() { [0u8, 1, 2, 4, 5, 6, 7] } else { [0u8, 1, 4, 5, 6, 7, 2] };
                     // (a local's register, the local first set after it in
                     // straight code, nothing jumping back over it)
+                    // (RW0 too for a call's value set just after (NOVCALLSH))
+                    let vc0 = |w: u8| -> bool {
+                        std::env::var("NOVCALLSH").is_err() && !SRC_REGS.with(|m| m.borrow().contains(&w)) && span.get(&Reg::V(w)).map_or(false, |vs| vcall_set(body, sp.1, vs.0, w).is_some())
+                    };
                     let unborn = |w: u8| -> bool {
-                        if std::env::var("NOTMPVAR").is_ok() || w == 0 || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                        if std::env::var("NOTMPVAR").is_ok() || w == 0 && !vc0(w) || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
                             return false;
                         }
                         // (not a local moved there off RW4/RW5, beside a
@@ -18524,7 +18613,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             return false;
                         }
                         // (before any low local is set: not a low local's (NOTMPFIRST))
-                        if std::env::var("NOTMPFIRST").is_err() && w < 4 && !vars.iter().any(|&x| x < 4 && span.get(&Reg::V(x)).map_or(false, |s| s.0 <= sp.1)) {
+                        if std::env::var("NOTMPFIRST").is_err() && w < 4 && !vc0(w) && !vars.iter().any(|&x| x < 4 && span.get(&Reg::V(x)).map_or(false, |s| s.0 <= sp.1)) {
                             return false;
                         }
                         // (-O 4 and -K SIZE: neither a bar (NOTMPVARNC4; ext
@@ -18552,7 +18641,12 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                                 _ => sp.1,
                             }
                         } else { sp.1 };
-                        if std::env::var("NOTMPVARNC").is_err() && !nc4 && w < 4 && body[nc_from..vs.0].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
+                        // (but the call whose value the local is set to,
+                        // just before it: no bar (NOVCALLSH; gold probe
+                        // pa67 ag67_p p2, p3, p5, ag67_i i1, ext
+                        // DriverCanOpen, a switch's value))
+                        let vcall = if vc0(w) { vcall_set(body, sp.1, vs.0, w).unwrap_or(usize::MAX) } else { usize::MAX };
+                        if std::env::var("NOTMPVARNC").is_err() && !nc4 && w < 4 && body[nc_from..vs.0].iter().enumerate().any(|(j, l)| nc_from + j < vcall && matches!(l, Line::Ins(o, _) if o.starts_with("CALL"))) {
                             return false;
                         }
                         if body[sp.0..vs.0].iter().any(|l| matches!(l, Line::Label(_))) && std::env::var("NOCSBUB").is_ok() || !body[sp.1..vs.0].iter().any(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))) {
@@ -30543,6 +30637,18 @@ fn same_test_k(mut body: Vec<Line>, opp_only: bool) -> Vec<Line> {
                 break;
             }
             j += 1;
+        }
+        // (not a test of a global struct's member or array's element: gold
+        // tests it again (NOSTAGG; gold probe pa67 ag67_a a1, ag67_b b1-b3,
+        // b6, ext DriverCanOpen; a scalar global is followed: a2, a6; so is
+        // the value kept in a register, the test after reading that: b4))
+        let agg = std::env::var("NOSTAGG").is_err() && seq.iter().any(|l| matches!(l, Line::Ins(_, a) if a.split(',').any(|o| {
+            let o = o.trim();
+            let o = o.split_once(':').map_or(o, |(_, r)| r);
+            o.split('+').any(|o| AGG_GLOBALS.with(|m| m.borrow().contains(o)))
+        })));
+        if agg {
+            ok = false;
         }
         // (the value just stored to a register, then compared with a
         // constant: the same test as that register loaded and compared

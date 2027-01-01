@@ -56,6 +56,23 @@ fn key(e: &Expr) -> String {
     }
 }
 
+/// key's form with variables by number, temporaries by name: the same from
+/// one try to the next (NOARSKIP)
+fn key_id(e: &Expr) -> String {
+    let t = |e: &Expr| format!("{}{}", size(&e.ty), if e.ty.is_signed() { 's' } else { 'u' });
+    match &e.kind {
+        ExprKind::Var(v) => { let b = v.borrow(); if b.id != 0 { format!("v{}", b.id) } else { format!("t{}", b.name) } }
+        ExprKind::Const(x) => format!("c{}", x),
+        ExprKind::Cast(x, _) => format!("({}>{})", key_id(x), t(e)),
+        ExprKind::Un(o, x) => format!("({:?} {})", o, key_id(x)),
+        ExprKind::Bin(o, a, b) => format!("({:?} {} {}{})", o, key_id(a), key_id(b), t(e)),
+        ExprKind::Deref(x) => format!("*{}:{}", key_id(x), size(&e.ty)),
+        ExprKind::Addr(x) => format!("&{}", key_id(x)),
+        ExprKind::Member(x, _, off, _) => format!("{}.{}:{}", key_id(x), off, size(&e.ty)),
+        _ => "?".into(),
+    }
+}
+
 fn vol(t: &Ty) -> bool {
     t.q & (Q_VOLATILE | Q_IO | Q_FAR) != 0
 }
@@ -99,6 +116,10 @@ fn in_memory(e: &Expr) -> bool {
 }
 
 thread_local! {
+    /// (cse_arith: values left to be worked out again, by first line and
+    /// form, and each temporary's (NOARSKIP))
+    pub static AR_SKIP: std::cell::RefCell<std::collections::HashSet<(u32, String)>> = std::cell::RefCell::new(Default::default());
+    pub static AR_ID: std::cell::RefCell<std::collections::HashMap<VKey, (u32, String)>> = std::cell::RefCell::new(Default::default());
     /// What each temporary stands for.
     static KEPT: std::cell::RefCell<std::collections::HashMap<VKey, Expr>> = std::cell::RefCell::new(Default::default());
     static HOISTED: std::cell::RefCell<std::collections::HashSet<VKey>> = std::cell::RefCell::new(Default::default());
@@ -633,9 +654,9 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("NOARCSE").is_ok() {
         return vec![];
     }
-    struct Occ { at: *mut Expr, uses: Vec<*mut Expr>, vars: Vec<VKey>, region: usize, bad: bool, hoist: bool }
+    struct Occ { at: *mut Expr, uses: Vec<*mut Expr>, vars: Vec<VKey>, region: usize, bad: bool, hoist: bool, holder: Option<Expr> }
     type St = BTreeMap<String, usize>;
-    struct A { occs: Vec<Occ>, regions: Vec<*mut Expr> }
+    struct A { occs: Vec<Occ>, regions: Vec<*mut Expr>, holder: Option<(*const Expr, Expr)> }
     fn leaf_ok(e: &Expr) -> (bool, bool) {
         // (all parts allowed, some operation in it)
         let mut ok = true;
@@ -687,10 +708,11 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
         });
     }
     impl A {
-        fn drop(&self, st: &mut St, e: &Expr) {
+        fn drop(&self, st: &mut St, e: &Expr, r: usize) {
             let mut k = vec![];
             kills(e, &mut k);
-            st.retain(|_, o| !self.occs[*o].vars.iter().any(|v| k.contains(v)));
+            // (a held value's own store: not a change of it)
+            st.retain(|_, o| self.occs[*o].holder.is_some() && self.occs[*o].region == r || !self.occs[*o].vars.iter().any(|v| k.contains(v)));
         }
         fn visit(&mut self, e: &mut Expr, r: usize, st: &mut St, top: bool, hz: bool) {
             if acand(e) {
@@ -701,11 +723,18 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
                     return;
                 }
                 // (a store's whole right side: kept as met, never set from)
+                // (but a statement storing it to a local: that local read
+                // again for it while neither changes (NOARHOLD; gold probe
+                // pa67 ag67_w w1, w3-w6, ag58_d d4))
                 let mut vars = vec![];
                 walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { vars.push(vkey(v)); });
-                self.occs.push(Occ { at: e as *mut Expr, uses: vec![], vars, region: r, bad: top, hoist: hz });
+                let sk = AR_SKIP.with(|m| { let m = m.borrow(); !m.is_empty() && m.contains(&(e.line, key_id(e))) });
+                let holder = if top && self.holder.as_ref().map_or(false, |h| std::ptr::eq(h.0, e as *const Expr)) { self.holder.take().map(|h| h.1) } else { None };
+                if let Some(ExprKind::Var(v)) = holder.as_ref().map(|h| &h.kind) { vars.push(vkey(v)); }
+                self.occs.push(Occ { at: e as *mut Expr, uses: vec![], vars, region: r, bad: top && holder.is_none() || sk, hoist: hz, holder });
                 st.insert(k, self.occs.len() - 1);
             }
+            let e_root = std::ptr::eq(self.regions[r] as *const Expr, e as *const Expr);
             match &mut e.kind {
                 ExprKind::Cast(x, _) => self.visit(x, r, st, top, hz),
                 ExprKind::Un(UnOp::Neg | UnOp::Not, x) => self.visit(x, r, st, false, hz),
@@ -716,9 +745,32 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
                     self.visit(b, r, st, false, h);
                 }
                 // (the right of a store, a compound one's as an operand)
-                ExprKind::Assign(op, _, rr) => {
+                ExprKind::Assign(op, l, rr) => {
                     let t = op.is_none();
+                    let root = e_root;
+                    self.holder = None;
+                    if t && root && std::env::var("NOARHOLD").is_err() && crate::opt::OPT_LEVEL.with(|x| x.get()) >= 1 {
+                        if let ExprKind::Var(v) = &l.kind {
+                            let b = v.borrow();
+                            // (not a value read from the local itself, nor one
+                            // with a store, step or call inside: wrong code
+                            // before, volgen 73140 `r = (r & 255) + (1 << n);
+                            // r &= 8191;` twice, the second taken as r)
+                            let lk = vkey(v);
+                            let mut own = false;
+                            walk_expr(rr, &mut |x| match &x.kind {
+                                ExprKind::Var(w) if vkey(w) == lk => own = true,
+                                ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) => own = true,
+                                _ => {}
+                            });
+                            if !own && own_local(v) && b.ty.is_integer() && !vol(&b.ty) && !b.name.starts_with('.') && size(&b.ty) == size(&rr.ty) && b.ty.is_signed() == rr.ty.is_signed() {
+                                drop(b);
+                                self.holder = Some((&**rr as *const Expr, (**l).clone()));
+                            }
+                        }
+                    }
                     self.visit(rr, r, st, t, hz);
+                    self.holder = None;
                 }
                 ExprKind::Call(_, args) => {
                     // (an argument's: ahead of the statement)
@@ -731,7 +783,7 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
             let r = self.regions.len();
             self.regions.push(e as *mut Expr);
             self.visit(e, r, st, top, false);
-            self.drop(st, e);
+            self.drop(st, e, r);
         }
         fn stmt(&mut self, s: &mut Stmt, st: &mut St) {
             // (a case label inside: reached past what came before it)
@@ -802,12 +854,22 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
         if has_goto(s) { return; }
         a.stmt(s, st);
     }
-    let mut a = A { occs: vec![], regions: vec![] };
+    let mut a = A { occs: vec![], regions: vec![], holder: None };
     let mut st = St::default();
     top_stmts(body, &mut a, &mut st);
     let mut out = vec![];
     let mut wraps: Vec<(usize, Expr)> = vec![];
     for o in a.occs.iter().filter(|o| !o.uses.is_empty() && !o.bad) {
+        if let Some(h) = &o.holder {
+            // SAFETY: as below
+            unsafe {
+                for &u in &o.uses {
+                    let (uty, ul) = ((*u).ty.clone(), (*u).line);
+                    *u = Expr { kind: h.kind.clone(), ty: uty, line: ul };
+                }
+            }
+            continue;
+        }
         // (set ahead: not past a write of its variables in the statement)
         if o.hoist {
             let mut k = vec![];
@@ -821,6 +883,7 @@ pub fn cse_arith(body: &mut Stmt) -> Vec<VarRef> {
             let mut t = atemp(&ty);
             if let ExprKind::Var(v) = &t.kind {
                 v.borrow_mut().name = ".ar".into();
+                AR_ID.with(|m| m.borrow_mut().insert(vkey(v), (line, key_id(&*o.at))));
                 out.push(v.clone());
             }
             t.line = line;

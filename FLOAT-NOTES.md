@@ -7476,3 +7476,57 @@ at a nonzero offset in a loop is reached by `MOVEA RW4, @RWn+sym;
 exit label (ag65_e e2, e3). In SendFifoCanMsg gold has `nCAN * 2` in RW4
 for one test, the volatile read in RW5, and `MOVW A, #LI_2; ADDW A, RW4;
 MOV A, @A`.
+
+## Agent 67: -O 1 ext items left open by agent 64 (probes pa67 ag67_*)
+- NOSTAGG: same_test_k no longer threads a repeated test over code that
+  names a struct or array global (AGG_GLOBALS). A scalar global is still
+  followed (ag67_a a2, a6), and so is a value held in a register (b4).
+  Probes: ag67_a a1, ag67_b b1-b3, b6, ext DriverCanOpen.
+- NOKLOGLN: at -O 1 and up, an `if` whose test is `&&` or `||` of
+  constants only gives no line record of its own (ag67_e e1, e4).
+- NOEGCMP: a word global read through its kept address and cast (an enum)
+  against a call's value compares as a word (ag67_g g1,
+  `lastState != getState()`).
+- NOZLCMP: at -O 1 and up, a word `==` or `!=` against 0 on either side
+  is put as `x == 0` (ag67_q q1-q5, ag67_r2 r6, r7; not r8, r9).
+- NOARHOLD: a local arithmetic value (cse_arith) that a statement stores
+  into a plain integer local is read again from that local while neither
+  changes, with no new `.ar` (ag67_w w1, w3-w6, ag58_d d4). This needs a
+  value that does not read the local itself and has no store, step or
+  call inside. Without that check it gave wrong code in generated
+  programs (`r = (r & 255) + (1 << n); r &= 8191;` twice in a row: the
+  second statement was taken to be r already, at -O 1 and -O 3).
+- NODEADACC: at -O 1 and up, a local that is stepped or compound-assigned
+  inside a loop is kept even when it is never read, because gold carries
+  it round the loop (ag67_z z1, z3-z5, z7, z8, z10-z12, ag64_f k5). It is
+  still dropped outside a loop (z2, z6).
+- NOARRL2: at -O 1, a long `.ar` that is live out of no call gets RL2
+  (ag67_n n1, n3, ext write).
+- NOARSKIP: when `.ar` values miss a register, only those are left to be
+  worked out again on the retry; the old code dropped them all. It is
+  capped at 4 tries, and keys are by variable number so that each try
+  matches the last (ag67_n4, ext write).
+- NOVCALLSH: a temporary before a statement that sets an unnamed local
+  (a switch's value) from a call may take that local's low register,
+  RW0 included (ag67_p p2, p3, ag67_v v1, ag67_x x1-x3, ext
+  DriverCanOpen: `(*STATE_BLOCK) |=` in RW1). It applies only to a switch
+  value (`swld`); a kept common value is left alone (ext
+  masterReadNodeState, where a wider version lost).
+Gains on ext, on 3dd048b: -O 1 652 -> 653 (DriverCanOpen in one of the two
+copies). -O 0, -O 3, -O 4, -K SIZE and -K SPEED are unchanged, with no
+losses.
+Open: the other DriverCanOpen copy differs in frame and `.g` placement.
+sbrk (`brk_siz + size` kept over an if into its arms) overlaps agent 65's
+CSE across if tests and arms (ag67_o o1-o6). In write, gold hoists
+`wdata & 0x80` out of the loop into a frame temporary and keeps adr's
+stand-in in the frame (agent 66's area); n1 uses RL2 for a later `*adr`
+scratch where ours uses RL0. bufsearch has two issues: a load CSE of a
+frame local into RW4, and gold's layout of the step label and lines when
+the then-arm holds an inner if with return or break (ag67_s s1, s2, s5,
+ag67_t t1, t3, t7). ag59_b f1 is a wider family of struct-parameter
+element indexing (ag67_u u1-u7). ag58_d d4 differs only in the nCRC and
+nCH register order, and w6 (`nLen*3`) is open. k5 keeps S1[1] in RW4 for
+repeated reads. DIOv2/PIN main's `.g` order is allocator work. Label
+numbering after `if (1)` whose live arm ends in an if is open (ag67_l,
+ag67_e e2, e3). ag67_b b7: gold keeps a struct member it has just tested
+in RW4 for the next statement, and ours reads it again.

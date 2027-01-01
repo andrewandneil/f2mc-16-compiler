@@ -4839,6 +4839,9 @@ impl<'a> Gen<'a> {
                 }
             }
             crate::opt::FILE_UDEREF.with(|c| c.set(ud));
+            // (the file's global structs and arrays, by their asm names,
+            // for same_test_k (NOSTAGG))
+            crate::opt::AGG_GLOBALS.with(|m| *m.borrow_mut() = unit.globals.iter().filter(|g| { let b = g.borrow(); b.ty.is_struct() || b.ty.is_array() }).map(|g| format!("_{}", g.borrow().name)).collect());
             crate::avail::file_vol(unit);
         }
         {
@@ -6451,6 +6454,9 @@ impl<'a> Gen<'a> {
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
             let mut no_ar = false;
+            let mut ar_tries = 0u32;
+            crate::avail::AR_SKIP.with(|m| m.borrow_mut().clear());
+            crate::avail::AR_ID.with(|m| m.borrow_mut().clear());
             let (mut gct_tried, mut gct_off) = (Vec::new(), false);
             let mut fb = if !self.m.far_data && std::env::var("NOFARBASE").is_err() { crate::opt::far_base_pick(&body) } else { None };
             // (not where a kept global is read more than the table)
@@ -7016,6 +7022,17 @@ impl<'a> Gen<'a> {
                 // (a value of locals with no register: worked out again at
                 // each use, the rest as before (NOARCSE))
                 if !no_ar && miss.iter().any(|t| &*t.borrow().name == ".ar") {
+                    // (only those missed, the others kept (NOARSKIP; gold
+                    // probe pa67 ag67_n4, ext bootloader.c write))
+                    let ids: Vec<Option<(u32, String)>> = miss.iter().filter(|t| &*t.borrow().name == ".ar").map(|t| crate::avail::AR_ID.with(|m| m.borrow().get(&crate::opt::vkey(t)).cloned())).collect();
+                    let fresh = ids.iter().all(|x| x.as_ref().map_or(false, |x| !crate::avail::AR_SKIP.with(|m| m.borrow().contains(x))));
+                    // (a few times at most: a form naming a temporary made
+                    // afresh each time never matches again)
+                    ar_tries += 1;
+                    if std::env::var("NOARSKIP").is_err() && self.level() == 1 && fresh && ar_tries <= 4 {
+                        crate::avail::AR_SKIP.with(|m| m.borrow_mut().extend(ids.into_iter().flatten()));
+                        continue;
+                    }
                     no_ar = true;
                     continue;
                 }
@@ -8331,6 +8348,8 @@ impl<'a> Gen<'a> {
             crate::opt::CV_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| unsafe { &***k }.borrow().name.as_ref() == ".cv").map(|(_, r)| *r).collect());
             if std::env::var("DBGNREGS").is_ok() { eprintln!("NREGS {:?}", self.reg_vars.iter().map(|(k, r)| (unsafe { &**k }.borrow().name.to_string(), *r)).collect::<Vec<_>>()); }
             crate::opt::NAMED_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| !unsafe { &***k }.borrow().name.starts_with(".cse")).map(|(_, r)| *r).collect());
+            // (the registers of named locals and parameters' stand-ins alone (NOVCALLSH))
+            crate::opt::SRC_REGS.with(|m| *m.borrow_mut() = self.reg_vars.iter().filter(|(k, _)| { let b = unsafe { &***k }.borrow(); !b.name.starts_with('.') || self.promoted.iter().any(|x| x.0 == **k) }).map(|(_, r)| *r).collect());
             crate::opt::LSPILL_BASE.with(|c| c.set(self.f.as_ref().map_or(0, |f| f.frame)));
             // (an unrolled while's count: its register busy to the end, so
             // no scratch word is put in it after the loop (NOUNRWBUSY))
@@ -11380,7 +11399,11 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                if *line != crate::opt::NOLINE {
+                // (an `&&` or `||` of constants only: no line of its own, as a
+                // constant test (NOKLOGLN; gold probe pa67 ag67_e e1, e4, ext
+                // DriverCanOpen))
+                let klog = std::env::var("NOKLOGLN").is_err() && self.level() >= 1 && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && const_logic(c);
+                if *line != crate::opt::NOLINE && !klog {
                     self.line(*line);
                     // (a shared lead test dropped: its line kept)
                     if crate::opt::LEAD_DUP.with(|m| m.borrow().contains(line)) {
@@ -19607,6 +19630,20 @@ impl<'a> Gen<'a> {
     }
 
     fn compare(&mut self, op: BinOp, a: &Expr, b: &Expr, when: bool, target: &str) {
+        // (optimized: a word equal or not to a known 0, the 0 left of it or
+        // re-typed (a global's stored 0 carried to its read): the word
+        // tested for zero (NOZLCMP; gold probe pa67 ag67_q q1-q5, ag67_r2
+        // r6, r7; not a relational test, r9, nor another constant, r8))
+        if self.level() >= 1 && std::env::var("NOZLCMP").is_err() && matches!(op, BinOp::Eq | BinOp::Ne) && a.ty.is_integer() && b.ty.is_integer() && a.ty.size(&self.m) == 2 && b.ty.size(&self.m) == 2 {
+            let z = |x: &Expr| const_of(strip_casts(x)) == Some(0) && strip_casts(x).ty.size(&self.m) <= 2;
+            let (p, q) = if z(a) && const_of(strip_casts(b)).is_none() { (b, a) } else { (a, b) };
+            if z(q) && const_of(strip_casts(p)).is_none() && (!std::ptr::eq(q, b) || !matches!(q.kind, ExprKind::Const(_))) {
+                let k = Expr { kind: ExprKind::Const(0), ty: p.ty.clone(), line: q.line };
+                let (p, k) = (p.clone(), k);
+                self.compare(op, &p, &k, when, target);
+                return;
+            }
+        }
         if self.level() >= 1 && a.ty.is_integer() && b.ty.is_integer() {
             let e = Expr { kind: ExprKind::Bin(op, Box::new(a.clone()), Box::new(b.clone())), ty: Ty::int(), line: a.line };
             let done = self.vol_order(&e, &mut |g, x| if let ExprKind::Bin(o, p, q) = &x.kind { g.compare(*o, p, q, when, target) });
@@ -21167,7 +21204,11 @@ impl<'a> Gen<'a> {
             // beep_start))
             let wc = std::env::var("NOCMPWC").is_err() && strip_casts(a).ty.size(&self.m) == 2 && (matches!(strip_casts(a).kind, ExprKind::Var(_))
                 // (a member too (NOCMPWCM; ext ip.c process_ip_in))
-                || self.level() == 0 && std::env::var("NOCMPWCM").is_err() && matches!(strip_casts(a).kind, ExprKind::Member(_, _, _, None)) && strip_casts(a).ty.is_integer() && strip_casts(a).ty.q & Q_VOLATILE == 0);
+                || self.level() == 0 && std::env::var("NOCMPWCM").is_err() && matches!(strip_casts(a).kind, ExprKind::Member(_, _, _, None)) && strip_casts(a).ty.is_integer() && strip_casts(a).ty.q & Q_VOLATILE == 0
+                // (or a word global so re-typed through its kept address, an
+                // enum against a call (NOEGCMP; gold probe pa67 ag67_g g1,
+                // ext DriverCanOpen `lastState != getState()`))
+                || std::env::var("NOEGCMP").is_err() && matches!(&a.kind, ExprKind::Cast(..)) && strip_casts(a).ty.q & Q_VOLATILE == 0 && matches!(&strip_casts(a).kind, ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g")));
             if let Some(m) = self.mem_operand(a).or_else(|| if wc { self.mem_operand(strip_casts(a)) } else { None }) {
                 self.ev(b);
                 self.emit("CMPW", &format!("A, {}", m.fmt()));
@@ -47785,6 +47826,16 @@ pub(crate) fn cond_implies(a: &Expr, b: &Expr) -> bool {
     };
     match (lower(a), lower(b)) {
         (Some((va, ka)), Some((vb, kb))) => va == vb && ka >= kb,
+        _ => false,
+    }
+}
+
+/// A test of constants only: `&&`, `||`, `!` and comparisons of constants.
+fn const_logic(e: &Expr) -> bool {
+    match &strip_casts(e).kind {
+        ExprKind::Const(_) => true,
+        ExprKind::Bin(BinOp::LAnd | BinOp::LOr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, x, y) => const_logic(x) && const_logic(y),
+        ExprKind::Un(UnOp::LNot, x) => const_logic(x),
         _ => false,
     }
 }
