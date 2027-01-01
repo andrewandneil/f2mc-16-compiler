@@ -6754,7 +6754,7 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::CT_LFR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -8032,6 +8032,35 @@ impl<'a> Gen<'a> {
         }
         let mut body: Vec<Line> = self.out.drain(body_start..).collect();
         crate::gsink::run(&mut body);
+        // (-O 1: a long just stored to its frame slot from A, a conditional
+        // branch, then read again for `SUBL A, #k`: A still holds it, not
+        // read (NOCTLSUB; ext timers.c decrement_timers, an unsigned long
+        // kept from the test and stepped down))
+        if self.level() == 1 && std::env::var("NOCTLSUB").is_err() {
+            let refd = |l: &str| body.iter().any(|x| matches!(x, Line::Br(_, _, t) if t == l) || matches!(x, Line::Ins(_, a) if a.contains(l)));
+            let ins: Vec<usize> = (0..body.len()).filter(|&i| !matches!(body[i], Line::Dbg(_))).filter(|&i| !matches!(&body[i], Line::Label(l) if !refd(l))).collect();
+            let mut rep: Vec<usize> = vec![];
+            for (n, &i0) in ins.iter().enumerate() {
+                let Line::Ins(o0, a0) = &body[i0] else { continue };
+                if o0 != "MOVL" || !a0.starts_with("@RW3+-") || !a0.ends_with(", A") {
+                    continue;
+                }
+                let slot = a0[..a0.len() - 3].to_string();
+                let mut m = n + 1;
+                if matches!(ins.get(m).map(|&x| &body[x]), Some(Line::Ins(o, a)) if o == "MOVL" && *a == format!("A, {}", slot)) {
+                    m += 1;
+                }
+                let Some(w) = ins.get(m..m + 3) else { continue };
+                let (Line::Br(b1, _, _), Line::Ins(o2, a2), Line::Ins(o3, a3)) = (&body[w[0]], &body[w[1]], &body[w[2]]) else { continue };
+                if b1 == "BRA" || b1.starts_with("JMP") || o2 != "MOVL" || *a2 != format!("A, {}", slot) || o3 != "SUBL" || !a3.starts_with("A, #") {
+                    continue;
+                }
+                rep.push(w[1]);
+            }
+            for i2 in rep.into_iter().rev() {
+                body.remove(i2);
+            }
+        }
         // (O1: the far table read through RL0)
         let mut fb_done = false;
         if let (Some(fsym), true) = (self.far_base.take(), self.level() >= 1) {
@@ -20550,6 +20579,25 @@ impl<'a> Gen<'a> {
                             self.unbump(2);
                             self.emit("CMPL", "A, RL0");
                             self.br(branch_op(op, uns), target);
+                            return;
+                        }
+                    }
+                }
+            }
+            // (a test's kept value set on the left, `(.ct = x) != NULL`, the
+            // right made of constants: compared with the kept value's own
+            // register pair (NOCMPLSETR; ext canOpenDriver.c
+            // receiveMsgHandler_ `CMPL A, RL0`))
+            if self.level() >= 1 && !self.value_cmp && std::env::var("NOCMPLSETR").is_err() {
+                if let ExprKind::Assign(None, t, _) = &strip_casts(a).kind {
+                    let mut novar = true;
+                    crate::ast::walk_expr(b, &mut |y| novar &= !matches!(y.kind, ExprKind::Var(_) | ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Deref(_) | ExprKind::Member(..)));
+                    if novar && matches!(&t.kind, ExprKind::Var(v) if &*v.borrow().name == ".ct") {
+                        if let Some(mt @ Mem::RvL(_)) = self.mem_operand(t) {
+                            self.ev(a);
+                            self.ev(b);
+                            self.emit("CMPL", &format!("A, {}", mt.fmt()));
+                            self.br(branch_op(swap(op), uns), target);
                             return;
                         }
                     }
@@ -48507,6 +48555,9 @@ fn mem_ref(e: &Expr) -> bool {
         // variable itself)
         ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g") && std::env::var("NOGREF").is_err() => false,
         ExprKind::Member(_, _, _, None) | ExprKind::Deref(_) | ExprKind::Call(..) => true,
+        // (a test's value kept, `(.ct = tb[i].v) != 0`: the read it keeps
+        // (NOMREFCT; ext timers.c decrement_timers at -O 3, gold's labels))
+        ExprKind::Assign(None, t, x) if std::env::var("NOMREFCT").is_err() && matches!(&t.kind, ExprKind::Var(v) if &*v.borrow().name == ".ct") => mem_ref(x),
         ExprKind::Bin(op, a, b) if !matches!(op, BinOp::LAnd | BinOp::LOr) => mem_ref(a) || mem_ref(b),
         ExprKind::Un(_, a) => mem_ref(a),
         _ => false,

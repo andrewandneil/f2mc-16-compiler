@@ -14058,7 +14058,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // getODentry, which makes no such product here yet))
     // (opt-in (CSERUN=1): it gets past the NOX45CALL guard and gains no ext
     // function; kept off by default for safety)
-    let cserun: std::collections::HashSet<VKey> = if std::env::var("CSERUN").is_ok() && std::env::var("NOCSERUN").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+    // (on again with the guard kept whole: RW4/RW5 only for one not live
+    // through a call at all (NOKPRUN; gold probes pa65 ag65_q q3, ext
+    // objacces.c getODentry))
+    let kprun_x45 = std::env::var("CSERUN").is_ok();
+    let cserun: std::collections::HashSet<VKey> = if (kprun_x45 || std::env::var("NOKPRUN").is_err()) && std::env::var("NOCSERUN").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
         live.iter().filter(|v| { let b = v.borrow(); &*b.name == ".cse" && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 }).map(|v| vkey(v)).filter(|k| {
             let at: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].uses.contains(k) || fl.nodes[i].defs.contains(k)).collect();
             let (Some(&f), Some(&l)) = (at.first(), at.last()) else { return false };
@@ -14079,6 +14083,21 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         let at: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].uses.contains(k) || fl.nodes[i].defs.contains(k)).collect();
         (at[0]..=*at.last().unwrap()).any(|i| fl.nodes[i].call)
     }).collect();
+    // (those whose run's first node sets them before anything else, `(.cse
+    // = s * 6, ...)`, the setting reading no other of them: live nowhere
+    // outside the run, which has no call, they are live through no call,
+    // whatever the flow's liveness says (it counts the read after the
+    // setting in the first node as a read on entry): RW4/RW5 allowed past
+    // the NOX45CALL guard for them alone (NOKPSET1; gold probe pa65 ag65_q2
+    // q1, ext objacces.c getODentry))
+    let cserun_set1: std::collections::HashSet<VKey> = if std::env::var("NOKPSET1").is_err() { cserun.iter().copied().filter(|k| !cserun_call.contains(k)).filter(|k| {
+        let Some(f) = (0..fl.nodes.len()).find(|&i| fl.nodes[i].uses.contains(k) || fl.nodes[i].defs.contains(k)) else { return false };
+        fl.nodes[f].expr.map_or(false, |e| {
+            let e: &Expr = unsafe { &*e };
+            let set = match &e.kind { ExprKind::Comma(a, _) => &**a, _ => e };
+            matches!(&set.kind, ExprKind::Assign(None, l, r) if matches!(&l.kind, ExprKind::Var(y) if vkey(y) == *k) && { let mut m = false; crate::ast::walk_expr(r, &mut |x| m |= matches!(&x.kind, ExprKind::Var(y) if vkey(y) == *k) || matches!(x.kind, ExprKind::Call(..))); !m })
+        })
+    }).collect() } else { Default::default() };
     let joinv_m: std::cell::RefCell<std::collections::HashMap<VKey, bool>> = Default::default();
     let joinv = |k: VKey| memo_b(&joinv_m, k, || (0..fl.nodes.len()).any(|i| jpreds[i] >= 2 && (fl.nodes[i].uses.contains(&k) || fl.live_out[i].contains(&k))));
     let tiedj = std::env::var("NOTIEDJ").is_err();
@@ -14561,8 +14580,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // first, ag48_d t1-t7, corpus kernel.c timer_tick))
         let xifl = |v: &VarRef| std::env::var("NOXIFCSB").is_err() && CSB_XIF.with(|m| m.borrow().contains(&vkey(v))) && !fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))));
         let csbif = |v: &VarRef| std::env::var("NOCSBIFE").is_err() && CSB_ELSE.with(|m| m.borrow().contains(&vkey(v))) && !xifl(v);
-        let la = hi && &*a.1.borrow().name == ".csb" && !csbif(a.1) || &*a.1.borrow().name == ".pa" || cserun.contains(&vkey(a.1)) && !b.1.borrow().name.starts_with('.');
-        let lb = hi && &*b.1.borrow().name == ".csb" && !csbif(b.1) || &*b.1.borrow().name == ".pa" || cserun.contains(&vkey(b.1)) && !a.1.borrow().name.starts_with('.');
+        // (not against a test's kept value: by weight, then the row first
+        // (NOCSBCTTIE; gold probe pa65 ag65_c c3, c4))
+        let csbct = |x: &VarRef, o: &VarRef| std::env::var("NOCSBCTTIE").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*x.borrow().name == ".csb" && &*o.borrow().name == ".ct";
+        let la = hi && &*a.1.borrow().name == ".csb" && !csbif(a.1) && !csbct(a.1, b.1) || &*a.1.borrow().name == ".pa" || cserun.contains(&vkey(a.1)) && !b.1.borrow().name.starts_with('.');
+        let lb = hi && &*b.1.borrow().name == ".csb" && !csbif(b.1) && !csbct(b.1, a.1) || &*b.1.borrow().name == ".pa" || cserun.contains(&vkey(b.1)) && !a.1.borrow().name.starts_with('.');
         let (efa, efb) = (csbif(a.1), csbif(b.1));
         let gf = std::env::var("NOGFIRST").is_err();
         // (a kept global's address used in a loop: first; so too a kept
@@ -14677,8 +14699,17 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a named far pointer likewise (NOFPLFIRST))
         let isl = |v: &VarRef| { let b = v.borrow(); b.ty.size(&Default::default()) == 4 && !b.ty.is_ptr() && !b.ty.is_float() && b.ty.as_base().is_some() || std::env::var("NOFPLFIRST").is_err() && b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 && !b.name.starts_with('.') };
         let lmin = std::env::var("LONGMIN").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(4);
-        let l4a = lf && isl(a.1) && w.get(&vkey(a.1)).copied().unwrap_or(0) >= lmin;
-        let l4b = lf && isl(b.1) && w.get(&vkey(b.1)).copied().unwrap_or(0) >= lmin;
+        // (not a test's kept long value read only in a loop: by its weight
+        // (NOCTLLOOP; gold probe pa65 ag65_c c4, ext timers.c
+        // decrement_timers: the row and the counter first, the value left
+        // in the frame))
+        let ctloop = |v: &VarRef| std::env::var("NOCTLLOOP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*v.borrow().name == ".ct" && fl.nodes.iter().all(|n| !(n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))) || n.depth >= 1) && ct_stepped(&fl, vkey(v));
+        // (a test's kept function pointer (NOKFNPTR): first whatever it
+        // weighs (NOKFNFIRST; ext canOpenDriver.c receiveMsgHandler_: RL0,
+        // the stand-in of `m` then RW2))
+        let kfn = |v: &VarRef| std::env::var("NOKFNFIRST").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && &*v.borrow().name == ".ct" && { let b = v.borrow(); b.ty.is_ptr() && b.ty.pointee().map_or(false, |t| t.is_func()) };
+        let l4a = lf && isl(a.1) && w.get(&vkey(a.1)).copied().unwrap_or(0) >= lmin && !ctloop(a.1) || kfn(a.1);
+        let l4b = lf && isl(b.1) && w.get(&vkey(b.1)).copied().unwrap_or(0) >= lmin && !ctloop(b.1) || kfn(b.1);
         let cta = l4a && &*a.1.borrow().name == ".ct";
         let ctb = l4b && &*b.1.borrow().name == ".ct";
         // (at equal weight, no calls: a stepped pointer stand-in after)
@@ -14847,6 +14878,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
             wb.cmp(&wa)
         }).then_with(|| {
+            // (at equal weight: a kept row of cse_block's before a test's kept
+            // value (NOCSBCTTIE; gold probe pa65 ag65_c c3))
+            if std::env::var("NOCSBCTTIE").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+                let nm = |v: &VarRef, n: &str| &*v.borrow().name == n;
+                if nm(a.1, ".csb") && nm(b.1, ".ct") { return std::cmp::Ordering::Less; }
+                if nm(a.1, ".ct") && nm(b.1, ".csb") { return std::cmp::Ordering::Greater; }
+            }
+            std::cmp::Ordering::Equal
+        }).then_with(|| {
             // (at equal weight, with calls: of two parameters' stand-ins over
             // them, a pointer after (NOPSTIEPTR; mod i2c_write))
             let pp = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v));
@@ -14967,6 +15007,20 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             if at > first { let x = order.remove(at); order.insert(first, x); }
         }
     }
+    // (a test's kept long value read only in a loop, no register for it:
+    // in the frame (NOCTLFR; gold probe pa65 ag65_c c4, ext timers.c
+    // decrement_timers: `MOVL @RW3+-4, A`))
+    CT_LFR.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        if std::env::var("NOCTLFR").is_err() && std::env::var("NOCTLLOOP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+            for (_, v) in &order {
+                if &*v.borrow().name == ".ct" && v.borrow().ty.size(&Default::default()) == 4 && v.borrow().ty.is_integer() && fl.nodes.iter().all(|n| !(n.uses.contains(&vkey(v)) || n.defs.contains(&vkey(v))) || n.depth >= 1) && ct_stepped(&fl, vkey(v)) {
+                    m.insert(vkey(v));
+                }
+            }
+        }
+    });
     if std::env::var("DBGORD").is_ok() {
         for (_, v) in &order { eprintln!("ORD {}@{} id={} w={} given={:?}", v.borrow().name, v.borrow().line, v.borrow().id, w.get(&vkey(v)).copied().unwrap_or(0), given.get(&vkey(v))); }
     }
@@ -15569,7 +15623,25 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             let clash = clash || std::env::var("NOLINTRA").is_err() && fl.nodes.iter().any(|n| n.defs.contains(&k) && n.expr.map_or(false, |e| {
                 let e: &Expr = unsafe { &*e };
                 !matches!(&e.kind, ExprKind::Assign(None, l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k))
-            }) && out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && *o != k && n.uses.contains(o)));
+            }) && out.iter().any(|(o, rr)| (*rr <= 1 || longs.contains(o) && *rr == 0) && *o != k && n.uses.contains(o)
+                // (not one read only inside the value set, live no further:
+                // read before the setting (NORHSONLY; gold probe pa65
+                // ag65_f2, ext canOpenDriver.c receiveMsgHandler_, `fc`
+                // in RW0 and the function pointer kept in RL0))
+                && !(std::env::var("NORHSONLY").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && {
+                    let i = fl.nodes.iter().position(|x| std::ptr::eq(x, n)).unwrap_or(usize::MAX);
+                    let e: &Expr = unsafe { &*n.expr.unwrap() };
+                    let cnt = |x: &Expr| { let mut c = 0usize; crate::ast::walk_expr(x, &mut |y| c += matches!(&y.kind, ExprKind::Var(w) if vkey(w) == *o) as usize); c };
+                    let mut inrhs = 0usize;
+                    let mut sets = 0usize;
+                    let mut wro = false;
+                    crate::ast::walk_expr(e, &mut |y| match &y.kind {
+                        ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k) => { sets += 1; inrhs += cnt(r); }
+                        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == *o) => wro = true,
+                        _ => {}
+                    });
+                    i < fl.nodes.len() && sets == 1 && !wro && inrhs > 0 && inrhs == cnt(e) && !fl.live_out[i].contains(o) && !n.defs.contains(o)
+                })));
             // (a pointer parameter's stand-in in RW0/RW1, set on entry: not
             // shared (NOLPSTAND; gold probe gl111 s1, ext bootloader
             // ServiceBootloadCan))
@@ -16124,7 +16196,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (never RW4/RW5 for a value live across a call: a call keeps
             // neither (NOX45CALL; wrong code before, master too: a row's
             // scaled index kept in RW4 over `r = snd(31)`, probe l77h k1))
-            if (*r == 4 || *r == 5) && across_thru.contains(&k) && !(cserun.contains(&k) && !cserun_call.contains(&k)) && std::env::var("NOX45CALL").is_err() {
+            if (*r == 4 || *r == 5) && across_thru.contains(&k) && !(kprun_x45 && cserun.contains(&k) && !cserun_call.contains(&k)) && !cserun_set1.contains(&k) && std::env::var("NOX45CALL").is_err() {
                 continue;
             }
             if l012 && *r > 2 && !cserun.contains(&k) && !(*r == 7 && lhuse.contains(&k)) && !csb_tc && !kd7 && !cla67 && !v.borrow().name.starts_with(".km") && !(&*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err()) && !(std::env::var("NOCSB67").is_err() && &*v.borrow().name == ".csb" && across_call.contains(&k) && { let f = fl.nodes.iter().position(|n| n.defs.contains(&k) || n.uses.contains(&k)); let l = fl.nodes.iter().rposition(|n| n.defs.contains(&k) || n.uses.contains(&k)); matches!((f, l), (Some(f), Some(l)) if (f..l).any(|i| fl.nodes[i].call)) }) {
@@ -21161,6 +21233,36 @@ pub(crate) fn set_flow(e: &Expr, tk: VKey, s: bool, bad: &mut bool) -> (bool, bo
     }
 }
 
+/// An if's test behind leading settings of kept scaled indexes
+/// (`(.cse = i * 12, t)` gives t; cse_block's `.csb` too), casts
+/// stripped (NOCTCOMMA).
+// (a test's kept value stepped and stored back, `x = .ct - 1` to
+// memory: not one only read, `min = .ct` (NOCTLSTEP; corpus tmo_add, a
+// long kept in a loop for a variable's new value: RL0))
+fn ct_stepped(fl: &Flow, k: VKey) -> bool {
+    std::env::var("NOCTLSTEP").is_ok() || fl.nodes.iter().any(|n| n.uses.contains(&k) && n.expr.map_or(false, |e| {
+        let e: &Expr = unsafe { &*e };
+        let mut h = false;
+        crate::ast::walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind {
+            h |= !matches!(strip_casts(l).kind, ExprKind::Var(_)) && matches!(&strip_casts(r).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, x, c) if matches!(&strip_casts(x).kind, ExprKind::Var(w) if vkey(w) == k) && matches!(strip_casts(c).kind, ExprKind::Const(_)));
+        });
+        h
+    }))
+}
+pub(crate) fn ct_peel(e: &Expr) -> &Expr {
+    let mut x = strip_casts(e);
+    if std::env::var("NOCTCOMMA").is_ok() {
+        return x;
+    }
+    while let ExprKind::Comma(l, r) = &x.kind {
+        if !matches!(&l.kind, ExprKind::Assign(None, t, _) if matches!(&t.kind, ExprKind::Var(v) if v.borrow().name.starts_with(".cse") || &*v.borrow().name == ".csb")) {
+            break;
+        }
+        x = strip_casts(r);
+    }
+    x
+}
+
 /// The first `pred` node of `e` (in walk order): read wherever `e` is
 /// true (`pos` Some(true)), false (Some(false)) or at all (None)? None
 /// when `e` holds none. A set put there reaches a later use.
@@ -21495,7 +21597,51 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
     let scloop = OPT_LEVEL.with(|l| l.get()) >= 4 && std::env::var("NOSCLOOP").is_err() && !SCLOOP_NO.with(|c| c.get());
     // (each key's finds: the expression and the loops it is in)
     let mut n: Vec<((VKey, i64, bool), Vec<(Expr, Vec<usize>)>)> = vec![];
+    // (each find's place: only where a `&&`, `||` or `?:` before it decides
+    // (NOSCCOND))
+    let mut ncond: Vec<((VKey, i64, bool), Vec<bool>)> = vec![];
+    let sccond = std::env::var("NOSCCOND").is_err();
+    fn cond_walk(x: &Expr, cond: bool, key_of: &dyn Fn(&Expr) -> Option<(VKey, i64, bool)>, written: &std::collections::HashSet<VKey>, out: &mut Vec<((VKey, i64, bool), bool)>) {
+        if let Some(k) = key_of(x) {
+            if !written.contains(&k.0) {
+                out.push((k, cond));
+                return;
+            }
+        }
+        match &x.kind {
+            ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) => {
+                cond_walk(a, cond, key_of, written, out);
+                cond_walk(b, true, key_of, written, out);
+            }
+            ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+                cond_walk(a, cond, key_of, written, out);
+                cond_walk(b, cond, key_of, written, out);
+            }
+            ExprKind::Cond(a, b, c) => {
+                cond_walk(a, cond, key_of, written, out);
+                cond_walk(b, true, key_of, written, out);
+                cond_walk(c, true, key_of, written, out);
+            }
+            ExprKind::Un(_, y) | ExprKind::IncDec(_, _, y) | ExprKind::Cast(y, _) | ExprKind::Deref(y) | ExprKind::Addr(y) | ExprKind::Member(y, ..) => cond_walk(y, cond, key_of, written, out),
+            ExprKind::Call(g, args) => {
+                cond_walk(g, cond, key_of, written, out);
+                args.iter().for_each(|a| cond_walk(a, cond, key_of, written, out));
+            }
+            ExprKind::Builtin(_, args) => args.iter().for_each(|a| cond_walk(a, cond, key_of, written, out)),
+            _ => {}
+        }
+    }
     stmt_exprs_loops_mut(body, &mut vec![], &mut 0, &mut |e, path| {
+        if sccond {
+            let mut cs = vec![];
+            cond_walk(e, false, &key_of, &written, &mut cs);
+            for (k, c) in cs {
+                match ncond.iter_mut().find(|y| y.0 == k) {
+                    Some(y) => y.1.push(c),
+                    None => ncond.push((k, vec![c])),
+                }
+            }
+        }
         walk_mut(e, &mut |x| {
             if let Some(k) = key_of(x) {
                 if !written.contains(&k.0) {
@@ -21520,6 +21666,20 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
     let mut groups: Vec<((VKey, i64, bool), Vec<usize>, Expr, usize)> = vec![];
     for (k, f) in &n {
         if !scloop {
+            // (finds made only where a `&&`, `||` or `?:` decides, before any
+            // made always: left as they are, the value kept from the first
+            // made always (NOSCCOND; gold probe pa65 ag65_q2 q1, ext
+            // objacces.c getODentry: `if (chk && (t->ps[s].acc == WO))`
+            // then `*pp = t->ps[s].obj; *psz = t->ps[s].size;`))
+            let cf: Vec<bool> = ncond.iter().find(|y| y.0 == *k).map(|y| y.1.clone()).unwrap_or_default();
+            if sccond && cf.len() == f.len() {
+                if let Some(u) = cf.iter().position(|c| !*c) {
+                    if u > 0 {
+                        groups.push((*k, (u..f.len()).collect(), f[u].0.clone(), f.len()));
+                        continue;
+                    }
+                }
+            }
             groups.push((*k, (0..f.len()).collect(), f[0].0.clone(), f.len()));
             continue;
         }
@@ -25597,6 +25757,23 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                     // (else the then arm's leading statements)
                     let mut chain = false;
                     crate::ast::walk_expr(c, &mut |y| chain |= matches!(y.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Cond(..)));
+                    // (a chain of `&&` or `||` in a loop whose first test
+                    // reads the row: kept from there as well (NOCSBCHAIN;
+                    // gold probe pa65 ag65_c c2-c4, c7, c9, ext timers.c
+                    // decrement_timers))
+                    if chain && std::env::var("NOCSBCHAIN").is_err() && CSB_LOOPS.with(|l| !l.borrow().is_empty()) {
+                        let mut cond = false;
+                        crate::ast::walk_expr(c, &mut |y| cond |= matches!(y.kind, ExprKind::Cond(..)));
+                        let mut lead: &Expr = strip_casts(c);
+                        while let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, _) = &lead.kind {
+                            lead = strip_casts(l);
+                        }
+                        let mut hit = false;
+                        crate::ast::walk_expr(lead, &mut |y| hit |= key_of(y).is_some());
+                        if !cond && hit {
+                            chain = false;
+                        }
+                    }
                     if !done && !chain && std::env::var("NOCSBIFT").is_err() {
                         if if_row(c, a, out, true) {
                             // (both arms left by a jump, the index read in
@@ -25734,7 +25911,10 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         // (one in a loop is enough (NOCSBIFT1L; gold probe cs2 f2, f5))
         let in_loop = std::env::var("NOCSBIFT1L").is_err() && CSB_LOOPS.with(|l| !l.borrow().is_empty()) && jump_free;
         // (and the arm storing to the row, not reading it (mod tmo_add))
-        let in_loop = in_loop && arms.len() == 1 && matches!(&arms[0].kind, ExprKind::Assign(_, l, _) if { let mut n = 0; crate::ast::walk_expr(l, &mut |y| n += (key_of(y) == Some(k)) as usize); n > 0 });
+        // (or stepping it, `tb[i].v--` (NOCSBSTEP; gold probe pa65 ag65_c
+        // c3, c4, ext timers.c decrement_timers))
+        let in_loop = in_loop && arms.len() == 1 && (matches!(&arms[0].kind, ExprKind::Assign(_, l, _) if { let mut n = 0; crate::ast::walk_expr(l, &mut |y| n += (key_of(y) == Some(k)) as usize); n > 0 })
+            || std::env::var("NOCSBSTEP").is_err() && matches!(&arms[0].kind, ExprKind::IncDec(_, _, l) if { let mut n = 0; crate::ast::walk_expr(l, &mut |y| n += (key_of(y) == Some(k)) as usize); n > 0 }));
         if arms.is_empty() || multi && arms.len() < 2 && !in_loop && !nested && std::env::var("NOCSBIFT1").is_err() {
             return false;
         }
@@ -30717,6 +30897,14 @@ pub fn cse_ifexitval(body: &mut Stmt) -> Vec<VarRef> {
 }
 
 thread_local! {
+    /// cse_iftest: how many loops it is in (NOCTLNEG)
+    static CT_INLOOP: std::cell::Cell<u32> = std::cell::Cell::new(0);
+    /// a test's kept long values read only in a loop, which may go in the
+    /// frame (NOCTLFR)
+    pub static CT_LFR: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+}
+
+thread_local! {
     /// cse_iftest run early for its compared elements alone (IFMK)
     static IFMK_ONLY: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
@@ -30740,6 +30928,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         return out;
     }
     crate::avail::gelp_load(body);
+    if !IFMK_ONLY.with(|c| c.get()) {
+        out.extend(ct_fnptr(body));
+    }
     fn cand(x: &Expr) -> bool {
         if x.ty.q & (Q_VOLATILE | Q_IO) != 0 || !x.ty.is_integer() || x.ty.size(&Default::default()) > 2 {
             return false;
@@ -30845,7 +31036,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                         Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))),
                         s => Some(s),
                     };
-                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..)) || std::env::var("NOCSEIFWC").is_err() && matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..)) || std::env::var("NOCSEIFTINC").is_err() && matches!(&e.kind, ExprKind::IncDec(..)) && !(std::env::var("NOCSEIFTBF").is_err() && matches!(strip_casts(c).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && { let mut b = false; crate::ast::walk_expr(e, &mut |x| b |= matches!(x.kind, ExprKind::Member(_, _, _, Some(_)))); b })) {
+                    if matches!(first, Some(Stmt::Expr(e)) if matches!(&e.kind, ExprKind::Assign(None, ..)) || std::env::var("NOCSEIFWC").is_err() && matches!(&e.kind, ExprKind::Assign(Some(BinOp::Add | BinOp::Sub), ..)) || std::env::var("NOCSEIFTINC").is_err() && matches!(&e.kind, ExprKind::IncDec(..)) && !(std::env::var("NOCSEIFTBF").is_err() && matches!(ct_peel(c).kind, ExprKind::Bin(BinOp::Eq | BinOp::Ne, ..)) && { let mut b = false; crate::ast::walk_expr(e, &mut |x| b |= matches!(x.kind, ExprKind::Member(_, _, _, Some(_)))); b })) {
                         let n = out.len();
                         try_else_step(c, a, out, true);
                         if out.len() > n {
@@ -30864,7 +31055,9 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 if let Some(st) = st {
                     try_for_step(st, b, out);
                 }
-                go(b, out)
+                CT_INLOOP.with(|c| c.set(c.get() + 1));
+                go(b, out);
+                CT_INLOOP.with(|c| c.set(c.get() - 1));
             }
             // (a while's test read by its body's first statement, a step
             // of a word reached through a member or a pointer: kept from
@@ -30882,9 +31075,16 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                     try_else_step(c, b, out, true);
                     let _ = n;
                 }
-                go(b, out)
+                CT_INLOOP.with(|c| c.set(c.get() + 1));
+                go(b, out);
+                CT_INLOOP.with(|c| c.set(c.get() - 1));
             }
-            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) => {
+                CT_INLOOP.with(|c| c.set(c.get() + 1));
+                go(b, out);
+                CT_INLOOP.with(|c| c.set(c.get() - 1));
+            }
+            Stmt::Switch(_, b, _) => go(b, out),
             _ => {}
         }
     }
@@ -31461,7 +31661,25 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             // to a volatile object (NOIFPVOL; gold probes pa10 tm/ag10_x,
             // ag10_z0-z5, ag10_w1; ext Timer.c TimerService))
             && !(std::env::var("NOIFPVOL").is_err() && crate::avail::ptr_vol() && crate::avail::by_pointer(f));
-        let f = match &strip_casts(c).kind {
+        // (the test behind a kept scaled index's setting, `(.cse = i *
+        // 12, tb[.cse].a != 0)`: the same (NOCTCOMMA; gold probe pa65
+        // ag65_a a3, a5, a9; ext timers.c decrement_timers))
+        let mut cc: Expr = ct_peel(c).clone();
+        // (a then arm after a plain `&&` chain: the last test's, read
+        // whenever the chain holds (NOCTLAND; gold probe pa65 ag65_a a5,
+        // ext timers.c decrement_timers))
+        if then && std::env::var("NOCTLAND").is_err() && matches!(cc.kind, ExprKind::Bin(BinOp::LAnd, ..)) {
+            let mut bad = false;
+            crate::ast::walk_expr(&cc, &mut |x| bad |= matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Bin(BinOp::LOr, ..) | ExprKind::Cond(..) | ExprKind::Comma(..)) || x.ty.q & (Q_VOLATILE | Q_IO) != 0);
+            if bad {
+                return;
+            }
+            while let ExprKind::Bin(BinOp::LAnd, _, r) = &cc.kind {
+                let r = strip_casts(r).clone();
+                cc = r;
+            }
+        }
+        let f = match &cc.kind {
             ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, l, r) => {
                 let f = strip_casts(l).clone();
                 if const_val(strip_casts(r)).is_none() {
@@ -31473,7 +31691,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 }
                 f
             }
-            _ if wm(strip_casts(c)) => strip_casts(c).clone(),
+            _ if wm(&cc) => cc.clone(),
             _ => return,
         };
         let wmf = wm(&f);
@@ -31493,7 +31711,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             s => Some(s),
         };
         // (an else-if testing it again: that test reads the value kept)
-        let rel = matches!(&strip_casts(c).kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) | ExprKind::Assign(..));
+        let rel = matches!(&cc.kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) | ExprKind::Assign(..));
         if wmf && matches!(first, Some(Stmt::If(..))) {
             return;
         }
@@ -31716,8 +31934,16 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         let long = f.ty.size(&Model::default()) == 4;
         let it = if long { ty.clone() } else { Ty::int() };
         let tv_int = if long { Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line } } else { Expr { kind: ExprKind::Cast(Box::new(Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line }), true), ty: it.clone(), line } };
-        let k = Expr { kind: ExprKind::Const(step.abs()), ty: it.clone(), line };
-        let sum = Expr { kind: ExprKind::Bin(if step > 0 { BinOp::Add } else { BinOp::Sub }, Box::new(tv_int), Box::new(k)), ty: it.clone(), line };
+        // (in a loop, a step down: the value plus the negative constant
+        // (NOCTLNEG; gold probe pa65 ag65_c c3 `ADDW A, #-1`, c4 `MOVX A,
+        // #-1`, `EXTW`, `ADDL A, @RW3+-4`; outside loops ag65_a a5 `MOVN A,
+        // #1`, `SUBW A`))
+        // (a signed `--` only: `x -= 5` stays, ext pop3_client.c
+        // pop3c_eventlistener; an unsigned long's `SUBL A, #1`, ext
+        // timers.c decrement_timers, gold probe pa65 ag65_d d1, d2)
+        let lneg = step < 0 && std::env::var("NOCTLNEG").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && CT_INLOOP.with(|c| c.get()) > 0 && matches!(e1.kind, ExprKind::IncDec(..)) && ty.is_signed();
+        let k = Expr { kind: ExprKind::Const(if lneg { step } else { step.abs() }), ty: it.clone(), line };
+        let sum = Expr { kind: ExprKind::Bin(if step > 0 || lneg { BinOp::Add } else { BinOp::Sub }, Box::new(tv_int), Box::new(k)), ty: it.clone(), line };
         let rhs = Expr { kind: ExprKind::Cast(Box::new(sum), true), ty: f.ty.clone(), line };
         *e1 = Expr { kind: ExprKind::Assign(None, Box::new(f.clone()), Box::new(rhs)), ty: f.ty.clone(), line };
         if wmf {
@@ -31944,6 +32170,125 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     go(body, &mut out);
+    out
+}
+
+/// `if (t[i].f != 0) t[i].f(x);`, `if (p->f) p->f(x);`: the function
+/// pointer read by the test kept for the then arm's first statement, a call
+/// through it (NOKFNPTR; gold probe pa65 ag65_a a1, a6, ext
+/// canOpenDriver.c receiveMsgHandler). A kept scaled index it leaves read
+/// once is made in place again.
+fn ct_fnptr(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    if std::env::var("NOKFNPTR").is_ok() || OPT_LEVEL.with(|l| l.get()) < 1 {
+        return out;
+    }
+    fn pure(e: &Expr) -> bool {
+        let mut bad = false;
+        crate::ast::walk_expr(e, &mut |x| bad |= matches!(x.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Builtin(..)) || x.ty.q & (Q_VOLATILE | Q_IO) != 0);
+        !bad
+    }
+    fn go(s: &mut Stmt, out: &mut Vec<VarRef>, cses: &mut Vec<VKey>) {
+        match s {
+            Stmt::Block(v, ..) => v.iter_mut().for_each(|x| go(x, out, cses)),
+            Stmt::If(c, a, b, _) => {
+                if b.is_none() {
+                    try_one(c, a, out, cses);
+                }
+                go(a, out, cses);
+                if let Some(b) = b {
+                    go(b, out, cses);
+                }
+            }
+            Stmt::For(_, _, _, b, ..) | Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::Switch(_, b, _) => go(b, out, cses),
+            _ => {}
+        }
+    }
+    fn try_one(c: &mut Expr, a: &mut Stmt, out: &mut Vec<VarRef>, cses: &mut Vec<VKey>) {
+        let cc = ct_peel(c).clone();
+        let x = match &cc.kind {
+            ExprKind::Bin(BinOp::Ne, l, r) if const_val(strip_casts(r)) == Some(0) => strip_casts(l).clone(),
+            _ => cc.clone(),
+        };
+        let fp = x.ty.is_ptr() && x.ty.pointee().map_or(false, |t| t.is_func()) && x.ty.q & (Q_VOLATILE | Q_IO) == 0;
+        if !fp || !matches!(x.kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) || !pure(&x) || !pure(&cc) {
+            return;
+        }
+        let key = sx(&x);
+        let first = match &mut *a {
+            Stmt::Block(v, ..) => v.iter_mut().find(|y| !matches!(y, Stmt::Empty(_))),
+            s => Some(s),
+        };
+        let Some(Stmt::Expr(e1)) = first else { return };
+        let ExprKind::Call(g, args) = &mut e1.kind else { return };
+        if sx(strip_casts(g)) != key || !args.iter().all(pure) {
+            return;
+        }
+        let ty = x.ty.unqual();
+        let tv: VarRef = crate::ast::newvar(Var { name: ".ct".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
+        let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: x.line };
+        let mut done = false;
+        walk_mut(c, &mut |y| {
+            if !done && sx(y) == key {
+                let line = y.line;
+                *y = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(y.clone())), ty: y.ty.clone(), line };
+                done = true;
+                return true;
+            }
+            false
+        });
+        if !done {
+            return;
+        }
+        let line = g.line;
+        **g = tvar.clone();
+        g.line = line;
+        crate::ast::walk_expr(&x, &mut |y| if let ExprKind::Var(t) = &y.kind { if &*t.borrow().name == ".cse" && !cses.contains(&vkey(t)) { cses.push(vkey(t)); } });
+        out.push(tv);
+    }
+    let mut cses = vec![];
+    go(body, &mut out, &mut cses);
+    // (a kept scaled index now read once: made in place)
+    for t in cses {
+        if count_var(body, t) != 2 {
+            continue;
+        }
+        let mut val: Option<Expr> = None;
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::Comma(l, _) = &y.kind { if let ExprKind::Assign(None, lv, r) = &l.kind { if matches!(&lv.kind, ExprKind::Var(v) if vkey(v) == t) && val.is_none() { val = Some((**r).clone()); } } }));
+        let Some(val) = val else { continue };
+        stmt_exprs_mut(body, &mut |e| {
+            walk_mut(e, &mut |y| {
+                if let ExprKind::Comma(l, r) = &y.kind {
+                    if matches!(&l.kind, ExprKind::Assign(None, lv, _) if matches!(&lv.kind, ExprKind::Var(v) if vkey(v) == t)) {
+                        *y = (**r).clone();
+                    }
+                }
+                // (a row member's offset folded into it (CSEFLD): put back)
+                if let (ExprKind::Member(b, _, off, None), ExprKind::Bin(BinOp::Add, sc, k)) = (&mut y.kind, &val.kind) {
+                    if *off == 0 {
+                        if let (ExprKind::Deref(p), Some(k)) = (&mut b.kind, const_val(strip_casts(k))) {
+                            if let ExprKind::Bin(BinOp::Add, _, q) = &mut p.kind {
+                                if matches!(&q.kind, ExprKind::Var(v) if vkey(v) == t) && k > 0 {
+                                    let line = q.line;
+                                    **q = (**sc).clone();
+                                    q.line = line;
+                                    *off = k as u32;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches!(&y.kind, ExprKind::Var(v) if vkey(v) == t) {
+                    let line = y.line;
+                    *y = val.clone();
+                    y.line = line;
+                    return true;
+                }
+                false
+            })
+        });
+    }
     out
 }
 

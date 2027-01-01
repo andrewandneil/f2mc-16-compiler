@@ -7428,3 +7428,51 @@ lines inside CSE-heavy functions (agent 65's area). readNetworkDict
 `@RW1+_readNetworkDictWaited`; not done. Agent 62's widening items not
 started. Gold drops a repeated identical store (`a[0] = b; a[0] = b;`),
 which spoilt probes ag66_v.
+## -O 1 values kept across an if's test and its arm: a run's product, a loop's row, a called function pointer (2027-01-01, agent 65)
+Gold probes pa65 ag65_a-ag65_f, ag65_q, ag65_q2 (copy of ag63_q).
+- NOKPRUN, NOKPSET1 (opt.rs allocate_w0): cserun is on again. Only a key
+  whose first node is the value's own setting `(.cse = rhs, ..)` and reads
+  neither the key nor a call (NOKPSET1) is let past the NOX45CALL guard.
+  That guard is not weakened for any other value (ag65_q q1-q3, ag65_q2;
+  ext objacces.c getODentry: the byte parameter's copy in RW2, the product
+  in RW4). CSERUN=1 keeps the old wider opt-in.
+- NOSCCOND (cse_scaled): a scaled index's finds that lie only under
+  `&&`/`||`/`?:` right operands, ahead of the first unconditional one, are
+  left out of the function-wide group (getODentry).
+- NOCTCOMMA, NOCTLAND (try_else_step): the kept test value is found past a
+  leading `.cse`/`.csb` setting and, in a pure `&&` chain, in its rightmost
+  conjunct (ag65_a a2, a3, a5, a9). NOMREFCT (codegen mem_ref) looks
+  through the `.ct` setting, so the -O 3 labels stay as they were.
+- NOCSBCHAIN, NOCSBSTEP (cse_block): in a loop, a row `i * size` read by
+  the first test of an `&&`/`||` chain is kept over the test and the arm,
+  and an arm that steps the element counts (ag65_c c2-c4, c7, c9).
+- NOCTLLOOP, NOCTLFR, NOCTLSTEP: a long `.ct` that is stepped and stored
+  back, used only in a loop, is ranked by weight and is left in the frame
+  when no pair is free. It gets `MOVL @RW3+-4, A` as in gold (c4; ext
+  timers.c decrement_timers). NOCTLSTEP: one only read, `min = .ct`,
+  keeps RL0 (corpus tmo_add, rds_pi_fast_match).
+- NOCSBCTTIE: at equal weight a `.csb` goes before a `.ct`.
+- NOCTLNEG: in a loop, a signed step is added as a negative constant,
+  `ADDW A, #-1` or `MOVX A, #-1; EXTW; ADDL` (ag65_d d1, d2). Unsigned
+  stays SUBL. NOCTLSUB (codegen, after gsink): the reload of a frame
+  `.ct` before `SUBL A, #k` is dropped.
+- NOKFNPTR (opt.rs ct_fnptr), NOKFNFIRST, NORHSONLY, NOCMPLSETR: `if
+  (p[i].f != NULL) p[i].f(..)` keeps the pointer from the test as the
+  callee (ag65_f f1-f3). It ranks first and takes RL0. It is not made to
+  clash with an index read only inside its own setting and dead after
+  (NORHSONLY, the NOLINTRA exception). The test compares against that
+  pair, `CMPL A, RL0` (NOCMPLSETR). Applies from -O 1 up.
+Gains on ext (base f9651f7): -O 1 650 -> 651, -O 3 588 -> 589, -O 4 548
+-> 549, -K SIZE 613 -> 614, -K SPEED 548 -> 549
+(canOpenDriver.c receiveMsgHandler_), no losses. Nearer but not exact:
+getODentry (6 -> 2 lines: the next function's parameter line),
+resetSDOline (64 -> 46), decrement_timers (46 -> 24), receiveMsgHandler
+(45 -> 36).
+Open: a byte counter in a loop gets RW1 and the row RW0 in gold, the
+other way round in ours (d1, d3, decrement_timers). A long or byte member
+at a nonzero offset in a loop is reached by `MOVEA RW4, @RWn+sym;
+@RW4+off` in gold (c4, c9, d3). In a for loop whose body ends with
+`if (A && B)`, B an element read, gold numbers one label more before the
+exit label (ag65_e e2, e3). In SendFifoCanMsg gold has `nCAN * 2` in RW4
+for one test, the volatile read in RW5, and `MOVW A, #LI_2; ADDW A, RW4;
+MOV A, @A`.
