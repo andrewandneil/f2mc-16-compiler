@@ -6789,6 +6789,10 @@ impl<'a> Gen<'a> {
                 if self.loops_late() {
                     tmps.extend(crate::opt::cse_lsplit(&mut b2));
                 }
+                // (in a loop, an element's `- k` as `+ -k` (NOLPADDNEG))
+                if self.level() >= 1 {
+                    crate::opt::loop_addneg(&mut b2);
+                }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 crate::opt::IXGA.with(|m| m.borrow_mut().clear());
                 crate::opt::IXGA_R.with(|m| m.borrow_mut().clear());
@@ -31424,7 +31428,12 @@ impl<'a> Gen<'a> {
     }
 
     fn cseb_store(&mut self, l: &Expr, r: &Expr) -> Option<Mem> {
-        if self.level() == 0 || crate::opt::CSEB_USES.with(|m| m.borrow().is_empty()) {
+        // (-O 1, a kept row `.cse` given RW4/RW5 (NOCSELHLEAF's, NOCSELH45's):
+        // stored through as a block's row is, the symbol added through A
+        // (NOCSEHI4; gold probe pa72 ag72_r r7, ext sdo.c resetSDOline))
+        // (not with the other of RW4/RW5 a local's: corpus ser_load)
+        let hi4 = |g: &mut Self, v: &VarRef, ov: &Expr| std::env::var("NOCSEHI4").is_err() && g.level() == 1 && v.borrow().name.starts_with(".cse") && match g.mem_operand(ov) { Some(Mem::Rv(t @ (4 | 5))) => !g.reg_vars.values().any(|r| *r == (t ^ 1)), _ => false };
+        if self.level() == 0 || crate::opt::CSEB_USES.with(|m| m.borrow().is_empty()) && std::env::var("NOCSEHI4").is_ok() {
             return None;
         }
         if l.ty.size(&self.m) > if std::env::var("NOCSBL").is_ok() { 2 } else { 4 } || l.ty.is_struct() || l.ty.is_float() {
@@ -31433,7 +31442,7 @@ impl<'a> Gen<'a> {
         let (sym, o, d) = self.sym_offset(l)?;
         let ov = strip_casts(o);
         let ExprKind::Var(v) = &ov.kind else { return None };
-        if !crate::opt::CSEB_USES.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) {
+        if !crate::opt::CSEB_USES.with(|m| m.borrow().contains_key(&std::rc::Rc::as_ptr(v))) && !hi4(self, v, ov) {
             return None;
         }
         let Some(Mem::Rv(t)) = self.mem_operand(ov) else { return None };

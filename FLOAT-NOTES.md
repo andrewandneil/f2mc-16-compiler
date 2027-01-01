@@ -7707,3 +7707,61 @@ is label-only, from an extra label in the earlier _write_MHX_com_R.
 q6, q7, ag70_r r4). bufsearch step layout, the write hoist and RL2,
 ag58_d d4 (allocator) and the struct-parameter element folding
 (ag70_u: no ext function at -O 1 uses it) are still open.
+## -O 1 loop decrements as `+= -k`, a leaf's hoisted row in RW4, a one-test product kept in RW4 (2027-01-01, agent 72)
+
+Probes pa72 ag72_* (and a copy of ag69_n). Base bcb96f8.
+- NOLPADDNEG (opt.rs loop_addneg, run after cse_lsplit at -O 1 and up):
+  in a loop, an element (`a[i]`, `p[i].m`, with no bitfield) that is
+  stepped down is rewritten as gold adds a negative constant:
+  `e = e - k` and `e -= k` become `e += -k`, and `--e` / `e--` (signed
+  word or long, not volatile) become `e += -1`, giving gold's
+  `MOVX A, #-1; EXTW; ADDL` where ours had DECL (ag69_n n1, n8, n9,
+  ag72_n, ag72_m, ag72_c). A right-hand `x - k` becomes `x + -k` too,
+  but not under a dereference, an address or a member (index arithmetic
+  stays as it was), and for a long only when `x` is a variable. The
+  constant takes the target's type. An int one on a long lost the EXTW
+  (wrong code, found by structgen 78159 in COMPACT and LARGE and fixed
+  before commit). `e = e - k` is rewritten only when the subtraction is
+  as wide as `e`.
+- NOCSELHLEAF: the NOCSELH45 rule (the straight-line row kept in RW4 and
+  copied for the loop's hoisted value) now also applies in a leaf, but
+  not when the value is still live after the loop (ag72_r r7, ag72_s s1,
+  s2, s3, s6, s8, ext sdo.c resetSDOline in both copies; r6 keeps RW0).
+- NOCSEHI4 (codegen cseb_store): at -O 1, a `.cse` value in RW4 or RW5
+  is stored through even when CSEB_USES does not list it, provided the
+  other high register is not a kept local (ag72_s).
+- NOCSELHKEEP (finalize_regs): VW4 of the NOCSELH45 rule stays in RW4
+  when its span has no label, branch or call, and no code register
+  other than RW5 touches RW4 or RW5.
+- NOSUMLHK (cse_scaled, NO2DIX): a loop's hoisted `.lh = s1 + s2` of the
+  same two scaled indexes counts as a use of the kept sum and reads it
+  (ag72_r r3: one store, then the loop).
+- NOBCNTLH: a named byte counter of a loop whose init sets `.lh` from a
+  `.cse` prefers RW1 before RW0 (ag72_r).
+- NOKPONE, NOKP1KEEP (lead 3, ext canOpenDriver.c SendFifoCanMsg): a
+  `.cse` word product used in one node only, with no call and not live
+  out, prefers RW4 after RW0 and RW1 (every optimising level). In
+  finalize, when it is in RW4 and read only by plain
+  `MOV A, @VW4+sym` loads in straight code with exactly one code
+  temporary, the temporary is moved to RW5 and the product kept. The
+  loads then become gold's `MOVW A, #sym; ADDW A, RW4; MOV A, @A`. The
+  span runs to the end of the statement, so the temporary's later reads
+  are renamed too. The temporary must be set before it is read, and set
+  again before any read after the span (without that the first try gave
+  "a register given twice" and fell back).
+Gains on ext: -O 1 661 -> 664 (both resetSDOline, SendFifoCanMsg);
+-O 3 590 -> 591, -O 4 550 -> 551, -K SIZE 621 -> 622, -K SPEED
+550 -> 551 (SendFifoCanMsg); -O 0 846 unchanged; no losses. Corpus
+functions unchanged at every level.
+Open: the MB96F330 copy of SendFifoCanMsg (gold keeps pM in RW2 and the
+parameter unloaded; ours keeps nCAN in RW1 and pM in the frame).
+receiveMsgHandler (gold copies the struct's long to the frame before the
+shift and calls through the frame, ours through RL0: not tried).
+SendCanBuf/CanSendMsg and erase/fwait (lead 6: gold loads the far
+pointer parameter into RL0 at entry and keeps the two row sums in the
+frame): not tried. ext dma.c DMA_change_BAP_restart: gold keeps
+`~(1 << n)` in RW4 after the shift's own `MOVW RW4, RW0`, ours RW2; a
+keep rule made it RW2 -> RW4 but gold's register for the shift count
+(RW5) also differs in a probe (ag72_d d1, d2), so it was not kept.
+ag72_r r4, r6 (RW0 for a row read after the loop: still `MOVEA` per
+store in ours) are still open.
