@@ -8159,3 +8159,58 @@ whole programs right: csh1-71 all, cg 4020/4020, gen 4000/4000, lg
 2000/2000, mg 1600/1600, mgd 2000/2000, longgen 57900-57959 960/960.
 csh72 (agent 78's NOEXITMID case, added after this base) is wrong at -O 3
 and -O 4 here, identically to the base.
+## Agent 81: switch exits, `?:` statements, dead stores before loops, index stores, global member hoists (2027-01-01, probes pa81 ag81_*)
+
+New rules, each behind its own flag:
+- NOEXITSW: an if/else whose arms both leave the function is not made the
+  exit's place inside a switch; gold numbers the exit after the switch's
+  none label (ag81_a x1-x4; uart.c getch at -O 3).
+- NOFLDNE: a wide bit-field's `--f != 0` test is not kept as a decrement
+  test, only `> 0` is (ag81_d). NOFDLEAF: the `.fd` temporary is exempt
+  from leaf_r4 like `.ct`. NOBFLAND: the NOCSEIFTBF check looks through
+  an `&&` chain to its last test.
+- NOQSTMTE: a `?:` statement with effects in both arms is made as an
+  if/else; NOQBRKDEAD drops the lines around its jump to the end when
+  only lines lie between (ag81_e, ag81_g).
+- NOKOPJOIN: at -O 3 and up, `x = k; if (c) x op= v;` carried into the
+  arm gets a new label after the if, carrying the store's line (ag81_k
+  k1-k3).
+- NODOWKNOWN, NOKDEADST: at -O 3, a loop inside a do body whose first
+  test is known to pass is not guarded, and a dead constant store to a
+  local right before such a loop, whose body sets it first, is dropped
+  (ag81_h h1, h2). NOKDEADST needs the first test known to pass: without
+  that it dropped `count = 0` before a guarded
+  `while (f() > count)` and gave wrong code (caught by ext ser.c main
+  before commit).
+- NOAWFINRET: AWLEFT_OK ignores the body's final return. NOWH1LN: a
+  `while (1)` do loop has no closing line outside the late pass (ag81_j).
+- NOIDXST3: the NOT4IDXST `buf[i++] = ch` store form at -O 3 too (ag81_j
+  j1-j3, ag81_i i1). NOSYMIXALL: `sym + i` as `MOVEA A, @RWn+sym` above
+  -O 1 too (uart.c receive_line).
+- NOSINKLC: a constant set that local_const put a constant into (`div =
+  (digits - 1) << 2`) is not sunk past a for's setting when the body's
+  own statement sets it; plain literal sets still are (ag81_l l1, l10,
+  not l2, l3, l9, l11; uart.c putbytehex).
+- NOGMEMWH (with NOGMEMST in clobbers): at -O 1 and -O 3 (not -O 4 nor
+  -K), a global struct's word or byte member read in a while or do loop
+  that calls nothing, stores through no pointer and never stores to that
+  struct is kept in a register set before the loop (ag81_n n1, n2,
+  n6-n9, not n4, n5; ag81_m; ag78_s17). A store to the same struct
+  (ag81_n n3) is left alone, though gold hoists there too.
+
+Gains on ext, against 5a8320d: -O 3 605 -> 608, -O 4 561 -> 564, -K SPEED
+561 -> 564 (getch, receive_line, putbytehex in uart.c), -K SIZE 631 -> 632
+(receive_line). -O 0 846 and -O 1 674 are unchanged. There are no losses.
+Corpus r1001 1659/1659 in all four variants; r955 and r967 unchanged.
+
+Open:
+- ag81_k k4-k7 (`x = k` carried across an if that returns a value, word
+  coalescing, both arms) are not done.
+- At -O 3 the if-to-`?:` form in do loops numbers one or two more late
+  labels than gold (ag81_n n1-n9, ag78_s17 label-only). Other O3 do-loop
+  shapes (ag81_m m2-m6, ag81_i i3, i5, ag81_j j4, j5, ag81_h h3) differ in
+  code.
+- ag81_e e5 (D.s25 hoisted into RW4 at -O 1 and -O 3), ag78_d d2, the
+  ag74_z6 u8 recompute and the ag78_r/s label drifts were not reached.
+- Many remaining small misses are parameter register records (FPARAM),
+  which is allocator work.
