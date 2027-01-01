@@ -5233,7 +5233,7 @@ impl<'a> Gen<'a> {
                         first_code = false;
                     }
                     let lines = if self.level() == 0 { movea_fuse(lines) } else { lines };
-                    let lines = relax(lines, self.level() >= 1);
+                    let lines = relax(lh_inplace(lines), self.level() >= 1);
                     let lines = self.inf_resolve(lines);
                     let at = code.len();
                     let mut text = render(&lines);
@@ -5446,7 +5446,7 @@ impl<'a> Gen<'a> {
                     lines = drop_jumps_to_next(lines, &ends);
                 }
                 let lines = if self.level() == 0 { movea_fuse(lines) } else { lines };
-                let lines = relax(lines, self.level() >= 1);
+                let lines = relax(lh_inplace(lines), self.level() >= 1);
                 let lines = self.inf_resolve(lines);
                 redo.push((at, end, render(&lines)));
             }
@@ -6537,6 +6537,7 @@ impl<'a> Gen<'a> {
                 eprintln!("FUNC {}", f.var.borrow().name);
             }
             crate::opt::OPT_LEVEL.with(|l| l.set(self.level()));
+            crate::opt::CFG_LEVEL.with(|l| l.set(self.cfg.level()));
             crate::opt::KSIZE_ON.with(|c| c.set(self.cfg.kopts.iter().any(|k| k == "SIZE")));
             let mut b0 = f.body.clone();
             // (-O 3 and up, -K SIZE: an unsigned value below zero, never so,
@@ -6770,6 +6771,7 @@ impl<'a> Gen<'a> {
             let mut no_ar = false;
             let mut no_gsm = false;
             let mut no_pk = false;
+            let mut no_cak = false;
             let mut ar_tries = 0u32;
             crate::avail::AR_SKIP.with(|m| m.borrow_mut().clear());
             crate::avail::AR_ID.with(|m| m.borrow_mut().clear());
@@ -6829,6 +6831,7 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_ifexitval(&mut b2));
                     if !no_gsm { tmps.extend(crate::opt::cse_gsumst(&mut b2)); } else { crate::opt::GSM_READS.with(|m| m.borrow_mut().clear()); }
                     if !no_pk { tmps.extend(crate::opt::cse_ifpkeep(&mut b2)); }
+                    if !no_cak && self.level() >= 1 { tmps.extend(crate::opt::cse_ptrkeep(&mut b2)); } else { crate::opt::CAK_SRC.with(|m| m.borrow_mut().clear()); }
                     // (arms every path of which leaves by a break or a return (NOTAILBRK))
                     if std::env::var("NOTAILBRK").is_err() {
                         tmps.extend(crate::opt::cse_scaled_tail2(&mut b2, true));
@@ -7084,6 +7087,15 @@ impl<'a> Gen<'a> {
                             continue;
                         }
                     }
+                }
+                // (NOCAKEEP's: only with the stepping local in the frame and
+                // the copy's target in a register, the temporary given one)
+                if !no_cak && crate::opt::CAK_SRC.with(|m| m.borrow().iter().any(|&(t, p, r)| {
+                    let has = |k: usize| rv.keys().any(|x| *x as usize == k);
+                    !has(t) || has(p) || !has(r)
+                })) {
+                    no_cak = true;
+                    continue;
                 }
                 let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::CT_LFR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
@@ -11564,6 +11576,13 @@ impl<'a> Gen<'a> {
                 if let Some(l) = live {
                     self.stmt(l);
                 }
+                // (true, no else, the arm ending in a label: the if's end
+                // label there too, its name taken (NOKENDL; gold probes pa89
+                // ag89_q2, ag89_r r5))
+                if v != 0 && b.is_none() && !gone && !run && !lit_end.is_empty() && std::env::var("NOKENDL").is_err() && matches!(self.out[at..].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Label(_))) {
+                    self.out.push(Line::Label(lit_end.clone()));
+                    self.out.push(Line::Dbg("\u{0}kendl".into()));
+                }
                 if dgen && b.is_some() && std::env::var("NOLITJOIN").is_err() && crate::emptyhead::no_code(&self.out[at..]) {
                     crate::emptyhead::join(&self.out, &lit_end);
                 }
@@ -12510,6 +12529,13 @@ impl<'a> Gen<'a> {
                 } else {
                     if !tailc {
                         self.label(&lelse);
+                        // (a test of constants alone, true: its end label
+                        // named for an if ending its arm, kept though not
+                        // jumped to (NOKENDL; gold probes pa89 ag89_s s2,
+                        // ag89_r r4, r5, ag89_q1; ext appli.c DriverCanOpen))
+                        if b.is_none() && self.level() >= 1 && std::env::var("NOKENDL").is_err() && const_logic(c) && klog_val(c) == Some(true) && matches!(self.out.last(), Some(Line::Label(_))) {
+                            self.out.push(Line::Dbg("\u{0}kendl".into()));
+                        }
                         let lelse = match self.out.last() { Some(Line::Label(n)) => n.clone(), _ => lelse.clone() };
                         self.if_end_lab = Some((lelse.clone(), self.out.len()));
                         // (the arm never falls through: its end label kept
@@ -12945,7 +12971,15 @@ impl<'a> Gen<'a> {
                 // (late, left by a break, no continue: its end numbered after
                 // the body, the break's label after that (NODOBRKPH; gold
                 // probe pa41 ag41_cd_3))
-                let brk_late = !end_late && !lazy && !dw1 && !cont_late && !self.inl_in && self.in_late && self.loops_late() && std::env::var("NODOBRKPH").is_err() && has_break(body) && !stmt_has_cont(body) && {
+                // (a test always true too: the break's label numbered after
+                // the body (NODW1BRK; gold probes pa89 ag89_v v1-v4, v6,
+                // ag89_u u2, u3, u6; ext uart.c receive_line_echo))
+                let dw1b = dw1 && std::env::var("NODW1BRK").is_err();
+                // (so too one whose end is numbered after the body, a test
+                // always true: after that end (NOENDBRK; gold probes pa89
+                // ag89_u u1, u4; ext uart.c receive_line_echo))
+                let endb = end_late && std::env::var("NOENDBRK").is_err() && const_of(strip_casts(c)).map_or(false, |k| k != 0);
+                let brk_late = (!end_late || endb) && !lazy && (!dw1 || dw1b) && !cont_late && !self.inl_in && self.in_late && self.loops_late() && std::env::var("NODOBRKPH").is_err() && has_break(body) && !stmt_has_cont(body) && {
                     // (not a break in an if with an else (gold probes pa24
                     // ag24_e 2, 3, ag24_q 0-2, ag24_u_2))
                     fn else_brk(s: &Stmt) -> bool {
@@ -12996,7 +13030,9 @@ impl<'a> Gen<'a> {
                 // gold probes pa47 ag47_d4-d6, d9, d10; not ag14_w 2, 5 in
                 // the function's own body))
                 let dw1e = end_late && !end_tst && self.in_late && std::env::var("NODWAEND").is_err() && const_of(strip_casts(c)).map_or(false, |k| k != 0) && self.do_arm_end.contains(&(*line, *wline));
-                let dw1 = dw1 || dw1e;
+                // (NOENDBRK's: its end as dw1's, numbered only if a jump
+                // needs it)
+                let dw1 = dw1 || dw1e || endb;
                 if end_tst {
                     lend = "L_67990".to_string();
                 } else if end_late && dw1 {
@@ -13004,7 +13040,7 @@ impl<'a> Gen<'a> {
                 } else if end_late {
                     lend = self.new_label();
                 }
-                if brk_late && lend.is_empty() {
+                if brk_late && lend.is_empty() && !dw1b {
                     lend = self.new_label();
                 }
                 let (lcont, _, mut lbrk, brk) = self.pop_loop();
@@ -13058,7 +13094,9 @@ impl<'a> Gen<'a> {
                 // (nor above -O 1 outside the late pass, a function not made
                 // late (NOWH1LN; gold probes pa81 ag81_j j1-j3, ag81_i i1, i2,
                 // i5 at -O 3, -O 4 and -K SIZE; ext uart.c receive_line))
-                if self.level() >= 1 && std::env::var("NODOWL").is_err() && !(std::env::var("NODOWLK").is_err() && (self.level() == 1 || !self.in_late && std::env::var("NOWH1LN").is_err() || dw1e && std::env::var("NOLDWLINE").is_err()) && const_of(strip_casts(c)).map_or(false, |k| k != 0)) {
+                // (nor late for a loop left by a break numbered so (NODW1BLN;
+                // gold probes pa89 ag89_v v1, v3))
+                if self.level() >= 1 && std::env::var("NODOWL").is_err() && !(std::env::var("NODOWLK").is_err() && (self.level() == 1 || !self.in_late && std::env::var("NOWH1LN").is_err() || dw1e && std::env::var("NOLDWLINE").is_err() || (dw1b || endb) && brk_late && std::env::var("NODW1BLN").is_err()) && const_of(strip_casts(c)).map_or(false, |k| k != 0)) {
                     let mark = if self.dbg_on { "" } else { "\u{0}" };
                     self.out.push(Line::Dbg(format!("\u{0}dowl{}._LINE\t0, {}", mark, wline)));
                 }
@@ -14540,6 +14578,20 @@ impl<'a> Gen<'a> {
                         crate::ast::walk_expr(r, &mut |x| w |= matches!(x.kind, ExprKind::Call(..) | ExprKind::IncDec(..) | ExprKind::Assign(..)) || x.ty.q & Q_VOLATILE != 0 && !matches!(x.kind, ExprKind::Const(_)));
                         w
                     } => Some(c.unwrap().clone()),
+                    // (a starting value read from memory, a member or an
+                    // element: the variable tested, not the value read
+                    // again (NOGUMEMR; gold probe pa90 ag90_o2 p1-p7, ext
+                    // sdo.c sendSDO `for (i = sdo.len; i < 8; i++)`))
+                    ExprKind::Var(v) if std::env::var("NOGUMEMR").is_err() && !crate::opt::is_lh(v) && matches!(strip_casts(r).kind, ExprKind::Member(..) | ExprKind::Deref(_)) && (std::env::var("NOGUMEMC").is_ok() || {
+                        // (only a single comparison that reads the variable:
+                        // a compound test not naming it gave one label twice
+                        // (NOGUMEMC; longgen l186 -O 3 `i = ga[k & 7]; while
+                        // (!((m1 || p->v > 1) && !(..)))`))
+                        let t = strip_casts(c.unwrap());
+                        let mut names = false;
+                        crate::ast::walk_expr(t, &mut |x| names |= matches!(&x.kind, ExprKind::Var(z) if Rc::ptr_eq(v, z)));
+                        names && matches!(t.kind, ExprKind::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, ..))
+                    }) => Some(c.unwrap().clone()),
                     // (a starting value that reads the variable itself, `n =
                     // n + 1`, `x = -x`: the test as it is, the variable read
                     // after the init (wrong code before: the value
@@ -14604,13 +14656,26 @@ impl<'a> Gen<'a> {
                         // not by its own setting: their constants too
                         // (NOGUPREVK; ext appLED.c getNoteFrequency, gold
                         // probe gl158 q1-q3))
+                        // (the loop's own start only its hoisted values, the
+                        // test made so with a constant set before it: that
+                        // guard (NOGUPLHK; gold probe pa90 ag90_m9 w0, ext
+                        // sdo.c sendSDO, pdo.c proceedPDO))
+                        let mut pk_hit = false;
                         if std::env::var("NOGUPREVK").is_err() {
                             for (pv, pk) in std::mem::take(&mut self.guard_consts) {
                                 let mut set = false;
                                 crate::ast::walk_expr(i, &mut |x| set |= matches!(&x.kind, ExprKind::Assign(_, y, _) | ExprKind::IncDec(_, _, y) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if Rc::ptr_eq(&pv, z))));
+                                // (nor one the test itself sets or steps,
+                                // `while (n-- > 0)`: no constant put where
+                                // the variable is stepped (NOGUPKSET; wrong
+                                // code in generated flowgen 96059 at -O 3))
+                                if std::env::var("NOGUPKSET").is_err() {
+                                    crate::ast::walk_expr(c.unwrap(), &mut |x| set |= matches!(&x.kind, ExprKind::Assign(_, y, _) | ExprKind::IncDec(_, _, y) if matches!(&strip_casts(y).kind, ExprKind::Var(z) if Rc::ptr_eq(&pv, z))));
+                                }
                                 if set { continue; }
                                 crate::opt::walk_mut(&mut g, &mut |x| {
                                     if matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(&pv, w)) {
+                                        pk_hit = true;
                                         let (ty, line) = (x.ty.clone(), x.line);
                                         *x = pk.clone();
                                         if x.ty.size(&Model::default()) != ty.size(&Model::default()) || x.ty.is_signed() != ty.is_signed() || x.ty.is_float() != ty.is_float() {
@@ -14778,7 +14843,8 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
-                                                if hit { Some(g) } else { None }
+                                                let lh_only = pk_hit && std::env::var("NOGUPLHK").is_err() && matches!(&lx.kind, ExprKind::Var(t) if crate::opt::is_lh(t)) && init.map_or(false, only_lh);
+                                                if hit || lh_only { Some(g) } else { None }
                     }
                     _ => None,
                 },
@@ -15065,6 +15131,12 @@ impl<'a> Gen<'a> {
             if std::env::var("NOVOLFTP").is_err() && { let mut v = false; crate::ast::walk_expr(g, &mut |x| v |= matches!(&x.kind, ExprKind::Var(w) if w.borrow().ty.q & Q_VOLATILE != 0)); v } {
                 self.out.push(Line::Dbg("\u{0}volrd".into()));
             }
+            // (far data: the guard's bank load after the init's code, the
+            // guard its own statement for it (NOGBNKST; gold probe pa90
+            // ag90_g3 g9, g10, g13 = pa86 ag86_g3))
+            if std::env::var("NOGBNKST").is_err() {
+                self.out.push(Line::Dbg("\u{0}gbnkst".into()));
+            }
             let at_g = self.out.len();
             // (the landing the loop's first label, its top the second
             // (NOGLANDA; gold probe y1c))
@@ -15177,6 +15249,7 @@ impl<'a> Gen<'a> {
                 self.out.push(crate::gsink::mark(n));
             }
             if let Some(v) = lh_moved {
+                self.out.push(Line::Dbg("\u{0}lhset".into()));
                 self.out.extend(v);
             }
             // (before the hoisted sets)
@@ -15193,9 +15266,11 @@ impl<'a> Gen<'a> {
         }
         // (-O 3: hoisted values set past the guard)
         if self.lh_after_guard(init, c, step) {
+            if o3_skip { self.out.push(Line::Dbg("\u{0}lhset".into())); }
             self.effect(init.unwrap());
         }
         for e in std::mem::take(&mut self.pending_lh) {
+            if o3_skip { self.out.push(Line::Dbg("\u{0}lhset".into())); }
             self.effect(&e);
         }
         let at_body = self.out.len();
@@ -15830,9 +15905,74 @@ impl<'a> Gen<'a> {
             let last = match a { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), x => Some(x) };
             matches!(last, Some(Stmt::If(_, t, None, _)) if !stmt_falls(t))
         };
-        let sjr = std::env::var("NOSJRET").is_err() && !self.loops_late() && step_join && !cont_used && matches!(sj_last, Some(Stmt::If(_, a, Some(_), _)) if sj_ret(a));
-        let step_join = step_join && !sjr;
-        if step_join {
+        // (-O 3 and up too (NOSJBRK3;
+        // gold probes pa90 ag90_n A, I, J, ag90_l v3, ag90_k3 j2-j4; ext
+        // sdo.c sendSDO))
+        let sjr = std::env::var("NOSJRET").is_err() && (!self.loops_late() || std::env::var("NOSJBRK3").is_err()) && step_join && !cont_used && matches!(sj_last, Some(Stmt::If(_, a, Some(_), _)) if sj_ret(a));
+        let mut step_join = step_join && !sjr;
+        // (NOSJRET's, its else arm ending in an if of its own whose
+        // then-arm is not so left: that if's end joined to the step, placed
+        // after the outer end's closing line and the loop's line (NOSJINNER;
+        // gold probes pa88 ag88_d d2, ag88_e e1-e4, e6-e8; ext system.c
+        // bufsearch))
+        let mut sj_inner = false;
+        if sjr && std::env::var("NOSJINNER").is_err() {
+            let inner = match sj_last {
+                Some(Stmt::If(_, _, Some(e), _)) => {
+                    let mut x: &Stmt = e;
+                    while let Stmt::Block(v, ..) = x {
+                        match v.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))) { Some(y) => x = y, None => break }
+                    }
+                    Some(x)
+                }
+                _ => None,
+            };
+            if matches!(inner, Some(Stmt::If(_, a2, _, _)) if !sj_ret(a2)) {
+                let mut labs: Vec<usize> = vec![];
+                let mut k = self.out.len();
+                while k > at_body {
+                    k -= 1;
+                    match &self.out[k] {
+                        // (not past a label kept apart, ag88_e e7)
+                        Line::Dbg(d) if d == "\u{0}keep" => break,
+                        Line::Dbg(_) => {}
+                        Line::Label(_) => labs.push(k),
+                        _ => break,
+                    }
+                }
+                if labs.len() >= 2 {
+                    let names: Vec<String> = labs[1..].iter().map(|&j| if let Line::Label(x) = &self.out[j] { x.clone() } else { unreachable!() }).collect();
+                    // (those labels gone, with the markers just after them,
+                    // as an unreached label's (ag88_e e7))
+                    let mut gone: Vec<usize> = vec![];
+                    for &j in &labs[1..] {
+                        gone.push(j);
+                        let mut k = j + 1;
+                        while k < self.out.len() && matches!(&self.out[k], Line::Dbg(d) if crate::opt::is_line(&self.out[k]) || d.starts_with("\u{0}elb")) {
+                            gone.push(k);
+                            k += 1;
+                        }
+                    }
+                    gone.sort_unstable();
+                    gone.dedup();
+                    for &j in gone.iter().rev() {
+                        self.out.remove(j);
+                    }
+                    for l in self.out[at_body..].iter_mut() {
+                        if let Line::Br(_, _, t) = l {
+                            if names.contains(t) { *t = lcont.clone(); }
+                        }
+                    }
+                    self.line(bend);
+                    self.line(cline);
+                    self.out.push(Line::Dbg("\u{0}keep".into()));
+                    self.label(&lcont);
+                    sj_inner = true;
+                    step_join = true;
+                }
+            }
+        }
+        if step_join && !sj_inner {
             // (not the body's own top label: an if that made no code (`if
             // (b) { }`) leaves that one last, and the jump back needs it;
             // NOSJTOP)
@@ -15849,7 +15989,7 @@ impl<'a> Gen<'a> {
             }
         }
         // (the body's last if's false branch led here)
-        if !cont_used && !lcont.is_empty() && ct.is_some() && self.out[at_body..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == lcont)) {
+        if !sj_inner && !cont_used && !lcont.is_empty() && ct.is_some() && self.out[at_body..].iter().any(|l| matches!(l, Line::Br(_, _, t) if *t == lcont)) {
             // (not merged with a label just before it)
             // (one already kept apart by its own mark: those after it joined)
             let marked = std::env::var("NOKEEPLP").is_err() && self.out.iter().rev().take_while(|l| matches!(l, Line::Dbg(_) | Line::Label(_))).any(|l| matches!(l, Line::Dbg(d) if d == "\u{0}keep"));
@@ -18677,12 +18817,27 @@ impl<'a> Gen<'a> {
                 return;
             }
             ExprKind::Const(v) => {
+                // (NOGSMIMPL's: a label number, no line)
+                // (not in an `&&` or `||` of constants alone: nothing, as
+                // NOKLOGKC (NOGSMKLOG; ext appli.c DriverCanOpen))
+                let klog_all = std::env::var("NOGSMKLOG").is_err() && std::env::var("NOKLOGKC").is_err() && self.roots.first().map_or(false, |r| { let r = unsafe { &**r }; matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && { let mut all = true; fn leaves(e: &Expr, all: &mut bool) { match &strip_casts(e).kind { ExprKind::Bin(BinOp::LAnd | BinOp::LOr, a, b) => { leaves(a, all); leaves(b, all); } ExprKind::Const(_) => {} _ => *all = false } } leaves(r, &mut all); all } });
+                if e.line == crate::opt::GSM_IMPL {
+                    if !klog_all { self.new_label(); }
+                } else {
                 // (a test decided before it: its line only)
-                if std::env::var("NOKCLINE").is_err() && self.level() >= 3 && e.line != 0 && !self.roots.is_empty() {
+                // (not in an `&&` or `||` of constants alone: nothing
+                // (NOKLOGKC; gold probes pa89 ag89_s s1-s4, ag89_r r3, r4;
+                // ext appli.c DriverCanOpen))
+                // (only one known conditions decided, or a kept sum below
+                // zero: not a constant as written (gold probe pa89 ag89_r
+                // r3; ext dynamicmem.c sbrk))
+                let klog_root = std::env::var("NOKLOGKC").is_err() && (self.roots.first().map_or(false, |r| { let r = unsafe { &**r }; matches!(strip_casts(r).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) && const_logic(r) }) || !crate::opt::KC_SUBL.with(|m| m.borrow().contains(&e.line)));
+                if std::env::var("NOKCLINE").is_err() && self.level() >= 3 && e.line != 0 && !self.roots.is_empty() && !klog_root {
                     self.out.push(Line::Dbg(format!("._LINE\t0, {}", e.line)));
                     for _ in 0..std::env::var("KCLAB").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1) {
                         self.new_label();
                     }
+                }
                 }
                 if (*v != 0) == when {
                     self.br("BRA", target);
@@ -19122,6 +19277,13 @@ impl<'a> Gen<'a> {
                 }
             }
             if matches!(&l, Line::Dbg(d) if d.starts_with("\u{0}adb0")) {
+                continue;
+            }
+            // (NOGBNKST: a loop's guard starts a statement of its own)
+            if matches!(&l, Line::Dbg(d) if d == "\u{0}gbnkst") {
+                (start, saved, keep_a, later, ret_a) = (out.len(), out.len(), false, false, false);
+                start_cur = cur.clone();
+                first_sink = None;
                 continue;
             }
             if let Line::Dbg(d) = &l {
@@ -19930,6 +20092,40 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// A long helper's left a near element at a computed address, the
+    /// right computed: the address first, then the right (RL2), then the
+    /// element read (NOLNELEM; gold probe pa91 ag91_dw e8, ag91_mu m8).
+    fn long_near_elem_first(&mut self, a: &Expr, b: &Expr) -> bool {
+        let sa = strip_casts(a);
+        if self.m.far_data || self.rt != 0 || std::env::var("NOLNELEM").is_ok() || sa.ty.size(&self.m) != 4 || a.ty.size(&self.m) != 4 || sa.ty.is_float() || a.ty.is_float()
+            || !matches!(sa.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) || vacc(sa) || self.mem_operand(sa).is_some()
+            || const_of(b).is_some() || has_call(a) || has_call(b) || calls_helper(a) || calls_helper(b) || touches_rl2(b) || crate::opt::side_effects(a) || crate::opt::side_effects(b) {
+            return false;
+        }
+        match ptr_disp(sa) {
+            Some((pb, _)) if !pb.ty.is_far_ptr(&self.m) && self.mem_operand(pb).is_none() => {}
+            _ => return false,
+        }
+        let n0 = self.out.len();
+        let (lab0, tmp0) = (self.label_n, self.f.as_ref().map(|f| f.temp_next));
+        match self.reg_address(sa) {
+            Some(m @ Mem::Reg(r, _)) if r < 4 => {
+                self.bump(r as usize + 1);
+                self.ev(b);
+                self.unbump(r as usize + 1);
+                self.emit("MOVL", "RL2, A");
+                self.load_mem(&m, &sa.ty);
+                true
+            }
+            _ => {
+                self.out.truncate(n0);
+                self.label_n = lab0;
+                if let (Some(f), Some(t)) = (self.f.as_mut(), tmp0) { f.temp_next = t; }
+                false
+            }
+        }
+    }
+
     /// `y` a long through a pointer in memory, `x` a constant or in memory.
     fn long_through_ptr(&mut self, y: &Expr, x: &Expr) -> bool {
         let sy = strip_casts(y);
@@ -20436,6 +20632,9 @@ impl<'a> Gen<'a> {
         // libq1 d1, d2, d4))
         if self.level() >= 1 && std::env::var("NOWVCMP").is_err() && const_of(strip_casts(b)).is_some() && a.ty.size(&self.m) == 2 && !a.ty.is_ptr()
             && matches!(&a.kind, ExprKind::Var(_)) && matches!(self.mem_operand(a), Some(Mem::Rv(_)))
+            // (not a kept global sum, NOGSUMT's: A holds it still (NOGSMWVC;
+            // gold probe pa88 ag88_l l4, l5, l8 at -O 1))
+            && !(std::env::var("NOGSMWVC").is_err() && matches!(&a.kind, ExprKind::Var(v) if &*v.borrow().name == ".gsm"))
         {
             self.out.push(Line::Dbg("\u{0}wvc".into()));
         }
@@ -20962,6 +21161,7 @@ impl<'a> Gen<'a> {
             if self.mem_operand(b).is_none() && ptr_disp(b).map_or(false, |(pb, _)| self.mem_operand(pb).is_some()) && !matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, Some(_))) {
                 // through a pointer: the other value first, then the pointer
                 let n0 = self.out.len();
+                let (lab0, tmp0) = (self.label_n, self.f.as_ref().map(|f| f.temp_next));
                 self.ev(a);
                 if let Some(mb) = self.reg_address(b) {
                     self.emit("CMPL", &format!("A, {}", mb.fmt()));
@@ -20971,6 +21171,16 @@ impl<'a> Gen<'a> {
                 // (not so: taken back)
                 if std::env::var("NOCMPLBACK").is_err() {
                     self.out.truncate(n0);
+                    // (its labels and ?: temporaries too (NOCMPRWND; wrong
+                    // code before: far data, `((c) ? *p : *p) <= *p`, the
+                    // ?: made twice, every later ?: temporary one slot on,
+                    // the last a long at @RW3+-2 over the saved frame
+                    // pointer; longgen g25866 COMPACT, LARGE -O 0; gold
+                    // probe pa91 ag91_c))
+                    if std::env::var("NOCMPRWND").is_err() {
+                        self.label_n = lab0;
+                        if let (Some(f), Some(t)) = (self.f.as_mut(), tmp0) { f.temp_next = t; }
+                    }
                 }
             }
             if self.mem_operand(b).is_none() && self.is_simple(a) && ptr_disp(b).is_some() && !matches!(strip_casts(b).kind, ExprKind::Member(_, _, _, Some(_))) {
@@ -21001,7 +21211,14 @@ impl<'a> Gen<'a> {
                 if p.ty.is_far_ptr(&self.m) && self.mem_operand(strip_casts(b)).is_none() && const_of(a).is_none() && strip_casts(b).ty.size(&self.m) == 4 {
                     let (base, d) = split_disp(p);
                     let d = d + moff;
-                    let am = self.mem_operand(strip_casts(a)).filter(|_| strip_casts(a).ty.size(&self.m) == 4);
+                    let mut am = self.mem_operand(strip_casts(a)).filter(|_| strip_casts(a).ty.size(&self.m) == 4);
+                    // (-O 0, a long ?: on the left: made into its temporary
+                    // first, then the address, the value read from the
+                    // temporary (NOFCMPCT; gold probe pa91 ag91_c))
+                    let sa = strip_casts(a);
+                    if am.is_none() && self.level() == 0 && std::env::var("NOFCMPCT").is_err() && matches!(sa.kind, ExprKind::Cond(..)) && sa.ty.size(&self.m) == 4 && a.ty.size(&self.m) == 4 && !sa.ty.is_float() && !a.ty.is_float() && !CONDLA.with(|m| m.borrow().contains(&(sa as *const Expr))) {
+                        am = Some(self.cond_to_temp(sa));
+                    }
                     let held = if am.is_none() {
                         self.ev(a);
                         let r = self.rt;
@@ -28258,7 +28475,7 @@ impl<'a> Gen<'a> {
                             return;
                         }
                     }
-                    if !calls_helper(a) && !calls_helper(b) && self.long_ptr_operands(a, b) {
+                    if !calls_helper(a) && !calls_helper(b) && (self.long_ptr_operands(a, b) || self.long_near_elem_first(a, b)) {
                         let h = if ty.is_signed() { "MULL" } else { "MULUL" };
                         self.call_helper(h);
                         return;
@@ -28301,7 +28518,12 @@ impl<'a> Gen<'a> {
                     // (a computed left by a plain right too: the left first
                     // (NOLMULCF; gold probe m8 p1, p2, p4, p6-p8))
                     let bcore = strip_casts(b);
-                    let cf = self.level() >= 1 && std::env::var("NOLMULCF").is_err() && const_of(b).is_none() && matches!(strip_casts(core).kind, ExprKind::Bin(..)) && !has_call(a) && !calls_helper(a) && self.is_simple(bcore) && !matches!(bcore.kind, ExprKind::Bin(..));
+                    // (-O 0: any computed left, the right not a constant:
+                    // the left first (NOLMULO0; gold probe pa91 ag91_mu m1,
+                    // m2, m4, m6-m10; ag91_dv d9))
+                    let lo0 = self.level() == 0 && std::env::var("NOLMULO0").is_err() && const_of(b).is_none() && !matches!(core.kind, ExprKind::Var(_) | ExprKind::Const(_)) && self.mem_operand(core).is_none()
+                        && !has_call(a) && !has_call(b) && !calls_helper(a) && !calls_helper(b) && !touches_rl2(b) && !self.long_rl2_temp(b);
+                    let cf = lo0 || self.level() >= 1 && std::env::var("NOLMULCF").is_err() && const_of(b).is_none() && matches!(strip_casts(core).kind, ExprKind::Bin(..)) && !has_call(a) && !calls_helper(a) && self.is_simple(bcore) && !matches!(bcore.kind, ExprKind::Bin(..));
                     // (both sides computed, neither calling nor using a
                     // helper: the left first too (NOLMULBOTH; gold probe
                     // pa82 ag82_r2 b1-b3, ag82_r r3))
@@ -28565,6 +28787,17 @@ impl<'a> Gen<'a> {
                         }
                     }
                     let o0c = (self.level() == 0 || pdiff) && self.rt == 0 && std::env::var("NODIVLL").is_err() && matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Sub | BinOp::Add, ..)) && !has_call(b) && !calls_helper(b);
+                    // (any computed dividend, at every level: first, in RL0;
+                    // a far element's too; a near one's address first as
+                    // before (NODIVLF; gold probe pa91 ag91_dw e1-e3, e6,
+                    // e7, e9 far, e11-e14, e16, ag91_dv d1-d12))
+                    let mut sa = a;
+                    while let ExprKind::Cast(x, _) = &sa.kind {
+                        sa = x;
+                    }
+                    let o0c = o0c || self.rt == 0 && std::env::var("NODIVLF").is_err() && !ty.is_float() && !a.ty.is_float() && const_of(a).is_none() && self.mem_operand(sa).is_none()
+                        && !has_call(b) && !calls_helper(b) && !has_call(a)
+                        && (self.m.far_data || !matches!(sa.kind, ExprKind::Deref(_) | ExprKind::Member(..)));
                     if calls_helper(a) || self.rt == 0 && touches_rl2(a) || o0c {
                         // a dividend that calls a helper: first, kept in RL0
                         // (RL3 when RW0 is taken)
@@ -28582,6 +28815,7 @@ impl<'a> Gen<'a> {
                         self.emit("MOVL", "RL2, A");
                         self.emit("MOVL", &format!("A, RL{}", lr));
                     } else if self.long_ptr_operands(a, b) {
+                    } else if self.long_near_elem_first(a, b) {
                     } else {
                         self.bank_hint_left(a, b);
                         self.ev(b);
@@ -29015,7 +29249,10 @@ impl<'a> Gen<'a> {
                         // ((-(long)k >> (k & 15)) & 31) + ..` with ga char;
                         // pa37 ag37_z1))
                         let r0 = r;
-                        let r = if (2..6).contains(&r) && std::env::var("NOSHVRL1").is_err() { 6 } else { r };
+                        // (RW0 held, an element's address: RL3 too (NOSHVR0H;
+                        // was RL0 over the address, refused, the function
+                        // made the last-resort way; gold probe pa91 ag91_g g1))
+                        let r = if ((2..6).contains(&r) || r == 1 && std::env::var("NOSHVR0H").is_err()) && std::env::var("NOSHVRL1").is_err() { 6 } else { r };
                         self.use_reg(r);
                         self.use_reg(r + 1);
                         self.emit("MOVL", &format!("RL{}, A", r / 2));
@@ -35493,6 +35730,14 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             // (-O 0: a long integer too (NOLVSHL; ext tcp.c tcp_connect,
             // gold probe rp))
             let lv_long = sz == 4 && self.level() == 0 && ty.is_integer() && !self.m.far_data && std::env::var("NOLVSHL").is_err();
+            // (not over a long helper: the pointer read again after it
+            // (NOSHRPLH; gold probe pa91 ag91_h h1, h4, h5))
+            let lhelp = {
+                let mut h = false;
+                crate::ast::walk_expr(r, &mut |x| h |= matches!(x.kind, ExprKind::Bin(BinOp::Mul | BinOp::Div | BinOp::Mod, ..)) && x.ty.size(&self.m) == 4 && x.ty.is_integer() && calls_helper(x));
+                h
+            };
+            let lv_long = lv_long && !(lhelp && std::env::var("NOSHRPLH").is_err());
             // (a float too, made with no helper: a copy, a negation (NOFLVSH;
             // probe l74v v1, v2, v4; fuzz seed 1158 f3); a value made by a
             // float helper, the pointer read again after it (l74v v7))
@@ -49133,6 +49378,27 @@ pub(crate) fn cond_implies(a: &Expr, b: &Expr) -> bool {
 }
 
 /// A test of constants only: `&&`, `||`, `!` and comparisons of constants.
+/// The value of a test of constants alone (NOKENDL).
+fn klog_val(e: &Expr) -> Option<bool> {
+    let v = |x: &Expr| -> Option<i64> {
+        match &strip_casts(x).kind {
+            ExprKind::Const(k) => Some(*k),
+            _ => klog_val(x).map(|b| b as i64),
+        }
+    };
+    match &strip_casts(e).kind {
+        ExprKind::Const(k) => Some(*k != 0),
+        ExprKind::Bin(BinOp::LAnd, x, y) => Some(klog_val(x)? && klog_val(y)?),
+        ExprKind::Bin(BinOp::LOr, x, y) => Some(klog_val(x)? || klog_val(y)?),
+        ExprKind::Bin(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), x, y) => {
+            let (a, b) = (v(x)?, v(y)?);
+            Some(match op { BinOp::Eq => a == b, BinOp::Ne => a != b, BinOp::Lt => a < b, BinOp::Le => a <= b, BinOp::Gt => a > b, _ => a >= b })
+        }
+        ExprKind::Un(UnOp::LNot, x) => Some(!klog_val(x)?),
+        _ => None,
+    }
+}
+
 fn const_logic(e: &Expr) -> bool {
     match &strip_casts(e).kind {
         ExprKind::Const(_) => true,
@@ -49847,6 +50113,38 @@ fn ins_size(op: &str, args: &str) -> u32 {
             2
         }
     }
+}
+
+/// -O 3: a value hoisted past a loop's guard made from a word in the
+/// register it is kept in, `r = r + k`: made in place, `INCW r`, `DECW r`,
+/// `MOVN A, #k / ADDW r, A` (NOLHINPL; gold probes pa90 ag90_wk k1, k2, k4,
+/// ag90_wk2 q1-q4). Only where a label comes next, nothing reading A.
+fn lh_inplace(mut lines: Vec<Line>) -> Vec<Line> {
+    if std::env::var("NOLHINPL").is_ok() { return lines; }
+    let mut i = 0;
+    while i < lines.len() {
+        if !matches!(&lines[i], Line::Dbg(d) if d == "\u{0}lhset") { i += 1; continue; }
+        let idx: Vec<usize> = (i + 1..lines.len()).filter(|&j| !matches!(lines[j], Line::Dbg(_))).take(5).collect();
+        if idx.len() == 5 {
+            let ins = |j: usize| match &lines[j] { Line::Ins(o, a) => Some((o.as_str(), a.as_str())), _ => None };
+            if let (Some(("MOVW", a0)), Some((o1, a1)), Some((o2 @ ("ADDW" | "SUBW"), "A")), Some(("MOVW", a3)), true) = (ins(idx[0]), ins(idx[1]), ins(idx[2]), ins(idx[3]), matches!(lines[idx[4]], Line::Label(_))) {
+                if let Some(r) = a0.strip_prefix("A, ") {
+                    let k = a1.strip_prefix("A, #").and_then(|k| k.parse::<i64>().ok());
+                    if r.starts_with("RW") && r.len() == 3 && a3 == format!("{}, A", r) && matches!(o1, "MOVN" | "MOV" | "MOVW") && k.map_or(false, |k| k > 0) && idx[3] == idx[0] + 3 {
+                        let (r, o1, a1, o2) = (r.to_string(), o1.to_string(), a1.to_string(), o2.to_string());
+                        let new: Vec<Line> = if k == Some(1) {
+                            vec![Line::Ins(if o2 == "ADDW" { "INCW" } else { "DECW" }.into(), r)]
+                        } else {
+                            vec![Line::Ins(o1, a1), Line::Ins(o2, format!("{}, A", r))]
+                        };
+                        lines.splice(idx[0]..=idx[3], new);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    lines
 }
 
 fn render(lines: &[Line]) -> String {
@@ -50584,6 +50882,54 @@ fn late_body(b: &Stmt) -> bool {
     r || std::env::var("NODOAWE").is_err() && doaw(b, false)
 }
 
+/// `x = e; if (c) { ..; x = f; .. }` (no else), made a `?:` value: in a
+/// block of the statement, not in a loop (NOAWCOND; gold probes pa89
+/// ag89_p p1-p5, p7; not with an else, p6).
+fn aw_set_if(s: &Stmt) -> bool {
+    match s {
+        Stmt::Block(v, ..) => {
+            let v: Vec<&Stmt> = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect();
+            v.windows(2).any(|w| {
+                let Stmt::Expr(Expr { kind: ExprKind::Assign(None, l, _), .. }) = w[0] else { return false };
+                let ExprKind::Var(x) = &strip_casts(l).kind else { return false };
+                let Stmt::If(_, a, None, _) = w[1] else { return false };
+                let sets = |t: &Stmt| matches!(t, Stmt::Expr(Expr { kind: ExprKind::Assign(None, m, _), .. }) if matches!(&strip_casts(m).kind, ExprKind::Var(y) if Rc::ptr_eq(x, y)));
+                match &**a {
+                    Stmt::Block(u, ..) => u.iter().any(sets),
+                    t => sets(t),
+                }
+            }) || v.iter().any(|x| aw_set_if(x))
+        }
+        Stmt::If(_, a, b, _) => aw_set_if(a) || b.as_ref().map_or(false, |b| aw_set_if(b)),
+        _ => false,
+    }
+}
+
+/// A loop body whose statement that leaves it (a break or return) has an
+/// if after it (NOAWIFAFT).
+fn aw_if_after(b: &Stmt) -> bool {
+    fn leaves(s: &Stmt) -> bool {
+        match s {
+            Stmt::Break(..) | Stmt::Return(..) => true,
+            Stmt::Block(v, ..) => v.iter().any(leaves),
+            Stmt::If(_, a, b, _) => leaves(a) || b.as_ref().map_or(false, |b| leaves(b)),
+            _ => false,
+        }
+    }
+    fn has_if(s: &Stmt) -> bool {
+        match s {
+            Stmt::If(..) => true,
+            Stmt::Block(v, ..) => v.iter().any(has_if),
+            _ => false,
+        }
+    }
+    let Stmt::Block(v, ..) = b else { return false };
+    match v.iter().position(leaves) {
+        Some(k) => v[k + 1..].iter().any(has_if),
+        None => false,
+    }
+}
+
 fn late_loop(s: &Stmt) -> bool {
     // (a loop without a test left by a break or a return: not, only what
     // its body holds (NOAWLEFT; gold probes pa14 ag14_c 0, 1, 9, ag14_f 6,
@@ -50591,7 +50937,16 @@ fn late_loop(s: &Stmt) -> bool {
     let always = |c: Option<&Expr>| c.map_or(true, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0));
     // (one with a continue of its own: made late all the same (NOAWLCNT;
     // gold probes pa21 ag21_f 7, 8))
-    let left = |b: &Stmt| aw_left_one(b) && !(std::env::var("NOAWLCNT").is_err() && stmt_has_cont(b));
+    let left = |b: &Stmt| aw_left_one(b) && !(std::env::var("NOAWLCNT").is_err() && stmt_has_cont(b))
+        // (nor one with a `?:` in its body: made late all the same
+        // (NOAWCOND; gold probes pa89 ag89_n n1, n2, ag89_o o1, o3-o5, pa81
+        // ag81_m m6; not `&&`, ag89_o o2))
+        // (nor one with an if after the one that leaves it: made late all
+        // the same (NOAWIFAFT; gold probes pa89 ag89_v v1-v4, v6, v8,
+        // ag89_u u2, u3, u6; not an if before it, v5; ext uart.c
+        // receive_line_echo))
+        && !(std::env::var("NOAWIFAFT").is_err() && aw_if_after(b))
+        && !(std::env::var("NOAWCOND").is_err() && ({ let mut x = false; crate::opt::each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |y| x |= matches!(y.kind, ExprKind::Cond(..)))); x } || aw_set_if(b)));
     if std::env::var("NOAWLEFT").is_err() && AWLEFT_OK.with(|c| c.get()) {
         match s {
             Stmt::While(c, b, ..) | Stmt::DoWhile(b, c, ..) if always(Some(c)) && left(b) => return late_loop(b),

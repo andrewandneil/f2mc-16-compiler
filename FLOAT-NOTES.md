@@ -8563,3 +8563,300 @@ same loop with an if in its body is not (p2, p3). The counted variable is
 now summed only when every statement of the body is a plain expression.
 Still open: subtract-counted loops with an if in the body (p4, p5) differ
 from gold with or without this rule.
+
+## Agent 88: bufsearch, in-chain known conditions (probes pa88 ag88_*)
+
+- NOCAKEEP (opt.rs cse_ptrkeep, codegen.rs allocation retry): a near
+  pointer stepped by a word local (`t += p`, or NOFOLDPTR's `t = s + p`)
+  with the local copied into another within three statements (`r = p`,
+  only plain stores to other locals between) loads the local once into a
+  `.cak` temporary for both. It is kept only when the local has no
+  register and the copy's target has one; the temporary takes RW4 first
+  when no call crosses it. `.cak` is in the NOINNERDEF list (ag88_f f1,
+  f3, f7, f9; not f2, f5, f6, f8; ext system.c bufsearch).
+- NOSJINNER (rotated_loop_in): under NOSJRET, when the else arm of the
+  loop's last if ends in an if of its own whose then-arm does not leave,
+  that inner if's end joins the step. It goes after the outer end's
+  closing line and the loop's line (ag88_d d2, ag88_e e1-e4, e6-e8).
+- NOINVJJ (invert_over): a branch to a label that is only a jump on,
+  with a line between and no jump back past it, is left as it is
+  (ag88_k k2, k3, ag88_h h1, h4, h5).
+- NOKCWITHIN (known_conds kc_sub): what a chain's first part says is
+  used for a later part only for a byte variable, and only against the
+  same constant or once its value is known (`x != 4 || (x == 4 && ..)`).
+  Gold tests a word again, and a byte against another constant (`g > 1024
+  && g != 9`). A part decided right under the test's root gets no line of
+  its own (ag88_m m1-m13, ag88_n, ag88_l l3; corpus clk.c, cd.c at -O 3
+  and -K SIZE).
+- NOGSMIMPL (cse_gsumst, -O 3 and up, -K SIZE): in a flat `&&` chain, a
+  later test of the kept sum against a constant that an earlier test
+  passing already decides true is dropped. It gets no line of its own
+  but still spends a label number (GSM_IMPL) (ag88_l l1, l5, l7, l8,
+  ag87_l l2).
+- NOGSMWVC: the NOWVCMP reload is not used for a `.gsm` kept sum, because
+  A still holds it (ag88_l l4, l5, l8 at -O 1).
+Gains on ext (base c32df5d): -O 1 681 -> 682 and -K SIZE 651 -> 652
+(bufsearch). -O 0 846, -O 3 621, -O 4 583 and -K SPEED 583 are unchanged,
+with nothing lost. The corpus is unchanged at every variant.
+Open: fifo_get_free_size and fifo_pull_uint32_nocheck. Gold evaluates
+the left operand before the inlined call, with the callee parameter in
+RW5, and keeps `item` in RL3 (ag88_i i1, i2, i4, i5, ag88_s). This needs
+inliner and allocator work. tcp.c -K SIZE: process_tcp_in spends two
+extra labels in gold before L_314. process_tcp_out differs in its
+registers (RW7 vs RW6, RL3 kept for ORL). ag88_e e5 (an inner then-arm
+ending in a leaving if keeps its end label apart with its closing line)
+and e9 (gold keeps a `return;` line before a following statement).
+ag88_k k4 (gold drops a redundant `if (x) return;` at the end of a
+function). ag88_n n21 (a word tested again in a nested chain keeps its
+line). ag87_f f3-f6 and ag87_b (byte-counter register order).
+## Constant tests and loops left by a break, late (2027-01-01, agent 89, probes pa89 ag89_*)
+
+Base 382abeb. The build fix that drops agent 83's second `blk_dup` and
+`blk_ks` fields (the same 13 lines as the coordinator's fdb3648) is in
+this commit too.
+
+- NOAWCOND: a testless loop left by one break is still made late when
+  its body holds a `?:`, or `x = e;` followed by `if (c) {..; x = f;}`
+  with no else (aw_set_if) (ag89_n n1, n2, ag89_o o1, o3-o5, ag89_p
+  p1-p5, p7, ag81_m m6; not `&&`, o2; not with an else, p6).
+- NOAWIFAFT: so too when an if comes after the statement that leaves the
+  loop (ag89_v v1-v4, v6, v8, ag89_u u2, u3, u6; not an if before it,
+  v5; ext uart.c receive_line_echo).
+- NODW1BRK: late, a do loop whose test is always true and that a break
+  leaves: the break's label is numbered after the body, as NODOBRKPH's.
+  NOENDBRK: so too when the end is numbered after the body (a loop in
+  it); that end is numbered only if a jump needs it. NODW1BLN: neither
+  gives the do's closing line again after the jump back (ag89_v v1, v3,
+  ag89_u u1, u4).
+- NOTOPTHRU: a jump threaded to a loop's top, which falls past a line
+  into another label, stays on the top (ag89_u u1; ext uart.c
+  receive_line_echo, `BLS L_674`).
+- NOKLOGKC: at -O 3 and up, NOKCLINE's line and label for a Const leaf
+  in a condition are given only for a test that known conditions decided
+  (kc_sub) or NOBELOW0's kept sum below zero (their lines in KC_SUBL),
+  and never in an `&&` / `||` made only of constants (ag89_s s1-s4,
+  ag89_r r3, r4; ext dynamicmem.c sbrk keeps its label).
+- NOKENDL: an if whose test is constants only and true, with no else,
+  whose arm ends in a label: its own end label stays, named after the
+  arm's (ag89_s2, ag89_q q2, q4, ag89_q1, ag89_q2, ag89_r r4, r5).
+
+Gains on ext against 382abeb: -O 3 622 -> 625, -O 4 585 -> 588, -K SPEED
+585 -> 588 (appli.c DriverCanOpen, uart.c getkey, scan_line), -K SIZE
+651 -> 652 (DriverCanOpen). -O 0 846 and -O 1 681 are unchanged. There
+are no losses. Corpus r1001 1659/1659 in all four variants; r955
+1734/1734 and r967 1875/1875.
+
+Tried and dropped (no ext gain):
+- Unrolling loops with a switch body (gold unrolls them, ag83_h h1, h3):
+  line placement in the copies is intricate; per-copy case placeholders
+  are needed, since the case_labels map is keyed by the original switch.
+- NOKOPARM across a read after the if (ag74_k k5): at -O 1 the arm's
+  op= folds as gold's, but the register choice still differs; above -O 1
+  the join (NOKOPJOIN) would drop the first store and gold makes it
+  again in an else, so it must not be taken there.
+
+Open:
+- The other CanOpen appli.c DriverCanOpen (MB96F330) differs in register
+  choice only. uart.c receive_line_echo and Inputhex differ in the
+  global address's register (allocator); upcase is off by one L_5xxxx
+  label because of Inputhex.
+- ag89_u u2 late: a dead `ch`'s register reused for an address
+  (`MOVEA RW1, @RW1+_buf`) where gold uses RW4.
+- For `for (;;)` left by a break, gold gives no `._SYMBOL` for the
+  variable the exit tests (ag89_v v8, ag89_n, ag89_o); not done.
+- ag89_r r1, r2: dead stores' lines before a constant-folded test.
+- ag74_k k6, k7 unchanged.
+
+### Coordinator: allocator panic on a temporary with no span
+
+callgen seed 95193 panicked at -O 1, -O 3, -O 4 and -K SPEED (SMALL and
+MEDIUM), "no entry found for key" in the register allocator's temporaries
+loop (NOSEGSHIFT and the two sites like it): `segments(q).unwrap_or(vec![
+span[q]])` looked `span[q]` up eagerly, even when segments gave an answer,
+and a temporary can have segments but no span. The fallback is now lazy,
+and a temporary with neither is treated as overlapping nothing. Whole-
+program test csh73 (the seed's program).
+
+### Coordinator: NOGSMIMPL's label inside a constants-only chain (NOGSMKLOG)
+
+Agent 88's NOGSMIMPL/NOKCWITHIN give a chain part that earlier parts
+decide no line but one label number; agent 89's NOKLOGKC gives nothing to a
+constant inside an `&&`/`||` of constants alone. Merged, the two cost ext
+appli.c DriverCanOpen a label at -O 3, -O 4, -K SIZE and -K SPEED. The
+GSM_IMPL constant now takes no label either when the test's root is a chain
+of constants alone. Agent 88's probes ag88_m and ag88_l stay exact at -O 3,
+-O 4 and -K SIZE.
+### Agent 91: far-data ?: temporaries one slot on, long helper operand order (NOCMPRWND, NOFPOVER)
+
+Wrong code, COMPACT and LARGE at every level (longgen g25866, long-standing,
+master too): a long compared with an element through a pointer,
+`((c) ? *lp : *lp) <= *lp`, took the "other value first" trial in
+compare_body, which made the ?: and then took its code back, but left its
+labels and its ?: temporary counted. Every later ?: temporary of the
+function was one slot on, and the last a long stored at @RW3+-2, over the
+saved frame pointer (the printf format string was then overwritten).
+The trial now restores the label count and the temporary index
+(NOCMPRWND). As a net under every such plan/emit mismatch, a long at
+@RW3+-3..-1 or a word at @RW3+-1 now counts as running out: the function
+is made again, and refused if still so (NOFPOVER; with NOCMPRWND set the
+program is then right). Reduced case: pa91 own/ag91_farct.c.
+Softune's own code is right here; nothing for ORIGINAL-BUGS.
+
+Matching gold at -O 0 (probes pa91 ag91_*):
+- far data: a long ?: on the left of a compare with a far element is made
+  into its temporary first, then the address, then the temporary read
+  (NOFCMPCT; ag91_c).
+- a long division or remainder with any computed dividend: the dividend
+  first, in RL0, at every level (NODIVLF; ag91_dv, ag91_dw); a near
+  element there, and a near element times a computed right: the address
+  first, the right into RL2, the element read last (NOLNELEM).
+- -O 0 long products: any computed left first, into RL2 (NOLMULO0; ag91_mu).
+- a long shifted by a computed count with RW0 holding an element's
+  address: the long in RL3, not RL0 (NOSHVR0H; was refused and made the
+  last-resort way; ag91_g g1).
+- near `*p = ..*p..` of longs over a long helper: no shared pointer, the
+  pointer read again after the helper (NOSHRPLH; ag91_h).
+Longgen set (40 programs, 203 functions a model and level) exact before
+-> after: MEDIUM -O 0 26 -> 35, -O 1 16 -> 18; COMPACT, LARGE -O 0
+26 -> 28, -O 1 15 -> 15 (difference lines 27196 -> 15979, 32967 ->
+26632, 30239 -> 28312, 47249 -> 45774). Corpus, ext and mod unchanged.
+Open: far data, `*lp = x - (c ? y : z)` and the like: gold puts the
+pointer in a frame temporary first and reloads it into RL0 after the last
+?: (ours keeps it in RL0; the near rule covers only a bare ?:). A &&/||
+value on the right of an operation: gold spills a computed left as for a
+?:, ours keeps it in a register or runs out (ag91_s, ag91_t9). Far
+element stores with a helper on the right (ag91_q q1, ag91_j j1): gold
+makes the helper parts first, RL3 the dividend. Which global's bank is
+loaded first for a long helper's two globals (ag91_dw e17, e18).
+## Agent 90: loop-invariant byte promotions and word sums, rotated-guard and bank-load fixes (2027-01-01, probes pa90 ag90_*)
+Base e4490e6. Rules, each with its own flag:
+- NOLHBARG (opt.rs loop_hoist_x): at -O 1 and -O 3 (not -K SIZE) a byte
+  parameter or local widened to a word as a call argument in a loop is
+  hoisted before the loop (key -600). Not in a late function's first
+  pass, which runs as -O 1 (new CFG_LEVEL holds the configured level;
+  without it proceedSDO's first pass moved getSDOfreeLine's labels).
+- NOBIDX2: a byte parameter times 2 (a word index) is hoisted likewise.
+- NOBARGWH, NOW2WH: the two above in while and do loops too, when the
+  loop has no inner loop and no other hoisted key.
+- NOWIDSUM: a word local's or parameter's sum with a constant, widened
+  to a long (a long comparison), is hoisted (ag90_he h5 = ag86_e h5,
+  ag90_ws); not the value of a plain store, where the word sum is kept
+  (ag90_ws s6). NOWHKSUM: a local's word sum with a small constant in a
+  while loop likewise (ag90_wk k1-k5). Its keys (-100-k, -200-k) are
+  shared with member reads at offsets 98 to 213 (-2-off), so the sum's
+  shape is checked too: without that a global's member was hoisted out
+  of a loop that changed it (wrong code in mg m10, mgd m400 at -O 3).
+- NOLHINPL (codegen.rs lh_inplace): at -O 3 a hoisted `r = r + k` past
+  the rotated guard is made in place, INCW/DECW r or MOVN A,#k / ADDW r,A
+  (ag90_wk, ag90_wk2 q1-q3).
+- NOGBNKST: the bank load (MOV A,#bnk / MOV ADB,A) placement restarts at
+  a rotated loop's guard (ag90_g3 g9, g10, g13).
+- NOGUPLHK: a guard whose start value is a hoisted temporary is still
+  substituted when only hoisted sets come before it (ag90_g3 g8).
+- NOGUPKSET: NOGUPREVK no longer puts a constant in for a variable the
+  test itself steps or sets (`while (n-- > 0)`, a constant stepped):
+  found as wrong code in a generated program (flowgen 96059, 96139 at
+  -O 3) once NOGUPLHK took that guard.
+- NOSJBRK3: the step-join of a loop tail (NOSJRET) at -O 3 and up too
+  (ag90_n A, I, J, ag90_l v3, ag90_k3 j2-j4).
+- NOGUMEMR: a for loop's start value read from a member or element is
+  not put into the rotated guard: the variable is tested, its value
+  still in A (ag90_o2 p1-p7, sendSDO `for (i = sdo.len; i < 8; i++)`).
+Gains on ext: -O 3 623 -> 625, -O 4 and -K SPEED 600 -> 602 (sendSDO in
+both copies). -O 0 846, -O 1 682 and -K SIZE 652 unchanged; nothing lost.
+Corpus functions unchanged at every variant.
+Open: gold hoists many more loop-invariant pure expressions of
+parameters at -O 1 and -O 3 (b & 3, b >> 1, ~b, w & 3, `g = b & 3`),
+but not plain stores, `g += b`, `b + i` or comparisons; only the forms
+above are done. ag90_o2 p6 (`i < s.node`, guard against a member),
+ag90_wk2 q4 (constant over 15) and q5 (register order), ag90_ws s4/s5 at
+-O 4, ag90_g3 g11/g12, ag90_n K (a while with a break), ag86_e h2/h3
+and proceedPDO (frame order and guard) still differ. The constant
+init sinks at -O 3 (ag86_k) were left to the "sinks before loops" work,
+and ag80_m m640/m641 are register-order (allocator) work.
+
+## Agent 92: -O 1 ext misses grouped, row reads, a stored byte's mask (probes pa92 ag92_*)
+
+- NOROWRD (opt.rs allocate_w0 weights): with NOHROWW's loop-hoisted rows
+  (`.lh`), each row made from a variable at a different scale counts as
+  one more read of that variable. Rows at the same scale share one
+  product. This decides `i` before `j` in NDD22.c InitNDD and `j` before
+  `i` in NDD21.c InitNDD21 (ag92_o o1 once, o2 and o3 twice, ag92_n n1,
+  n3).
+- NORSBNOR (reuse_stored_byte): for a byte just stored and read back for
+  a mask, the byte's own mask is used (`ANDW A, #240`) when a compare or
+  a return follows. A field's store, whose OR follows at once or later,
+  still takes the word mask (`#-241`, `#-16`) (ag92_z z1, z2, ag92_w w4).
+  The written constant's sign is lost at that point, so `& -16` (ag92_x
+  x1) and `& 0xFFF0` (x2) still differ.
+Gains on ext (base cf22bbe): -O 1 683 -> 684 and -O 3 623 -> 624
+(InitNDD). -O 0 846, -O 4 600, -K SIZE 653 and -K SPEED 600 are
+unchanged, nothing is lost, and the mod lines are clean. The corpus is
+unchanged at every variant.
+The 96 remaining -O 1 misses by first cause. The counts are approximate,
+because some functions show more than one cause, and the MB90F591 and
+MB96F330 CanOpen copies count twice:
+- 17 kept global address (`.g`) choice or register: parse_cmd x3,
+  receive_line_echo, CyclicModules, arp_manage, OWSearch, PIN main,
+  ObrCmd, ObrCmd_R, DriverNDD, bootpc_run, CreateAndSend_Pkt_UART0,
+  write_spi_reg, DIOv2 main, ReadAdc, DriverCanOpen. Gold's choice
+  depends on competing locals: `j` used in a later loop suppresses it
+  (ag92_d-h, k, q). Not solved.
+- 8 the next function's parameter record only (`._FPARAM` register
+  against the frame): receiveMsgHandler, getODentry x2, fwait,
+  CAN2_SendMessage, https_findfile, udp_close, Send_Pkt. Each is fixed
+  when the following function's stand-in is.
+- 17 a parameter stand-in kept against a reload: setODentry x2,
+  f_can_receive, CAN_SendMessage, CAN_ReceiveMessage, process_ip_out,
+  udp_send, https_eventlistener, scanOD x2, get_host_by_name, tcp_out,
+  getReadResultNetworkDict x2, hex_convert x2, erase. Gold prefers a
+  multiply's CSE (`bSubindex * 6`) to the dwSize stand-in for RW2, and
+  does not use RW6 or RW7 (ag92_s, u).
+- 12 the register order of locals: arp_get_response, icmp_in,
+  onCANReceive x2, dhcpc_eventlistener, smtpc_eventlistener, https_run,
+  Inputhex, erase2, write2, and process_ip_in, process_tcp_in,
+  process_udp_in (the `.mo` kept member).
+  - The `.mo` temporaries clash with every other local (the
+    NE2000ReceiveFrame rule), so in ip.c and tcp.c they miss. The miss
+    drops `.cv`/`.ct`, and with them `.csgm`. Gold puts `.mo` in RW7,
+    shared over time with a long sum kept in RL3.
+  - I tried giving `.mo` a register whose holders are all dead over its
+    statement (RW7 first). That lost tcp_init's record, because
+    tcp_in's other misses (`.pcs` x8, `.cv` x4) still drop the rest.
+  - Gold also keeps ip_in's `dip` test long in the frame (`MOVL
+    @RW3+-8`).
+  - These need a wider change and are left open.
+- 14 the frame's layout or slot order: buildPDO x2, buildPDO_CASH x2,
+  proceedPDO x2, read/writeNetworkDict x4, SDOmGR x2, proceedSDO x2.
+- 10 a long in a register against the frame: write_MHX_com x2, write,
+  pop3c_run, GetPak_Uart x2, CAN_n_IRQ x3, erase.
+- 14 the code's shape, CSE or evaluation order: setup_can0/1,
+  canRcvHardMB90591, dns_eventlistener, fifo_get_free_size (the inline
+  order, agent 88's lead), fifo_pull_uint32_nocheck, HighDensPageWrite,
+  initCANopenMain x2, proceedSYNC x2, f_can_send, heartbeatMGR, Terminal,
+  pop3c_eventlistener.
+- 4 others.
+Open:
+- parse_cmd (ag92_b, v): for a byte register local stepped or
+  compound-assigned inside a compare against memory, gold computes the
+  new value into a temporary and copies it back. It then does `CMPW A,
+  RWt` with the swapped condition. The temporary is RW1 in a leaf, RW4
+  with calls, RW0 for a global.
+- fifo inline (ag88_i): gold evaluates `L` before the inline body. For a
+  member load only the pointer goes to RW1. The inline parameter goes to
+  RW5 and the result to RW4.
+- ag92_o o2, o3: the second `.lh` is in the frame here, in RW6 in gold.
+- A bitfield set from an int call: gold extends after the copy back
+  (ag92_z z1, z5).
+- DIOv2 main (`#LI_1` in RW7 in gold) and pop3c_run were not solved.
+
+### Coordinator: NOGUMEMR only for a single comparison reading the variable (NOGUMEMC)
+
+Agent 90's NOGUMEMR (the first test of a rotated loop whose variable starts
+from a member or element read kept as written) also fired on a compound test
+that does not name the variable, `i = ga[k & 7]; while (!((m1 || p->v > 1)
+&& !(gs.b && gs.c == 2)))`, and gave one label twice there: an assembler
+error at -O 3, -O 4 and -K SPEED (longgen l186, gate set lg2). It now applies
+only when the test is a single comparison that reads the variable, as in all
+its gold probes (pa90 ag90_o2 p1-p7, ext sdo.c sendSDO `i < 8`), which are
+unchanged. Whole-program test csh76.

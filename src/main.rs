@@ -509,6 +509,25 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         let c = |x: Option<char>| x.map_or(false, |c| c.is_ascii_alphanumeric() || c == '_');
         !c(l[..i].chars().last()) && !c(l[i + r.len()..].chars().next())
     }));
+    // (a frame access reaching the saved frame pointer at @RW3+0, a long
+    // at @RW3+-3 to -1 or a word at @RW3+-1: a temporary made larger than
+    // planned; run out too, made again (NOFPOVER; wrong code before: far
+    // data, a ?: made twice, a long at @RW3+-2; longgen g25866))
+    let fp_over = |l: &str| std::env::var("NOFPOVER").is_err() && l.starts_with('\t') && !l.starts_with("\t.") && {
+        let mut it = l[1..].splitn(2, '\t');
+        let op = it.next().unwrap_or("");
+        let args = it.next().unwrap_or("");
+        let w = match op {
+            "MOVL" | "ADDL" | "SUBL" | "CMPL" | "ANDL" | "ORL" | "XORL" => 4,
+            "MOVW" | "ADDW" | "SUBW" | "CMPW" | "ANDW" | "ORW" | "XORW" | "INCW" | "DECW" => 2,
+            _ => 0,
+        };
+        w > 0 && args.match_indices("@RW3+-").any(|(i, _)| {
+            let d: String = args[i + 6..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            d.parse::<i32>().map_or(false, |n| n > 0 && n < w)
+        })
+    };
+    let runs_out = |l: &str| runs_out(l) || fp_over(l);
     let failed = |asm: &str| {
         let mut cur = String::new();
         let mut bad = std::collections::HashSet::new();
