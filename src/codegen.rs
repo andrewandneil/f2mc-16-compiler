@@ -6601,6 +6601,7 @@ impl<'a> Gen<'a> {
             self.in_a = in_a;
             // (-O 3 and up, late: loops the original unrolls given counters)
             UNR_PLAN.with(|m| m.borrow_mut().clear());
+            crate::opt::LH_PMEM.with(|m| m.borrow_mut().clear());
             FV_LHN.with(|m| m.borrow_mut().clear());
             FV_LHN_UC.with(|m| m.borrow_mut().clear());
             UNR_SUM.with(|m| m.borrow_mut().clear());
@@ -6772,8 +6773,10 @@ impl<'a> Gen<'a> {
                     // (a value of locals and constants met again (NOARCSE;
                     // gold probes pa31 ag31_b, ag31_c, ag31_e); not -O 4 nor
                     // -K SPEED (ext Uart.c Send_Pkt there: gold's other
-                    // registers))
-                    if self.level() >= 1 && (self.level() < 4 || self.cfg.kopts.iter().any(|k| k == "SIZE")) && !no_ar { tmps.extend(crate::avail::cse_arith(&mut b2)); }
+                    // registers); now there too (NOAR4SP; ext dma.c
+                    // DMA_change_BAP, DMA_change_BAP_restart at -O 4 and -K
+                    // SPEED, Send_Pkt unchanged))
+                    if self.level() >= 1 && (self.level() < 4 || self.cfg.kopts.iter().any(|k| k == "SIZE") || std::env::var("NOAR4SP").is_err()) && !no_ar { tmps.extend(crate::avail::cse_arith(&mut b2)); }
                     tmps.extend(crate::opt::cse_lfwd(&mut b2));
                     tmps.extend(crate::opt::cse_bnot(&mut b2));
                     // (float values shared over statements (fcse))
@@ -18453,7 +18456,7 @@ impl<'a> Gen<'a> {
             && matches!(self.out.iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("VW") && a.ends_with(", A"));
         if narrowed || boolv || extneg || astep {
             self.emit("NEGW", "A");
-        } else if sz == 4 && matches!(&strip_casts(e).kind, ExprKind::Bin(op, _, k) if const_of(k).is_some() && (*op == BinOp::And || matches!(op, BinOp::Or | BinOp::Xor) && std::env::var("NOLXORT").is_err())) {
+        } else if sz == 4 && (matches!(&strip_casts(e).kind, ExprKind::Bin(op, _, k) if const_of(k).is_some() && (*op == BinOp::And || matches!(op, BinOp::Or | BinOp::Xor) && std::env::var("NOLXORT").is_err())) || long_mask_left(e)) {
             // a long mask is done word by word: the flags from both words
             // (so too | and ^ with a constant (NOLXORT; wrong code before:
             // `(m ^ (b + c)) ? x : y` tested the high word only;
@@ -20001,10 +20004,17 @@ impl<'a> Gen<'a> {
         if self.level() < 1 || self.value_cmp || std::env::var("NOKEPTRCMP").is_ok() || self.m.far_data {
             return false;
         }
+        // (through a cast that changes no size, `unsigned short` to
+        // `unsigned` (NOKRCCAST; ext tftps.c tftps_eventlistener, UINT16))
+        let b = match &b.kind {
+            ExprKind::Cast(x, _) if std::env::var("NOKRCCAST").is_err() && b.ty.is_integer() && x.ty.is_integer() && b.ty.size(&self.m) == 2 && x.ty.size(&self.m) == 2 && matches!(x.kind, ExprKind::Assign(None, ..)) => &**x,
+            _ => b,
+        };
         let ExprKind::Assign(None, t, v) = &b.kind else { return false };
         let tm = self.mem_operand(t);
         let vm = self.mem_operand(v).filter(|m| matches!(m, Mem::Sym(_, _, Space::Near) | Mem::Frame(_)));
-        let (Some(Mem::Rv(r)), Some(vm), Some(am)) = (tm, vm, self.mem_operand(a)) else { return false };
+        let am = self.mem_operand(a).or_else(|| if std::env::var("NOKRCCAST").is_err() && a.ty.is_integer() && strip_casts(a).ty.is_integer() && strip_casts(a).ty.size(&self.m) == 2 { self.mem_operand(strip_casts(a)) } else { None });
+        let (Some(Mem::Rv(r)), Some(vm), Some(am)) = (tm, vm, am) else { return false };
         if t.ty.size(&self.m) != 2 || v.ty.size(&self.m) != 2 || v.ty.q & (Q_VOLATILE | Q_IO) != 0 || !matches!(t.kind, ExprKind::Var(_)) || matches!(am, Mem::InA | Mem::InAx | Mem::AtA) || strip_casts(a).ty.size(&self.m) != 2 || a.ty.size(&self.m) != 2 {
             return false;
         }
@@ -20545,6 +20555,7 @@ impl<'a> Gen<'a> {
             if self.value_cmp {
                 self.emit("CMPL", "A, #0");
             } else if matches!(&strip_casts(a).kind, ExprKind::Bin(op, _, k) if const_of(k).is_some() && (*op == BinOp::And || matches!(op, BinOp::Or | BinOp::Xor) && std::env::var("NOLXORT").is_err()))
+                || long_mask_left(a)
                 || matches!(&strip_casts(a).kind, ExprKind::Member(_, _, _, Some(_)))
             {
                 // a long mask is done word by word: the flags from both words
@@ -30085,6 +30096,20 @@ impl<'a> Gen<'a> {
                     let rb = matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_)));
                     if let (Some(Mem::Rv(r)), false) = (self.mem_operand(sa).filter(|_| matches!(sa.kind, ExprKind::Var(_))), rb) {
                         self.ev(b);
+                        // (the right NOLHPMEM's kept member read, set there:
+                        // the left read again, less it (gold probe pa75
+                        // ag75_b b2; ext bootloader.c SendCanBuf))
+                        if let ExprKind::Assign(None, t, _) = &strip_casts(b).kind {
+                            if let (ExprKind::Var(tv), true) = (&t.kind, std::env::var("NOLHPMEM").is_err()) {
+                                if crate::opt::LH_PMEM.with(|m| m.borrow().contains(&crate::opt::vkey(tv))) {
+                                    if let Some(Mem::Rv(q)) = self.mem_operand(t) {
+                                        self.emit("MOVW", &format!("A, VW{}", r));
+                                        self.emit("SUBW", &format!("A, VW{}", q));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                         self.emit("SUBW", &format!("A, VW{}", r));
                         self.emit("NEGW", "A");
                         return;
@@ -49067,6 +49092,10 @@ fn mem_ref(e: &Expr) -> bool {
         // variable itself)
         ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::Var(v) if &*v.borrow().name == ".g") && std::env::var("NOGREF").is_err() => false,
         ExprKind::Member(_, _, _, None) | ExprKind::Deref(_) | ExprKind::Call(..) => true,
+        // (a member's value kept over an if's exit (NOIFEXV): the read it
+        // stands for (NOCVLEAD; gold probe pa73 ag73_k k1, k5, ext tftps.c
+        // tftps_eventlistener))
+        ExprKind::Var(v) if &*v.borrow().name == ".cv" && std::env::var("NOCVLEAD").is_err() => true,
         // (a test's value kept, `(.ct = tb[i].v) != 0`: the read it keeps
         // (NOMREFCT; ext timers.c decrement_timers at -O 3, gold's labels))
         ExprKind::Assign(None, t, x) if std::env::var("NOMREFCT").is_err() && matches!(&t.kind, ExprKind::Var(v) if &*v.borrow().name == ".ct") => mem_ref(x),
@@ -52538,4 +52567,20 @@ fn blk_splits(s: &Stmt, n: &mut u32, out: &mut Vec<u32>) {
         }
         _ => *n = 0,
     }
+}
+
+/// A long `&`, `|` or `^` with a constant, under an explicit cast that
+/// keeps it a long, `(long)(x ^ c)` with x known, the constant on either
+/// side: done word by word all the same, so tested with `ORW A`
+/// (NOLXORL; wrong code before, master too: the branch read the high
+/// word's XOR flags only; narrowgen m22237 f6, probe pq237 r2 t9).
+fn long_mask_left(e: &Expr) -> bool {
+    if std::env::var("NOLXORL").is_ok() || std::env::var("NOLXORT").is_ok() { return false; }
+    let mut y = e;
+    while let ExprKind::Cast(x, _) = &y.kind {
+        if !(x.ty.is_integer() && y.ty.is_integer() && matches!(x.ty.kind, TyKind::Base(Base::Long | Base::ULong)) && matches!(y.ty.kind, TyKind::Base(Base::Long | Base::ULong))) { break; }
+        y = x;
+    }
+    std::ptr::eq(y, e) == false && matches!(&y.kind, ExprKind::Bin(op, a, b) if (const_of(a).is_some() || const_of(b).is_some()) && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor))
+        || matches!(&strip_casts(e).kind, ExprKind::Bin(op, k, x) if const_of(k).is_some() && const_of(x).is_none() && matches!(op, BinOp::And | BinOp::Or | BinOp::Xor))
 }

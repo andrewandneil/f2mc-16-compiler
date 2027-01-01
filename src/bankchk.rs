@@ -592,8 +592,11 @@ fn run(s: &mut St, v: &[Line], mut i: usize, ret: u32, key: Key) -> Stop {
     while i < v.len() {
         s.lines.resize(s.fx.len(), i.wrapping_sub(1));
         // (RW0 saved about a block copy: whatever the register given RW0
-        // holds, not known in the code before)
-        if s.alloc == 1 && matches!(&v[i], Line::Ins(o, a) if o == "PUSHW" && a == "A") && i > 0 && matches!(&v[i - 1], Line::Ins(o, a) if o == "MOVW" && a == "A, RW0")
+        // holds, not known in the code before; so too saved again at once
+        // for the next copy, just restored (NOBLKSAVE2; localgen lo79005:
+        // two local arrays' initial values, the function made as at -O 0))
+        if s.alloc == 1 && matches!(&v[i], Line::Ins(o, a) if o == "PUSHW" && a == "A") && i > 0 && (matches!(&v[i - 1], Line::Ins(o, a) if o == "MOVW" && a == "A, RW0")
+                || std::env::var("NOBLKSAVE2").is_err() && matches!(v[..i].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Ins(o, a)) if o == "MOVW" && a == "RW0, A"))
             && v[i..].iter().take(40).take_while(|l| !matches!(l, Line::Ins(o, _) if o == "POPW")).any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("MOVS")))
         {
             s.fx.push(0);
@@ -1035,6 +1038,7 @@ pub fn alloc(before: &[Line], after: &[Line], ret: u32) -> Option<String> {
             }
             let (mut x, mut y) = inn[k].clone().unwrap();
             if !step(&mut x, &mut y, k) {
+                if std::env::var("DBGAQ").is_ok() { eprintln!("ALLOCCHK fx {:x?}\n         {:x?}\n lines {:?} / {:?}", x.fx, y.fx, x.lines, y.lines); }
                 return Some(format!("block {}: {}", k, differ(&x, &y, before, after)));
             }
             for t in next(k) {
@@ -1179,7 +1183,8 @@ impl St {
 
 /// The first lines whose effects differ.
 fn differ(x: &St, y: &St, before: &[Line], after: &[Line]) -> String {
-    let n = x.fx.iter().zip(&y.fx).take_while(|(a, b)| a == b).count();
+    // (the first that fails the test, not known before (0) passing)
+    let n = x.fx.iter().zip(&y.fx).take_while(|(a, b)| a == b || **a == 0).count();
     let at = |s: &St, v: &[Line]| s.lines.get(n).or(s.lines.last()).and_then(|&i| v.get(i.min(v.len()))).map_or(String::new(), |l| format!("{:?}", l));
     format!("{} / {}", at(x, before), at(y, after))
 }

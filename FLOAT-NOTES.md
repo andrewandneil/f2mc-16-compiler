@@ -7765,3 +7765,113 @@ keep rule made it RW2 -> RW4 but gold's register for the shift count
 (RW5) also differs in a probe (ag72_d d1, d2), so it was not kept.
 ag72_r r4, r6 (RW0 for a row read after the loop: still `MOVEA` per
 store in ours) are still open.
+
+## Agent 73: -O 1 ext register allocation: common values beside volatile member op=, `.cv` in and-chains, fallbacks (2027-01-01, probes pa73 ag73_*)
+
+- NOARLEAF01: in a leaf function with the volatile-member form on
+  (io5), a kept `.ar` value takes [RW0, RW1, RW4, RW5, RW2, RW6, RW7].
+  Where its node does a volatile or io member word `op=` with a computed
+  right side, the register of the word's read temporary (the first free
+  one) is left to it, and RW4 is dropped when the value lives over a
+  shift through R0 (ag73_b b1, b2, ag73_e e1, e3; ext
+  DMA_change_BAP_restart, DMA_restart). Such a value in RW4/RW5 is not
+  moved off it in finalize_regs when no label, branch or physical
+  register comes in its range (ARLF45).
+- NOCNTLOW: a leaf parameter stand-in read as a shift count and live
+  after it takes [RW0, RW1, RW2, RW6, RW7], and so does a pointer sharing
+  its register (ag73_b).
+- NOPSNMALL: the -O 1 stand-in/pointer sharing (NOPSNM1) at every level
+  (ext DMA_change_BAP_restart at -O 3 and -K SIZE).
+- NOAR4SP: cse_arith at -O 4 and -K SPEED too (ext DMA_change_BAP,
+  DMA_change_BAP_restart).
+- NOCVLEAD: an `&&` operand reading `.cv` counts as a memory reference
+  for the spare label and repeated `._LINE` (ag73_k k1, k5).
+- NOCVUE: a `.cv` set in a test's first operand and read in a later one
+  is not upward-exposed; it was live back to the entry and took RW6 (ext
+  tftps_eventlistener; ag73_z z2-z4, z6-z8).
+- NOKRCCAST: kept_right_cmp sees through a size-keeping integer cast on
+  both sides (UINT16 compares in tftps_eventlistener).
+- Fallbacks to -O 0 code in generated programs, no gold probe (they made
+  whole functions plain): NOBLKSAVE2 (bankchk::alloc: RW0 saved again
+  for a second block copy just after one is restored is not known in the
+  code before; localgen local arrays with initialisers gave "a register
+  given twice"), NOINCALL45 (a temporary set and read only within one
+  node that calls, a runtime helper too, not in RW4/RW5), NOLR2SH (RL2
+  not for a long live over another node's shift through R0; fl79004 f2).
+Gains on ext, on b4add3b: -O 1 663 -> 666, -O 3 590 -> 594, -O 4 and
+-K SPEED 550 -> 554, -K SIZE 625 -> 629 (DMA_change_BAP,
+DMA_change_BAP_restart, DMA_restart, tftps_eventlistener). -O 0 is
+unchanged, no losses.
+Open: SDOmGR falls back at -O 1 and -O 3, but its first pass is far from
+gold (other CSE, other parameter registers), so the fallback fix alone
+would not make it exact. ag73_z z1, z5: gold gives `.cv` RW0 and u RW1,
+ours the other way. InitDAM_ch: gold puts the named pointer in RW0 and
+the stand-in in RW1; the rule is not clear from ag73_i, ag73_j.
+ag73_b b3, b4, ag73_e e2 (a count copied to a temporary first, p in RW1)
+and ag73_d (volatile member op= forms) are still open. The ag68_j n1, n2
+lead has no such functions (only p1-p5). Other fallback causes left:
+"MOVL RLn, A overwrites a held register" (a long temporary in RL3 over
+an address temporary in RW6, na79074 f1), "overwrites a pending
+RW4/RW5", "RW4/RW5 live over CALLP MODW", "a register set over a live
+local".
+## -O 1 SendCanBuf: a member hoisted from a pure loop, a member store forwarded in RW4, the stepped pointer's place (2027-01-01, agent 75, probes pa75 ag75_*)
+
+Lead 1 (ext SendCanBuf, SendCanBuf_R, and so CanSendMsg, CanSendMsg_R
+at -O 1). Gold probes: ag75_a (a copy of the function), ag75_g (hoists),
+ag75_b, ag75_k, ag75_m, ag75_z (byte counter against word), ag75_t
+(counter against a stand-in across a call).
+- NOLHMPURE (opt.rs loop_hoist_x cand): below -O 3 a member of a struct
+  whose address escapes is still hoisted from a loop that calls nothing
+  and stores only to plain variables or through `&x`-rooted addresses
+  (ag75_g g2, g4, g5; not g6). Volatile members are not.
+- NOLHUNDERADDR: a member or element under `&` is neither a hoist key nor
+  replaced by `.lh` (only what its address reads is). Without it
+  `*(&msg.rtr + 1) = 2` became a store into `.lh` and the hoisted
+  `msg.len` was stale: wrong code found by a whole-program probe
+  (pa75/own/ag75_wp1.c s9, ag75_wp2.c s10). Also needed with
+  NOLHMPURE set: s10 gave wrong output at -O 1 and -O 3 with both flags
+  set, so the fault is older than this work. The first version (no key anywhere under `&`) lost
+  GetCan0Data and GetCan1Data; looking inside the address fixed that.
+- NOLHPMEM (opt.rs cse_lhprev, codegen NOSUBRVN): at -O 1, a member of a
+  local struct stored just before a loop (the store ends the previous
+  statement, or both arms of an if) and read by `x op= s.m` or
+  `g = s.m` is forwarded as a `.cse` in RW4, and the loop's `.lh` is
+  copied from it. The loop's init may otherwise set only constants into
+  plain locals. Such `.cse` is skipped by NOLHCPFIRST and prefers RW4.
+  `len -= .cse` is emitted `MOVW A, RWl; SUBW A, RW4` as in gold.
+- NOCNTPX (PX rule): at -O 1 a non-pointer stand-in across a call does
+  not go before an integer byte loop counter (ag75_t).
+- NOSTEPLH: at -O 1 a stepped pointer stand-in (defined and used in a
+  loop) goes before `.lh`.
+- NOLIGHTSTEP: at -O 1, when there is one stepped pointer stand-in and
+  two or more other named locals or stand-ins, all integer bytes and all
+  heavier, it goes after the last of them (ag75_a).
+Gains on ext (base 2a76499): -O 1 666 -> 670 (SendCanBuf, SendCanBuf_R,
+CanSendMsg, CanSendMsg_R); other levels unchanged (-O 0 846, -O 3 591,
+-O 4 551, -K SIZE 626, -K SPEED 551); no losses. Corpus functions
+unchanged.
+Open: byte counter against word order. Gold puts the word first unless
+it is the lightest of the word and the bytes (fitted on the ag75_z, k, m
+grids). Our weights do not reach this: a depth-1 byte counter weighs
+about 17 in gold against 41 in ours, and no pairwise insertion or
+selection fit exists (pa75 fitk.py, fit3.py). -K SIZE SendCanBuf differs
+only in register order (gold i RW0, len RW1, buf RW2).
+erase/fwait (gold needs a `(long)p & K` CSE in RL2, a store-forwarded
+`*p & 8` hoisted to the frame, the parameter in RL0 and the named far
+pointers in the frame): not done. receiveMsgHandler (ag75_q q1-q4):
+gold keeps `m.cob_id` as a long CSE in the frame when the loop calls,
+RL0 with none (q4), fc in RW1, the callee in the frame (-4), `&m` in RW0
+across the call (q3). Not done. The MB96F330 SendFifoCanMsg: not tried.
+
+## Coordinator: long masks tested under an explicit cast (NOLXORL), 2027-01-01
+
+- Wrong code, master too and long-standing (bin104 as well): a long `&`,
+  `|` or `^` with a known constant under an explicit cast that keeps it a
+  long, `((long)(x ^ c)) ? a : b` with `x` a known local, was tested
+  without `ORW A`. The mask is done word by word (`XORW`/`SWAPW`), so the
+  branch read only the high word's flags. NOLXORT only looked through
+  implicit casts and only at a constant on the right. long_mask_left
+  (codegen.rs) also sees through integer casts that keep the value long,
+  with the constant on either side. Found by narrowgen m22237 f6 (wrong
+  at every optimised level in all models). Probe pq237 r2 t9 matches
+  Softune; csh70 covers it (master gets 20 of its runs wrong).
