@@ -8947,6 +8947,16 @@ impl<'a> Gen<'a> {
                         }
                     }));
                 }
+                // (nor of a store into a bit-field, whose `OR @RWn+d, A` is
+                // made through the local itself (NOBFRMWCP; gold probes pa82
+                // ag82_t f1_0-f3_10, ag82_y))
+                if std::env::var("NOBFRMWCP").is_err() {
+                    crate::opt::each_expr(&f.body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(None, l, _) = &x.kind {
+                        if matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) {
+                            plain_lines.insert(x.line);
+                        }
+                    }));
+                }
                 if !regs.is_empty() && !body.iter().any(|l| matches!(l, Line::Ins(o, _) if o == "???")) {
                     let rmw = |o: &str| matches!(o, "OR" | "AND" | "XOR" | "ORW" | "ANDW" | "XORW" | "ADD" | "SUB" | "ADDW" | "SUBW" | "INC" | "DEC" | "INCW" | "DECW" | "INCL" | "DECL");
                     let mut i = 0;
@@ -9014,18 +9024,36 @@ impl<'a> Gen<'a> {
                 let toks = |a: &str| -> Vec<String> { a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect() };
                 let mut i = 0;
                 while i < body.len() {
-                    let r = match &body[i] { Line::Ins(o, a) if o == "MOVW" && matches!(a.as_str(), "RW5, A" | "RW6, A" | "RW7, A") => a[..3].to_string(), _ => { i += 1; continue } };
+                    // (so too one made in RW0-RW2, dead after the copy, no
+                    // branch after it: the count made in RW4 (NOSHCNTLO; gold
+                    // probes pa82 ag82_d d0, d2, d4, d6, d9; ext dma.c
+                    // InitDAM_ch))
+                    let lo_ok = std::env::var("NOSHCNTLO").is_err();
+                    let r = match &body[i] { Line::Ins(o, a) if o == "MOVW" && (matches!(a.as_str(), "RW5, A" | "RW6, A" | "RW7, A") || lo_ok && matches!(a.as_str(), "RW0, A" | "RW1, A" | "RW2, A")) => a[..3].to_string(), _ => { i += 1; continue } };
+                    let low = matches!(r.as_str(), "RW0" | "RW1" | "RW2");
                     let cp = format!("RW4, {}", r);
                     let Some(j) = (i + 1..body.len()).find(|&j| !matches!(body[j], Line::Dbg(_)) && !matches!(&body[j], Line::Ins(o, a) if !(o == "MOVW" && *a == cp) && !toks(a).iter().any(|t| matches!(t.as_str(), "RW4" | "RL2" | "R0" | "R1") || *t == r) && !o.starts_with("CALL"))) else { i += 1; continue };
                     let only = matches!(&body[j], Line::Ins(o, a) if o == "MOVW" && *a == cp)
                         && matches!(body.get(j + 1), Some(Line::Ins(o, a)) if o.starts_with("LS") || o.starts_with("AS") || o.starts_with("RO") || a.ends_with("R0"))
                         && {
-                            let al: &[&str] = match r.as_str() { "RW5" => &["RW5", "RL2", "R2", "R3"], "RW6" => &["RW6", "RL3", "R4", "R5"], _ => &["RW7", "RL3", "R6", "R7"] };
-                            body.iter().enumerate().all(|(k, l)| k == i || k == j || !matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| al.contains(&t.as_str()))))
+                            let al: &[&str] = match r.as_str() { "RW0" => &["RW0", "RL0"], "RW1" => &["RW1", "RL0"], "RW2" => &["RW2", "RL1"], "RW5" => &["RW5", "RL2", "R2", "R3"], "RW6" => &["RW6", "RL3", "R4", "R5"], _ => &["RW7", "RL3", "R6", "R7"] };
+                            let ment = |l: &Line| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| al.contains(&t.as_str())));
+                            if low {
+                                !body[i + 1..].iter().any(|l| matches!(l, Line::Br(..))) && body.iter().enumerate().all(|(k, l)| k <= i || k == j || !ment(l))
+                            } else {
+                                body.iter().enumerate().all(|(k, l)| k == i || k == j || !ment(l))
+                            }
                         };
                     if only {
                         body[i] = Line::Ins("MOVW".into(), "RW4, A".into());
                         body.remove(j);
+                        // (the register no longer used: not saved (NOSHCNTU;
+                        // ext dma.c InitDAM_ch pushed RW6 for nothing))
+                        let rn: u8 = r[2..].parse().unwrap_or(9);
+                        let al: &[&str] = match r.as_str() { "RW0" => &["RW0", "RL0"], "RW1" => &["RW1", "RL0"], "RW2" => &["RW2", "RL1"], "RW5" => &["RW5", "RL2", "R2", "R3"], "RW6" => &["RW6", "RL3", "R4", "R5"], _ => &["RW7", "RL3", "R6", "R7"] };
+                        if std::env::var("NOSHCNTU").is_err() && !body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if toks(a).iter().any(|t| al.contains(&t.as_str())))) {
+                            used.retain(|&x| x != rn);
+                        }
                     }
                     i += 1;
                 }
@@ -27297,6 +27325,19 @@ impl<'a> Gen<'a> {
         self.binop_rest(op, a, b, ty, whole);
     }
 
+    /// (a long worked out with a computed right operand, which is made in
+    /// RL2 first: `x - y[i]`, `(x & 255) - y`)
+    fn long_rl2_temp(&mut self, e: &Expr) -> bool {
+        let m = self.m.clone();
+        let mut rs: Vec<*const Expr> = vec![];
+        crate::ast::walk_expr(e, &mut |y| if let ExprKind::Bin(op, _, r) = &y.kind {
+            if y.ty.size(&m) == 4 && y.ty.is_integer() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor) && const_of(r).is_none() {
+                rs.push(&**r as *const Expr);
+            }
+        });
+        rs.into_iter().any(|r| self.mem_operand(strip_casts(unsafe { &*r })).is_none())
+    }
+
     fn binop_rest(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
         // (optimized: two bytes under + - & | ^, a plain byte variable in
         // memory on the left, an element whose address is made on the
@@ -27522,12 +27563,34 @@ impl<'a> Gen<'a> {
                 if let Some(kc) = const_of(k).filter(|_| vol && !has_call(x) && !has_call(a) && !calls_helper(x) && strip_casts(x).ty.size(&self.m) == 2) {
                     let r0 = self.rt;
                     self.use_reg(r0);
-                    match self.mem_operand(strip_casts(x)).filter(|m| !matches!(m, Mem::Rv(_))) {
+                    // (an element at a row kept in a low register: straight
+                    // in, `MOVW RW4, @RW0+sym` (NOVCIXR; gold probe pa80
+                    // ag80_s s1, ag80_t t1, ext can.c SendFifoCanMsg))
+                    let ix = if std::env::var("NOVCIXR").is_err() && self.level() >= 1 && !self.obj_far(strip_casts(x)) {
+                        self.sym_offset(strip_casts(x)).and_then(|(sym, o, d)| match &strip_casts(o).kind {
+                            ExprKind::Var(v) => self.reg_vars.get(&std::rc::Rc::as_ptr(v)).copied().filter(|r| *r < 4).map(|r| Mem::Ix(r | 0x80, if d == 0 { sym } else { format!("{}+{}", sym, d) })),
+                            _ => None,
+                        })
+                    } else { None };
+                    match self.mem_operand(strip_casts(x)).filter(|m| !matches!(m, Mem::Rv(_))).or(ix) {
                         Some(m) => self.emit("MOVW", &format!("RW{}, {}", r0, m.fmt())),
                         None => {
                             self.ev(x);
                             self.emit("MOVW", &format!("RW{}, A", r0));
                         }
+                    }
+                    // (-O 4 and -K SIZE: the column scaled first, kept in
+                    // the index's register, then the row (NOVCOL4; ext can.c
+                    // SendFifoCanMsg, CAN_ReceiveMessage))
+                    if std::env::var("NOVCOL4").is_err() && (self.level() >= 4 || crate::opt::KSIZE_ON.with(|k| k.get())) {
+                        self.load_const(kc, 2, false);
+                        self.emit("MULUW", &format!("A, RW{}", r0));
+                        self.emit("MOVW", &format!("RW{}, A", r0));
+                        self.bump(1);
+                        self.ev(a);
+                        self.unbump(1);
+                        self.emit("ADDW", &format!("A, RW{}", r0));
+                        return;
                     }
                     self.bump(1);
                     self.ev(a);
@@ -28105,7 +28168,19 @@ impl<'a> Gen<'a> {
                     // (NOLMULCF; gold probe m8 p1, p2, p4, p6-p8))
                     let bcore = strip_casts(b);
                     let cf = self.level() >= 1 && std::env::var("NOLMULCF").is_err() && const_of(b).is_none() && matches!(strip_casts(core).kind, ExprKind::Bin(..)) && !has_call(a) && !calls_helper(a) && self.is_simple(bcore) && !matches!(bcore.kind, ExprKind::Bin(..));
-                    let (x, y) = if const_of(b).is_some() && (!self.is_simple(core) || held) || cf { (a, b) } else { (b, a) };
+                    // (both sides computed, neither calling nor using a
+                    // helper: the left first too (NOLMULBOTH; gold probe
+                    // pa82 ag82_r2 b1-b3, ag82_r r3))
+                    let both = self.level() >= 1 && std::env::var("NOLMULBOTH").is_err() && const_of(b).is_none() && !self.is_simple(core) && !self.is_simple(bcore)
+                        && matches!(strip_casts(core).kind, ExprKind::Bin(..)) && matches!(bcore.kind, ExprKind::Bin(..))
+                        && !has_call(a) && !has_call(b) && !calls_helper(a) && !calls_helper(b) && !touches_rl2(b) && !self.long_rl2_temp(b)
+                        // (the right one a plain operand and a constant, no
+                        // temporary of its own (na88388 f5: a ?: in it))
+                        && matches!(&bcore.kind, ExprKind::Bin(_, p, q) if const_of(q).is_some() && self.mem_operand(strip_casts(p)).is_some())
+                        // (-K SIZE and -O 4: not a sum or difference there
+                        // (b3))
+                        && !((self.level() >= 4 || self.cfg.kopts.iter().any(|k| k == "SIZE")) && matches!(&bcore.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, ..)));
+                    let (x, y) = if const_of(b).is_some() && (!self.is_simple(core) || held) || cf || both { (a, b) } else { (b, a) };
                     // (-O 0: the left first when it holds a ?: or the right
                     // has a side effect: kept in RL0 over a right with a side
                     // effect or touching RL2, else in RL2 (NOMULLFIRST; gold
@@ -28147,7 +28222,7 @@ impl<'a> Gen<'a> {
                         self.rt = 0;
                         self.emit("MOVL", "RL2, A");
                         self.emit("MOVL", "A, RL0");
-                    } else if self.rt == 0 && (touches_rl2(y) || self.m.far_data && std::env::var("NOFARRMWRL2").is_err() && {
+                    } else if self.rt == 0 && (touches_rl2(y) || self.level() >= 1 && std::env::var("NOLMULRL0").is_err() && calls_helper(x) && !has_call(y) && self.long_rl2_temp(y) || self.m.far_data && std::env::var("NOFARRMWRL2").is_err() && {
                         // (a far element's op= there: its address in RL2
                         // (NOFARRMWRL2; wrong code before, LARGE -O 0:
                         // `((k | (tu[k] -= g)) & 63) * (d & 15)`, d & 15 in
@@ -29425,6 +29500,47 @@ impl<'a> Gen<'a> {
                     // global.c InitProgrammVar, gold probe gl33 h3, h4))
                     let promr2 = self.level() >= 1 && std::env::var("NOLPROMR2").is_err() && matches!(op, BinOp::Or | BinOp::Xor) && !std::ptr::eq(strip_casts(b), b) && strip_casts(b).ty.size(&self.m) < 4 && const_of(b).is_none()
                         && matches!(&strip_casts(a).kind, ExprKind::Bin(BinOp::And, p, q) if const_of(q).is_some() && matches!(strip_casts(p).kind, ExprKind::Var(_)) && strip_casts(p).ty.size(&self.m) == 4);
+                    // (-O 1 up, made in RL2 beside a value kept in RL0 (the
+                    // other side of a long product): both sides computed,
+                    // the left first, kept in RL2, the right in A; a
+                    // difference through RL3 (NOLRT4LF; gold probes pa82
+                    // ag82_r2 a3-a8, ag82_r r3, r5))
+                    if self.level() >= 1 && self.rt == 4 && std::env::var("NOLRT4LF").is_err() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)
+                        && !helper(a) && !helper(b) && !light(self, a) && !light(self, b) && !touches_rl2(a) && !touches_rl2(b) && !self.long_rl2_temp(b)
+                        && !a.ty.is_ptr() && !b.ty.is_ptr() && a.ty.is_integer() && b.ty.is_integer() && !frame_a && self.pre_ix.is_empty()
+                        // (for a difference, RL3 free of the function's own
+                        // registers, one at most kept in a register: more
+                        // fell back (l88602 f1, l88636 f1, l88697 f4))
+                        && (op != BinOp::Sub || !self.reg_vars.values().any(|&r| r >= 6) && self.reg_vars.len() <= 1)
+                        // (nor a long read through an address made in a
+                        // register on the right (l88602 f1: `@RW6`))
+                        && { let m = self.m.clone(); let mut ls: Vec<*const Expr> = vec![]; crate::ast::walk_expr(b, &mut |e| if matches!(e.kind, ExprKind::Deref(_) | ExprKind::Member(_, _, _, None)) && e.ty.size(&m) == 4 { ls.push(e as *const Expr); }); ls.into_iter().all(|e| self.mem_operand(unsafe { &*e }).is_some()) }
+                        && { let mut q = true; for x in [a, b] { crate::ast::walk_expr(x, &mut |e| match &e.kind {
+                            ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Cond(..) | ExprKind::Comma(..) => q = false,
+                            _ => if e.ty.q & (Q_VOLATILE | crate::ast::Q_IO) != 0 { q = false; },
+                        }); } q }
+                    {
+                        self.ev(a);
+                        self.use_reg(4);
+                        self.use_reg(5);
+                        self.emit("MOVL", "RL2, A");
+                        let tm = self.taken_mask;
+                        self.taken_mask |= 0x30;
+                        self.rt = 6;
+                        self.ev(b);
+                        self.rt = 4;
+                        self.taken_mask = tm;
+                        if op == BinOp::Sub {
+                            self.use_reg(6);
+                            self.use_reg(7);
+                            self.emit("MOVL", "RL3, A");
+                            self.emit("MOVL", "A, RL2");
+                            self.emit("SUBL", "A, RL3");
+                        } else {
+                            self.emit(&format!("{}L", ins), "A, RL2");
+                        }
+                        return;
+                    }
                     if !helper(a) && !helper(b) && !arow && self.rt == 0 && !row(self, b) && (!light(self, b) || promr2) && !frame_a && !rshift {
                         // (a far pointer difference, the left in the frame,
                         // the right read through a far pointer: its address
@@ -44586,13 +44702,25 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         self.use_reg(1);
         // (optimized, the index a plain value, unscaled: the address made
         // twice, the value in RW0, the address in RW1 (gold vinc v6))
-        if self.level() >= 1 && !member && d == 0 && !matches!(strip_casts(o).kind, ExprKind::Bin(..)) {
-            self.ev(o);
-            self.emit("ADDW", &format!("A, #{}", s));
+        // (so too a member at no offset from an index kept in RW6/RW7,
+        // which has no `@RWn+sym` form (NOVIXHI; gold probe pa80 ag80_s
+        // s1, ext can.c SendFifoCanMsg `ptrMsgSend[nCAN].count--`))
+        let hi = std::env::var("NOVIXHI").is_err() && member && matches!(self.mem_operand(strip_casts(o)), Some(Mem::Rv(r)) if r >= 4);
+        if self.level() >= 1 && (!member || hi) && d == 0 && !matches!(strip_casts(o).kind, ExprKind::Bin(..)) {
+            // (the symbol first, then the register added: `MOVW A, #sym;
+            // ADDW A, RW6`)
+            let addr = |g: &mut Self| if hi {
+                g.emit("MOVW", &format!("A, #{}", s));
+                let m = g.mem_operand(strip_casts(o)).unwrap().fmt();
+                g.emit("ADDW", &format!("A, {}", m));
+            } else {
+                g.ev(o);
+                g.emit("ADDW", &format!("A, #{}", s));
+            };
+            addr(self);
             self.emit(wl, "A, @A");
             self.emit("MOVW", "RW0, A");
-            self.ev(o);
-            self.emit("ADDW", &format!("A, #{}", s));
+            addr(self);
             self.emit("MOVW", "RW1, A");
             self.emit("MOVW", "A, RW0");
             step(self);

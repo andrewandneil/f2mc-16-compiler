@@ -8214,3 +8214,102 @@ Open:
   ag74_z6 u8 recompute and the ag78_r/s label drifts were not reached.
 - Many remaining small misses are parameter register records (FPARAM),
   which is allocator work.
+
+## Agent 82: leaf register order against a dereferenced local, long operand orders (2027-01-01, probes pa82 ag82_*)
+
+- NOLXPORD (opt.rs allocate_w0 order): in a leaf without loops, a near
+  pointer stand-in against a named near pointer local (w >= 3, neither
+  across a call) goes first only when w(stand-in) >= w(local) + B + 4,
+  B the local's stores of non-constant values into bit-fields through
+  it; otherwise the local goes first (ag82_m, ag82_x; ext dma.c
+  InitDAM_ch).
+- NOLD0LOW (allocate_w0 lists): in such a leaf, when a variable is
+  dereferenced through RW0-RW2 and every allocated one is a word
+  integer or pointer (stand-in or named local, at most three with
+  w >= 3), the others take low registers too: w >= 3 [0,1,2,6,7],
+  else [0,1,4,5,2,6,7] (ag82_m, ag82_v, ag82_w).
+- NOBFRMWCP (NORMWCOPY): a line holding a bit-field store makes no
+  `MOVW RW4, RWn` copy for its OR (InitDAM_ch).
+- NOSHCNTLO, NOSHCNTU (NOSHCNT4): the shift-count copy is also folded
+  from RW0-RW2 when nothing after it branches or reads the register;
+  a register left unused is dropped from the PUSHW list (fifo_pull_*).
+- NOLMULRL0 (long `*`): the side that calls a helper is kept in RL0 when
+  the other is a long sum, difference or logic op with a computed right
+  (ag82_r r5, r6).
+- NOLRT4LF (long binop at rt 4): left into RL2, right made, `OPL A, RL2`;
+  a difference puts the right in RL3, `MOVL A, RL2; SUBL A, RL3`. Not
+  for a difference when the function keeps more than one register
+  variable or any in RW6/RW7, nor a long read through a computed
+  address on the right (these fell back: l88602 f1, l88636 f1).
+- NOLMULBOTH (long `*`, -O 1 and -O 3): both sides computed, the right a
+  memory operand with a constant: the left first (ag82_r2 b1-b3); at -K
+  SIZE and -O 4 gold makes a sum or difference on the right first (b3).
+Ext gains: -O 1 +1, -O 3 +5, -O 4 +5, -K SIZE +5, -K SPEED +5 (InitDAM_ch,
+fifo_pull_uint8/16 and their _nocheck forms), no losses.
+Fallbacks (hold = plain) over 200 generated and 100 longgen programs
+(seeds 88001-88700): -O 1 246 -> 239, -O 3 230 -> 223, -K SIZE
+239 -> 232, -O 4 225 -> 218.
+
+Findings, not implemented:
+- ag82_o o5 (gold gives p RW6), ag82_x x3 (gold reuses a dead p's RW1
+  for a temporary), ag82_u f1_0.
+- ptrgen "a register set over a live local": gold's order for five named
+  locals is a RW0, b RW1, c RW4, d RW5, e RW7 (ag82_q), far from ours
+  before any spill; the fallbacks on these seeds are not from ptrgen.
+- SDOmGR/setODentry: gold keeps `bSubindex*6` in RW2 across if-returns
+  (global CSE of scaled indices) and, in leaves, `i*6` in RW4 with
+  `XCHW RW4, RW3` (ag82_s).
+- ag82_r r1, r2 (long pending RL2 cases) still differ.
+Checks on the final binary: corpus r1001 1659/1659 at four levels,
+r955 1734/1734, r967 1875/1875; detext 10: 1025/1025 deterministic;
+whole programs right: csh1-72 1440/1440, cg 4020/4020, gen 4000/4000,
+lg 2000/2000, mg 1600/1600, mgd 2000/2000, longgen 58200-58259 960/960.
+
+## Register weights 1 + 3 per loop level at -O 1 and -K SIZE; MB96F330 SendFifoCanMsg (2027-01-01, agent 80, probes pa80 ag80_*)
+- NOLINW (opt.rs lin_w, lw): at -O 1 and -K SIZE a reference weighs
+  1 + 3 * depth (1, 4, 7), whatever the trip count, not ten times over
+  per level (ag80_x, ag80_q, ag80_jj, ag80_w, ag80_y). -O 3 and up keep
+  the old weights: with the new ones ext pdo.c sendPDOrequest, global.c
+  conv_dec_R and ser.c main are lost there.
+- Rules retuned for the new weights (each active only with them):
+  - NODHLOOP: a step, or a setting from itself and a constant, inside a
+    loop weighs a full read and set (corpus bus.c bus_cksum).
+  - NOLOOPTIE: for named locals still tied, the one with more of its
+    references in loops first, a used post-step counting half again
+    (ag80_x, ag80_w, pa63 ag63_f, ag63_r, ag63_c).
+  - NOLSACR, NOLSMARG (NOLIGHTSTEP): the stepped pointer stand-in goes
+    after the bytes only if it is live across a call (pa75 ag75_b b7),
+    and only if each byte outweighs it by more than 13 (a stand-in) or 10
+    (a named local) (ag80_m, pa75 ag75_p, ag75_k).
+  - NOSTLLIN (NOSTLOOPW): a quarter off the loop read, not seven tenths
+    (pa58 ag58_d, pa60 ag60_a, ag60_g; corpus iic.c iic_level_update).
+  - NOLHCPK (NOLHSRCW): the source and its named local must outweigh the
+    copy twice over. This is fitted on corpus af.c alone (af_store_freq
+    moves, af_demote_freq does not).
+  - NOHROWW: a statement that sets a `.lh` does not count its reads
+    toward the weights of what it reads.
+  - NOSLHPOST: a single stepped pointer stand-in ranked after a `.lh`
+    moves up past lighter entries to just before it (O1 only).
+- NOSTNL2: a parameter's stand-in across a call weighs 2 less against a
+  named local across a call (ag80_c, ag80_d, ag80_e: the stand-in goes
+  first only when it leads by 4). Outside loops only, except at -K SIZE.
+- NOBWCALL (NOTOPBW): a byte set from a call that is passed the word
+  does not count as set from it.
+- NOFLDACR (FLD_T): a FLD temporary live across a call is not put
+  first. It goes just ahead of the first stand-in ranked before it.
+- NOVIXHI (codegen vol_ix_rmw): member offset 0 from an index kept in
+  RW4-RW7 takes `MOVW A, #sym; ADDW A, RWn` (no `@RWn+disp16` form).
+- NOVCIXR, NOVCOL4 (codegen NOVOLCOL): an element at a row kept in a
+  low register loads with `MOVW RWr0, @RWr+sym`. At -O 4 and -K SIZE the
+  column is scaled first, into r0.
+Gains on ext (base ea5448d): -O 1 674 -> 677 (InitCanFifoBuf,
+SendFifoCanMsg, ip_construct_cs), -O 3 601 -> 603, -O 4 and -K SPEED
+557 -> 559 (InitCanFifoBuf, SendFifoCanMsg), -K SIZE 631 -> 637 (also
+Getch2, build_cmd_b_R, ip_check_cs, ip_construct_cs). -O 0 846
+unchanged. No losses. Corpus functions unchanged at every variant.
+Open: erase (gold keeps a far pointer in RL0 and a long in RL2 across
+statements, with a store-forwarded hoist), CAN_ReceiveMessage, the
+MB90F591 receiveMsgHandler copy, agent 77's q3, q4 and e4, and the
+linear weights at -O 3 and -O 4 (4 losses each). Probes ag80_m m640,
+ag75_k k54 (a word stand-in before a heavier byte) still differ. The
+new NOLHCPK and NOSTLLIN factors rest on few cases (depth 2 unprobed).
