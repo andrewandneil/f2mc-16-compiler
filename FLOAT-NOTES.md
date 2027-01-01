@@ -8313,3 +8313,86 @@ MB90F591 receiveMsgHandler copy, agent 77's q3, q4 and e4, and the
 linear weights at -O 3 and -O 4 (4 losses each). Probes ag80_m m640,
 ag75_k k54 (a word stand-in before a heavier byte) still differ. The
 new NOLHCPK and NOSTLLIN factors rest on few cases (depth 2 unprobed).
+
+## Agent 84: register weights 1 + 3 per loop level at -O 3, -O 4 and -K SPEED (2027-01-01, probes pa84 ag84_*)
+The weights agent 80 turned on at -O 1 and -K SIZE are now on at every
+level from -O 1 up (NOO3LW). These rules are retuned for them:
+- NOPRETW: -O 3, -O 4 and -K SPEED rotate a loop and test once before
+  it, so a loop's test counts once more at the depth outside the loop
+  (ag84_c, ag84_d). It does not count when every value reaching the loop
+  is one constant (the first test folds), or when the variable is set on
+  a straight way into the loop. Not at -K SIZE, which jumps to the test.
+- NOSTNLLP: the stand-in's 2 against a named local across a call holds
+  in loops too, when both are in loops (ag84_d g00-g45: the stand-in
+  goes first only when it leads by 4; ag84_k t22-t44 for one in and one
+  out of a loop).
+- NOFAX3: at -O 3 and up the NOFAXARG case covers loops two deep.
+- NOPSMO3: at -O 3 and up, a pointer stand-in read in a loop two deep
+  keeps the x3 pointer weight even across a call (NOPSMULAC stays for
+  the rest).
+- NOEXITLW: the NOEXITARM case now applies from -O 3 up too (corpus).
+- NOZXHW (-O 3 only): a word local only read in loops to be widened to
+  a long for a comparison, never set in a loop, weighs as if read
+  outside the loop. Gold -O 3 hoists that widening (ag84_e h1-h6); we
+  do not hoist it yet.
+- NOCOPYLIN (COPY_W): with these weights a copy's source gets no extra
+  weight from the copy (ag84_i c1-c10, d1-d10, ag84_j e1-e7 at -O 1,
+  -O 3 and -K SIZE; the old bonus used the 10-per-level factor).
+Gains on ext (base a5300f4): -O 3 615 -> 618 (putch_, puts_count,
+ip_construct_cs), -O 4 and -K SPEED 571 -> 580 (these three, plus
+build_cmd_b_R, ServiceBootloadUpd, InitNDD, ip_check_cs, itoa, ltoa).
+-O 0 846, -O 1 678 and -K SIZE 643 are unchanged. Nothing is lost.
+Corpus functions are unchanged at every variant.
+Open: ag84_l shows gold putting the stand-in first at a lead of 3 in
+some cases (O1 w1_6, w2_13; O3 w1_10, w2_17), and a different order for
+three locals with equal weight from E=22 up. Probes ag80_m m640 and
+ag75_k k54 still differ. NOSTLLIN at loop depth 2 is still unprobed:
+in the ag84_k u series the stand-in never got a register. Gold -O 3
+loop-invariant hoisting (the widening above) is not implemented.
+## Block fills, kept global sums and parameter test reads, unsigned below zero (2027-01-01, agent 85, probes pa85 ag85_*)
+- NOBLKARGS (codegen nodes_est): a call weighs 2 and its arguments'
+  own weights. A constant weighs 0 and a string 1. A conversion weighs 1
+  where a cast changes an integer's size or signedness, or makes an
+  integer a pointer, but not over a plain non-volatile variable (unsigned
+  short to unsigned int is free). `x++` as an argument weighs 5 for a
+  byte (4 pre-stepped) and 3 for a word or pointer. `v = call()` weighs 1
+  and the call, plus 1 for a conversion (ag85_d1 to d110, whose gold
+  results are in the .res files).
+- NOBLKDUP: the statement that fills a block (past 255 nodes) has its
+  `._LINE` again after its code (ext dma.c DrawDMAStatus, ip.c
+  ip_check_cs). NOBLKKDUP: at -K SIZE the fill is counted as at -O 4
+  and takes no label. The 128-statement line (block_line_128) does not
+  count the repeated line, and the two give one line when they fall on
+  the same statement (ag85_n130).
+- NOGSUMST (opt.rs cse_gsumst): `if (... g + x ...) return ...; g += x;`,
+  where g is a non-volatile word global and x a word local, not addressed.
+  The test's first `g + x` is surely evaluated, and it is kept as `.gsm`.
+  The step stores `.gsm`, and reads of g in the next statement (plain, so
+  nothing called or stored) use it too. At -O 3 and up, the kept
+  unsigned sum `< 0` is dropped from the test. `.gsm` goes before a
+  `.pk` it is added to (ag85_b b1 b2, ext dynamicmem.c sbrk).
+- NOIFPKEEP (opt.rs cse_ifpkeep): a word parameter, not addressed and
+  read surely in an exiting if's test as an operand beside a non-constant,
+  is kept as `.pk` up to the next statement that reads it. Only plain
+  statements with no stores through pointers and no writes to it may come
+  between. A bare `return p` does not count. As a right operand it is set
+  first, `(.pk = p, l op .pk)`, so the operand order stays. The kept load
+  is not rewritten by param_direct (the `pkset` marker). When A holds a
+  value while the parameter loads, A is not saved for it (ag85_r r1 r4,
+  ag85_u u6, ag85_q c6 c7, ag85_t t2; not ag85_u u1 u2 u4, ag85_r r2 r3).
+  It is on at every level from -O 1. The -O 3 probes match too.
+- NOBELOW0 (codegen, -O 3 and up): `a || u < 0`, where u is an unsigned
+  non-volatile variable, tests only `a`. A sum stays (ag85_x, ag85_y
+  y1-y5; not y2).
+- `.gsm` and `.pk` are in the NOINNERDEF list.
+Gains on ext (base a5300f4): -O 1 678 -> 681 (DrawDMAStatus,
+ip_check_cs, sbrk), -O 3 615 -> 617, -O 4 and -K SPEED 571 -> 573, -K
+SIZE 643 -> 645 (DrawDMAStatus, sbrk). -O 0 846 unchanged. No losses.
+Corpus functions unchanged at every variant.
+Open: the two-line -O 1 misses (getODentry, Send_Pkt, udp_close,
+CAN2_SendMessage, fwait, https_findfile) are only the next function's
+parameter records. setODentry needs the allocator to rank the `.cse`
+`bSubindex*6` above the dwSize stand-in. ag85_b b3 (a sum kept in a test
+with no step) and ag85_t t1 (RW4/RW5 order) still differ, as do ag85_u u3
+and ag85_y y6 (these two already differed at base). erase,
+CAN_ReceiveMessage and receiveMsgHandler were not reached.

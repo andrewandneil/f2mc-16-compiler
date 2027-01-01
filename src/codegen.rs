@@ -759,6 +759,10 @@ pub struct Gen<'a> {
     blk_split: Vec<u32>,
     /// the block-full numbers taken in the first pass (NOBLKLATE)
     blk_taken: u32,
+    /// the statement that filled a block, its line given again after it (NOBLKDUP)
+    blk_dup: Option<(*const Stmt, u32)>,
+    /// -K SIZE: the fills give only their lines again, no label (NOBLKKDUP)
+    blk_nolab: bool,
     lz_n: u32,
     in_do_test: bool,
     vol_ld: usize,
@@ -1180,7 +1184,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             vol_last: 0,
             lead_owe: 0,
             blk_split: vec![],
-            blk_taken: 0, lz_n: 0,
+            blk_taken: 0, blk_dup: None, blk_nolab: false, lz_n: 0,
             if_end_lab: None,
             in_do_test: false,
             vol_ld: usize::MAX,
@@ -6525,6 +6529,26 @@ impl<'a> Gen<'a> {
             crate::opt::OPT_LEVEL.with(|l| l.set(self.level()));
             crate::opt::KSIZE_ON.with(|c| c.set(self.cfg.kopts.iter().any(|k| k == "SIZE")));
             let mut b0 = f.body.clone();
+            // (-O 3 and up, -K SIZE: an unsigned value below zero, never so,
+            // dropped from an || in a test (NOBELOW0; gold probe pa85 ag85_x
+            // x1-x3; ext dynamicmem.c sbrk))
+            if self.cfg.level() >= 3 && std::env::var("NOBELOW0").is_err() {
+                fn below0(e: &Expr) -> bool {
+                    // (a variable's only: a sum tested so stays (ag85_y y2))
+                    matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Lt, a, b) if const_of(b) == Some(0) && a.ty.is_integer() && !a.ty.is_signed() && matches!(strip_casts(a).kind, ExprKind::Var(_)) && a.ty.q & crate::ast::Q_VOLATILE == 0 && strip_casts(a).ty.q & crate::ast::Q_VOLATILE == 0)
+                }
+                fn fold(e: &mut Expr) {
+                    if let ExprKind::Bin(BinOp::LOr, a, b) = &mut e.kind {
+                        fold(a);
+                        fold(b);
+                        if below0(b) {
+                            let a = std::mem::replace(&mut **a, Expr { kind: ExprKind::Const(0), ty: Ty::int(), line: 0 });
+                            *e = a;
+                        }
+                    }
+                }
+                crate::opt::stmts(&mut b0, &mut |st| if let Stmt::If(c, ..) = st { fold(c); });
+            }
             // (where Softune's blocks fill, from the source as written
             // (NOBLKSPLIT))
             self.blk_split.clear();
@@ -6535,12 +6559,26 @@ impl<'a> Gen<'a> {
             // ext ip.c ip_check_cs fills at -O 3, not at -O 4; tcp.c
             // process_tcp_out fills at both)
             let o4 = self.cfg.level() >= 4 && !self.cfg.kopts.iter().any(|k| k == "SIZE") && std::env::var("NOBLKO4").is_err();
+            // (-K SIZE: blocks fill there too, the line given again after
+            // the statement, no label taken (NOBLKKDUP; ext dma.c
+            // DrawDMAStatus 166))
+            let kdup = !o4 && self.cfg.kopts.iter().any(|k| k == "SIZE") && self.level() >= 1 && std::env::var("NOBLKKDUP").is_err() && std::env::var("NOBLKDUP").is_err();
+            if kdup && std::env::var("NOBLKSPLIT").is_err() {
+                let mut n = 0;
+                // (counted as at -O 4: ip.c ip_check_cs does not fill)
+                BLK_O4.with(|c| c.set(true));
+                blk_splits(&b0, &mut n, &mut self.blk_split);
+                BLK_O4.with(|c| c.set(false));
+                self.blk_split.sort();
+                self.blk_nolab = true;
+            } else
             if (o4 || matches!(self.level(), 1 | 3) && !self.cfg.kopts.iter().any(|k| k == "SIZE" || k == "SPEED")) && std::env::var("NOBLKSPLIT").is_err() {
                 let mut n = 0;
                 BLK_O4.with(|c| c.set(o4));
                 blk_splits(&b0, &mut n, &mut self.blk_split);
                 BLK_O4.with(|c| c.set(false));
                 self.blk_split.sort();
+                self.blk_nolab = false;
                 if std::env::var("DBGNODES").is_ok() && !self.blk_split.is_empty() { eprintln!("SPLITS {:?}", self.blk_split); }
             }
             // (the original loses the locals' debug symbols when the
@@ -6699,6 +6737,8 @@ impl<'a> Gen<'a> {
             let mut pskip: std::collections::HashSet<*const std::cell::RefCell<crate::ast::Var>> = Default::default();
             let mut no_ct = false;
             let mut no_ar = false;
+            let mut no_gsm = false;
+            let mut no_pk = false;
             let mut ar_tries = 0u32;
             crate::avail::AR_SKIP.with(|m| m.borrow_mut().clear());
             crate::avail::AR_ID.with(|m| m.borrow_mut().clear());
@@ -6756,6 +6796,8 @@ impl<'a> Gen<'a> {
                     tmps.extend(crate::opt::cse_scaled_tail(&mut b2));
                     tmps.extend(crate::opt::cse_gcond(&mut b2));
                     tmps.extend(crate::opt::cse_ifexitval(&mut b2));
+                    if !no_gsm { tmps.extend(crate::opt::cse_gsumst(&mut b2)); } else { crate::opt::GSM_READS.with(|m| m.borrow_mut().clear()); }
+                    if !no_pk { tmps.extend(crate::opt::cse_ifpkeep(&mut b2)); }
                     // (arms every path of which leaves by a break or a return (NOTAILBRK))
                     if std::env::var("NOTAILBRK").is_err() {
                         tmps.extend(crate::opt::cse_scaled_tail2(&mut b2, true));
@@ -7286,6 +7328,16 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     no_ar = true;
+                    continue;
+                }
+                // (a global's sum with no register: made again (NOGSUMST))
+                if !no_gsm && miss.iter().any(|t| &*t.borrow().name == ".gsm") {
+                    no_gsm = true;
+                    continue;
+                }
+                // (a parameter's kept test read with no register: read again (NOIFPKEEP))
+                if !no_pk && miss.iter().any(|t| &*t.borrow().name == ".pk") {
+                    no_pk = true;
                     continue;
                 }
                 // (a test's value with no register: read again)
@@ -9976,6 +10028,12 @@ impl<'a> Gen<'a> {
 
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
         self.stmt_t9(s, tail);
+        if let Some((p, l)) = self.blk_dup.filter(|(p, _)| std::ptr::eq(*p, s)) {
+            let _ = p;
+            self.blk_dup = None;
+            // (marked: not counted as a statement by block_line_128)
+            self.out.push(Line::Dbg(format!("._LINE\t0, {}{}", l, crate::opt::BLK_DUP_MARK)));
+        }
         self.wh_set_line(s);
     }
 
@@ -10445,7 +10503,14 @@ impl<'a> Gen<'a> {
             };
             if let Some(ln) = ln.filter(|&l| l != 0 && l < 0x0100_0000) {
                 while self.blk_split.first().map_or(false, |&l| l <= ln) {
+                    // (its line again after it, the next block's first
+                    // (NOBLKDUP; gold probes p8 n130 47, 90, ext ip.c
+                    // ip_check_cs 507, dma.c DrawDMAStatus 166))
+                    if matches!(s, Stmt::Expr(e) if e.line == self.blk_split[0]) && self.dbg_on && std::env::var("NOBLKDUP").is_err() {
+                        self.blk_dup = Some((s as *const Stmt, ln));
+                    }
                     self.blk_split.remove(0);
+                    if self.blk_nolab { continue; }
                     self.label_n += 1;
                     if !self.in_late { self.blk_taken += 1; }
                 }
@@ -24208,7 +24273,7 @@ impl<'a> Gen<'a> {
             // -O 4 and -K SIZE))
             ExprKind::Bin(BinOp::Add, a, b) if (self.level() == 1 || self.level() >= 2 && std::env::var("NOSYMIXALL").is_err()) && std::env::var("NOPADDRV").is_err() && e.ty.is_ptr() && !e.ty.is_far_ptr(&self.m)
                 && self.sym_address(a).is_some() && strip_casts(b).ty.size(&self.m) == 2 && !strip_casts(b).ty.is_ptr()
-                && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_))) && matches!(&strip_casts(b).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) => {
+                && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_))) && matches!(&strip_casts(b).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') || &*v.borrow().name == ".gsm" && std::env::var("NOGSUMST").is_err()) => {
                 let sym = self.sym_address(a).unwrap();
                 let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(b)) else { unreachable!() };
                 self.use_reg(r as usize);
@@ -32438,6 +32503,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (a parameter's kept test read, its value wanted: loaded through A
+        // as gold has it, not direct (NOIFPKEEP; gold probe pa85 ag85_q c7))
+        if want && op.is_none() && matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".pk") && std::env::var("NOIFPKEEP").is_err() {
+            self.out.push(Line::Dbg("\u{0}pkset".into()));
+        }
         // (a kept index set again: the symbol no longer added in place to
         // it (NOCSBSTALE; wrong code before: an unrolled loop's copies share
         // the statement's line, and `for (i = 0; i < 21; i++) { a[i + 1] =
@@ -49738,6 +49808,9 @@ fn arith_op(e: &Expr) -> bool {
         ExprKind::Bin(op, ..) => !matches!(op, BinOp::LAnd | BinOp::LOr),
         ExprKind::Un(UnOp::LNot, a) => arith_op(a),
         ExprKind::Un(UnOp::Neg | UnOp::Not, _) => true,
+        // (a global's kept sum: the sum it stands for (NOGSUMST; ext
+        // dynamicmem.c sbrk))
+        ExprKind::Var(v) if &*v.borrow().name == ".gsm" && std::env::var("NOGSUMST").is_err() => true,
         _ => false,
     }
 }
@@ -53329,6 +53402,42 @@ pub(crate) fn nodes_est(e: &Expr, top: bool) -> u32 {
         ExprKind::Addr(x) if named(x) => 1,
         ExprKind::Cast(x, _) => if has_ptr_read(x) || e.ty.size(&Default::default()) > x.ty.size(&Default::default()) && std::env::var("NOBLKWIDE").is_err() { 1 + nodes_est(x, false) } else { nodes_est(x, false) },
         ExprKind::Member(x, ..) => nodes_est(x, false),
+        // (a call two, each argument its own nodes, a conversion one more
+        // unless over a plain variable or a string (NOBLKARGS; gold probes
+        // pa85 ag85_d1-d74 cal: `q0()` 2, `q2(B, B)` 4, `w2(3, 4)` 2,
+        // `w1(gv)` 3, `w1(db0)` 4 (volatile), `w1(g[3])` 4; ext dma.c
+        // DrawDMAStatus))
+        // (a call's value set to a variable: one more, a conversion one
+        // more (NOBLKARGS; ag85_d90-d94, d109))
+        ExprKind::Assign(None, l, r) if std::env::var("NOBLKARGS").is_err() && matches!(l.kind, ExprKind::Var(_)) && l.ty.q & crate::ast::Q_VOLATILE == 0 && matches!(strip_all_casts(r).kind, ExprKind::Call(..)) => {
+            let m = Default::default();
+            let mut z = &**r;
+            let mut conv = false;
+            while let ExprKind::Cast(y, _) = &z.kind {
+                conv |= z.ty.is_integer() && y.ty.is_integer() && (z.ty.size(&m) != y.ty.size(&m) || z.ty.is_signed() != y.ty.is_signed());
+                z = y;
+            }
+            1 + u32::from(conv) + nodes_est(z, false)
+        }
+        ExprKind::Call(f, a) if std::env::var("NOBLKARGS").is_err() => 2 + a.iter().map(|x| {
+            // (a conversion: a cast changing an integer's size or sign,
+            // `unsigned short` to `unsigned int` none)
+            let m = Default::default();
+            let mut z = x;
+            let mut conv = false;
+            while let ExprKind::Cast(y, _) = &z.kind {
+                conv |= z.ty.is_integer() && y.ty.is_integer() && (z.ty.size(&m) != y.ty.size(&m) || z.ty.is_signed() != y.ty.is_signed()) || z.ty.is_ptr() && y.ty.is_integer();
+                z = y;
+            }
+            let s = |z: &Expr| matches!(&z.kind, ExprKind::Addr(y) if matches!(y.kind, ExprKind::Str(_)));
+            if matches!(z.kind, ExprKind::Const(_)) { 0 }
+            else if s(z) { 1 }
+            // (`x++` passed: a byte's five, `++c` four, a word's or a
+            // pointer's three (ag85_d83, d101-d105))
+            else if let ExprKind::IncDec(_, pre, y) = &z.kind { let b = u32::from(y.ty.size(&m) == 1 && !y.ty.is_ptr()); 3 + 2 * b - u32::from(*pre && b == 1) + nodes_est(y, false) - 1 + u32::from(conv) }
+            else if !conv || matches!(&z.kind, ExprKind::Var(_) if z.ty.q & crate::ast::Q_VOLATILE == 0) { nodes_est(z, false) }
+            else { 1 + nodes_est(z, false) }
+        }).sum::<u32>() + if matches!(strip_casts(f).kind, ExprKind::Addr(_)) { 0 } else { nodes_est(f, false) },
         ExprKind::Call(f, a) => 1 + a.iter().map(|x| 1 + nodes_est(match &x.kind { ExprKind::Cast(y, _) if !has_ptr_read(y) => y, _ => x }, false)).sum::<u32>() + if matches!(strip_casts(f).kind, ExprKind::Addr(_)) { 0 } else { nodes_est(f, false) },
         ExprKind::IncDec(_, _, x) => if top { 3 + 2 * nodes_est(x, false) - 1 } else { 1 + nodes_est(x, false) + u32::from(x.ty.is_ptr()) },
         ExprKind::Assign(Some(_), l, r) => 2 + 2 * nodes_est(l, false) + nodes_est(r, false),
@@ -53339,6 +53448,13 @@ pub(crate) fn nodes_est(e: &Expr, top: bool) -> u32 {
             n
         }
     }
+}
+
+fn dbg_kinds(e: &Expr) -> String {
+    let k = match &e.kind { ExprKind::Var(_) => "V", ExprKind::Const(_) => "K", ExprKind::Str(_) => "S", ExprKind::Cast(..) => "C", ExprKind::Call(..) => "F", ExprKind::Addr(_) => "A", ExprKind::Deref(_) => "D", ExprKind::Member(..) => "M", ExprKind::Bin(..) => "B", ExprKind::Assign(..) => "=", _ => "?" };
+    let mut c = vec![];
+    crate::ast::walk_children(e, &mut |x| c.push(dbg_kinds(x)));
+    if c.is_empty() { format!("{}{}", k, if e.ty.q & crate::ast::Q_VOLATILE != 0 { "v" } else { "" }) } else { format!("{}({})", k, c.join(" ")) }
 }
 
 /// where Softune's blocks fill (NOBLKSPLIT): the source's plain statements
@@ -53352,6 +53468,7 @@ fn blk_splits(s: &Stmt, n: &mut u32, out: &mut Vec<u32>) {
                 return;
             }
             *n += nodes_est(e, true);
+            if std::env::var("DBGBLKN").is_ok() { eprintln!("BLKN {} {} {} {}", e.line, nodes_est(e, true), *n, dbg_kinds(e)); }
             if *n > 255 {
                 out.push(e.line);
                 *n = 0;
