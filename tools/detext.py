@@ -10,6 +10,12 @@ past it (pop3_client at -K SIZE, 2026-12-31).  J sets the number of workers
 masked before the outputs are compared (NDD21.c, NDD22.c).  HOT lists
 LEVEL:file:N entries compiled N times besides (default: the pop3_client case,
 300 times; HOT= for none).
+
+ALLOC=1: the N compiles of each file cycle through heap patterns, so that an
+output resting on which freed address is given out next shows: glibc as it
+is, MALLOC_PERTURB_, no tcache, no fastbins, both, 64 KB more environment,
+and tools/nofree.c (an LD_PRELOAD allocator that never frees, so no address
+is ever reused; built with cc into the temporary folder).
 """
 import os, re, sys, subprocess, hashlib, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +32,13 @@ fl = {k: (c, inc) for k, c, inc in g['files']()}
 TD = tempfile.mkdtemp(prefix='detext')
 print('TREE', root, 'BIN', BIN, flush=True)
 
+ENVS = [{}]
+if os.environ.get('ALLOC'):
+    so = TD + '/nofree.so'
+    subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', so, os.path.dirname(os.path.abspath(__file__)) + '/nofree.c'], check=True)
+    ENVS = [{}, {'MALLOC_PERTURB_': '165'}, {'GLIBC_TUNABLES': 'glibc.malloc.tcache_count=0'}, {'GLIBC_TUNABLES': 'glibc.malloc.mxfast=0'},
+            {'GLIBC_TUNABLES': 'glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0'}, {'DETEXTPAD': 'x' * 65536}, {'LD_PRELOAD': so}]
+
 TIMEDATE = re.compile(rb'\d\d:\d\d:\d\d|[A-Z][a-z][a-z] [ \d]\d \d\d\d\d')
 
 def run(job):
@@ -39,7 +52,7 @@ def run(job):
         for d in inc:
             args += ['-I', d]
         args += ['-S', os.path.basename(c), '-o', o, '-sys-include-display', g['win'](os.path.dirname(g['SYS']) + '/include')]
-        subprocess.run(args, cwd=os.path.dirname(c), env=dict(os.environ, INC907=g['SYS']), capture_output=True)
+        subprocess.run(args, cwd=os.path.dirname(c), env=dict(os.environ, INC907=g['SYS'], **ENVS[i % len(ENVS)]), capture_output=True)
         try:
             hs.add(hashlib.sha1(TIMEDATE.sub(b'T', open(o, 'rb').read())).hexdigest())
             os.remove(o)
@@ -56,6 +69,8 @@ with ThreadPoolExecutor(int(os.environ.get('J', '8'))) as ex:
 bad = [r for r in rs if r[2] > 1]
 for V, k, n in bad:
     print('NONDET', V, k, n, 'outputs')
+if os.path.exists(TD + '/nofree.so'):
+    os.remove(TD + '/nofree.so')
 os.rmdir(TD)
 print(f'detext: {len(rs)} file-levels x {N} (and HOT): {len(rs) - len(bad)} deterministic, {len(bad)} not')
 sys.exit(1 if bad else 0)

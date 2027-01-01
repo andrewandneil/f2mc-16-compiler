@@ -897,7 +897,7 @@ fn zhold<R>(f: impl FnOnce() -> R) -> R {
 }
 
 fn new_dtemp(line: u32, k: usize) -> VarRef {
-    std::rc::Rc::new(std::cell::RefCell::new(Var {
+    crate::ast::newvar(Var {
         name: ".dt".into(),
         ty: Ty::base(crate::ast::Base::Double),
         storage: Storage::Auto,
@@ -917,7 +917,7 @@ fn new_dtemp(line: u32, k: usize) -> VarRef {
         referenced: true,
         implicit: false,
         implicit_read: 0,
-    }))
+    })
 }
 
 /// The double temporaries `body` needs, planned before the frame is laid

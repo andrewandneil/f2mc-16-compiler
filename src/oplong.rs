@@ -86,7 +86,7 @@ impl<'a> Gen<'a> {
     /// The long operation in A, x at `m`, its register kept; other values
     /// from register `rt` on.
     pub(super) fn hold_long(&mut self, bop: BinOp, l: &Expr, r: &Expr, m: &Mem, rt: usize) {
-        let v: VarRef = Rc::new(RefCell::new(Var { name: ".xl".into(), ty: l.ty.unqual(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+        let v: VarRef = crate::ast::newvar(Var { name: ".xl".into(), ty: l.ty.unqual(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
         let x = Expr { line: l.line, kind: ExprKind::Var(v.clone()), ty: l.ty.unqual() };
         let t = long_op(bop, &x, r, &self.m, self.level());
         let (srt, tm) = (self.rt, self.taken_mask);

@@ -87,7 +87,7 @@ impl<'a> S<'a> {
             }
             None => {
                 let v = Var { name: ".st".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 };
-                let v = Rc::new(RefCell::new(v));
+                let v = crate::ast::newvar(v);
                 self.temps.push(v.clone());
                 self.pool.push((key, v.clone(), true));
                 v

@@ -482,7 +482,7 @@ impl<'a> Parser<'a> {
     fn new_var(&mut self, name: Rc<str>, ty: Ty, storage: Storage, global: bool, line: u32, file: u32) -> VarRef {
         self.var_id += 1;
         self.ord += 1;
-        Rc::new(RefCell::new(Var {
+        crate::ast::newvar(Var {
             name,
             ty,
             storage,
@@ -502,7 +502,7 @@ impl<'a> Parser<'a> {
             referenced: false,
             implicit: false,
             implicit_read: 0,
-        }))
+        })
     }
 
     /// COMPACT/LARGE: an object with no memory qualifier is far.

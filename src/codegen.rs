@@ -89,6 +89,21 @@ thread_local! { static LANDWB: std::cell::Cell<*const Expr> = const { std::cell:
 // a return, an argument or an operand (NOLANDWST; gold probe lw; rtl rand))
 thread_local! { static LANDWST: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
 thread_local! { static RETBX: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) }; }
+// An expression address held in one of the cells above for as long as the
+// call that set it runs, the old value back after: left set, it named a
+// freed node whose address a later expression could be given, which then
+// took the rule by chance (NOEXSCOPE).
+struct ExScope(&'static std::thread::LocalKey<std::cell::Cell<*const Expr>>, *const Expr, bool);
+impl ExScope {
+    fn set(k: &'static std::thread::LocalKey<std::cell::Cell<*const Expr>>, p: *const Expr) -> ExScope {
+        ExScope(k, k.with(|c| c.replace(p)), std::env::var("NOEXSCOPE").is_err())
+    }
+}
+impl Drop for ExScope {
+    fn drop(&mut self) {
+        if self.2 { let (k, p) = (self.0, self.1); k.with(|c| c.set(p)); }
+    }
+}
 // Where the last high word's ZEXTW ended (a widening right after: none more).
 thread_local! { static HI16AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
 thread_local! { static NO_IXMEMB: std::cell::Cell<bool> = std::cell::Cell::new(false); }
@@ -23100,11 +23115,32 @@ impl<'a> Gen<'a> {
                                 let pm = if pa.ty.is_ptr() && !pa.ty.is_far_ptr(&self.m) && pa.ty.size(&self.m) == 2 && pa.ty.q & (Q_VOLATILE | Q_IO) == 0 && !ix.ty.is_ptr() && ix.ty.is_integer() && ix.ty.size(&self.m) == 2 && const_of(ix).is_none() && !has_call(ix) && !calls_helper(ix) {
                                     self.mem_operand(pa).filter(|m| matches!(m, Mem::Sym(_, _, Space::Near) | Mem::Frame(_) | Mem::Rv(_)))
                                 } else { None };
+                                // (the pointer itself read through a register
+                                // variable, near or far, `t->ps[i].n`: read
+                                // there (NOMIXRD; gold probe pa59 ag59_g f1,
+                                // ag59_e f3, ext objacces.c getODentry))
+                                let pm = pm.or_else(|| if std::env::var("NOMIXRD").is_err() && pa.ty.is_ptr() && !pa.ty.is_far_ptr(&self.m) && pa.ty.size(&self.m) == 2 && pa.ty.q & (Q_VOLATILE | Q_IO) == 0 && matches!(strip_casts(pa).kind, ExprKind::Member(_, _, _, None) | ExprKind::Deref(_)) && !ix.ty.is_ptr() && ix.ty.is_integer() && ix.ty.size(&self.m) == 2 && const_of(ix).is_none() && !has_call(ix) && !calls_helper(ix) {
+                                    self.mem_operand(pa).filter(|m| matches!(m, Mem::Vp(..))).or_else(|| match ptr_disp(strip_casts(pa)) {
+                                        Some((pb, d)) if pb.ty.is_far_ptr(&self.m) && matches!(strip_casts(pb).kind, ExprKind::Var(_)) && (0..=127).contains(&d) => match self.mem_operand(pb) { Some(Mem::RvL(r)) => Some(Mem::RegL(r | 0x80, d as i32)), _ => None },
+                                        _ => None,
+                                    })
+                                } else { None });
+                                if let Some(pm @ Mem::RegL(r, _)) = pm.clone() {
+                                    let kx = Expr { kind: ExprKind::Const(*off as i64), ty: ix.ty.clone(), line: ix.line };
+                                    let ixd = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(ix.clone()), Box::new(kx)), ty: ix.ty.clone(), line: ix.line };
+                                    self.ev(&ixd);
+                                    self.use_reg((r & 0x7f) as usize);
+                                    self.use_reg((r & 0x7f) as usize + 1);
+                                    self.load_mem(&pm, &pa.ty);
+                                    self.emit("ADDW", "A");
+                                    self.load_mem(&Mem::AtA, &e.ty);
+                                    return;
+                                }
                                 if let Some(pm) = pm {
                                     let kx = Expr { kind: ExprKind::Const(*off as i64), ty: ix.ty.clone(), line: ix.line };
                                     let ixd = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(ix.clone()), Box::new(kx)), ty: ix.ty.clone(), line: ix.line };
                                     self.ev(&ixd);
-                                    if let Mem::Rv(r) = pm { self.use_reg(r as usize); }
+                                    if let Mem::Rv(r) | Mem::Vp(r, _) = pm { self.use_reg(r as usize); }
                                     self.emit("ADDW", &format!("A, {}", pm.fmt()));
                                     self.load_mem(&Mem::AtA, &e.ty);
                                     return;
@@ -25306,6 +25342,7 @@ impl<'a> Gen<'a> {
     }
 
     fn cast(&mut self, x: &Expr, to: &Ty) {
+        let mut _landwb: Option<ExScope> = None;
         let from = &x.ty;
         let fs = from.size(&self.m);
         let ts = to.size(&self.m);
@@ -25331,7 +25368,7 @@ impl<'a> Gen<'a> {
         if ts == 1 && fs == 2 && self.level() == 0 && std::env::var("NOLANDWB").is_err() {
             if let ExprKind::Cast(y, false) = &x.kind {
                 if y.ty.size(&self.m) == 4 && matches!(y.kind, ExprKind::Bin(BinOp::And, ..)) {
-                    LANDWB.with(|c| c.set(&**y as *const Expr));
+                    _landwb = Some(ExScope::set(&LANDWB, &**y as *const Expr));
                 }
             }
         }
@@ -29747,6 +29784,21 @@ impl<'a> Gen<'a> {
                         // (NOFARPW; ext objacces.c getODentry))
                         let fpw = !self.m.far_data && sa.ty.size(&self.m) == 2 && std::env::var("NOFARPW").is_err();
                         if (self.m.far_data && sa.ty.size(&self.m) == 1 || fpw) && self.rt == 0 && self.mem_operand(sa).is_none() && !matches!(sa.kind, ExprKind::Member(_, _, _, Some(_))) && pa.ty.is_far_ptr(&self.m) && self.mem_operand(pa).is_some() {
+                            // (the pointer a long register variable: read
+                            // through that register, no copy (NOFRVPW;
+                            // gold probe pa59 ag59_f f1-f3, ext objacces.c
+                            // getODentry))
+                            if let (Some(Mem::RvL(r)), true) = (self.mem_operand(pa), self.level() >= 1 && std::env::var("NOFRVPW").is_err() && matches!(&strip_casts(pa).kind, ExprKind::Var(_)) && !assigns_var(b, strip_casts(pa))) {
+                                self.ev(b);
+                                self.use_reg(r as usize);
+                                self.use_reg(r as usize + 1);
+                                self.load_mem(&Mem::RegL(r | 0x80, ptr_disp(sa).unwrap().1), &sa.ty);
+                                self.emit(&format!("{}W", ins), "A");
+                                if op == BinOp::Sub {
+                                    self.emit("NEGW", "A");
+                                }
+                                return;
+                            }
                             self.ev(pa);
                             self.use_reg(0);
                             self.use_reg(1);
@@ -31480,7 +31532,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             }
         }
         // (the value a plain assignment narrows: NOLANDW's case)
-        LANDWST.with(|c| c.set(match (&op, &r.kind) { (None, ExprKind::Cast(x, _)) => &**x as *const Expr, _ => std::ptr::null() }));
+        let _landwst = ExScope::set(&LANDWST, match (&op, &r.kind) { (None, ExprKind::Cast(x, _)) => &**x as *const Expr, _ => std::ptr::null() });
         // (-O 0: `*p = x = f()`, p in memory: p first (NOPTRCHAIN; gold
         // probes ch2, ch3))
         if self.level() == 0 && self.rt == 0 && op.is_none() && !want && !self.m.far_data && l.ty.is_integer() && l.ty.size(&self.m) <= 4 && std::env::var("NOPTRCHAIN").is_err() && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) {
@@ -31696,6 +31748,19 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 self.use_reg(x as usize);
                 self.emit("NEGW", &Mem::Rv(x).fmt());
                 return;
+            }
+        }
+        // (a call's store pointer copy, both in registers: register to
+        // register, A left alone (NOPCSRR; gold probe pa59 ag59_r f1, ext
+        // tcp.c tcp_send))
+        if op.is_none() && !want && self.level() >= 1 && std::env::var("NOPCSRR").is_err() && matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".pcs") && l.ty.size(&self.m) == 2 {
+            if let (Some(Mem::Rv(a)), Some(Mem::Rv(b))) = (self.mem_operand(l), self.mem_operand(strip_casts(r))) {
+                if matches!(strip_casts(r).kind, ExprKind::Var(_)) && strip_casts(r).ty.size(&self.m) == 2 {
+                    self.use_reg(a as usize);
+                    self.use_reg(b as usize);
+                    self.emit("MOVW", &format!("{}, {}", Mem::Rv(a).fmt(), Mem::Rv(b).fmt()));
+                    return;
+                }
             }
         }
         // (a register set from a word at a register pointer: loaded
@@ -34293,9 +34358,11 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                         }
                         // (optimized: a word register's negation in place
                         // (NOREGNEGW; gold probe libq1 a3))
-                        if opt_a && sz == 2 && *uop == UnOp::Neg && !want && in_reg && same_lvalue(strip_casts(x), l) && std::env::var("NOREGNEGW").is_err() {
+                        // (and its complement too (NORVNOTW; gold probe pa59
+                        // ag59_h f1, f2, f4, f5, ext tcp.c tcp_check_cs))
+                        if opt_a && sz == 2 && (*uop == UnOp::Neg || std::env::var("NORVNOTW").is_err()) && !want && in_reg && same_lvalue(strip_casts(x), l) && std::env::var("NOREGNEGW").is_err() {
                             if let Mem::Rv(rr) = m { self.use_reg(rr as usize); }
-                            self.emit("NEGW", &m.fmt());
+                            self.emit(if *uop == UnOp::Neg { "NEGW" } else { "NOTW" }, &m.fmt());
                             return;
                         }
                         // (optimized too, ~ in place (NONOTMEM; ext global.c InitWatchDog))
@@ -37463,7 +37530,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     /// A return value: a byte result reads only the low byte of a word.
     fn ret_value(&mut self, e: &Expr) {
         // (the value a byte return converts: NOBYTECHAIN's byte case)
-        RETBX.with(|c| c.set(match &e.kind { ExprKind::Cast(x, _) => &**x as *const Expr, _ => std::ptr::null() }));
+        let _retbx = ExScope::set(&RETBX, match &e.kind { ExprKind::Cast(x, _) => &**x as *const Expr, _ => std::ptr::null() });
         if float::dbl(&e.ty) {
             self.d_return(e);
             return;
@@ -38860,7 +38927,7 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             self.use_reg(h);
             // (a byte variable's value held as the word it is read as)
             let ty = if el.is_none() && p.ty.size(&self.m) == 1 { Ty::int() } else { p.ty.unqual() };
-            let var: VarRef = Rc::new(std::cell::RefCell::new(Var { name: ".vx".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let var: VarRef = crate::ast::newvar(Var { name: ".vx".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
             self.ix_vol.push((Rc::as_ptr(&var), h, el));
             subs.push((p as *const Expr, Expr { line: p.line, kind: ExprKind::Var(var), ty }));
             h = next_reg(h);
@@ -42709,7 +42776,9 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
             x = it.next()?;
         }
         match x {
-            Line::Ins(o, p) if o == "MOVW" => p.strip_prefix("A, ").filter(|m| m.starts_with('_') || m.starts_with("@RW3+")).map(|m| m.to_string()),
+            // (or through a register variable pointer (NOIFKVP; gold probes
+            // pa59 ag59_m m6, ag59_l w6, w7, ext tcp.c tcp_send))
+            Line::Ins(o, p) if o == "MOVW" => p.strip_prefix("A, ").filter(|m| m.starts_with('_') || m.starts_with("@RW3+") || m.starts_with("@VW") && !m.contains("+_") && std::env::var("NOIFKVP").is_err()).map(|m| m.to_string()),
             _ => None,
         }
     }
@@ -47096,6 +47165,15 @@ fn ls_set(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Assign(None, l, r) if matches!(l.kind, ExprKind::Var(_)) && matches!(&strip_casts(r).kind, ExprKind::Var(t) if &*t.borrow().name == ".ls"))
 }
 
+/// (whether e assigns or steps the variable v (NOFRVPW))
+fn assigns_var(e: &Expr, v: &Expr) -> bool {
+    let ExprKind::Var(w) = &v.kind else { return true };
+    let k = crate::opt::vkey(w);
+    let mut hit = false;
+    crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { hit |= matches!(&strip_casts(l).kind, ExprKind::Var(y) if crate::opt::vkey(y) == k); });
+    hit
+}
+
 fn reg_free(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Var(_) | ExprKind::Const(_) => true,
@@ -51354,7 +51432,7 @@ fn tail_self_loop(f: &Func) -> Option<(Stmt, Vec<VarRef>)> {
             let p = &f.params[i];
             if changed[k + 1..].iter().any(|&j| reads(&args[j], p)) {
                 let tv = Var { name: ".tt".into(), ty: p.borrow().ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 };
-                let t = Rc::new(std::cell::RefCell::new(tv));
+                let t = crate::ast::newvar(tv);
                 let te = Expr { kind: ExprKind::Var(t.clone()), ty: p.borrow().ty.clone(), line: call.line };
                 let pe = Expr { kind: ExprKind::Var(p.clone()), ty: p.borrow().ty.clone(), line: call.line };
                 pre_sets.push(Expr { kind: ExprKind::Assign(None, Box::new(te.clone()), Box::new(pe)), ty: te.ty.clone(), line: call.line });

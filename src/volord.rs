@@ -19,7 +19,7 @@ pub(super) fn held(e: &Expr) -> Option<Mem> {
 
 fn stand(e: &Expr) -> (VarRef, Expr) {
     let ty = e.ty.unqual();
-    let v: VarRef = Rc::new(RefCell::new(Var { name: ".vo".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+    let v: VarRef = crate::ast::newvar(Var { name: ".vo".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
     let x = Expr { line: e.line, kind: ExprKind::Var(v.clone()), ty };
     (v, x)
 }

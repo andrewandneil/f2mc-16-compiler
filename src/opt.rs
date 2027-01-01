@@ -2535,7 +2535,7 @@ fn lh_fold_disp(body: &mut Stmt) {
             for (j, d) in ds[k].iter().enumerate() {
                 let mut nv = lv.borrow().clone();
                 nv.id = u32::MAX - 9900 - (two.len() * 2 + j) as u32;
-                let rv = Rc::new(std::cell::RefCell::new(nv));
+                let rv = crate::ast::newvar(nv);
                 LH_PAIR.with(|m| m.borrow_mut().insert(vkey(&rv)));
                 rows.push((*d, rv));
             }
@@ -2720,7 +2720,11 @@ thread_local! {
 }
 fn loop_hoist(s: &mut Stmt) {
     {
-        let root = |p: &Expr| -> Option<VKey> { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } match &q.kind { ExprKind::Addr(a) => match &strip_casts(a).kind { ExprKind::Var(w) => Some(vkey(w)), _ => None }, _ => None } };
+        // (a member's address, `&s.m + k`, read through only, as the
+        // struct's own (NOLHMADDR; gold probe pa59 ag59_c f1, ext sdo.c
+        // sendSDO `sdo.body.data[i - 1]`))
+        let madr = std::env::var("NOLHMADDR").is_err();
+        let root = |p: &Expr| -> Option<VKey> { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } match &q.kind { ExprKind::Addr(a) => { let mut y = strip_casts(a); while let (true, ExprKind::Member(z, _, _, None)) = (madr, &y.kind) { y = strip_casts(z); } match &y.kind { ExprKind::Var(w) => Some(vkey(w)), _ => None } }, _ => None } };
         let mut all: std::collections::HashMap<VKey, usize> = Default::default();
         let mut rd: std::collections::HashMap<VKey, usize> = Default::default();
         let mut esc: std::collections::HashSet<VKey> = Default::default();
@@ -2730,7 +2734,7 @@ fn loop_hoist(s: &mut Stmt) {
         each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| match &x.kind {
             ExprKind::Addr(a) => {
                 let mut y = strip_casts(a);
-                let mem = matches!(y.kind, ExprKind::Member(..));
+                let mem = matches!(y.kind, ExprKind::Member(..)) && !(madr && { let mut q = y; while let ExprKind::Member(z, _, _, None) = &q.kind { q = strip_casts(z); } matches!(q.kind, ExprKind::Var(_)) });
                 while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); }
                 if let ExprKind::Var(w) = &y.kind {
                     if mem { esc.insert(vkey(w)); } else { *all.entry(vkey(w)).or_insert(0) += 1; }
@@ -2890,9 +2894,11 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         // (-O 1: a frame struct's, its address never taken
                         // (NOLHLMEM; ext pdo.c PDOmGR, gold probe gl62 m1));
                         // -O 3 too, not -O 4 nor -K (NOLMEMO3; gold probe
-                        // pa28 ag28_b g1, g2)
+                        // pa28 ag28_b g1, g2); a struct parameter's too
+                        // (NOLHVALP; gold probe pa59 ag59_a f1-f3, ext
+                        // sdo.c sendSDO)
                         let lmem3 = OPT_LEVEL.with(|l| l.get()) == 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOLMEMO3").is_err();
-                        if !vb.global && vb.storage == Storage::Auto && !vb.param && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 && (OPT_LEVEL.with(|l| l.get()) < 3 || lmem3) && std::env::var("NOLHLMEM").is_err() && (!vb.addr_taken && LH_LOK.with(|m| m.borrow().contains(&vkey(v)))
+                        if !vb.global && (vb.storage == Storage::Auto && !vb.param || vb.param && std::env::var("NOLHVALP").is_err()) && vb.ty.is_struct() && vb.ty.q & Q_VOLATILE == 0 && (OPT_LEVEL.with(|l| l.get()) < 3 || lmem3) && std::env::var("NOLHLMEM").is_err() && (!vb.addr_taken && LH_LOK.with(|m| m.borrow().contains(&vkey(v)))
                             // (or taken only after this loop, inside no other
                             // (NOLHLESC; ext pdo.c PDOmGR))
                             || std::env::var("NOLHLESC").is_err() && LH_LEND.with(|c| c.get()).map_or(false, |end| LH_LESC.with(|m| m.borrow().iter().any(|(k, l)| *k == vkey(v) && *l > end)))) {
@@ -2963,10 +2969,13 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
         // stored through nor passed on (NOLHLMEM))
         let mut rd_only = false;
         if !global && std::env::var("NOLHLMEM").is_err() {
-            let root = |p: &Expr| -> bool { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } matches!(&q.kind, ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v && w.borrow().ty.is_struct())) };
+            // (a member's address too (NOLHMADDR): its offset)
+            let madr = std::env::var("NOLHMADDR").is_err();
+            let mbase = |a: &Expr| -> Option<i64> { let mut y = strip_casts(a); let mut o = 0i64; while let (true, ExprKind::Member(z, _, off, None)) = (madr, &y.kind) { o += *off as i64; y = strip_casts(z); } matches!(&y.kind, ExprKind::Var(w) if vkey(w) == v && w.borrow().ty.is_struct()).then_some(o) };
+            let root = |p: &Expr| -> bool { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } matches!(&q.kind, ExprKind::Addr(a) if mbase(a).is_some()) };
             let (mut all, mut rd, mut st) = (0usize, 0usize, false);
             crate::ast::walk_expr(e, &mut |x| match &x.kind {
-                ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v) => all += 1,
+                ExprKind::Addr(a) if mbase(a).is_some() => all += 1,
                 ExprKind::Deref(p) if root(p) => rd += 1,
                 ExprKind::Member(m, ..) if matches!(&strip_casts(m).kind, ExprKind::Deref(p) if root(p)) => {}
                 ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => { let mut y = strip_casts(l); while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); } if let ExprKind::Deref(p) = &y.kind { if root(p) {
@@ -2975,6 +2984,7 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     let mut c = 0i64;
                     let mut q = strip_casts(p);
                     while let ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) = &q.kind { if let Some(k) = const_val(b) { c += if *op == BinOp::Sub { -k } else { k }; } else if *op == BinOp::Sub { c = i64::MIN / 2; } q = strip_casts(a); }
+                    if let ExprKind::Addr(a) = &q.kind { c += mbase(a).unwrap_or(0); }
                     let past = std::env::var("NOLHLPAST").is_err() && LH_MOFF.with(|m| m.get()).map_or(false, |(o, z)| c >= o + z);
                     st |= !past;
                 } } }
@@ -3009,6 +3019,8 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
             // (a global's read: its address taken is not a store, any store
             // to memory counting already)
             ExprKind::Addr(a) if matches!(&strip_casts(a).kind, ExprKind::Var(w) if vkey(w) == v) && !(global && LH_LOAD.with(|c| c.get()) && std::env::var("NOLHGK").is_err()) && !rd_only => hit = true,
+            // (a member's address of a frame struct (NOLHMADDR))
+            ExprKind::Addr(a) if !global && !rd_only && std::env::var("NOLHMADDR").is_err() && matches!(&strip_casts(a).kind, ExprKind::Member(..)) && { let mut y = strip_casts(a); while let ExprKind::Member(z, _, _, None) = &y.kind { y = strip_casts(z); } matches!(&y.kind, ExprKind::Var(w) if vkey(w) == v) } => hit = true,
             _ => {}
         });
         hit
@@ -4709,7 +4721,7 @@ pub fn atemp(ty: &Ty) -> Expr {
         implicit: false,
         implicit_read: 0,
     };
-    Expr { kind: ExprKind::Var(Rc::new(std::cell::RefCell::new(t))), ty: ty.clone(), line: 0 }
+    Expr { kind: ExprKind::Var(crate::ast::newvar(t)), ty: ty.clone(), line: 0 }
 }
 
 /// `a = b = ... = k` on plain integer locals of one type, k a constant:
@@ -11107,7 +11119,9 @@ impl Cfg {
                     if let ExprKind::Assign(None, l, r) = &a.kind {
                         if let ExprKind::Var(t) = &l.kind {
                             let tk = vkey(t);
-                            if &*t.borrow().name == ".cset" && !mentions(r, tk) {
+                            // (a call's store pointer copy too (NOPCSDEF;
+                            // gold probe pa59 ag59_j f1, ext tcp.c tcp_send))
+                            if (&*t.borrow().name == ".cset" || &*t.borrow().name == ".pcs" && std::env::var("NOPCSDEF").is_err()) && !mentions(r, tk) {
                                 n.uses.retain(|u| *u != tk);
                             }
                         }
@@ -11545,7 +11559,7 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
         add(add((2 * one.0, 2 * one.1), loads(m, first)), loads(n - m - 1, false))
     }
     let mk = |name: &str, line: u32, id: u32| -> VarRef {
-        std::rc::Rc::new(std::cell::RefCell::new(Var {
+        crate::ast::newvar(Var {
             name: name.into(),
             ty: Ty::base(Base::UInt),
             storage: Storage::Auto,
@@ -11565,7 +11579,7 @@ pub fn switch_temps(body: &Stmt) -> Vec<(VarRef, *const Expr)> {
             referenced: true,
             implicit: false,
             implicit_read: 0,
-        }))
+        })
     };
     fn walk(s: &Stmt, out: &mut Vec<(VarRef, *const Expr)>, mk: &dyn Fn(&str, u32, u32) -> VarRef) {
         match s {
@@ -12345,6 +12359,51 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             }
         }
     }
+    // (-O 1, with calls: a parameter's stand-in read but not set in a
+    // loop: one of those reads counted at three tenths (NOSTLOOPW; gold probes pa60 ag60_g g1uR, ag60_a
+    // a6, ag58_d d1, d2; ext Uart.c Send_Pkt))
+    if std::env::var("NOSTLOOPW").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && fl.nodes.iter().any(|n| n.call) {
+        for k in PSTAND.with(|m| m.borrow().clone()) {
+            // (not a pointer's: those weighed otherwise (corpus iic.c
+            // iic_write_pll, `*p++` in the loop after the counter))
+            // (nor one set in a loop: only a value the loop does not change
+            // (ext PakUart.c AddDataToSend0, `Len--`))
+            if given.contains_key(&k) || !live.iter().any(|v| vkey(v) == k && !v.borrow().ty.is_ptr()) || fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k)) { continue; }
+            let Some(n) = fl.nodes.iter().find(|n| n.wdepth >= 1 && n.uses.contains(&k)) else { continue };
+            let f = 10u64.pow(n.wdepth.min(6));
+            if let Some(x) = w.get_mut(&k) {
+                if std::env::var("DBGSTLW").is_ok() { eprintln!("STLW {:?} {} -> {}", k, *x, x.saturating_sub(f - f * 3 / 10)); }
+                *x = x.saturating_sub(f - f * 3 / 10);
+            }
+        }
+    }
+    // (-O 1: a named word local set outside loops, read in a loop only made
+    // long, the original hoisting that long value out of the loop into the
+    // frame: those reads counted once outside (NOZXHOISTW; gold probe pa60
+    // ag60_s s1 against s2; ext global.c ServiceBootloadUpd `msg.cob_id ==
+    // ID_`. Only the weight: the hoist itself is not made)
+    if std::env::var("NOZXHOISTW").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        for v in live.iter().filter(|v| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 }) {
+            let k = vkey(v);
+            if given.contains_key(&k) || fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&k)) { continue; }
+            let mut cut = 0u64;
+            for n in fl.nodes.iter().filter(|n| n.wdepth >= 1 && n.uses.contains(&k)) {
+                let Some(e) = n.expr else { continue };
+                let e: &Expr = unsafe { &*e };
+                let (mut tot, mut long) = (0usize, 0usize);
+                crate::ast::walk_expr(e, &mut |x| {
+                    if matches!(&x.kind, ExprKind::Var(y) if vkey(y) == k) { tot += 1; }
+                    if let ExprKind::Cast(y, _) = &x.kind {
+                        if x.ty.is_integer() && x.ty.size(&Default::default()) == 4 && matches!(&y.kind, ExprKind::Var(z) if vkey(z) == k) { long += 1; }
+                    }
+                });
+                if tot > 0 && tot == long { cut += 10u64.pow(n.wdepth.min(6)); }
+            }
+            if cut > 0 {
+                if let Some(x) = w.get_mut(&k) { *x = x.saturating_sub(cut) + 1; }
+            }
+        }
+    }
     for (k, x) in given {
         w.insert(*k, *x);
     }
@@ -12362,6 +12421,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     }
     // interference: a variable written while another is live
     let mut inter: std::collections::HashSet<(VKey, VKey)> = Default::default();
+    // (NOPSNM1: the stand-in and pointer pairs left apart, sharing allowed)
+    let mut psnm: std::collections::HashSet<(VKey, VKey)> = Default::default();
     let mut across_call: std::collections::HashSet<VKey> = Default::default();
     // (those live through a call itself, not only its arguments (NOX45CALL))
     let mut across_thru: std::collections::HashSet<VKey> = Default::default();
@@ -12446,6 +12507,15 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                     }
                     for d in &n.defs {
                         if d != p && live.iter().any(|v| vkey(v) == *d && !v.borrow().name.starts_with('.') && v.borrow().ty.is_ptr()) {
+                            // (-O 1: only a pointer read once; one read more
+                            // and the two may share the register, the
+                            // stand-in still low as if apart (NOPSNM1; gold
+                            // probe pa60 ag60_ps f2-f42, ag60_ps2 g4, g6;
+                            // ext dma.c DMA_change_BAP))
+                            if std::env::var("NOPSNM1").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && fl.nodes.iter().filter(|x| x.uses.contains(d)).count() >= 2 {
+                                psnm.insert((*p, *d));
+                                continue;
+                            }
                             inter.insert((*p, *d));
                             inter.insert((*d, *p));
                         }
@@ -14371,6 +14441,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 let o = pc(vkey(b.1)).cmp(&pc(vkey(a.1)));
                 if o != std::cmp::Ordering::Equal { return o; }
             }
+            // (two parameters' stand-ins still tied: a byte's before a word's
+            // (NOPSSZTIE; gold probe pa60 ag60_cb c1-c3, c5, c6, all levels; ext can.c
+            // CAN_buffer, `Dir` RW2 and `setID` in the frame))
+            if std::env::var("NOPSSZTIE").is_err() {
+                let pi = |v: &VarRef| { let b = v.borrow(); PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) <= 2 };
+                if pi(a.1) && pi(b.1) {
+                    let sz = |v: &VarRef| v.borrow().ty.size(&Default::default()); let o = sz(a.1).cmp(&sz(b.1));
+                    if o != std::cmp::Ordering::Equal { return o; }
+                }
+            }
             // (named locals still tied: the one first referenced later
             // first, as probed)
             if std::env::var("NOTIEFIRST").is_ok() || a.1.borrow().name.starts_with('.') || b.1.borrow().name.starts_with('.') {
@@ -14695,6 +14775,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         }
     }
     let mut out: std::collections::HashMap<VKey, u8> = Default::default();
+    // (NOAREXCL: the kept argument values holding a register alone)
+    let mut arxs: std::collections::HashSet<VKey> = Default::default();
     let mut longs: std::collections::HashSet<VKey> = Default::default();
     let mut fplongs: std::collections::HashSet<VKey> = Default::default();
     let mut has_long = std::env::var("NOLONGRV").is_err() && live.iter().any(|v| v.borrow().ty.size(&Default::default()) == 4 && !v.borrow().ty.is_ptr() && !v.borrow().ty.is_float() && v.borrow().ty.as_base().is_some());
@@ -14861,6 +14943,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 order.swap(i, j);
             }
         }
+    }
+    // (NOAREXCL: those kept argument values given their registers last)
+    if std::env::var("NOAREXCL").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        let (a, b): (Vec<_>, Vec<_>) = order.drain(..).partition(|(_, v)| !(&*v.borrow().name == ".ar" && across_call.contains(&vkey(v))));
+        order = a;
+        order.extend(b);
     }
     ALLOC_ORDER.with(|m| *m.borrow_mut() = order.iter().map(|(_, v)| vkey(v)).collect());
     // (a far array of three dimensions indexed through two helper products:
@@ -15202,7 +15290,7 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (a leaf's kept value met by a named local's pointer read at
         // offset 0: low too (NOLEAFD0; ext tcp.c tcp_releasesocket; not
         // beside a .g: mod iic))
-        let regs: &[u8] = if std::env::var("NOLEAFD0").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && v.borrow().name.starts_with(".cse") && live.iter().any(|x| !Rc::ptr_eq(x, v) && !x.borrow().name.starts_with('.') && deref0.contains(&vkey(x)) && (inter.contains(&(k, vkey(x))) || inter.contains(&(vkey(x), k)))) { &[0, 1, 2, 6, 7] } else { regs };
+        let regs: &[u8] = if std::env::var("NOLEAFD0").is_err() && regs == &[4, 5, 2, 1, 0, 6, 7] && v.borrow().name.starts_with(".cse") && live.iter().any(|x| !Rc::ptr_eq(x, v) && !x.borrow().name.starts_with('.') && deref0.contains(&vkey(x)) && (inter.contains(&(k, vkey(x))) || inter.contains(&(vkey(x), k)) || psnm.contains(&(k, vkey(x))))) { &[0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if solo { &[4, 5, 2, 1, 0, 6, 7] } else { regs };
         let regs: &[u8] = if ioaddr_low { &[0, 1, 2, 6, 7] } else { regs };
         // (a kept local address with a named long about that is never
@@ -15325,6 +15413,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             && live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }).count() == 1
             && live.iter().any(|x| { let b = x.borrow(); let xk = vkey(x); xk != k && (!b.name.starts_with('.') || &*b.name == ".lv") && !b.param && !PSTAND.with(|m| m.borrow().contains(&xk)) && b.ty.size(&Default::default()) <= 2 && !b.ty.is_ptr()
                 && fl.nodes.iter().any(|n| n.depth >= 1 && (n.uses.contains(&xk) || n.defs.contains(&xk))) }) { &[0, 1, 2, 6, 7] } else { regs };
+        // (-O 1: a common argument value kept over a call: RW0, RW1, then
+        // RW7, RW6 before RW2, in a register no other local has anywhere
+        // (NOAREXCL; gold probes pa60 ag60_v v1-v5, ag60_u u1-u4, ag60_t
+        // t1, t2, t4, ag60_q q1-q4, ag58_d d1; ext Uart.c Send_Pkt))
+        let arx = std::env::var("NOAREXCL").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*v.borrow().name == ".ar" && across_call.contains(&k) && regs == &[0, 1, 2, 6, 7];
+        let regs: &[u8] = if arx { &[0, 1, 7, 6, 2] } else { regs };
         let regs: &[u8] = if std::env::var("NOCRMW").is_err() && matches!(&*v.borrow().name, ".ra" | ".rb" | ".rc") { if v.borrow().ty.size(&Default::default()) == 4 { &[0] } else { &[0, 1, 2] } } else { regs };
         // (a long in RL0: the others only in RW0..RW2; not a row index
         // kept over a call, RW7 then RW6)
@@ -15569,7 +15663,8 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (-K SPEED, a remainder's copies: no register another local has
             // anywhere (NOKSPMOD))
             let kmx = v.borrow().name.starts_with(".km");
-            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && (inter.contains(&(k, *o)) || gsoft && soft.contains(&(k, *o)) || kmx && !unsafe { &**o }.borrow().name.starts_with(".km")) && Some(*o) != didx) {
+            if !out.iter().any(|(o, rr)| (rr == r || longs.contains(o) && *rr + 1 == *r) && (inter.contains(&(k, *o)) || gsoft && soft.contains(&(k, *o)) || kmx && !unsafe { &**o }.borrow().name.starts_with(".km") || arx && !arxs.contains(o) || !arx && arxs.contains(o)) && Some(*o) != didx) {
+                if arx { arxs.insert(k); }
                 out.insert(k, *r);
                 if io5_on && *r == 5 { IORMW5.with(|c| c.set(true)); }
                 if cselh && *r == 4 { CSELH4.with(|c| c.set(true)); }
@@ -19960,7 +20055,7 @@ pub fn cse_addrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
             implicit_read: 0,
         };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         // (kept to go back to: the set may have no statement to go in)
         let saved = body.clone();
@@ -20085,7 +20180,7 @@ pub fn cse_saddrs(body: &mut Stmt) -> Vec<VarRef> {
             implicit_read: 0,
         };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         let saved = body.clone();
         stmt_exprs_noloop_mut(body, &mut |e| {
@@ -20150,11 +20245,11 @@ pub fn cse_memopcall(body: &mut Stmt) -> Vec<VarRef> {
         }
         let ty = ls.ty.unqual();
         let line = e.line;
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+        let tv: VarRef = crate::ast::newvar(Var {
             name: ".mo".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
             offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
             ord: 0, referenced: true, implicit: false, implicit_read: 0,
-        }));
+        });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
         let rd = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), l.clone()), ty: ty.clone(), line };
         let opx = Expr { kind: ExprKind::Bin(*op, Box::new(tvar), r.clone()), ty: l.ty.unqual(), line };
@@ -20231,7 +20326,7 @@ pub fn cse_callstore(body: &mut Stmt) -> Vec<VarRef> {
         let b = pv.borrow();
         let t = Var { name: ".pcs".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: b.id, used: true, label: None, line: b.line, file: b.file, init: None, addr_taken: false, ord: b.ord, referenced: true, implicit: false, implicit_read: 0 };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let line = e.line;
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(Expr { kind: ExprKind::Var(pv.clone()), ty: ty.clone(), line })), ty: ty.clone(), line };
@@ -20358,7 +20453,7 @@ fn laddrs_region(body: &mut Stmt, out: &mut Vec<VarRef>) {
             implicit_read: 0,
         };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         let saved = body.clone();
         stmt_exprs_noloop_mut(body, &mut |e| {
@@ -20771,7 +20866,7 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
             let b = av.borrow();
             let t = Var { name: ".cse".into(), ty: s1.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: b.id, used: true, label: None, line: b.line, file: b.file, init: None, addr_taken: false, ord: b.ord, referenced: true, implicit: false, implicit_read: 0 };
             drop(b);
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+            let tv: VarRef = crate::ast::newvar(t);
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: s1.ty.clone(), line: a.line };
             let val = Expr { kind: ExprKind::Bin(BinOp::Add, s1.clone(), s2.clone()), ty: s1.ty.clone(), line: a.line };
             let mut b2 = body.clone();
@@ -20847,7 +20942,7 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
             let b = av.borrow();
             let t = Var { name: ".cse".into(), ty: sc.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: b.id, used: true, label: None, line: b.line, file: b.file, init: None, addr_taken: false, ord: b.ord, referenced: true, implicit: false, implicit_read: 0 };
             drop(b);
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+            let tv: VarRef = crate::ast::newvar(t);
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: sc.ty.clone(), line: a.line };
             let val = Expr { kind: ExprKind::Bin(BinOp::Add, sc.clone(), Box::new(konst(fk.2 as i64, &sc.ty))), ty: sc.ty.clone(), line: a.line };
             let rep = |x: &mut Expr| {
@@ -20956,7 +21051,7 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
             implicit_read: 0,
         };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         let mut b2 = body.clone();
         let mut at = 0usize;
@@ -21070,7 +21165,7 @@ pub fn cse_bsum(body: &mut Stmt) -> Vec<VarRef> {
         let b = av.borrow();
         let t = Var { name: ".cse".into(), ty: a.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: b.id, used: true, label: None, line: b.line, file: b.file, init: None, addr_taken: false, ord: b.ord, referenced: true, implicit: false, implicit_read: 0 };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: a.ty.clone(), line: a.line };
         let mut b2 = body.clone();
         stmt_exprs_mut(&mut b2, &mut |e| {
@@ -21464,7 +21559,7 @@ fn cse_bk_in(body: &mut Stmt, early: bool) -> Vec<VarRef> {
         let b = av.borrow();
         let t = Var { name: ".cse".into(), ty: ity.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: b.id, used: true, label: None, line: b.line, file: b.file, init: None, addr_taken: false, ord: b.ord, referenced: true, implicit: false, implicit_read: 0 };
         drop(b);
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ity.clone(), line: i.line };
         let mut b2 = body.clone();
         let Stmt::Block(v2, ..) = &mut b2 else { unreachable!() };
@@ -23957,7 +24052,7 @@ pub fn cse_ifgprod(body: &mut Stmt) -> Vec<VarRef> {
                             crate::ast::walk_expr(e, &mut |y| if els.contains(&sx(y)) { set_g = true; });
                         }
                         if n > 0 && !set_g && (calls == 0 || calls == 1 && top_call || loc) {
-                            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7900 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                            let tv: VarRef = crate::ast::newvar(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7900 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                             let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
                             // (reads in the arm's statement before any call it makes: arguments are)
@@ -24053,7 +24148,7 @@ pub fn cse_iflrow(body: &mut Stmt) -> Vec<VarRef> {
                         _ => None,
                     };
                     if let Some(i) = at {
-                        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".ilr".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9300 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                        let tv: VarRef = crate::ast::newvar(Var { name: ".ilr".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9300 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
                         let mut first = true;
@@ -24174,7 +24269,7 @@ pub fn cse_rowsum(body: &mut Stmt) -> Vec<VarRef> {
                 if bad {
                     return;
                 }
-                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: sum.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5600 - out.len() as u32, used: true, label: None, line: sum.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tv: VarRef = crate::ast::newvar(Var { name: ".csb".into(), ty: sum.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5600 - out.len() as u32, used: true, label: None, line: sum.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                 let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: sum.ty.clone(), line: sum.line };
                 walk_mut(e, &mut |x| {
                     if let ExprKind::Bin(BinOp::Add, s, l) = &mut x.kind {
@@ -24594,7 +24689,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         implicit: false,
                         implicit_read: 0,
                     };
-                    let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+                    let tv: VarRef = crate::ast::newvar(t);
                     // (kept across an `if (..) continue;` in a loop: as one kept from an
                     // if's test (NOCSBCONT; gold probe cs2 f4, kp k7))
                     if std::env::var("NOCSBCONT").is_err() && CSB_LOOPS.with(|l| !l.borrow().is_empty()) && (a..=last).any(|b| matches!(&v[b], Stmt::If(_, x, None, _) if matches!(&**x, Stmt::Continue(_)) || matches!(&**x, Stmt::Block(w, ..) if w.iter().any(|y| matches!(y, Stmt::Continue(_)))))) {
@@ -24709,7 +24804,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                             // (each a store through it, nothing read through it)
                             && per.iter().all(|p| p.1 == 0 && p.2.is_empty() || matches!(sx_ref(&v[p.0]).map(|e| &e.kind), Some(ExprKind::Assign(None, _, r)) if { let mut m = false; crate::ast::walk_expr(r, &mut |y| m |= is_t(y)); !m })) {
                             let kv = kk[0];
-                            let mk = |nm: &str, id: u32| -> VarRef { let b = tv.borrow(); std::rc::Rc::new(std::cell::RefCell::new(Var { name: nm.into(), ty: b.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id, used: true, label: None, line: b.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 })) };
+                            let mk = |nm: &str, id: u32| -> VarRef { let b = tv.borrow(); crate::ast::newvar(Var { name: nm.into(), ty: b.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id, used: true, label: None, line: b.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }) };
                             let t2 = mk(".csb", u32::MAX - 5500 - out.len() as u32);
                             let t2e = Expr { kind: ExprKind::Var(t2.clone()), ty: x.ty.clone(), line: x.line };
                             let fk = per[first_k.unwrap()].0;
@@ -24932,7 +25027,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                         each_expr(a, &mut |e| crate::ast::walk_expr(e, &mut |y| arm += (key3_off(y).map(|z| z.0) == Some(k)) as usize));
                         if let Some(b) = b.as_deref() { each_expr(b, &mut |e| crate::ast::walk_expr(e, &mut |y| arm += (key3_off(y).map(|z| z.0) == Some(k)) as usize)); }
                         if n == 2 && arm == 0 && !writes3(c, k) && !CSB_SKIP.with(|m| m.borrow().contains(&x.line)) {
-                            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5700 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                            let tv: VarRef = crate::ast::newvar(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5700 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                             walk_mut(c, &mut |y| {
                                 if let Some((kk, off)) = key3_off(y) {
@@ -25107,7 +25202,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
         if arms.is_empty() || multi && arms.len() < 2 && !in_loop && !nested && std::env::var("NOCSBIFT1").is_err() {
             return false;
         }
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var {
+        let tv: VarRef = crate::ast::newvar(Var {
             name: ".csb".into(),
             ty: x.ty.clone(),
             storage: Storage::Auto,
@@ -25127,7 +25222,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
             referenced: true,
             implicit: false,
             implicit_read: 0,
-        }));
+        });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
         let mut n = 0;
         let mut all: Vec<&mut Expr> = vec![&mut *c];
@@ -25166,7 +25261,7 @@ pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {
                 each_expr(b, &mut f);
             }
             if let Some(&(off, _, _)) = offs.iter().find(|o| o.0 != 0 && o.1 >= 2 && o.2) {
-                let t2v: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 6500 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let t2v: VarRef = crate::ast::newvar(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 6500 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                 let t2e = Expr { kind: ExprKind::Var(t2v.clone()), ty: x.ty.clone(), line: x.line };
                 let mut rep = |e: &mut Expr| { walk_mut(e, &mut |y| {
                     if matches!(hit(y, tk0), Some((o, _)) if o == off) {
@@ -25325,7 +25420,7 @@ pub fn cse_lmaddr(body: &mut Stmt) -> Vec<VarRef> {
             let Some(x) = found else { break };
             let pty = Ty::ptr(x.ty.clone());
             let t = Var { name: ".lma".into(), ty: pty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 };
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+            let tv: VarRef = crate::ast::newvar(t);
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: pty.clone(), line: x.line };
             let key = sx(&x);
             let mut done = false;
@@ -25775,7 +25870,7 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
         let pe = Expr { kind: ExprKind::Var(p.clone()), ty: b.ty.clone(), line: 0 };
         drop(b);
         let src = if narrow { Expr { kind: ExprKind::Cast(Box::new(pe), true), ty: ty.clone(), line: 0 } } else { pe };
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         PSTAND.with(|m| m.borrow_mut().insert(vkey(&tv)));
         if !written && !narrow {
             PSTAND_RO.with(|m| m.borrow_mut().insert(vkey(&tv)));
@@ -26307,7 +26402,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         };
         let gty = b.ty.clone();
         drop(b);
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: pty.clone(), line: 0 };
         let deref = Expr { kind: ExprKind::Deref(Box::new(tvar.clone())), ty: gty.clone(), line: 0 };
         // (a scalar index inside a field's address: replaced too)
@@ -26738,7 +26833,7 @@ pub fn cse_gptrs(body: &mut Stmt, skip: &std::collections::HashSet<VKey>) -> Vec
             implicit: false,
             implicit_read: 0,
         };
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: gty.unqual(), line: 0 };
         stmt_exprs_mut(body, &mut |e| {
             walk_mut(e, &mut |x| {
@@ -28330,7 +28425,7 @@ pub fn cse_postidx(body: &mut Stmt) -> Vec<VarRef> {
         let st = pick(e)?;
         let ExprKind::IncDec(inc, _, v) = &st.kind else { return None };
         let line = e.line;
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var { name: "~pi".into(), ty: v.ty.unqual(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+        let tv: VarRef = crate::ast::newvar(Var { name: "~pi".into(), ty: v.ty.unqual(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: v.ty.unqual(), line };
         let mut done = false;
         walk_mut(e, &mut |x| {
@@ -28512,7 +28607,7 @@ pub fn cse_stepidx(body: &mut Stmt) -> Vec<VarRef> {
                     return;
                 }
                 let line = e.line;
-                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".sti".into(), ty: d.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7500 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tv: VarRef = crate::ast::newvar(Var { name: ".sti".into(), ty: d.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7500 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                 let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: d.ty.clone(), line };
                 walk_mut(e, &mut |x| {
                     if hit(x, k) {
@@ -28625,7 +28720,7 @@ pub fn cse_postdec_test(body: &mut Stmt) -> Vec<VarRef> {
                         let line = x.line;
                         let ty = x.ty.clone();
                         let nv = nv.clone();
-                        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".pd".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                        let tv: VarRef = crate::ast::newvar(Var { name: ".pd".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
                         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new((*nv).clone())), ty: ty.clone(), line };
                         let step = Expr { kind: ExprKind::IncDec(inc, false, nv), ty: ty.clone(), line };
@@ -28645,7 +28740,7 @@ pub fn cse_postdec_test(body: &mut Stmt) -> Vec<VarRef> {
                 }
                 let line = c.line;
                 let ty = c.ty.clone();
-                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".pd".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tv: VarRef = crate::ast::newvar(Var { name: ".pd".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                 let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
                 let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new((**nv).clone())), ty: ty.clone(), line };
                 let step = Expr { kind: ExprKind::IncDec(false, false, nv.clone()), ty: ty.clone(), line };
@@ -28932,7 +29027,7 @@ pub fn cse_rowidx(body: &mut Stmt) -> Vec<VarRef> {
                 continue;
             }
             let lt = if let Some(l) = match &x.kind { ExprKind::Bin(BinOp::Add, a, _) if row_flat(&x).is_none() => row_sum(a), _ => None } { l.ty.clone() } else if let Some((l, ..)) = row_flat(&x) { match &l.kind { ExprKind::Var(l) => l.borrow().ty.clone(), _ => l.ty.clone() } } else { match &x.kind { ExprKind::Bin(_, a, _) => match lh_of(a).or_else(|| row_lh(a)) { Some(l) => l.borrow().ty.clone(), None => x.ty.clone() }, _ => x.ty.clone() } };
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csr".into(), ty: lt.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7000 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let tv: VarRef = crate::ast::newvar(Var { name: ".csr".into(), ty: lt.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7000 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: lt.clone(), line: x.line };
             let (sum, _) = parts(&x, &tvar);
             for b in i..=last {
@@ -29017,7 +29112,7 @@ pub fn cse_iftests(body: &mut Stmt) -> Vec<VarRef> {
                 i += 1;
                 continue;
             }
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csf".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7500 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let tv: VarRef = crate::ast::newvar(Var { name: ".csf".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7500 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
             let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
             let mut first = true;
@@ -29120,7 +29215,7 @@ pub fn cse_ifrowk(body: &mut Stmt) -> Vec<VarRef> {
                     chk(a);
                     if let Some(b) = b { chk(b); }
                     if w || nc != 1 || nout < 2 || nin == 0 { return false; }
-                    let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csf".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                    let tv: VarRef = crate::ast::newvar(Var { name: ".csf".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                     let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
                     walk_mut(c, &mut |y| {
@@ -29910,7 +30005,7 @@ pub fn cse_exitload(body: &mut Stmt) -> Vec<VarRef> {
                 if kills(&v[j], &vars) { break; }
             }
             let Some(last) = last else { i += 1; continue };
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".cx".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7700 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let tv: VarRef = crate::ast::newvar(Var { name: ".cx".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7700 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
             let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
             let mut first = true;
@@ -30016,7 +30111,7 @@ pub fn cse_ifexitval(body: &mut Stmt) -> Vec<VarRef> {
             let mut bad = false;
             crate::ast::walk_expr(c, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)));
             if bad { i += 1; continue; }
-            let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".cv".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7800 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let tv: VarRef = crate::ast::newvar(Var { name: ".cv".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7800 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
             let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
             let mut first = true;
@@ -30077,6 +30172,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
     if std::env::var("NOCSEIF").is_ok() {
         return out;
     }
+    crate::avail::gelp_load(body);
     fn cand(x: &Expr) -> bool {
         if x.ty.q & (Q_VOLATILE | Q_IO) != 0 || !x.ty.is_integer() || x.ty.size(&Default::default()) > 2 {
             return false;
@@ -30086,7 +30182,8 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 let b = v.borrow();
                 (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && !b.ty.is_array()
             }
-            ExprKind::Deref(p) => matches!(&strip_casts(p).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 }),
+            // (not one set only once, to a global array's element (NOAVGELP))
+            ExprKind::Deref(p) => matches!(&strip_casts(p).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && b.ty.is_ptr() && b.ty.size(&Default::default()) == 2 } && !crate::avail::gelp_has(vkey(v))),
             // (a global's bit field)
             ExprKind::Member(y, _, _, Some(_)) if std::env::var("NOCSEIFBF").is_err() => matches!(&{ let mut y = strip_casts(y); while std::env::var("NOCSEIFLATE").is_err() && matches!(y.kind, ExprKind::Member(_, _, _, None)) { if let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); } } y }.kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 }),
             _ => false,
@@ -30282,7 +30379,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             return;
         }
         let ty = Ty { kind: TyKind::Base(crate::ast::Base::Int), q: 0, tdef: None };
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+        let tv: VarRef = crate::ast::newvar(Var {
             name: ".cse2".into(),
             ty: ty.clone(),
             storage: Storage::Auto,
@@ -30302,7 +30399,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             referenced: true,
             implicit: false,
             implicit_read: 0,
-        }));
+        });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: x.line };
         let mut set = false;
         walk_mut(c, &mut |y| {
@@ -30392,7 +30489,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 continue;
             }
             let ty = Ty { kind: TyKind::Base(crate::ast::Base::Int), q: 0, tdef: None };
-            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            let tv: VarRef = crate::ast::newvar(Var {
                 name: ".cse2".into(),
                 ty: ty.clone(),
                 storage: Storage::Auto,
@@ -30412,7 +30509,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 referenced: true,
                 implicit: false,
                 implicit_read: 0,
-            }));
+            });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: x.line };
             let mut set = false;
             walk_mut(r1, &mut |y| {
@@ -30515,7 +30612,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 Some(w) if !w.contains(&g) => {}
                 _ => continue,
             }
-            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            let tv: VarRef = crate::ast::newvar(Var {
                 name: ".cse2".into(),
                 ty: e.ty.clone(),
                 storage: Storage::Auto,
@@ -30535,7 +30632,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 referenced: true,
                 implicit: false,
                 implicit_read: 0,
-            }));
+            });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: e.ty.clone(), line: e.line };
             let key = sx(&e);
             let mut set = false;
@@ -30613,7 +30710,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             let ExprKind::Assign(None, l, r) = &e.kind else { unreachable!() };
             let (l, r, line, ety) = ((**l).clone(), (**r).clone(), e.line, e.ty.clone());
             let ty = Ty::int();
-            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            let tv: VarRef = crate::ast::newvar(Var {
                 name: ".ct".into(),
                 ty: ty.clone(),
                 storage: Storage::Auto,
@@ -30633,7 +30730,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 referenced: true,
                 implicit: false,
                 implicit_read: 0,
-            }));
+            });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
             // (*p read, p stepped after)
             let ExprKind::Deref(pp) = &strip_casts(&r).kind else { unreachable!() };
@@ -30732,7 +30829,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             return;
         }
         let ty = f.ty.unqual();
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+        let tv: VarRef = crate::ast::newvar(Var {
             name: ".ct".into(),
             ty: ty.clone(),
             storage: Storage::Auto,
@@ -30752,7 +30849,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             referenced: true,
             implicit: false,
             implicit_read: 0,
-        }));
+        });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
         let mut done = false;
         walk_mut(c, &mut |x| {
@@ -30855,7 +30952,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 return;
             }
             let ty = f.ty.unqual();
-            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+            let tv: VarRef = crate::ast::newvar(Var {
                 name: ".ct".into(),
                 ty: ty.clone(),
                 storage: Storage::Auto,
@@ -30875,7 +30972,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 referenced: true,
                 implicit: false,
                 implicit_read: 0,
-            }));
+            });
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
             let mut done = false;
             walk_mut(c, &mut |x| {
@@ -30944,7 +31041,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 crate::ast::walk_expr(x, &mut |y| inx |= sx(y) == key || matches!(y.kind, ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..)));
                 if n == 1 && !bad && !inx && x.ty.is_integer() && !r.ty.is_float() {
                     let ty = f.ty.unqual();
-                    let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                    let tv: VarRef = crate::ast::newvar(Var {
                         name: ".ct".into(),
                         ty: ty.clone(),
                         storage: Storage::Auto,
@@ -30964,7 +31061,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                         referenced: true,
                         implicit: false,
                         implicit_read: 0,
-                    }));
+                    });
                     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
                     let mut done = false;
                     walk_mut(c, &mut |y| {
@@ -31033,7 +31130,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
             implicit: false,
             implicit_read: 0,
         };
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: f.line };
         let mut done = false;
         walk_mut(c, &mut |x| {
@@ -31247,7 +31344,7 @@ pub fn cse_iftest(body: &mut Stmt) -> Vec<VarRef> {
                 implicit: false,
                 implicit_read: 0,
             };
-            let tv: VarRef = Rc::new(std::cell::RefCell::new(t));
+            let tv: VarRef = crate::ast::newvar(t);
             let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: k.ty.unqual(), line: k.line };
             let mut done = false;
             walk_mut(c, &mut |x| {
@@ -31331,7 +31428,7 @@ fn lead_cse(s: &mut Stmt, out: &mut Vec<VarRef>) {
     if !again {
         return;
     }
-    let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+    let tv: VarRef = crate::ast::newvar(Var {
         name: ".lt".into(),
         ty: k.ty.unqual(),
         storage: Storage::Auto,
@@ -31351,7 +31448,7 @@ fn lead_cse(s: &mut Stmt, out: &mut Vec<VarRef>) {
         referenced: true,
         implicit: false,
         implicit_read: 0,
-    }));
+    });
     let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: k.ty.unqual(), line: k.line };
     let mut done = false;
     walk_mut(c, &mut |y| {
@@ -31695,9 +31792,9 @@ pub fn cse_gpair(body: &mut Stmt) -> Vec<VarRef> {
         matches!(&y.kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.q & (Q_VOLATILE | Q_IO | Q_FAR) == 0 && !b.ty.is_array() })
     }
     fn mk(ty: &Ty) -> VarRef {
-        Rc::new(std::cell::RefCell::new(Var {
+        crate::ast::newvar(Var {
             name: ".cv".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0,
-        }))
+        })
     }
     // (reads of the keyed values replaced; false once a call or store
     // makes them stale)
@@ -32188,7 +32285,7 @@ pub fn cse_xload(body: &mut Stmt) -> Vec<VarRef> {
         crate::ast::walk_expr(a, &mut |y| na += (sx(y) == key) as usize);
         crate::ast::walk_expr(c, &mut |y| nc += (sx(y) == key) as usize);
         if na != 1 || nc != 1 { return; }
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".xl".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+        let tv: VarRef = crate::ast::newvar(Var { name: ".xl".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
         let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
         walk_mut(a, &mut |y| { if sx(y) == key { let l = y.line; *y = set.clone(); y.line = l; return true; } false });
@@ -32383,7 +32480,7 @@ pub fn cse_lhprev(body: &mut Stmt) -> Vec<VarRef> {
                     if hit { found = Some(p); break; }
                 }
                 let Some(p) = found else { continue };
-                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".lp".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7400 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tv: VarRef = crate::ast::newvar(Var { name: ".lp".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7400 - out.len() as u32, used: true, label: None, line: x.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                 let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: x.ty.clone(), line: x.line };
                 let set = Expr { kind: ExprKind::Assign(None, Box::new(tvar.clone()), Box::new(x.clone())), ty: x.ty.clone(), line: x.line };
                 let mut first = true;
@@ -32463,7 +32560,7 @@ pub fn cse_gprod(body: &mut Stmt) -> Vec<VarRef> {
         Some((vkey(v), k))
     }
     fn mk(name: &str, ty: &Ty, line: u32, id: u32) -> VarRef {
-        std::rc::Rc::new(std::cell::RefCell::new(Var { name: name.into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }))
+        crate::ast::newvar(Var { name: name.into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 })
     }
     // (the statement; the for's step when it is the body's last)
     fn one(e: &mut Expr, step: Option<&mut Expr>, out: &mut Vec<VarRef>, cnt: &std::collections::HashMap<VKey, usize>) {
@@ -32786,7 +32883,7 @@ pub fn cse_rowskip(body: &mut Stmt) -> Vec<VarRef> {
                         }
                         let line = x.line;
                         let tv: VarRef = if std::env::var("ROWSKIPCSB").is_ok() {
-                            std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5800 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }))
+                            crate::ast::newvar(Var { name: ".csb".into(), ty: x.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 5800 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 })
                         } else {
                             let t = atemp(&x.ty);
                             let ExprKind::Var(tv) = &t.kind else { unreachable!() };
@@ -32953,7 +33050,7 @@ pub fn cse_lsplit(body: &mut Stmt) -> Vec<VarRef> {
                 ity = Ty::base(Base::UInt);
             }
             let line = match &v[k] { Stmt::Expr(e) => e.line, _ => 0 };
-            let tv: VarRef = Rc::new(std::cell::RefCell::new(Var { name: ".ls".into(), ty: ity.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9800 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+            let tv: VarRef = crate::ast::newvar(Var { name: ".ls".into(), ty: ity.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 9800 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
             let t = Expr { kind: ExprKind::Var(tv.clone()), ty: ity.clone(), line };
             let narrow = |line: u32| Expr { kind: ExprKind::Cast(Box::new(Expr { line, ..t.clone() }), true), ty: xty.clone(), line };
             if let Stmt::Expr(e) = &mut v[k] {
@@ -33086,7 +33183,7 @@ pub fn cse_stepinc(body: &mut Stmt) -> Vec<VarRef> {
                 let line = e.line;
                 let ty = iv.ty.clone();
                 let d = Expr { kind: ExprKind::Bin(BinOp::Add, iv.clone(), Box::new(Expr { kind: ExprKind::Const(1), ty: ty.clone(), line: c.line })), ty: ty.clone(), line };
-                let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(Var { name: ".stu".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+                let tv: VarRef = crate::ast::newvar(Var { name: ".stu".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7600 - out.len() as u32, used: true, label: None, line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
                 let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line };
                 if let ExprKind::Assign(_, l, _) = &mut e.kind {
                     if let ExprKind::Deref(p) = &mut l.kind {
@@ -33971,7 +34068,7 @@ fn inline_values(unit: &mut crate::parse::Unit) {
             let nv = Var { name: format!("{}{}", if std::env::var("INLNAME").is_ok() { "inl_" } else { ".inl" }, pb.name).into(), ty: pb.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0x4000_0000 + *n as u32, used: true, label: None, line: pb.line, file: pb.file, init: None, addr_taken: false, ord: pb.ord, referenced: true, implicit: false, implicit_read: 0 };
             drop(pb);
             *n += 1;
-            let nv: VarRef = Rc::new(std::cell::RefCell::new(nv));
+            let nv: VarRef = crate::ast::newvar(nv);
             locals.push(nv.clone());
             let ty = p.borrow().ty.unqual();
             let lv = Expr { kind: ExprKind::Var(nv.clone()), ty: ty.clone(), line };
@@ -34783,7 +34880,7 @@ pub fn cse_gmem(body: &mut Stmt) -> Vec<VarRef> {
         }
     }
     let mut made: Vec<VarRef> = vec![];
-    let mk = |x0: &Expr, n: usize| -> VarRef { Rc::new(std::cell::RefCell::new(Var { name: ".csgm".into(), ty: x0.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 8300 - n as u32, used: true, label: None, line: x0.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 })) };
+    let mk = |x0: &Expr, n: usize| -> VarRef { crate::ast::newvar(Var { name: ".csgm".into(), ty: x0.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 8300 - n as u32, used: true, label: None, line: x0.line, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }) };
     // (an if: read in the condition's first operand, again later in the
     // condition or in an arm's first plain statements (NOCSGMIF; gold
     // probe gc5 g1-g4, ext dhcpc.c dhcpc_init); a long too)
@@ -35470,11 +35567,11 @@ pub fn cse_addrval(body: &mut Stmt) -> Vec<VarRef> {
             let ok_inplace = match &v[fi] { Stmt::Expr(e) | Stmt::Return(Some(e), _) => ac_cnt(e, k) == 1 && ac_first_eval(e, k), _ => true };
             if !ok_inplace {
                 let gv = gv0.clone().unwrap();
-                let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+                let tv: VarRef = crate::ast::newvar(Var {
                     name: ".ac".into(), ty: gv.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
                     offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
                     ord: 0, referenced: true, implicit: false, implicit_read: 0,
-                }));
+                });
                 if let Stmt::Expr(e) | Stmt::Return(Some(e), _) = &mut v[fi] { ac_prefix(e, &tv, &gv); }
                 stmt_exprs_mut(body, &mut |e| ac_repl(e, k, &tv));
                 AC_SUB.with(|m| m.borrow_mut().insert(k, nuse as u64 - 1));
@@ -35487,11 +35584,11 @@ pub fn cse_addrval(body: &mut Stmt) -> Vec<VarRef> {
         }
         let gv = { let mut found = None; each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Addr(y) = &x.kind { if let ExprKind::Var(v) = &y.kind { if vkey(v) == k && found.is_none() { found = Some(x.clone()); } } })); found.unwrap() };
         let pty = gv.ty.clone();
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var {
+        let tv: VarRef = crate::ast::newvar(Var {
             name: ".ac".into(), ty: pty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
             offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
             ord: 0, referenced: true, implicit: false, implicit_read: 0,
-        }));
+        });
         let mut first = true;
         fn repl(e: &mut Expr, k: VKey, tv: &VarRef, first: &mut bool) {
             if addr_g(e) == Some(k) {
@@ -35659,11 +35756,11 @@ fn ac_repl(e: &mut Expr, k: VKey, tv: &VarRef) {
 
 /// (cse_addrval) a new `.ac` for k's address
 fn ac_new(gv: &Expr) -> VarRef {
-    Rc::new(std::cell::RefCell::new(Var {
+    crate::ast::newvar(Var {
         name: ".ac".into(), ty: gv.ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false,
         offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false,
         ord: 0, referenced: true, implicit: false, implicit_read: 0,
-    }))
+    })
 }
 
 /// (cse_addrval) k's address values in the statements v, each first one
@@ -35931,7 +36028,7 @@ pub fn cse_elemval(body: &mut Stmt) -> Vec<VarRef> {
         };
         let key = sx(&e);
         let ty = e.ty.unqual();
-        let tv: VarRef = Rc::new(std::cell::RefCell::new(Var { name: ".cev".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 }));
+        let tv: VarRef = crate::ast::newvar(Var { name: ".cev".into(), ty: ty.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: 0, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 });
         let tvar = Expr { kind: ExprKind::Var(tv.clone()), ty: ty.clone(), line: e.line };
         let (mut a2, mut b2) = (a.clone(), b.clone());
         let mut n = 0;
@@ -36261,7 +36358,7 @@ pub fn ind_temp(body: &mut Stmt) -> Vec<VarRef> {
             return Some(None);
         }
         let t = Var { name: ".it".into(), ty: ity.clone(), storage: Storage::Auto, global: false, defined: true, has_init: false, offset: 0, param: false, id: u32::MAX - 7700, used: true, label: None, line: 0, file: 0, init: None, addr_taken: false, ord: 0, referenced: true, implicit: false, implicit_read: 0 };
-        let tv: VarRef = std::rc::Rc::new(std::cell::RefCell::new(t));
+        let tv: VarRef = crate::ast::newvar(t);
         let e = match &mut v[j] { Stmt::Expr(e) => e, Stmt::If(c, ..) => c, _ => unreachable!() };
         let mut val = None;
         let tvc = tv.clone();

@@ -104,6 +104,41 @@ thread_local! {
     static HOISTED: std::cell::RefCell<std::collections::HashSet<VKey>> = std::cell::RefCell::new(Default::default());
     /// A pointer may point to something volatile: no read through one shared.
     static PTR_VOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Named local pointers set once, to a global array's element (NOAVGELP).
+    static GELP: std::cell::RefCell<Vec<VKey>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// (the address of a global array's element, `&g[i]`, `&g[2]`, `g + i`)
+fn gel_addr(e: &Expr) -> bool {
+    let ga = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(v) if { let b = v.borrow(); (b.global || matches!(b.storage, Storage::Extern | Storage::Static)) && b.ty.is_array() });
+    let root = |p: &Expr| -> bool {
+        let mut p = strip_casts(p);
+        while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &p.kind { p = strip_casts(a); }
+        ga(p) || matches!(&p.kind, ExprKind::Addr(x) if ga(x))
+    };
+    let e = strip_casts(e);
+    match &e.kind {
+        ExprKind::Addr(x) => {
+            let mut y = strip_casts(x);
+            while let ExprKind::Member(z, _, _, None) = &y.kind { y = strip_casts(z); }
+            matches!(&y.kind, ExprKind::Deref(p) if root(p))
+        }
+        ExprKind::Bin(BinOp::Add | BinOp::Sub, ..) => root(e),
+        _ => false,
+    }
+}
+
+/// (the named local pointer a read is through, if any)
+fn base_var(e: &Expr) -> Option<VKey> {
+    match &e.kind {
+        ExprKind::Member(b, ..) => base_var(b),
+        ExprKind::Deref(p) => {
+            let mut p = strip_casts(p);
+            while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &p.kind { p = strip_casts(a); }
+            match &p.kind { ExprKind::Var(v) => Some(vkey(v)), _ => None }
+        }
+        _ => None,
+    }
 }
 
 /// A temporary set where its value was first read (not one set ahead of a
@@ -207,6 +242,10 @@ pub fn ptr_vol() -> bool {
 
 fn cand(x: &Expr) -> bool {
     if PTR_VOL.with(|c| c.get()) && by_pointer(x) { return false; }
+    // (not through a named local pointer set only once, to a global
+    // array's element: gold reads it again (NOAVGELP; gold probes pa59
+    // ag59_m m6, m7, ag59_o o2, o3, o6, ag59_p p2, ext tcp.c tcp_send))
+    if let Some(k) = base_var(x) { if GELP.with(|m| m.borrow().contains(&k)) { return false; } }
     match &x.kind {
         ExprKind::Member(_, _, _, None) | ExprKind::Deref(_) => {}
         _ => return false,
@@ -513,12 +552,33 @@ fn set_var(e: &Expr) -> ExprKind {
     match &e.kind { ExprKind::Assign(None, l, _) => l.kind.clone(), _ => ExprKind::Const(0) }
 }
 
+/// (NOAVGELP's pointers, for the function's body)
+pub fn gelp_load(body: &Stmt) {
+    GELP.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOAVGELP").is_err() {
+        let mut defs: std::collections::HashMap<VKey, (usize, bool, VarRef)> = Default::default();
+        crate::opt::each_expr(body, &mut |e| walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Assign(op, l, r) => if let ExprKind::Var(v) = &strip_casts(l).kind { let d = defs.entry(vkey(v)).or_insert((0, true, v.clone())); d.0 += 1; d.1 &= op.is_none() && gel_addr(r); },
+            ExprKind::IncDec(_, _, l) => if let ExprKind::Var(v) = &strip_casts(l).kind { let d = defs.entry(vkey(v)).or_insert((0, true, v.clone())); d.0 += 1; d.1 = false; },
+            _ => {}
+        }));
+        let g: Vec<VKey> = defs.into_iter().filter(|(_, (n, ok, v))| { let b = v.borrow(); *n == 1 && *ok && !b.global && !b.param && !b.addr_taken && b.ty.is_ptr() && !b.name.starts_with('.') && !matches!(b.storage, Storage::Extern | Storage::Static) && !b.has_init }).map(|(k, _)| k).collect();
+        GELP.with(|m| *m.borrow_mut() = g);
+    }
+}
+
+/// (one of them)
+pub fn gelp_has(k: VKey) -> bool {
+    GELP.with(|m| m.borrow().contains(&k))
+}
+
 pub fn cse_avail(body: &mut Stmt) -> Vec<VarRef> {
     KEPT.with(|m| m.borrow_mut().clear());
     HOISTED.with(|m| m.borrow_mut().clear());
     if std::env::var("NOAVAIL").is_ok() {
         return vec![];
     }
+    gelp_load(body);
     let mut a = Av::default();
     let mut st = Some(Default::default());
     a.stmt(body, &mut st);

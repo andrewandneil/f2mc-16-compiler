@@ -354,6 +354,25 @@ pub struct Var {
 
 pub type VarRef = Rc<RefCell<Var>>;
 
+thread_local! {
+    /// Every variable made while compiling the unit, kept alive to its end:
+    /// many optimizer sets are keyed by a variable's address (opt::VKey) and
+    /// not cleared when the variable is dropped, so a freed temporary's
+    /// address given to a later variable made that one count as a member
+    /// (CTW, 2026-12-31): output depended on the heap's reuse pattern.
+    /// With no variable freed, an address names one variable for the whole
+    /// unit (NOKEEPVARS: freed as before).
+    pub static KEEPVARS: RefCell<Vec<VarRef>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A new variable, kept alive in KEEPVARS until the unit ends (see there).
+pub fn newvar(v: Var) -> VarRef {
+    let r = Rc::new(RefCell::new(v));
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*OFF.get_or_init(|| std::env::var("NOKEEPVARS").is_ok()) { KEEPVARS.with(|k| k.borrow_mut().push(r.clone())); }
+    r
+}
+
 #[derive(Debug, Clone)]
 pub enum Init {
     Expr(Expr),

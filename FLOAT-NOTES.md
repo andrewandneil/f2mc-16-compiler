@@ -7112,3 +7112,123 @@ ag58_u u1 is one statement off. A bit-test empty loop nested in another
 loop in a file with asm (ag58_s s3). The allocator order for Send_Pkt
 (ag58_d: gold puts the length stand-in in RW6 and the named sum low), for
 a leaf's loop counter in RW5 (ag58_x x1, x2, x4, x5) and for ag48_q.
+
+## -O 1 ext: struct parameters hoisted, far pointer members, element pointers not kept (2026-12-31, agent 59)
+
+Ranking of the 146 ext -O 1 functions not exact on base 1af4ef8, by their
+first difference (a function's chunk ends with the next one's parameter
+lines, counted with the next): which locals get registers 42, which
+register among locals 38, parameter registers 32 (17 with code, 15 lines
+only), code with the same symbols 22 (global address placement, temporary
+registers, instruction forms, control flow, argument order), frame
+temporaries and spills 7, frame offsets 2, labels 2, a line 1.
+
+NOLHVALP: a struct parameter's member read in a loop is hoisted as a
+frame struct's is (pa59 ag59_a f1-f3). NOLHMADDR: `&s.body` passed to a
+call no longer makes `s` escape for the hoist; clobbers() sees the address
+of a member chain as a store at its offset (sendSDO in both projects).
+NOFRVPW: `x += p->m` with p a far pointer in a register pair reads
+`@RLn+d` in place (ag59_f). NOMIXRD: an element's member past its start
+through a register pointer, near or far, read through it, not copied
+(ag59_g). NORVNOTW: `x = ~x` with x in a register is NOTW in place, as NEGW
+(ag59_h). NOAVGELP: a member read through a named local set once to a
+global array's element (`p = &g[i]`, `g + i`, `&g[2]`) is not kept by the
+avail CSE nor by cse_iftest (ag59_m m6, m7, ag59_o o2, o3, o6, ag59_p p2);
+a pointer from a call, stepped, copied, to a local array or set twice is
+kept still (n1, n4, n5, p3, p4, p6). NOIFKVP: a word tested through a
+register pointer (`@RWn+d`) is held in A for the arm, as a global's is
+(ag59_m, ag59_l w6, w7). NOPCSDEF: a call's store pointer copy (.pcs) is
+not live before its statement, as .cset (RW4, not RW7; ag59_j f1);
+NOPCSRR: that copy register to register (ag59_r f1), tcp_send exact at
+-O 1 and -O 3.
+
+Open: getODentry's product kept in RW2 where gold has RW4 (block-local
+order); PrintTimerService's tie between two equal weights (ag59_d f1);
+dead stores to an unused local struct removed by gold (ag59_b f4); a
+struct parameter's element folded into MOVEA (ag59_b f1); fifo_get_free_size
+inlined pointer copy; pop3c_run long kept in the frame.
+## Agent 61: pointer-keyed sets and reused addresses (2026-12-31, pa61)
+Follow-up to agent 52's entry (a stale CTW key). Audit of every
+thread-local or long-lived set and map keyed by an address:
+- By variable (opt::VKey, `Rc::as_ptr`): about 120 thread-locals in opt.rs,
+  avail.rs, fcse.rs, float.rs, loopa.rs and codegen.rs (CTW, CTN, LC_DONE,
+  KOPAC, BRL, LHSUB, SUNK_W, SW_FRAME, COPY_W, CSB_*, LROW_*, GLATE*,
+  GW3*, FV_REFS, EMBED, DEAD_DECL, CT_TE, ...), plus Codegen's cse_last
+  and inl_syms. Most are cleared only at the next optimize() or the next
+  function, none when a variable is dropped, so all of them could take a
+  freed temporary's address given to a later variable as a member. Fix
+  for all at once: every variable is made by ast::newvar() (the 70 or so
+  places that made one with `Rc::new(RefCell::new(Var ..))`), which keeps
+  it in KEEPVARS until the unit ends; an address names one variable for
+  the whole unit, so no variable-keyed set can hit a reused address,
+  whatever its clearing (NOKEEPVARS: freed as before, for comparison).
+- By expression or statement: Codegen's address-keyed fields are cleared
+  per function in func_once (or pushed and popped: ta_last, loop_stk,
+  outer_lvs); the thread-locals are restored by scope (PTR0Z, HI16ST,
+  CT_MARKS and CONDLA around temps_of, RELINED, ARGS, LOOP_TESTS,
+  CSB_LOOPS, SW_TMP cleared per switch_temps), except three cells left
+  set when their call returned: LANDWB (cast), LANDWST (assign1) and
+  RETBX (ret_value). They now hold their value only while that call runs
+  and get the old one back after (ExScope; NOEXSCOPE).
+- Found: at ecfdac4 no output depends on a reused address. tools/nofree.c,
+  an LD_PRELOAD allocator that never frees (no address ever given out
+  twice), gives byte-identical output with the base binary and with this
+  one on every ext file at all six levels, the corpus (four variants),
+  r955 and r967, and with this one on 300 generated programs (200 mixed,
+  100 longgen) at six levels in four models (7200 outputs); so do five
+  glibc heap settings (no tcache, no fastbins, both, tcache_count=1,
+  tcache_max=16) on ext. Agent 52's change of output with CTW's variables
+  kept alive does not show at this tree (it was likely seen with the
+  bit-row liveness, whose heap pattern differed): no gold match rests on
+  a collision here, so no rule was needed to replace one. Ext exact
+  unchanged: -O 1 637, -O 3 579, -O 4 540, -K SIZE 605, -K SPEED 540.
+- tools/detext.py ALLOC=1: the N compiles of each file cycle through heap
+  patterns (as is, MALLOC_PERTURB_, no tcache, no fastbins, both, 64 KB
+  more environment, nofree.so).
+  `ALLOC=1 tools/detext.py 20` with this tree: 1025 file-levels (and
+  pop3_client at -K SIZE 300 times), all the same every time.
+Checks: corpus 1659/1659 in four variants, r955 1734/1734, r967
+1875/1875, mod no LOST; whole programs (-O 0, 1, 3, 4, -K SIZE, four
+models) csh 1340, mg 1600, mgd 2000, cg 4020, 200 mixed (67001-67200)
+4000, longgen 67601-67700 2000 and 56100-56159 1200, all right.
+## -O 1 stand-ins read in loops, hoisted widenings, call-kept `.ar`, tied stand-ins by size, a stand-in's pointer (2026-12-31, agent 60)
+
+Gold probes are in pa60 (ag60_g, ag60_a, ag60_s, ag60_v, ag60_u, ag60_t,
+ag60_q, ag60_cb, ag60_ps, ag60_ps2, ag60_w), along with copies of ag58_d and ag58_x.
+All five rules are in opt.rs allocate_w0.
+- NOSTLOOPW: at -O 1, in a function that calls, a parameter's stand-in
+  (not a pointer) that is read in a loop but not set in one counts one of
+  its loop reads as 3 rather than 10 (ag60_g grid, ag60_a a6, ag58_d d1,
+  d2; ext Uart.c Send_Pkt). Pointer stand-ins keep the full weight (corpus
+  iic_write_pll). So do stand-ins set in a loop (ext PakUart.c
+  AddDataToSend0).
+- NOZXHOISTW: at -O 1, a named word local that is not set in a loop, and
+  whose every use in a loop is a widening to a long, loses that loop's
+  weight. Gold hoists the widening out of the loop into the frame; we
+  model only the weight (ag60_s s1 against s2; ext global.c
+  ServiceBootloadUpd).
+- NOAREXCL: at -O 1, a common argument temporary (`.ar`) that is kept over
+  a call is coloured last and takes RW0, RW1, RW7, RW6 and RW2 in that
+  order. It never shares a register with another local (ag60_v v1-v5,
+  ag60_u, ag60_t, ag60_q, ag58_d d1).
+- NOPSSZTIE: at every level, two integer parameters' stand-ins that are
+  still tied put the byte before the word (ag60_cb c1, c5; ext can.c
+  CAN_buffer and its five copies).
+- NOPSNM1: at -O 1, NOPSNAMED keeps a stand-in and the pointer set from it
+  apart only when the pointer is read once. A pointer read twice or more
+  may share the stand-in's register, and the stand-in then goes low
+  (NOLEAFD0) as if they interfered (ag60_ps f2-f42, ag60_ps2 g4, g6; ext
+  dma.c DMA_change_BAP).
+Gains on ext: -O 1 637 -> 645, -O 3 579 -> 585, -O 4 540 -> 546,
+-K SIZE 605 -> 611, -K SPEED 540 -> 546, no losses.
+Open: a leaf's loop counter in RW5 (ag58_x): no ext function shows it,
+and the gold rule is unclear. ag48_q's order, which NOPACROSS decides
+(gold: buf, i, len). PrintTimerService, where gold always puts cnt first.
+DMA_change_BAP_restart and DMA_restart: gold reads the io word for
+`DER &= ~(1 << nCH)` into a low register and keeps the values in
+RW4/RW5, while we use RW2/RW5 (NOIORMW5; making RW5 not first for it was
+not enough). Two `.ar` values kept over a call may share a register
+(ag60_r r3; not done). In ag60_ps2 g2 and g5, gold puts a pointer read once
+in RW1 when the struct is 8 bytes. Gold copy-propagates `nLen + 1` into
+nCRC in ag58_d d4, which is a code difference. GetPak_Uart, after
+Send_Pkt, still has large code differences.

@@ -447,7 +447,7 @@ impl Inl<'_> {
             v.addr_taken = false;
             v.label = None;
         }
-        let v: VarRef = Rc::new(RefCell::new(v));
+        let v: VarRef = crate::ast::newvar(v);
         self.locals.push(v.clone());
         v
     }
