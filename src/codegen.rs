@@ -653,6 +653,8 @@ pub struct Gen<'a> {
     awl_alias: Vec<(String, String)>,
     /// the last statement of each loop body
     loop_last: std::collections::HashSet<*const Stmt>,
+    /// loops' last statements, and those of their arms (NOLNDTAIL)
+    loop_tail: std::collections::HashSet<*const Stmt>,
     /// the depth of the break stack at each open switch
     sw_brk_len: Vec<usize>,
     /// ifs, no else, their arm leaving, last in an if-else's then arm (THLNE)
@@ -793,6 +795,8 @@ pub struct Gen<'a> {
     /// a for loop's own line, for rotated_loop
     rot_for_line: Option<u32>,
     unr_n: u32,
+    /// (a counted for counting down: its first test (NOFVDOWN))
+    unr_down_g: Option<Expr>,
     /// each unrolled loop's ?: temporaries' start, by its lines: every
     /// copy the same slots (NOUNRTMP; wrong code: the copies past the
     /// planned slots, one at -3 over another's)
@@ -1118,6 +1122,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             awl_code: false,
             awl_alias: vec![],
             loop_last: Default::default(),
+            loop_tail: Default::default(),
             sw_brk_len: vec![],
             thl_ne: Default::default(),
             file_asm: false,
@@ -1195,6 +1200,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             unr_whole_save: Vec::new(),
             rot_for_line: None,
             unr_n: 0,
+            unr_down_g: None,
             unr_tn: HashMap::new(),
             exit_arms: Default::default(),
             bare_arms: Default::default(),
@@ -2349,7 +2355,13 @@ impl<'a> Gen<'a> {
             let l = self.new_label();
             if self.in_late {
                 if self.inl_depth > 0 {
-                    self.label_n += !busy as u32;
+                    // (a body calling but without a branch too (NOILBUSY;
+                    // gold probes pa78 ag78_r1, r3, r4, r8, ag78_q1, q2; ext
+                    // appLED.c main; one with an if, dio.c main, not))
+                    let mut branchy = false;
+                    crate::opt::stmts_ref(s, &mut |x| branchy |= matches!(x, Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::If(..) | Stmt::Switch(..)));
+                    let busy2 = if std::env::var("NOILBUSY").is_ok() { busy } else { branchy };
+                    self.label_n += !busy2 as u32;
                     if let Some(Line::Label(t)) = self.out.iter().rev().find(|x| !matches!(x, Line::Dbg(_))) {
                         self.inl_top.push((t.clone(), 1 + !busy as u32));
                     }
@@ -6612,6 +6624,7 @@ impl<'a> Gen<'a> {
             FV_LHN_UC.with(|m| m.borrow_mut().clear());
             UNR_SUM.with(|m| m.borrow_mut().clear());
             UNR_SETS.with(|m| m.borrow_mut().clear());
+            UNR_DOWN.with(|m| m.borrow_mut().clear());
             crate::opt::UNR_FV.with(|m| m.borrow_mut().clear());
             crate::opt::UNR_LONE.with(|m| m.borrow_mut().clear());
             self.unr_defer.clear();
@@ -7781,6 +7794,7 @@ impl<'a> Gen<'a> {
         self.ell_ne.clear();
         self.awl_alias.clear();
         self.loop_last.clear();
+        self.loop_tail.clear();
         self.ifr_brk.clear();
         self.thl_ne.clear();
         if self.in_late {
@@ -8210,6 +8224,20 @@ impl<'a> Gen<'a> {
             }
             self.f.as_mut().unwrap().exit = l.clone();
             exit = l;
+        }
+        // (-O 3, late: an if whose arms both leave, made the exit's place
+        // (as_exit) but not at the function's end: its label there wrong,
+        // the returns falling into the code after it; only the end's kept
+        // (NOEXITMID; wrong code before: ext uart.c getch at -O 3, every
+        // return giving 255; gold probe pa78 ag78_w w1, ag78_w2 x1-x3, x5))
+        while let Some(k) = self.out.iter().position(|l| matches!(l, Line::Dbg(d) if d == "\u{0}asexit")) {
+            let lab = k.checked_sub(1).filter(|&j| matches!(&self.out[j], Line::Label(n) if *n == exit));
+            self.out.remove(k);
+            if let Some(j) = lab {
+                if self.out[j + 1..].iter().any(|l| matches!(l, Line::Ins(..) | Line::Br(..))) {
+                    self.out.remove(j);
+                }
+            }
         }
         if !exit.is_empty() && !exit_done {
             self.label(&exit);
@@ -12125,7 +12153,11 @@ impl<'a> Gen<'a> {
                             "L_66998".to_string()
                         }
                         // (-O 3, late: an if ending an arm of one followed by a break: no end of its own)
-                        None if std::env::var("NOBRKEND").is_err() && self.in_late && self.brk_next.get(&(s as *const Stmt)) == Some(&2) => {
+                        // (only an else chain ending in a bare break: one
+                        // falling at its end has an end of its own (NOBECHAIN;
+                        // gold probes pa78 ag78_n1, n5, n6, ag78_h2, h5, k1,
+                        // k3, k6, k8; ext appLED.c appLED at -O 3))
+                        None if std::env::var("NOBRKEND").is_err() && self.in_late && self.brk_next.get(&(s as *const Stmt)) == Some(&2) && (std::env::var("NOBECHAIN").is_ok() || else_chain_brk(b)) => {
                             self.brk_ph += 1;
                             format!("L_Q{}", self.brk_ph)
                         }
@@ -12219,6 +12251,11 @@ impl<'a> Gen<'a> {
                         self.label_n += 1;
                     }
                     self.label(&lend);
+                    // (the function's exit: marked, taken away at the end when
+                    // code follows it (NOEXITMID))
+                    if as_exit && std::env::var("NOEXITMID").is_err() {
+                        self.out.push(Line::Dbg("\u{0}asexit".into()));
+                    }
                     // (the last of an else-if chain, with an else block: that
                     // block's closing line after its end)
                     if was_else == 0 {
@@ -12580,6 +12617,7 @@ impl<'a> Gen<'a> {
                 self.this_loop = Some(s as *const Stmt);
                 if let Some((uc, p)) = unr_of(init.as_ref()) {
                     if p.n == -2 {
+                        self.unr_down_g = unr_down_test(init.as_ref(), c.as_ref().unwrap());
                         self.unrolled_forvar(&uc, p, c.as_ref().unwrap(), step.as_ref(), body, *cline, *bend);
                     } else if p.n < 0 {
                         self.unrolled_while(&uc, p, c.as_ref().unwrap(), body, *cline, *bend);
@@ -12684,6 +12722,7 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::DoWhile(body, c, line, wline) => {
+                loop_tails(body, &mut self.loop_tail);
                 // (its top label gone, nothing before the do line since a
                 // label or the function's start: the do line dropped too,
                 // settled after the peephole (NODOTOPLN; gold probes pa56
@@ -13226,6 +13265,11 @@ impl<'a> Gen<'a> {
                         // (or a default last, its arm left by a break (NDUBRK; probe swd d2, d6))
                         || std::env::var("NONDUBRK").is_err() && self.f.as_ref().map_or(false, |f| f.conts.is_empty()) && matches!(v.last(), Some(Stmt::Break(..))) && v.iter().rposition(|x| matches!(x, Stmt::Default(_))).map_or(false, |d| !v[d..].iter().any(|x| matches!(x, Stmt::Case(..))) && v[d..].iter().filter(|x| matches!(x, Stmt::Break(_))).count() == 1)
                         || std::env::var("NONDURET").is_err() && matches!(v.last(), Some(Stmt::Return(..))) && v.iter().rposition(|x| matches!(x, Stmt::Default(_))).map_or(false, |d| !v[d..].iter().any(|x| matches!(x, Stmt::Case(..) | Stmt::Break(_))))
+                        // (or the last statement of a loop's body, its last
+                        // arm left by a break (NOLNDTAIL; gold probes pa78
+                        // ag78_s6, s7, s9, s10, s14, s26, s28, s29; s21,
+                        // s25, s27 not; ext appLED.c appLED's count, main))
+                        || std::env::var("NOLNDTAIL").is_err() && self.loop_tail.contains(&(s as *const Stmt)) && matches!(v.last(), Some(Stmt::Break(..)))
                 }) && !self.out[own..].iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef) || matches!(x, Line::Ins(o, a) if o == ".DATA.H" && *a == lnodef));
                 let lnodef = if nd_unused || lthr && envd("LTHR", "2") == "2" && !self.out[own..].iter().any(|x| matches!(x, Line::Br(_, _, t) if *t == lnodef)) {
                     String::new()
@@ -15248,6 +15292,8 @@ impl<'a> Gen<'a> {
         let saved_first = self.loop_first;
         if let Some(x) = match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) } {
             self.loop_last.insert(x as *const Stmt);
+            // (and the last statements of its arms, when an if (NOLNDTAIL))
+            loop_tails(x, &mut self.loop_tail);
         }
         self.loop_first = if step.is_some() && std::env::var("INNERANY").is_err() { None } else { match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))).map(|x| x as *const Stmt), s => Some(s as *const Stmt) } };
         // (nor one in the function's first loop: entered past its test
@@ -16733,16 +16779,19 @@ impl<'a> Gen<'a> {
         let first = stmt_first_line(body).unwrap_or(bend);
         // (the first test: n against the start)
         let ExprKind::Bin(_, _, n) = &strip_casts(c).kind else { unreachable!() };
-        let g = Expr { kind: ExprKind::Bin(BinOp::Gt, n.clone(), Box::new(Expr { kind: ExprKind::Const(p.start), ty: n.ty.clone(), line: c.line })), ty: c.ty.clone(), line: c.line };
+        let down = self.unr_down_g.take();
+        let g = down.clone().unwrap_or_else(|| Expr { kind: ExprKind::Bin(BinOp::Gt, n.clone(), Box::new(Expr { kind: ExprKind::Const(p.start), ty: n.ty.clone(), line: c.line })), ty: c.ty.clone(), line: c.line });
         // (the variable read in the body: copy j reads v + j, v stepped
         // once after the copies)
         let sv = step.and_then(|st| if let ExprKind::IncDec(_, _, w) = &strip_casts(st).kind { if let ExprKind::Var(v) = &strip_casts(w).kind { Some((v.clone(), w.ty.clone())) } else { None } } else { None });
         // (a step S: copy j reads v + j * S, v stepped by k * S (NOKSTEPU))
         let sv = sv.or_else(|| step.and_then(|st| match &strip_casts(st).kind {
-            ExprKind::Assign(_, w, _) => match &strip_casts(w).kind { ExprKind::Var(v) if fv_step(st, v).is_some() => Some((v.clone(), w.ty.clone())), _ => None },
+            ExprKind::Assign(_, w, _) => match &strip_casts(w).kind { ExprKind::Var(v) if fv_step(st, v).is_some() || UNR_DOWN.with(|m| m.borrow().contains_key(&(Rc::as_ptr(uc) as usize))) => Some((v.clone(), w.ty.clone())), _ => None },
             _ => None,
         }));
         let ss = match (step, sv.as_ref()) { (Some(st), Some((v, _))) => fv_step(st, v).unwrap_or(1), _ => 1 };
+        // (counting down: copy j reads v - j (NOFVDOWN))
+        let ss = if down.is_some() { -1 } else { ss };
         // (a long counter: stepped in each copy (NOUNRLONG; gold probe pa9
         // ag9_c l6, ag9_d l6b))
         let reads_v = ty.size(&Model::default()) != 2 || std::env::var("NOUNRLONG").is_ok();
@@ -16756,6 +16805,14 @@ impl<'a> Gen<'a> {
                 if let ExprKind::Bin(BinOp::Add, a, c) = &y.kind {
                     if y.ty.is_ptr() {
                         addr += [a, c].iter().filter(|x| matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v))).count();
+                        // (an index v + k or v - k too: the copies' elements
+                        // k further on (NOFVIXK; gold probe pa78 ag78_c c1,
+                        // c3, ag78_a a1))
+                        // (near data pointers only: a far one's sum left as
+                        // it is, its index extended)
+                        if std::env::var("NOFVIXK").is_err() && y.ty.pointee().map_or(false, |t| t.size(&Model::default()) == 1) && crate::ast::CUR_MODEL.with(|m| y.ty.size(&m.borrow())) == 2 {
+                            addr += [a, c].iter().filter(|x| matches!(&strip_casts(x).kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, p, q) if matches!(&strip_casts(p).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) && const_of(strip_casts(q)).is_some())).count();
+                        }
                     }
                 }
             }));
@@ -16858,7 +16915,7 @@ impl<'a> Gen<'a> {
         self.unr_defer_bend = false;
         if let (true, Some((v, vty))) = (reads_v, sv.as_ref()) {
             let vx = Expr { kind: ExprKind::Var(v.clone()), ty: vty.clone(), line: cline };
-            let add = Expr { kind: ExprKind::Assign(Some(BinOp::Add), Box::new(vx), Box::new(Expr { kind: ExprKind::Const(k * ss), ty: vty.clone(), line: cline })), ty: vty.clone(), line: cline };
+            let add = if ss < 0 { Expr { kind: ExprKind::Assign(Some(BinOp::Sub), Box::new(vx), Box::new(Expr { kind: ExprKind::Const(-k * ss), ty: vty.clone(), line: cline })), ty: vty.clone(), line: cline } } else { Expr { kind: ExprKind::Assign(Some(BinOp::Add), Box::new(vx), Box::new(Expr { kind: ExprKind::Const(k * ss), ty: vty.clone(), line: cline })), ty: vty.clone(), line: cline } };
             self.effect(&add);
         }
         self.unr_pinc_step(&ps, k, cline);
@@ -22368,6 +22425,12 @@ impl<'a> Gen<'a> {
                 let lend = if bft { _lelse } else { lend };
                 let arm_line = if std::env::var("NOARML2").is_err() { self.arm_line() } else { None };
                 self.cond(c, false, &lend);
+                // (and its branch kept as a bit test's, its label not
+                // merged with the next (NOQBFKEEP; gold probe pa78 ag78_e
+                // e1, ag78_d d3; ext appLED.c appLED at -O 3))
+                if bft && std::env::var("NOQBFKEEP").is_err() {
+                    self.out.push(Line::Dbg("\u{0}noinv".into()));
+                }
                 if let Some(n) = arm_line {
                     self.line(n);
                 }
@@ -48163,6 +48226,34 @@ fn brk_next_walk(s: &Stmt, brk: u8, set: &mut HashMap<*const Stmt, u8>) {
     }
 }
 
+/// A loop body's last statement, and those of its arms, when an if
+/// (NOLNDTAIL).
+fn loop_tails(x: &Stmt, out: &mut std::collections::HashSet<*const Stmt>) {
+    out.insert(x as *const Stmt);
+    match x {
+        Stmt::Block(v, ..) => if let Some(y) = v.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))) { loop_tails(y, out) },
+        Stmt::If(_, a, b, _) => { loop_tails(a, out); if let Some(b) = b { loop_tails(b, out); } }
+        _ => {}
+    }
+}
+
+/// An else chain (`else if .. else if ..`) ending in a bare break.
+fn else_chain_brk(b: &Stmt) -> bool {
+    let x = match b {
+        Stmt::Block(v, ..) => {
+            let w: Vec<&Stmt> = v.iter().filter(|y| !matches!(y, Stmt::Empty(_))).collect();
+            if w.len() != 1 { return false; }
+            w[0]
+        }
+        x => x,
+    };
+    match x {
+        Stmt::Break(_) => true,
+        Stmt::If(_, _, Some(e), _) => else_chain_brk(e),
+        _ => false,
+    }
+}
+
 /// An arm whose last statement is a loop that never ends and has no break
 /// (`while (1);`, `for (;;);`).
 fn ends_forever(a: &Stmt) -> bool {
@@ -51162,6 +51253,8 @@ thread_local! {
     static UNR_SUM: std::cell::RefCell<std::collections::HashMap<usize, (VarRef, Vec<VarRef>)>> = Default::default();
     /// (an unrolled body's kept products: their sets, made in the first copy)
     static UNR_SETS: std::cell::RefCell<std::collections::HashMap<usize, Vec<Expr>>> = Default::default();
+    /// (a counted for counting down (NOFVDOWN): its first test)
+    static UNR_DOWN: std::cell::RefCell<std::collections::HashMap<usize, BinOp>> = Default::default();
 }
 
 fn unr_body_ok(s: &Stmt) -> bool {
@@ -51376,6 +51469,77 @@ fn unr_plan_forvar(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, b
         _ => {}
     }));
     ok.then(|| (v.clone(), n.clone(), a))
+}
+
+/// `for (v = a; v > b; v--)`, v a word local, a a local or parameter of at
+/// most a word (a byte one widened), b 0 or a word local of v's
+/// signedness, a body without breaks, continues or loops that sets none of
+/// them and no other local by op=: unrolled as the counting-up for, the
+/// count a - b, the first test a > b, copy j reading v - j, v stepped down
+/// by eight after the copies (NOFVDOWN; gold probe pa78 ag78_a a1-a4, a8-a10;
+/// ext uart.c putdec).
+fn unr_plan_fvdown(init: Option<&Expr>, c: Option<&Expr>, step: Option<&Expr>, body: &Stmt) -> Option<(VarRef, Expr, BinOp)> {
+    if std::env::var("NOFVDOWN").is_ok() {
+        return None;
+    }
+    let init = fv_init_core(init?)?;
+    let ExprKind::Assign(None, v, a) = &init.kind else { return None };
+    let ExprKind::Var(v) = &strip_casts(v).kind else { return None };
+    let local = |x: &VarRef, sz: &[u64]| {
+        let b = x.borrow();
+        !(b.global || !matches!(b.storage, Storage::Auto | Storage::Register) || b.addr_taken || !sz.contains(&(b.ty.size(&Model::default()) as u64)) || !b.ty.is_integer() || b.ty.q & Q_VOLATILE != 0 || b.name.starts_with('.'))
+    };
+    if !local(v, &[2]) {
+        return None;
+    }
+    let ExprKind::Var(av) = &strip_casts(a).kind else { return None };
+    if Rc::ptr_eq(av, v) || !local(av, &[1, 2]) {
+        return None;
+    }
+    // (or `v >= 1`, its first test a >= 1 (ag78_a a6, ag78_c c5))
+    let (op, x, bx) = match &strip_casts(c?).kind {
+        ExprKind::Bin(op @ BinOp::Gt, x, bx) => (*op, x, bx),
+        ExprKind::Bin(op @ BinOp::Ge, x, bx) if const_of(strip_casts(bx)) == Some(1) => (*op, x, bx),
+        _ => return None,
+    };
+    if !matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) {
+        return None;
+    }
+    let bv = match &strip_casts(bx).kind {
+        _ if op == BinOp::Ge || const_of(strip_casts(bx)) == Some(0) => None,
+        ExprKind::Var(w) if !Rc::ptr_eq(w, v) && !Rc::ptr_eq(w, av) && local(w, &[2]) && w.borrow().ty.is_signed() == v.borrow().ty.is_signed() => Some(w.clone()),
+        _ => return None,
+    };
+    let is_v = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v));
+    match &strip_casts(step?).kind {
+        ExprKind::IncDec(false, _, w) if is_v(w) => {}
+        ExprKind::Assign(Some(BinOp::Sub), w, k) if is_v(w) && const_of(strip_casts(k)) == Some(1) => {}
+        _ => return None,
+    }
+    if !unr_body_ok(body) || stmt_has_cont(body) || stmt_empty(body) {
+        return None;
+    }
+    let mut ok = true;
+    crate::opt::each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| match &y.kind {
+        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v) || Rc::ptr_eq(w, av) || bv.as_ref().map_or(false, |b| Rc::ptr_eq(w, b))) => ok = false,
+        ExprKind::Assign(Some(_), l, _) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if !w.borrow().global && !matches!(w.borrow().storage, Storage::Extern | Storage::Static)) => ok = false,
+        _ => {}
+    }));
+    if !ok {
+        return None;
+    }
+    let ty = v.borrow().ty.clone();
+    let l = init.line;
+    let mut ax = (**a).clone();
+    if ax.ty.size(&Model::default()) != 2 {
+        ax = Expr { kind: ExprKind::Cast(Box::new(ax), true), ty: ty.clone(), line: l };
+    }
+    let cnt = match &bv {
+        None => ax.clone(),
+        Some(w) => Expr { kind: ExprKind::Bin(BinOp::Sub, Box::new(ax.clone()), Box::new(Expr { kind: ExprKind::Var(w.clone()), ty: w.borrow().ty.clone(), line: l })), ty: ty.clone(), line: l },
+    };
+    let _ = ax;
+    Some((v.clone(), cnt, op))
 }
 
 /// A loop body of `t += e` alone, t a word local other than v and n, e not
@@ -51766,6 +51930,26 @@ fn unroll_prep(s: &mut Stmt, out: &mut Vec<VarRef>) {
                     return;
                 }
             }
+            if let Some((v, n, g)) = unr_plan_fvdown(init.as_ref(), c.as_ref(), step.as_ref(), body) {
+                let ty = v.borrow().ty.clone();
+                let mut t = crate::opt::atemp(&ty);
+                let ExprKind::Var(uc) = &mut t.kind else { unreachable!() };
+                uc.borrow_mut().name = ".uc".into();
+                let uc = uc.clone();
+                let line = init.as_ref().map_or(0, |e| e.line);
+                let set = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(uc.clone()), ty: ty.clone(), line }), Box::new(n)), ty: ty.clone(), line };
+                let core = fv_init_core_mut(init.as_mut().unwrap());
+                let old = std::mem::replace(core, Expr { kind: ExprKind::Const(0), ty: set.ty.clone(), line: set.line });
+                let (ity, iline) = (old.ty.clone(), old.line);
+                *core = Expr { kind: ExprKind::Comma(Box::new(old), Box::new(set)), ty: ity, line: iline };
+                let p = UnrPlan { k: 8, n: -2, sub: true, rem: 2, start: 0 };
+                UNR_PLAN.with(|m| m.borrow_mut().insert(Rc::as_ptr(&uc) as usize, p));
+                UNR_DOWN.with(|m| m.borrow_mut().insert(Rc::as_ptr(&uc) as usize, g));
+                if std::env::var("DBGUNR").is_ok() { eprintln!("UNR fvdown line {} {}", line, v.borrow().name); }
+                crate::opt::UNR_FV.with(|m| m.borrow_mut().insert(crate::opt::vkey(&v)));
+                out.push(uc);
+                return;
+            }
             let Some((v, p)) = unr_plan_for(init.as_ref(), c.as_ref(), step.as_ref(), body) else { return };
             let ty = v.borrow().ty.clone();
             let mut t = crate::opt::atemp(&ty);
@@ -52139,6 +52323,29 @@ fn unr_pinc_copy(body: &Stmt, ps: &[(VarRef, i64)], j: i64, m: &Model) -> Stmt {
 }
 
 /// A For's counter, made by unroll_prep: its plan.
+/// A counted for counting down (NOFVDOWN): its first test, `a > b` from
+/// its setting `v = a` and its test `v > b` (as they stand, a parameter's
+/// stand-in put in).
+pub(crate) fn unr_down_test(init: Option<&Expr>, c: &Expr) -> Option<Expr> {
+    let (uc, _) = unr_of(init)?;
+    let op = UNR_DOWN.with(|m| m.borrow().get(&(Rc::as_ptr(&uc) as usize)).copied())?;
+    let ExprKind::Bin(_, x, bx) = &strip_casts(c).kind else { return None };
+    let ExprKind::Var(v) = &strip_casts(x).kind else { return None };
+    fn find(e: &Expr, v: &VarRef) -> Option<Expr> {
+        match &e.kind {
+            ExprKind::Comma(a, b) => find(a, v).or_else(|| find(b, v)),
+            ExprKind::Assign(None, l, a) if matches!(&strip_casts(l).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) => Some((**a).clone()),
+            _ => None,
+        }
+    }
+    let mut a = find(init?, v)?;
+    if a.ty.size(&Model::default()) != 2 {
+        let ty = v.borrow().ty.clone();
+        let l = a.line;
+        a = Expr { kind: ExprKind::Cast(Box::new(a), true), ty, line: l };
+    }
+    Some(Expr { kind: ExprKind::Bin(op, Box::new(a), bx.clone()), ty: strip_casts(c).ty.clone(), line: c.line })
+}
 pub(crate) fn unr_of(init: Option<&Expr>) -> Option<(VarRef, UnrPlan)> {
     let mut e = init?;
     loop {
@@ -52281,6 +52488,28 @@ fn unr_fold_copy(body: &Stmt, v: &VarRef, vty: &Ty, off: i64) -> Stmt {
                         let (l, t) = (y.line, y.ty.clone());
                         *y = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(y.clone()), Box::new(Expr { kind: ExprKind::Const(off), ty: vty.clone(), line: l })), ty: t, line: l };
                         return true;
+                    }
+                    // (an element's address by v + k or v - k: (p + v) + (k + off)
+                    // (NOFVIXK; gold probe pa78 ag78_a a1, ag78_c c1, c3))
+                    if y.ty.is_ptr() && y.ty.pointee().map_or(false, |t| t.size(&Model::default()) == 1) && crate::ast::CUR_MODEL.with(|m| y.ty.size(&m.borrow())) == 2 && std::env::var("NOFVIXK").is_err() {
+                        let (l, t) = (y.line, y.ty.clone());
+                        if let ExprKind::Bin(BinOp::Add, a, c) = &y.kind {
+                            let ix = |x: &Expr| match &strip_casts(x).kind {
+                                ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub), p, q) if matches!(&strip_casts(p).kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) => const_of(strip_casts(q)).map(|q| (if *op == BinOp::Add { q } else { -q }, (**p).clone())),
+                                _ => None,
+                            };
+                            let hit = if let Some((q, vx)) = ix(c) { Some((a.clone(), q, vx)) } else if let Some((q, vx)) = ix(a) { Some((c.clone(), q, vx)) } else { None };
+                            if let Some((pa, q, vx)) = hit {
+                                let mut pn = (*pa).clone();
+                                let mut refs = false;
+                                crate::ast::walk_expr(&pn, &mut |z| refs |= matches!(&z.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)));
+                                if !refs {
+                                    pn = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(pn), Box::new(vx)), ty: t.clone(), line: l };
+                                    *y = if q + off == 0 { pn } else { Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(pn), Box::new(Expr { kind: ExprKind::Const(q + off), ty: Ty::int(), line: l })), ty: t, line: l } };
+                                    return true;
+                                }
+                            }
+                        }
                     }
                     if matches!(&y.kind, ExprKind::Var(w) if Rc::ptr_eq(w, v)) {
                         let l = y.line;

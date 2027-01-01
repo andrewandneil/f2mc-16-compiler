@@ -12127,6 +12127,21 @@ impl Cfg {
                     Some(i) => vec![self.node(Some(i), &cur)],
                     None => cur,
                 };
+                // (counting down, unrolled (NOFVDOWN): its first test read
+                // after the setting (NODNLIVE; gold probe pa78 ag78_c8 c8))
+                let cur = match (i, c) {
+                    (Some(i), Some(c)) if std::env::var("NODNLIVE").is_err() => match crate::codegen::unr_down_test(Some(i), c) {
+                        Some(g) => {
+                            let n = self.node(None, &cur);
+                            let (mut u, mut d, mut call) = (vec![], vec![], false);
+                            refs(&g, &mut u, &mut d, &mut call);
+                            self.nodes[n].uses = u;
+                            vec![n]
+                        }
+                        None => cur,
+                    },
+                    _ => cur,
+                };
                 let dd = self.loop_dd(b);
                 self.lbrk.push(Self::nbrk(b) >= 1);
                 self.bdd.push(Some(dd));
@@ -27606,6 +27621,14 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                             if fv { less += 1; } else { extra += 1; }
                         }
                     });
+                    // (counting down (NOFVDOWN): its first test `a > b`
+                    // reads a and b (NODNGUARD; gold probe pa78 ag78_a a2,
+                    // ag78_c c8))
+                    if fv && std::env::var("NODNGUARD").is_err() {
+                        if let Some(g) = crate::codegen::unr_down_test(Some(i), c) {
+                            crate::ast::walk_expr(&g, &mut |x| if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) { extra += 1; });
+                        }
+                    }
                 }
             });
             plain += extra;

@@ -8052,3 +8052,54 @@ a local used only by the next statements (the ag26 case): ours emits the
 next `._LINE` early and drops a ZEXT in merged `gg = fc`. e4
 (`p->w * 3 + p->w`, gold `MOVW RW4, @RW4+6`) is not done. Leads 2
 (erase), 3 (byte counter weights) and 4 (SendFifoCanMsg) were not tried.
+## Agent 78: -O 3 down-counting unroll, loop-tail switch labels, a wrong-code exit label (2027-01-01, probes pa78 ag78_*)
+
+- At -O 3 and above, `for (v = a; v > b; v--)` (also `v -= 1` and
+  `v >= 1`) with a word local v, a local or parameter a and a bound b of
+  0 or a word local is unrolled like the variable-count up loops. The
+  count is a or a - b. The first test is rebuilt from the init and the
+  bound, and the copies step v down (NOFVDOWN; ag78_a a1-a10). The
+  parameter stand-in counts the reads in that test (NODNGUARD) and stays
+  live up to it (NODNLIVE). This gains putdec.
+- In unrolled copies, a byte pointer `p + (v +- q)` folds to
+  `(p + v) + (q + off)`. Word elements still step per copy, and this is
+  done for near data pointers only (a far sum gave illegal addressing
+  in COMPACT and LARGE) (NOFVIXK; ag78_c c1-c9). This gains ASCIItobin.
+- A `?:` used as a statement whose test reads a bit-field keeps its
+  branch label (NOQBFKEEP; ag78_e e1, ag78_d d3).
+- The NOBRKEND end label applies only when the arm is an else chain that
+  ends in a bare break (NOBECHAIN; keeps r1001 -O 3 identical).
+- Inside a loop, an inlined body that has a branch takes one more label
+  number (NOILBUSY; ag78_r1, r3, r4, r8, ag78_q1, q2; dio.c main at
+  -O 3 does not, because its call body has no branch).
+- A switch that is a loop body's last statement, or the last statement of
+  an arm at the end of one (do loops too), with its last arm left by a
+  break: its none label is not numbered (NOLNDTAIL; ag78_s6, s7, s9,
+  s10, s14, s26, s28, s29; not s21, s25, s27). This and NOILBUSY gain
+  FSMv1 appLED and main.
+- Wrong code at -O 3 and above, late pass: if both arms of an if left the
+  function and the if was made the exit's place (as_exit) but code
+  followed it (a switch's case with `return` in both arms, then `break;`,
+  then a final `return`), the exit label was placed in the middle. Every
+  return then fell into the final return's code. For example, uart.c
+  getch always returned 255. The label is now dropped there when
+  instructions follow it, and only the one at the function's end is kept
+  (NOEXITMID; ag78_w w1, ag78_w2 x1-x3, x5). getch still differs from gold
+  in code.
+
+Gains on ext, on e33dabf: -O 3 601 -> 605, -O 4 557 -> 561 and -K SPEED
+557 -> 561 (putdec, ASCIItobin, appLED, main in FSMv1 appLED.c). -O 0
+846, -O 1 673 and -K SIZE 630 are unchanged. There are no losses.
+Open:
+- Register order in down loops (ag78_a a2, ag78_c8: i in RW5 and s in RW6
+  in gold) is allocator work.
+- A constant long argument evaluated before a nested call into RL3
+  (ag78_d d2), some `?:` statement forms (ag78_e e2, e4, e5, e7), and a
+  loop-invariant `_D+8` hoisted into RW5 by gold (ag78_s17) are not done.
+- Leads 3, 4 and 6 from agent 74 (the removed store's line, `x = k ... x
+  op= v` carried into arms, `p[i + k]++` recomputed) were not reached.
+  _write_MHX_com_R at -O 1 is left as allocator work.
+- Label-only drifts remain in ag78_r2, r5, r7 and ag78_s30, s11.
+- csh71 panics at -O 3 and -O 4 (codegen.rs if-label remap, `out[start..]`
+  out of range). This predates this work: the main checkout binary panics
+  too, with every flag here set.
