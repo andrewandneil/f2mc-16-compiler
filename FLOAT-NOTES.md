@@ -7621,3 +7621,89 @@ kept rows), ag69_l1 f8 (gold computes the row after the first, non-row
 test), ag69_w w4 (gold reads the member at offset 0 through the RW4
 MOVEA just made, `@RW4`). ext DrawDMAStatus: gold repeats `._LINE 0, 166` once after the
 sixth sprintf only; no rule found.
+
+## Agent 71: helper-call values in RL2, widenings in nested loops, break arms, a self-reading value carried in A (2027-01-01, probes pa71 ag71_*)
+- WRONG CODE fixed (NOSUBSELF, opt.rs, in_a): a local set from a call and
+  then from a value reading itself (`u = rb(); u = u + 3; use(u);`) was
+  carried in A; the value was put in its own place round after round,
+  giving `MOVN A, #3; ADDW A` eight times and a store of the call's value
+  through RW0 as an address. Such a local is no longer carried in A
+  (ag71_u, ag71_t t3). It was already in the base, at -O 1 and up.
+- NOHXFIRST (codegen.rs, the NOLHELPRL0 block): the -O 0 rule that
+  computes a helper call's right side (`x % 10`, MODUL) before the
+  element address now runs at -O 1 and up too. With RW0:RW1 held by
+  register locals, the value goes in RL2 and the address in a free RW0,
+  RW1 or RW7 (ag68_x d5, ag68_w c1; ext conv_dec_R, putdec).
+- NOWIDSAME (codegen.rs, same_cp and assign0): a byte widened into a word
+  local that shares its register makes no code.
+- NOWIDNEST (opt.rs, loop_hoist): a widening `.lh` that the outer loop
+  reads only inside one inner loop gets no nest copy (ag68_j p1, p2).
+- NOEXITARM (opt.rs, Cfg): -O 1 and -K SIZE only. An if arm of the
+  innermost loop body with no loop, if or switch inside, ending in break
+  or return, is weighed at the depth it leaves to (ext itoa, ltoa at -K
+  SIZE). At -O 3 it lost r1001 af_store_freq, so it is gated off there.
+  Open: gold does not lower a break arm leaving an inner loop (ag71_h h1).
+- NODEADVST (opt.rs, peephole): a register local's store of a call's
+  value, set again before any read in straight-line code, is dropped
+  (ag71_t t1). Gold keeps the store when the value is computed (ext Sio.c
+  SetInvertSIO, system.c hextoascii), so only a call's value is dropped.
+- DBGPLAINFN (main.rs, debug only): prints the HOLD and PLAIN retries.
+Gains on ext (base 715c7ab): -O 1 660 -> 662 (conv_dec_R, putdec), -K SIZE
+620 -> 624 (conv_dec_R, putdec, itoa, ltoa); -O 0 846, -O 3 589, -O 4 549,
+-K SPEED 549 unchanged; no losses.
+Open: SDOmGR falls back to plain code at -O 1 and -O 3 (ours takes RW0
+for `4 - x` while a .csb row is in RW0; gold keeps the row in the frame
+and uses RW4). Generated programs fall back often, for many reasons (not
+chased). ag71_w c3: gold reads `AS[(unsigned int)x]`, x in RL0, as
+`MOV A, @RW0+_AS`. ag71_t t4: gold keeps u in A, not RW4.
+tftps_eventlistener: dead store fixed, but a `_tftps+10` compare and DECW
+still differ. ag71_s s1: an odd NCC/MOVN/NEGW boolean for
+`tr[bus][line].c < 5`; right, but not gold's. Leads 4 (NOLHP2L y3, y4, y9)
+and 6 (ag62_c f3, gold keeps the dead `MOVW RW0, @RW3+6`) not done. -O 3
+does not hoist widenings as gold does (ours gates them to below -O 3).
+
+## Agent 70: -O 1 ext leads from agent 67 (probes pa70 ag70_*)
+- NOAVSTGV: in the avail pass, a constant stored to a plain scalar global
+  by its name (not volatile) kills only what is read of that global, so a
+  member of another global structure stays kept over it (ag70_c c2,
+  c5-c8, ag67_b b7). It is for constants only: a stored value that was
+  read (a union member stored to a global) lost corpus af.c.
+- NOELHOLD: at -O 1 and up, a byte element `buf[i +- k] = v / d` (or
+  `tab[v % d]`) where the value is a long helper call: the value goes in
+  RL0 (RL2 when RW0 is busy), the element address in RW4 (RW1 or RW7),
+  then the store (ag70_k k1-k7, ag70_h h2-h5, ag70_j j1-j4; ext
+  conv_dec_R, putdec).
+- NOUBSELF: NOSELFCP also covers a store from an unsigned byte, with the
+  word kept clean (ag70_p p1, p3, ext putdec `i = len`).
+- NOCALLCARRY: `x = f(); x <<= 8;` where f returns an unsigned byte keeps
+  the value in A for the shift, as NOCARRYSHL does for `*p++`, on the
+  same line too (ag70_r r1, r2, ag70_q q1, q5). It is not used when
+  another plain store to a local shares that line.
+- NOKEPTRCMP: a word compared with a kept value set on the right from
+  memory: the kept register is loaded from memory first, then the left is
+  read and compared with the register. This covers a register local on
+  the left too (ag70_d d5, d7, ag70_y y3).
+- NOCSGMSTEP: cse_gmem's if form (NOCSGMIF) takes `m--`, `m++` or
+  `m +-= k` of the key as the last read of an arm, done as `m = t - 1`
+  from the register (ag70_t3 t1-t6, ag70_x x10).
+- NOEXVARM: cse_ifexitval (NOIFEXV), for a word member of a global
+  structure, also reads the test's later reads and the arm's leading
+  reads from `.cv`. This goes into a nested if's arms and stops at a
+  call or at a store other than to a plain variable or another member
+  (ag70_z z2, z3, z7, z8).
+Gains on ext, on 0e208ec: -O 1 658 -> 660 and -K SIZE 620 -> 622
+(conv_dec_R, putdec). -O 0, -O 3, -O 4 and -K SPEED are unchanged, with
+no losses.
+Open: tftps_eventlistener at -O 1 still differs. Gold shares `.cv` with
+the dead loop counter's RW0, where ours takes RW6 (allocator work).
+ag70_z z1 and z5 differ only in register order. z6 (`||` with the kept
+value) has a label-numbering drift. For the real-call store form
+`buf[i +- k] = f(x)`, gold puts the index in RW0 first and adds the base
+after the call (ag70_i i1, i5-i7, ag70_h h1, h8). An int helper with k
+puts the address first (i2, i5). gold writes `SUBW A, #-1` for
+`(i - m) + off` (ag70_w w3, w13, ag70_v v5). conv_dec_R at -O 3 and -O 4
+is label-only, from an extra label in the earlier _write_MHX_com_R.
+`x = f(); x op= k` for other shifts and adds is not done yet (ag70_q q3,
+q6, q7, ag70_r r4). bufsearch step layout, the write hoist and RL2,
+ag58_d d4 (allocator) and the struct-parameter element folding
+(ag70_u: no ext function at -O 1 uses it) are still open.

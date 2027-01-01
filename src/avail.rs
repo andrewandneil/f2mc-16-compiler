@@ -335,6 +335,13 @@ fn kill_expr(e: &Expr, k: &mut Kill) {
                 // rds_pi_received and kernel.c key_poll read again after
                 // stores to bit fields, words and a union's member)
                 Some(o) if std::env::var("NOAVOBJ").is_err() && !vol(&l.ty) && l.ty.q & Q_IO == 0 && size(&l.ty) == 1 && matches!(&strip_casts(l).kind, ExprKind::Deref(_)) && !matches!(&strip_casts(l).kind, ExprKind::Member(..)) => k.objs.push(o),
+                // (a plain scalar global by its name, not volatile: only
+                // what is read of it changed; a member of another global
+                // struct is kept over it; only a constant stored, not a
+                // value read (corpus af.c rds_pi_received reads a union's
+                // member again after storing it to a global) (NOAVSTGV;
+                // gold probes pa70 ag70_c c2, c5-c8, pa67 ag67_b b7))
+                Some(o) if std::env::var("NOAVSTGV").is_err() && matches!(&x.kind, ExprKind::Assign(None, _, r) if matches!(strip_casts(r).kind, ExprKind::Const(_))) && !vol(&l.ty) && l.ty.q & Q_IO == 0 && matches!(&strip_casts(l).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.ty.is_array() && !b.ty.is_struct() && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && (b.ty.is_integer() || b.ty.is_ptr()) }) => k.objs.push(o),
                 _ => k.all = true,
             },
         },

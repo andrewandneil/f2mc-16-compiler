@@ -535,6 +535,11 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         asm = regen(&mut dbg_pass);
         // (still not: as at -O 0, the locals in the frame too (NOPLAINRETRY))
         let plain = failed(&asm);
+        // (DBGPLAINFN: the functions made again as at -O 0 named)
+        if std::env::var_os("DBGPLAINFN").is_some() {
+            for n in &hold { eprintln!("HOLDFN {} {}", display, n); }
+            for n in &plain { eprintln!("PLAINFN {} {}", display, n); }
+        }
         if !plain.is_empty() && cfg.level() > 0 && std::env::var("NOPLAINRETRY").is_err() {
             hold.extend(plain.iter().cloned());
             codegen::retry_fns(hold.clone(), plain.clone());
