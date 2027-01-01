@@ -297,7 +297,14 @@ impl St {
                 }
                 let c = h(&v);
                 self.fx.push(c);
-                self.barrier(args);
+                // (a call through a register: its result named by the target's
+                // value, not the register's name, which the allocation may
+                // change (NOCHKCALLT; pa76 ag76_b b5: `CALLP @RL2` made `@RL3`))
+                if !user && args.contains('@') && std::env::var("NOCHKCALLT").is_err() {
+                    self.barrier(&format!("@{:x}", t));
+                } else {
+                    self.barrier(args);
+                }
                 if helper {
                     let p = self.split(c);
                     (self.al, self.ah) = p;

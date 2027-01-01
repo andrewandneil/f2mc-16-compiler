@@ -7954,3 +7954,52 @@ Open:
   (pa74 p2) are not done.
 - Lead 5 (`SUBW A, #-1`) has no ext function that uses it. Lead 4 (the
   real-call `buf[i +- k] = f(x)`) was not investigated.
+
+## Agent 76: fewer register-allocation fallbacks: late far call targets, long compares and folds, scaled sums (2027-01-01, probes pa76 ag76_*)
+Fallback counts (functions made as -O 0 code after the HOLD and PLAIN
+retries) over 300 generated programs (localgen, arrgen, miscgen,
+flowgen, callgen, narrowgen, ptrgen and structgen, 25 each from seed
+82001; longgen 82601-82700): -O 1 281 -> 236, -O 3 267 -> 221, -K SIZE
+274 -> 228, -O 4 269 -> 223.
+- NOFPLATE (codegen call): an indirect far call whose target is not a
+  plain variable, with word arguments, is made with the target evaluated
+  after the arguments into the first free long pair (`MOVL RL2, A` ...
+  `CALLP @RL2`), as gold does, not first into RL0 with the arguments
+  kept over it (ag76_a a1-a4, ag76_b b1-b4, b7-b10).
+- NOCHKCALLT (bankchk): a call through `@RLn` is a barrier by the
+  target's value, not by the register's name, so a renamed RL2 to RL3
+  no longer gives "a register given twice".
+- NOLCMPVSW (compare_body): a long compare in value context, constant
+  on the left, is made with the operands swapped (the constant as the
+  immediate), at every level; in a branch gold keeps the constant first
+  (ag76_c, ag76_d, ag76_e).  NOLKVALOPT: the value compare's
+  load-the-constant-first form is -O 0's only (ag76_f f1-f5, f7).
+- NOHIXFIRST (binop_body, -O 1 up): `x*2^n + y*2^m` of words with
+  helper-made (MODW, DIVW) factors: the right factor made first, as gold
+  does, then the left, each kept in a word register; the left's shift
+  through R0 is not over a held register (ag76_h h5, ag76_i i1, i3, i6).
+- NOLBKFOLD (binop_body, -O 1 up): a long op whose one operand is a
+  widened constant (as local_const leaves a byte or word local) folds
+  it to a long immediate, on the right (not for `k - x`), as gold's
+  `ADDL A, #98` (ag76_k k1-k11; narrowgen na82391 f0 no longer falls
+  back with a pending RW4/RW5).
+Ext is unchanged at all six levels (no gains, no losses): the ext
+fallbacks are only SDOmGR, whose first pass is far from gold (gold keeps
+the row index in the frame, ours recomputes `40*i` per member).
+Open: "a register set over a live local" (57 at -O 1: longgen mostly,
+ag76_l shows gold keeps more locals in the frame), "MOVSI given twice"
+(miscgen mi82151 f0: gold's second copy uses `MOVEA A, @RW2+LI_2`, a
+different form, not the RW0 save), MODW/MULL "live over" (localgen
+lo82005 f1, no free RW6/RW7), b5/b6 (gold's address temporary in RW4),
+h1-h3, h6 (loop hoisting), j3/j4, -K SIZE a1/a2/a4 (the row made first
+there, not in gold), pa68 ag68_w c2, c4.
+
+## Coordinator: if-label renumbering past removed lines, 2027-01-01
+
+- Compiler panic, master too (found by agent 76): longgen l82667 at -O 3
+  and -O 4, `range start index 205 out of range for slice of length 201`
+  in the if's label renumbering (codegen.rs, `self.out[start..]`). Lines
+  before the if were taken away while it was made, so `start` passed
+  the end. The renumbering only changes the if's own labels (n0..n1), so
+  it now starts at `start.min(self.out.len())`. l82667 now compiles and
+  runs right in all four models at every level (24/24).
