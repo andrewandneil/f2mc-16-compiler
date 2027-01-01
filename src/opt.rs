@@ -5499,6 +5499,29 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             i += 1;
                             continue;
                         }
+                        // (-O 1: the last test of an and chain, its own test
+                        // without a line record, the test before it going to
+                        // the same place: left as it is, the arm's jump after
+                        // its line (NOINVCHLN; gold probes pa64 ag64_p p1, p2,
+                        // p4, p6, p7, ag64_q q1, q4, q6, q7; a line before
+                        // the last test: inverted, p5, q2, q5; ext system.c
+                        // ltoa `if ((i==0) && (multiple > 2)) continue;`))
+                        if std::env::var("NOINVCHLN").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !op.starts_with('C') && !op.starts_with("BB") && body[i + 1..k].iter().any(is_line) && {
+                            let mut hit = false;
+                            for l in out.iter().rev() {
+                                match l {
+                                    Line::Dbg(_) if is_line(l) => break,
+                                    Line::Dbg(_) | Line::Ins(..) => {}
+                                    Line::Br(po, pa, t) => { hit = t == l1 && po != "BRA" && pa.is_empty() && !po.starts_with("BB"); break; }
+                                    _ => break,
+                                }
+                            }
+                            hit
+                        } {
+                            out.push(body[i].clone());
+                            i += 1;
+                            continue;
+                        }
                         // (a compare-branch over a jump with two lines or
                         // more between, a case's emptied statements: left
                         // as it is)
@@ -9100,6 +9123,108 @@ thread_local! {
     static SW_ENTRY: std::cell::RefCell<Vec<(Vec<(VKey, Expr, Vec<VKey>, bool)>, Vec<(VKey, u32)>)>> = Default::default();
 }
 
+/// -O 1 up: stores into a local struct or array never read, its address
+/// never taken (no read of it anywhere but as the target of such a store),
+/// the statements side-effect free: dropped, the loops around them kept
+/// (NODEADAGG; gold probe pa64 ag64_r f4, ag59_b f4; not f2, f3, passed).
+pub fn dead_agg_stores(body: &mut Stmt, locals: &[VarRef]) {
+    if std::env::var("NODEADAGG").is_ok() || OPT_LEVEL.with(|l| l.get()) < 1 { return; }
+    // (an lvalue inside the aggregate itself: never through a pointer read
+    // out of it, nor anything volatile)
+    fn root(l: &Expr, k: VKey) -> bool {
+        l.ty.q & Q_VOLATILE == 0 && match &l.kind {
+            ExprKind::Var(v) => vkey(v) == k,
+            ExprKind::Member(b, ..) => root(b, k),
+            ExprKind::Deref(p) => addr(p, k),
+            _ => false,
+        }
+    }
+    fn addr(p: &Expr, k: VKey) -> bool {
+        match &p.kind {
+            ExprKind::Addr(x) => root(x, k),
+            ExprKind::Var(v) => vkey(v) == k && v.borrow().ty.is_array(),
+            ExprKind::Cast(x, _) => addr(x, k),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub, a, i) => addr(a, k) && !mentions(i, k),
+            _ => false,
+        }
+    }
+    for v in locals {
+        let b = v.borrow();
+        if !(b.ty.is_struct() || b.ty.is_array()) || b.param || b.global || b.addr_taken || b.ty.q & Q_VOLATILE != 0 || !matches!(b.storage, Storage::Auto | Storage::Register) || b.has_init { continue; }
+        drop(b);
+        let k = vkey(v);
+        let mut total = 0usize;
+        each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) { total += 1; }));
+        if total == 0 { continue; }
+        let mut in_st = 0usize;
+        let is_st = |e: &Expr| matches!(&e.kind, ExprKind::Assign(None, l, r) if !matches!(l.kind, ExprKind::Var(_)) && root(l, k) && !mentions(r, k) && !side_effects(r) && !side_effects(l));
+        stmts_ref(body, &mut |s| match s {
+            Stmt::Expr(e) if is_st(e) => { let mut c = 0; crate::ast::walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) { c += 1; }); in_st += c; }
+            _ => {}
+        });
+        if in_st != total { continue; }
+        stmts(body, &mut |s| if let Stmt::Expr(e) = s { if is_st(e) { let line = e.line; *e = Expr { kind: ExprKind::Const(0), ty: Ty::int(), line }; } });
+    }
+}
+
+thread_local! {
+    /// karg_split's stores for a call's last argument: (line, variable, value)
+    static KARG_LAST: std::cell::RefCell<std::collections::HashSet<(u32, VKey, i64)>> = Default::default();
+}
+
+/// After optimize: a store karg_split put before a call for its last
+/// argument, still there: made in that argument again, `ck(a, b, (n = 12,
+/// 11))`, so the arguments before it that are kept are made before the
+/// store, as the original does (NOKARGLATE; gold probe pa64 ag64_m m1; ext
+/// ip.c ip_check_cs, tcp.c tcp_check_cs: `MOVW RW4, A` before the store).
+pub fn karg_fuse(s: &mut Stmt) {
+    let set = KARG_LAST.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    if set.is_empty() || std::env::var("NOKARGLATE").is_ok() { return; }
+    fn go(s: &mut Stmt, set: &std::collections::HashSet<(u32, VKey, i64)>) {
+        if let Stmt::Block(v, ..) = s {
+            let mut i = 0;
+            while i + 1 < v.len() {
+                let hit = match (&v[i], &v[i + 1]) {
+                    (Stmt::Expr(st), Stmt::Expr(e2)) if e2.line == 0 => match &st.kind {
+                        ExprKind::Assign(None, l, r) => match (&l.kind, const_val(r)) {
+                            (ExprKind::Var(c), Some(n)) if set.contains(&(st.line, vkey(c), n)) => {
+                                let args = match &e2.kind {
+                                    ExprKind::Call(_, a) => Some(a),
+                                    ExprKind::Assign(None, _, r) => match &r.kind { ExprKind::Call(_, a) => Some(a), ExprKind::Cast(x, _) => if let ExprKind::Call(_, a) = &x.kind { Some(a) } else { None }, _ => None },
+                                    _ => None,
+                                };
+                                let k = vkey(c);
+                                let mut cnt = 0usize;
+                                walk_expr(e2, &mut |y| if matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k) { cnt += 1; });
+                                cnt == 0 && args.map_or(false, |a| matches!(a.last().map(|x| &x.kind), Some(ExprKind::Const(_))))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if hit {
+                    let Stmt::Expr(st) = v.remove(i) else { unreachable!() };
+                    let Stmt::Expr(e2) = &mut v[i] else { unreachable!() };
+                    e2.line = st.line;
+                    let args = match &mut e2.kind {
+                        ExprKind::Call(_, a) => a,
+                        ExprKind::Assign(None, _, r) => match &mut r.kind { ExprKind::Call(_, a) => a, ExprKind::Cast(x, _) => if let ExprKind::Call(_, a) = &mut x.kind { a } else { unreachable!() }, _ => unreachable!() },
+                        _ => unreachable!(),
+                    };
+                    let last = args.last_mut().unwrap();
+                    let (ty, line) = (last.ty.clone(), last.line);
+                    let k = std::mem::replace(last, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                    *last = Expr { kind: ExprKind::Comma(Box::new(st), Box::new(k)), ty, line };
+                }
+                i += 1;
+            }
+        }
+    }
+    stmts(s, &mut |x| go(x, &set));
+}
+
 /// (-O 1 up: a local of known constant value stepped as a call's
 /// argument, `ck(c, p->a, n++)`, read nowhere else in the statement: the
 /// argument the constant, the next stored before the call (NOKARGSTEP;
@@ -9119,7 +9244,8 @@ fn karg_split(s: &Stmt, av: &Avail) -> Option<Stmt> {
         },
         _ => return None,
     };
-    for a in args.iter_mut() {
+    let nargs = args.len();
+    for (ai, a) in args.iter_mut().enumerate() {
         let (s, outer) = if let ExprKind::Cast(x, _) = &a.kind { (&**x, Some(a.ty.clone())) } else { (&*a, None) };
         let ExprKind::IncDec(inc, pre, x) = &s.kind else { continue };
         let ExprKind::Var(v) = &x.kind else { continue };
@@ -9143,6 +9269,9 @@ fn karg_split(s: &Stmt, av: &Avail) -> Option<Stmt> {
         let vt = outer.unwrap_or(ty.clone());
         let val = if vt.is_integer() && !vt.is_ptr() && vt.size(&Default::default()) <= 2 { wrap(val, &vt) } else { val };
         let st = Expr { kind: ExprKind::Assign(None, x.clone(), Box::new(Expr { kind: ExprKind::Const(n), ty: ty.clone(), line })), ty: ty.clone(), line };
+        if ai + 1 == nargs {
+            KARG_LAST.with(|m| m.borrow_mut().insert((line, k, n)));
+        }
         *a = Expr { kind: ExprKind::Const(val), ty: vt, line: a.line };
         // (the line the store's: none of its own for the call)
         e2.line = 0;
@@ -21396,6 +21525,26 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
         if c < 2 {
             continue;
         }
+        // (-O 1: the first made only by an and's or an or's later operand,
+        // not on every way: not kept across blocks (cse_block may keep the
+        // later ones) (NOSCANDR; gold probe pa64 ag64_i i1; ext objacces.c
+        // getODentry))
+        if std::env::var("NOSCANDR").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && g.first() == Some(&0) {
+            fn first_in(e: &Expr, k: (VKey, i64, bool), cond: bool, key_of: &dyn Fn(&Expr) -> Option<(VKey, i64, bool)>) -> Option<bool> {
+                if key_of(e) == Some(k) { return Some(cond); }
+                if let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) = &e.kind {
+                    return first_in(l, k, cond, key_of).or_else(|| first_in(r, k, true, key_of));
+                }
+                let mut res = None;
+                crate::ast::walk_children(e, &mut |c| if res.is_none() { res = first_in(c, k, cond, key_of); });
+                res
+            }
+            let mut first: Option<bool> = None;
+            each_expr(body, &mut |e| if first.is_none() { first = first_in(e, k, false, &key_of); });
+            if first == Some(true) {
+                continue;
+            }
+        }
         let gone: Vec<usize> = taken.iter().find(|y| y.0 == k).map(|y| y.1.clone()).unwrap_or_default();
         let rest: Vec<usize> = (0..total).filter(|i| !gone.contains(i)).collect();
         let ExprKind::Var(av) = &strip_casts(match &a.kind { ExprKind::Bin(_, x, _) => x, _ => unreachable!() }).kind else { continue };
@@ -26456,6 +26605,10 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     let mut ixcnt: std::collections::HashMap<VKey, u64> = Default::default();
     // (and those at an index plus or less a constant)
     let mut ixoff: std::collections::HashMap<VKey, u64> = Default::default();
+    // (those not stored to, not counted in the weight (NOGIXADD))
+    let mut ixnr: std::collections::HashMap<VKey, Vec<(usize, u64, u64)>> = Default::default();
+    // (and the first node with another reference of each)
+    let mut first_pl: std::collections::HashMap<VKey, usize> = Default::default();
     let is_g = |v: &VarRef| {
         let b = v.borrow();
         !b.ty.is_func() && (b.global || matches!(b.storage, Storage::Extern | Storage::Static))
@@ -26472,7 +26625,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             }
         });
     }
-    for n in &fl.nodes {
+    for (ni, n) in fl.nodes.iter().enumerate() {
         let Some(e) = n.expr else { continue };
         let e = unsafe { &*e };
         let f = std::env::var("GWB").ok().and_then(|x| x.parse::<u64>().ok()).unwrap_or(1).pow(n.depth.min(6));
@@ -26483,6 +26636,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
         let mut rec = |w: &mut Vec<(VarRef, u64, bool)>, v: &VarRef, k: u64, bad: bool| {
             if dbgv.as_deref() == Some(&*v.borrow().name) { eprintln!("GV {} +{} in {}", v.borrow().name, k, sx(e)); }
             *w3.entry(vkey(v)).or_insert(0) += k * d3;
+            first_pl.entry(vkey(v)).or_insert(ni);
             match w.iter_mut().find(|q| Rc::ptr_eq(&q.0, v)) {
                 Some(q) => {
                     q.1 += k;
@@ -26591,6 +26745,9 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                                 if matches!(&ii.kind, ExprKind::Var(x) if !is_g(x)) {
                                     *ixcnt.entry(vkey(v)).or_insert(0) += f;
                                     *ix3.entry(vkey(v)).or_insert(0) += d3;
+                                    if !stored_at.contains(&(x as *const Expr)) {
+                                        ixnr.entry(vkey(v)).or_default().push((ni, f, d3));
+                                    }
                                     if offk { *ixoff.entry(vkey(v)).or_insert(0) += 1; }
                                     if std::env::var("NOGIXNOREG").is_err() {
                                         inside.insert(&**y as *const Expr);
@@ -26696,6 +26853,26 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
                     let mut gv: Option<VarRef> = None;
                     each_expr(pre, &mut |e| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if vkey(v) == *k { gv = Some(v.clone()); } }));
                     if let Some(g) = gv { w.push((g, c, false)); }
+                }
+            }
+        }
+    }
+    // (an array reached three or four times at constants (or plain) and
+    // read at computed indexes too: the indexed reads from its first other
+    // reference on counted as well, so the address is kept from five in all
+    // (NOGIXADD; gold probes pa64 ag64_b g3, g9 kept, g5, g8 not; ag64_c
+    // h3, h4, h8 kept, h1, h5 not; ag64_f k1-k3, k7 kept, k4-k6 not, the
+    // loop first; ext write_spi_reg))
+    if std::env::var("NOGIXADD").is_err() {
+        for (k, l) in &ixnr {
+            if ixo_set.contains(k) { continue; }
+            let Some(&f0) = first_pl.get(k) else { continue };
+            let c: u64 = l.iter().filter(|x| x.0 >= f0).map(|x| x.1).sum();
+            let c3: u64 = l.iter().filter(|x| x.0 >= f0).map(|x| x.2).sum();
+            if let Some(q) = w.iter_mut().find(|q| vkey(&q.0) == *k) {
+                if q.1 >= 3 && q.1 < 5 {
+                    q.1 += c;
+                    *w3.entry(*k).or_insert(0) += c3;
                 }
             }
         }

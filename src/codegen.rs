@@ -6322,6 +6322,9 @@ impl<'a> Gen<'a> {
             if self.level() >= 4 && std::env::var("NOFPROPEARLY").is_err() {
                 fprop::run(&mut b0, &f.locals);
             }
+            if self.level() >= 1 {
+                crate::opt::dead_agg_stores(&mut b0, &f.locals);
+            }
             let mut body = crate::opt::optimize(b0);
             // (a step inside an index: its own statement)
             let pi = crate::opt::cse_postidx(&mut body);
@@ -6372,6 +6375,7 @@ impl<'a> Gen<'a> {
                 }
             }
             let (mut dead, in_a, wide) = crate::opt::locals(&mut body, &flocals);
+            crate::opt::karg_fuse(&mut body);
             // (cse_bk's early common values (NOKWCSE): locals of their own)
             flocals.extend(crate::opt::KW_TMPS.with(|m| std::mem::take(&mut *m.borrow_mut())));
             dead.retain(|k| !float::kept_local(*k));
@@ -13878,7 +13882,16 @@ impl<'a> Gen<'a> {
                             let src = a.split(", ").nth(1).unwrap_or("");
                             // (a call's result stored as it is: not)
                             let after_call = matches!(self.out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o2, _)) if o2 == "CALLP" || o2 == "CALL" || o2 == "ADDSP");
-                            if gmem(src) || (rd == "2" || rd == "3" && !after_call) && gmem(dest) {
+                            // (nor a value just loaded from an array's element
+                            // or through a pointer, stored as it is (NOBLKLDST;
+                            // gold probes pa64 ag64_g m1, m4-m7, ag64_h n2,
+                            // n6-n8, n10; a parameter's, n1, or a sum, n3, n4,
+                            // still count))
+                            let ld_st = std::env::var("NOBLKLDST").is_err() && matches!(self.out[..p].iter().rev().find(|x| !matches!(x, Line::Dbg(_))), Some(Line::Ins(o2, a2)) if matches!(o2.as_str(), "MOV" | "MOVW" | "MOVX") && a2.strip_prefix("A, ").map_or(false, |s2| {
+                                let s2 = s2.strip_prefix("S:").unwrap_or(s2);
+                                s2 == "@A" || s2.starts_with("LI_") || s2.starts_with('_') || (s2.starts_with("@RW") || s2.starts_with("@VW")) && !s2.starts_with("@RW3")
+                            }));
+                            if gmem(src) || (rd == "2" || rd == "3" && !after_call) && gmem(dest) && !ld_st {
                                 return false;
                             }
                         } else if (self.scalars.contains(dest) || self.gscalar_regs.iter().any(|r| dest == format!("@RW{}", r) || dest == format!("@VW{}", r))) && std::env::var("NOBLKMEM").is_err() {
@@ -23009,6 +23022,23 @@ impl<'a> Gen<'a> {
                                 self.emit("ADDL", &format!("A, {}", Mem::RvL(n).fmt()));
                                 self.emit("MOVL", &format!("{}, A", Mem::RvL(n).fmt()));
                                 self.emit("MOVW", &format!("A, RW{}", r));
+                                return;
+                            }
+                            // (far, in the frame: the pointer copied to RL0, the
+                            // value read through it, then the pointer stepped
+                            // in its slot (NOPINCFRF; gold probe pa64 ag64_j
+                            // j1-j3; ext bootloader.c CopyLoaderToRam))
+                            Some(fm @ Mem::Frame(_)) if far && *inc && r == 0 && std::env::var("NOPINCFRF").is_err() => {
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.load_mem(&fm, &x.ty);
+                                self.emit("MOVL", "RL0, A");
+                                self.load_mem(&Mem::RegL(0, 0), &e.ty);
+                                self.emit("MOVW", "RW0, A");
+                                self.load_const(step, 4, false);
+                                self.emit("ADDL", &format!("A, {}", fm.fmt()));
+                                self.emit("MOVL", &format!("{}, A", fm.fmt()));
+                                self.emit("MOVW", "A, RW0");
                                 return;
                             }
                             _ => {}
@@ -35960,6 +35990,31 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                                     return;
                                 }
                                 self.out.truncate(n0);
+                            }
+                        }
+                    }
+                }
+                // (optimized: `*p++ = v` of a word, p a far pointer in a
+                // register, v not reading or setting p: v made, stored
+                // through p's own register, then p stepped (NOFPSTINC; gold
+                // probes pa64 ag64_j j1-j3, ag64_k k1, k3; ext bootloader.c
+                // CopyLoaderToRam))
+                if self.level() >= 1 && !self.f16 && self.rt == 0 && op.is_none() && sz == 2 && !ty.is_struct() && std::env::var("NOFPSTINC").is_err() {
+                    if let ExprKind::Deref(p) = &l.kind {
+                        if let ExprKind::IncDec(true, false, x) = &p.kind {
+                            if let (ExprKind::Var(xv), Some(Mem::RvL(n))) = (&strip_casts(x).kind, self.mem_operand(x)) {
+                                let xk = std::rc::Rc::as_ptr(xv);
+                                let mut touch = false;
+                                crate::ast::walk_expr(r, &mut |y| touch |= matches!(&y.kind, ExprKind::Var(w) if std::rc::Rc::as_ptr(w) == xk));
+                                let step = x.ty.pointee().map(|t| t.size(&self.m)).unwrap_or(0) as i64;
+                                if x.ty.is_far_ptr(&self.m) && step == 2 && !touch {
+                                    self.ev(r);
+                                    self.store_mem(&Mem::RegL(0x80 | n, 0), &ty);
+                                    self.load_const(step, 4, false);
+                                    self.emit("ADDL", &format!("A, {}", Mem::RvL(n).fmt()));
+                                    self.emit("MOVL", &format!("{}, A", Mem::RvL(n).fmt()));
+                                    return;
+                                }
                             }
                         }
                     }

@@ -7345,3 +7345,54 @@ store to RW0; `(long)k << 2` and `* 4` kept whole (ag62_d f7, f8); the
 widening in while and do loops; two kept widenings' labels (ag62_e f7:
 gold skips two numbers); a leaf's counter in RW5 beside a frame widening
 (ag62_j p7, agent 60's open item).
+
+## -O 1 ext: indexed global reads, loop entry after a load-store, and-chain tests, dead aggregate stores (2027-01-01, agent 64)
+Probes are in pa64.
+- NOGIXADD: in cse_globals, a global whose weight is 3 or 4 also counts
+  its computed-index reads. Only reads that are not stored to count, and
+  only at or after the node of its first other reference. This is enough
+  to keep a `.g` (ag64_b g3, g5, g8, g9, ag64_c h1, h3-h5, h8, ag64_f
+  k1-k7; ext write_spi_reg now keeps the `.g`).
+- NOBLKLDST: a store to a global straight after a load from memory
+  (`@A`, `LI_*`, `_*` or `@RWn`, not `@RW3`) no longer makes a loop start
+  at its test (ag64_g m1, m4-m7, ag64_h n2, n6-n8, n10).
+- NOSCANDR: at -O 1, cse_scaled skips a group whose first occurrence in
+  evaluation order is under the right operand of `&&` or `||` (ag64_i i1,
+  i4; ext getODentry, which now has the same code).
+- NOFPSTINC: `*p++ = r` through a far pointer held in a long register
+  stores through it and then adds the step with ADDL/MOVL (ext
+  CopyLoaderToRam).
+- NOPINCFRF: `*p++` read through a far pointer in the frame loads the
+  pointer into RL0, reads, then adds the step to the frame copy (ext
+  tcp_check_cs).
+- NOKARGLATE: a constant `c++` argument that karg_split moves to a store
+  before the call, when it is the last argument, goes back into that
+  argument as `(c = n, n)` and keeps the statement's line (karg_fuse).
+  The local is not read elsewhere in the call.
+- NOINVCHLN: at -O 1, the last test of an `&&` chain keeps its branch over
+  the arm's `BRA` when its own test has no line record and the test before
+  it goes to the same place (`if (a == 0 && m > 2) continue;`: ag64_p p1,
+  p2, p4, p6, p7, ag64_q q1, q4, q6, q7). If a line record comes before the
+  last test, the branch is still inverted (p5, q2, q5).
+- NODEADAGG: at -O 1 and up, stores into a local struct or array that is
+  never read are dropped. This applies only when the local's address never
+  leaves those stores, the lvalue is inside the aggregate (never through a
+  pointer read out of it) and nothing is volatile. Each store leaves a
+  `0;` with its line (ag64_r f4 = ag59_b f4, ag64_s s2, s3; better at
+  -O 3, -O 4 and -K SIZE too).
+Gains on ext, on f9651f7: -O 1 650 -> 652 (CopyLoaderToRam,
+tcp_check_cs), -K SIZE 613 -> 614 (CopyLoaderToRam). -O 3 (588), -O 4
+(548) and -K SPEED (548) are unchanged, with no losses.
+Open: write_spi_reg now keeps the `.g` but puts it in the other register
+order from `i` (gold: `i` in RW0 with 4 loops; ag64_d d2, d3, ag64_f f1).
+setODentry's dwSize is kept in a register where gold uses the frame.
+ip_check_cs and the ag64_g m1 tail differ by register choice, which is
+allocator work. DriverCanOpen: same_test_k threads a `BNC` across
+statements where gold does not (ag64_e e2); turning it off loses corpus
+functions, so it needs a narrower rule. sbrk needs `brk_siz + size`
+across an if. Bootloader write: gold keeps `adr & 0xFFF000` in RL2 for
+both addresses and hoists `wdata & DQ7` into the frame (ag64_n n1-n3).
+ltoa: after NOINVCHLN, gold has a loop-entry `BRA` and keeps `found` in
+the frame and `ch` in RW2 (ag64_o o1). bufsearch: gold loads the
+position once into RW4. ag59_b f1: gold folds the struct parameter's
+element into MOVEA.
