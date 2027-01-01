@@ -92,11 +92,11 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 160/171 | 846/846 (100%) |
-| `-O 1` | 113/171 | 657/780 (84%) |
-| `-O 3` | 104/171 | 589/780 (76%) |
-| `-O 4` | 103/170 | 549/764 (72%) |
-| `-K SIZE` | 110/171 | 620/780 (79%) |
-| `-K SPEED` | 103/170 | 549/764 (72%) |
+| `-O 1` | 113/171 | 661/780 (85%) |
+| `-O 3` | 104/171 | 590/780 (76%) |
+| `-O 4` | 103/170 | 550/764 (72%) |
+| `-K SIZE` | 110/171 | 621/780 (80%) |
+| `-K SPEED` | 103/170 | 550/764 (72%) |
 
 The file column ignores only the `._FILE` line, which holds the source's
 path. Earlier snapshots counted files another way, so that column can't be
