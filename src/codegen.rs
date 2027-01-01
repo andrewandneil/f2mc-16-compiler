@@ -2457,7 +2457,13 @@ impl<'a> Gen<'a> {
         }
         self.inl_val = cp.value;
         let end_n = self.label_n;
-        INL_SPANS.with(|m| m.borrow_mut().insert(n, self.label_n - base + cp.tail));
+        // (a copy whose last return was taken out as its value: a label more,
+        // the return's own (NOCPYSPAN; gold probes pa96 ag96_j j1-j9, ag96_h
+        // h2, h3, h6, m11in c3-c5; ext PakUart.c GetPak_Uart))
+        // (not when loops are made late: there the late numbering's start
+        // is not always so (ag96_l l3))
+        let rt = (cp.ret_tail && !self.loops_late_cfg() && std::env::var("NOCPYSPAN").is_err()) as u32;
+        INL_SPANS.with(|m| m.borrow_mut().insert(n, self.label_n - base + cp.tail + rt));
         (self.label_n, self.inl_in) = save;
         let exit = format!("L_{}", base);
         // (a label at its very end: its exit)
@@ -12866,12 +12872,30 @@ impl<'a> Gen<'a> {
                 // (after an if without an else: the line twice (NOFORIFNE;
                 // gold probe fl m3, msg_idle))
                 let ifne = ifne0 && std::env::var("NOFORIFNE").is_err();
+                // (-O 3 late, an endless loop inside another loop: the empty
+                // statements' lines and its own line twice ahead of its top
+                // kept, as after code; its top not the if's label (NOINFINLP;
+                // gold probes pa96 ag96_a a6, ag96_b b1-b5, b9, ag96_c c1,
+                // c2, c4-c8, ag96_d d3, d4, u73 il.c r5; ext http_server.c
+                // https_init))
+                let inf_inlp = std::env::var("NOINFINLP").is_err() && self.in_late && init.is_none() && c.is_none()
+                    && self.f.as_ref().map_or(false, |f| !f.conts.is_empty());
+                // (the label just before is the loop's own top, the jump back
+                // to it: an if's then label taken as the top)
+                let prev_lab = self.out[..at0].iter().rposition(|l| !matches!(l, Line::Dbg(_))).filter(|&i| matches!(self.out[i], Line::Label(_)));
+                let own_top = prev_lab.filter(|&i| {
+                    let Line::Label(ln) = &self.out[i] else { return false };
+                    let refs = |l: &Line| matches!(l, Line::Br(_, _, x) if x == ln);
+                    self.out[at0..].iter().any(|l| matches!(l, Line::Br(o, _, x) if (o == "BRA" || o == "JMP") && x == ln)) && !self.out[..i].iter().any(refs)
+                });
                 // (-O 3 late, an endless loop just past an if's test: an
                 // empty statement's line between them dropped (NOINFEMPTY;
                 // gold u73 es.c e1/e6, dl.c q1/q3))
-                if std::env::var("NOINFEMPTY").is_err() && self.in_late && init.is_none() && c.is_none() && {
+                if std::env::var("NOINFEMPTY").is_err() && !inf_inlp && self.in_late && init.is_none() && c.is_none() && {
                     let mut it = self.out[..at0].iter().rev().filter(|l| !matches!(l, Line::Dbg(_)));
-                    matches!(it.next(), Some(Line::Label(_))) && matches!(it.next(), Some(Line::Br(o, ..)) if o != "BRA" && o != "JMP")
+                    // (or past an unconditional jump, a case's label (NOINFCASE;
+                    // gold probe pa96 ag96_d d1))
+                    matches!(it.next(), Some(Line::Label(_))) && matches!(it.next(), Some(Line::Br(o, ..)) if o != "BRA" && o != "JMP" || std::env::var("NOINFCASE").is_err())
                 } {
                     let mut i = at0;
                     while i > 0 && matches!(self.out[i - 1], Line::Dbg(_)) {
@@ -12891,7 +12915,21 @@ impl<'a> Gen<'a> {
                         let d = self.out[i].clone();
                         self.out.insert(i + 1, d);
                     }
-                } else if std::env::var("NOFORINFL").is_err() && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
+                } else if inf_inlp && prev_lab.is_some() {
+                    let want = format!("._LINE\t0, {}", line);
+                    if let Some(i) = (at0..self.out.len()).take_while(|&i| matches!(self.out[i], Line::Dbg(_))).find(|&i| matches!(&self.out[i], Line::Dbg(d) if d.trim_start_matches('\u{0}') == want)) {
+                        let d = self.out[i].clone();
+                        if let Some(li) = own_top {
+                            self.out.insert(li, d.clone());
+                            self.out.insert(li, d);
+                        } else {
+                            self.out.insert(i + 1, d);
+                        }
+                    }
+                // (not when that label is the loop's own top: the lines are
+                // its body's (NOINFOWNL; gold probes pa96 ag96_a a2, ag96_b
+                // b6, b8, ag96_c c3, ag96_d d6, u73 dl.c q2))
+                } else if std::env::var("NOFORINFL").is_err() && !(own_top.is_some() && std::env::var("NOINFOWNL").is_err()) && self.in_late && init.is_none() && c.is_none() && matches!(self.out[..at0].iter().rev().find(|l| !matches!(l, Line::Dbg(_))), Some(Line::Label(_))) {
                     let mut i = at0;
                     while i < self.out.len() {
                         match &self.out[i] {
@@ -15377,7 +15415,10 @@ impl<'a> Gen<'a> {
                 // (or holding a loop or a switch (NOLAZYLOOP; gold probe y2c f2-f8))
                 || std::env::var("NOLAZYLOOP").is_err() && stmt_loop_sw(a)))
         };
-        let pre = if step.is_some() && !o3_few && !ret_if && !and_leave && !nest_last && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFC").is_err() && stmt_has_cont(a0)) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))) && !(std::env::var("NOPRERET2").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Return(..))))))) { Some(self.new_label()) } else { None };
+        // (an arm ending in a loop that never ends, as one left by a jump:
+        // none (NOPREINF; gold probes pa96 ag96_a a6, ag96_b b1, b2, b10,
+        // ag96_c c1, c2, c4-c6, ag96_d d4))
+        let pre = if step.is_some() && !o3_few && !ret_if && !and_leave && !nest_last && !(std::env::var("NOPREIF").is_err() && (self.level() == 1 || crate::opt::ks("preif") || std::env::var("NOPREIFALL").is_err() && !o3_skip) && !matches!(match body { Stmt::Block(v, ..) => v.iter().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a0, b0, _)) if (b0.is_none() || std::env::var("NOPREIFELSE").is_ok()) && !(std::env::var("NOCONTLAZY").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() == 1 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Continue(..))))) && !(std::env::var("NOPREIFC").is_err() && stmt_has_cont(a0)) && !(std::env::var("NOPREINF").is_err() && ends_forever(a0)) && !(std::env::var("NOPREIFX").is_err() && stmt_exits(a0) && !matches!(&**a0, Stmt::Break(..) | Stmt::Return(..)) && !matches!(&**a0, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..) | Stmt::Return(..))))) && !(std::env::var("NOPREBRK").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.len() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..))))) && !(std::env::var("NOPRERET2").is_err() && matches!(&**a0, Stmt::Block(w, ..) if w.iter().filter(|y| !matches!(y, Stmt::Empty(_))).count() >= 2 && matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Return(..))))))) { Some(self.new_label()) } else { None };
         // (otherwise taken just before the body's first if without an
         // else)
         let lazy_at: Option<*const Stmt> = if std::env::var("NOLAZYPRE").is_err() && pre.is_none() && step.is_some() && !o3_few && !ret_if && !and_leave && !nest_last && (self.level() == 1 || std::env::var("NOLAZYKS").is_err() && self.cfg.kopts.iter().any(|k| k == "SIZE")) {

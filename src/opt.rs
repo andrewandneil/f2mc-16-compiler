@@ -12739,6 +12739,11 @@ pub fn flow(body: &Stmt) -> Flow {
     // operand and read in a later one: so too (NOCVUE; ext tftps.c
     // tftps_eventlistener, where it was live back to the entry))
     let uen = std::env::var("NOUENAMED").is_err();
+    // (a kept common value set in a test before its read there, `(.cse =
+    // b * 6, p[.cse].size == 3)`: so too, not live back to the entry over
+    // a parameter's stand-in read before it (NOCSEUE; gold probe pa95
+    // ag95_a a3-a6: dwSize's stand-in and `bSubindex * 6` share RW2))
+    let cseue = std::env::var("NOCSEUE").is_err();
     if std::env::var("NOCTUE").is_err() {
         for (k, nd) in g.nodes.iter().enumerate() {
             let Some(e) = nd.expr else { continue };
@@ -12746,7 +12751,26 @@ pub fn flow(body: &Stmt) -> Flow {
             let mut ev = vec![];
             expr_order(e, &mut ev);
             let mut cts: Vec<VKey> = vec![];
-            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") || csbue && matches!(&*v.borrow().name, ".csb" | ".lc" | ".csg") || uen && !v.borrow().name.starts_with('.') || matches!(&*v.borrow().name, ".xl" | ".pd") || std::env::var("NOCSRUE").is_err() && &*v.borrow().name == ".csr" || std::env::var("NOCVUE").is_err() && &*v.borrow().name == ".cv" { cts.push(vkey(v)); } });
+            // (only one set to arithmetic: one holding an address, `.cse =
+            // &buf`, gold keeps live back over its statement (ext ser.c main))
+            // (and only one set first of all, at the head of the node's
+            // comma chain: made before anything else there, whatever order
+            // the rest is made in)
+            let mut csehead: Vec<VKey> = vec![];
+            if cseue {
+                let mut y = e;
+                loop {
+                    let h = match &y.kind { ExprKind::Comma(a, _) => &**a, _ => y };
+                    if let ExprKind::Assign(None, l, r) = &h.kind {
+                        if let ExprKind::Var(v) = &l.kind {
+                            if &*v.borrow().name == ".cse" && matches!(&strip_casts(r).kind, ExprKind::Bin(..)) && !side_effects(r) { csehead.push(vkey(v)); }
+                        }
+                    }
+                    if std::ptr::eq(h, y) { break; }
+                    y = h;
+                }
+            }
+            crate::ast::walk_expr(e, &mut |x| if let ExprKind::Var(v) = &x.kind { if v.borrow().name.starts_with(".ct") || csbue && matches!(&*v.borrow().name, ".csb" | ".lc" | ".csg") || uen && !v.borrow().name.starts_with('.') || matches!(&*v.borrow().name, ".xl" | ".pd") || std::env::var("NOCSRUE").is_err() && &*v.borrow().name == ".csr" || std::env::var("NOCVUE").is_err() && &*v.borrow().name == ".cv" || cseue && &*v.borrow().name == ".cse" && csehead.contains(&vkey(v)) { cts.push(vkey(v)); } });
             ue[k].retain(|u| {
                 let tmp = cts.contains(u);
                 !(tmp && matches!(ev.iter().find(|x| x.1 == *u), Some((true, _))))
@@ -14611,6 +14635,24 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                         inter.insert((*k, d));
                         inter.insert((d, *k));
                     }
+                }
+            }
+        }
+    }
+    // (NOCSEUE: a kept value set at the head of a node, so not live into
+    // it, still apart from everything that node reads: the statement's
+    // own code may take the register of a value read there for the last
+    // time (wrong code before: cg c37 f0 `tb[i + 1] = ti[j]`, the address
+    // made in RW1 over `i + 1` kept there in i's RW1))
+    if std::env::var("NOCSEUE").is_err() {
+        let mut preds: Vec<Vec<usize>> = vec![vec![]; fl.nodes.len()];
+        for (i, n) in fl.nodes.iter().enumerate() { for s in &n.succ { preds[*s].push(i); } }
+        for (i, n) in fl.nodes.iter().enumerate() {
+            // (only where it is read there and not live in: the head sets)
+            for d in n.defs.iter().filter(|d| n.uses.contains(d) && !preds[i].iter().any(|p| fl.live_out[*p].contains(*d)) && live.iter().any(|v| vkey(v) == **d && &*v.borrow().name == ".cse")) {
+                for u in n.uses.iter().filter(|u| *u != d) {
+                    inter.insert((*d, *u));
+                    inter.insert((*u, *d));
                 }
             }
         }
@@ -16828,6 +16870,29 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 let it = order.remove(i);
                 order.insert(j, it);
             }
+        }
+    }
+    // (-O 1 and -O 3, with calls: a kept product (`.cse = b * 6`) ahead of
+    // every parameter's stand-in it meets (NOCSEPSR; gold probes pa95
+    // ag95_f f13-f33, ag95_g: `bSubindex * 6` in RW2, dwSize read from the
+    // frame up to six times; ext objacces.c setODentry, getODentry. From
+    // seven reads the stand-in outranks the far pointer instead, not made
+    // (f43-f63). Not ahead of a stand-in the product is made from (ext
+    // getODentry at -O 3: bSubindex in RW2). Not -O 4 nor -K SIZE: there
+    // getODentry keeps bSubindex's stand-in in RW2)
+    if std::env::var("NOCSEPSR").is_err() && matches!(OPT_LEVEL.with(|l| l.get()), 1 | 3) && !KSIZE_ON.with(|c| c.get()) && fl.nodes.iter().any(|n| n.call) {
+        let prod = |k: VKey| fl.nodes.iter().filter(|n| n.defs.contains(&k)).count() == 1 && fl.nodes.iter().any(|n| n.defs.contains(&k) && n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if matches!(&l.kind, ExprKind::Var(t) if vkey(t) == k) && matches!(&strip_casts(r).kind, ExprKind::Bin(BinOp::Mul, ..)) { h = true; } }); h }));
+        let mut i = 0;
+        while i < order.len() {
+            let v = order[i].1;
+            let k = vkey(v);
+            if &*v.borrow().name == ".cse" && !PSTAND.with(|m| m.borrow().contains(&k)) && prod(k) {
+                if let Some(j) = (0..i).find(|&j| { let o = vkey(order[j].1); PSTAND.with(|m| m.borrow().contains(&o)) && inter.contains(&(k, o)) && !fl.nodes.iter().any(|n| n.defs.contains(&k) && n.uses.contains(&o)) }) {
+                    let it = order.remove(i);
+                    order.insert(j, it);
+                }
+            }
+            i += 1;
         }
     }
     // (a pointer the model makes far (compact, large data): first, RL0
@@ -28199,7 +28264,30 @@ pub fn cse_params(body: &mut Stmt, params: &[VarRef]) -> (Vec<VarRef>, Vec<(VKey
                 stmt_exprs_mut(&mut b1, &mut |e| walk_mut(e, &mut |x| { if matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) { n += 1; } false }));
                 n >= 3
             };
-            if std::env::var("NOPLPTR").is_err() && !reads3 && b.ty.is_ptr() && b.ty.pointee().map_or(false, |t| t.size(&Default::default()) == 4 && !(t.is_struct() && std::env::var("NOPLPTRS").is_err())) {
+            // (where the original folds reads: a store through it, or a read
+            // after a call or a store since the last read, is a use it cannot
+            // fold; three such kept too (NOLPTRUSE3; gold probes pa95 ag95_p
+            // p2-p6, q2-q6 stores, r3-r6 reads between calls; ext objacces.c
+            // scanOD `errorCode` in RW2))
+            let uses3 = !reads3 && std::env::var("NOLPTRUSE3").is_err() && {
+                let k = vkey(p);
+                let (mut n, mut seen) = (0usize, false);
+                let mut skip: std::collections::HashSet<*const Expr> = Default::default();
+                each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                    let thru = |y: &Expr| { let mut y = y; if let ExprKind::Member(b, ..) = &y.kind { y = b; } matches!(&y.kind, ExprKind::Deref(q) if matches!(&strip_casts(q).kind, ExprKind::Var(v) if vkey(v) == k)) };
+                    match &x.kind {
+                        ExprKind::Call(..) => seen = false,
+                        ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) if matches!(l.kind, ExprKind::Deref(_) | ExprKind::Member(..)) => {
+                            if thru(l) { n += 1; skip.insert(&**l as *const Expr); }
+                            seen = false;
+                        }
+                        _ if thru(x) && !skip.contains(&(x as *const Expr)) => { if !seen { n += 1; seen = true; } }
+                        _ => {}
+                    }
+                }));
+                n >= 3
+            };
+            if std::env::var("NOPLPTR").is_err() && !reads3 && !uses3 && b.ty.is_ptr() && b.ty.pointee().map_or(false, |t| t.size(&Default::default()) == 4 && !(t.is_struct() && std::env::var("NOPLPTRS").is_err())) {
                 continue;
             }
         }

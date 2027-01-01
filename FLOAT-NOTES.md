@@ -8860,3 +8860,155 @@ error at -O 3, -O 4 and -K SPEED (longgen l186, gate set lg2). It now applies
 only when the test is a single comparison that reads the variable, as in all
 its gold probes (pa90 ag90_o2 p1-p7, ext sdo.c sendSDO `i < 8`), which are
 unchanged. Whole-program test csh76.
+## Agent 95: parameter stand-ins against a kept product, a pointer to a long stored through (probes pa95 ag95_*)
+
+- NOCSEPSR (opt.rs allocate_w0 order): at -O 1 and -O 3, in a function
+  with calls, a kept product (`.cse = bSubindex * 6`) is ranked ahead of
+  every parameter stand-in it meets. Gold keeps the product in RW2 and
+  reads dwSize from the frame even with six reads (ag95_f f13-f33,
+  ag95_g). With seven or more reads the stand-in outranks the far pointer
+  `ptrTable` instead, which goes to the frame, and both words get
+  registers (f43-f63, ag95_a a7, a8). That case is not made. The product
+  is not moved ahead of a stand-in that it is made from (at -O 3
+  getODentry keeps bSubindex in RW2). Not at -O 4 or -K SIZE either,
+  where getODentry keeps that stand-in too.
+- NOCSEUE (opt.rs flow): a `.cse` set to arithmetic at the head of a
+  node's comma chain is not live into that node. It then shares a
+  register with a stand-in whose last read comes before it (ag95_a a3-a6,
+  c3: dwSize and `bSubindex * 6` both in RW2). A `.cse` holding an address
+  (`&buf`) stays live back over its statement, as gold has it (ext ser.c
+  main). Where it is so set, it still interferes with everything its own
+  node reads. Without that the code got wrong: cg c37 f0 `tb[i + 1] =
+  ti[j]` built the address in RW1 over `i + 1`, which was kept in i's
+  RW1. This change
+  alone gains nothing on ext.
+- NOLPTRUSE3 (opt.rs cse_params): the original folds repeated reads
+  through a pointer. Even so, a pointer-to-long parameter with three uses
+  it cannot fold is kept in a register. Such a use is a store through it,
+  or a read after a call or a store. ag95_p: p2-p6 and q2-q6 store through
+  it, r3-r6 read it between calls. This puts scanOD's `errorCode` in RW2,
+  which fixes setODentry's record of the next function's parameters.
+Gains on ext (base 68c154b): -O 1 684 -> 688 (setODentry x2, getODentry
+x2) and -O 3 629 -> 631 (setODentry x2). -O 0 846, -O 4 605, -K SIZE 654
+and -K SPEED 605 are unchanged. Nothing is lost, and the mod lines are
+clean.
+Open:
+- A copy of a kept product made at the first join. This happens when the
+  product is made in the function's first block and is read after two
+  later labels. At the first label gold copies it (`MOVW A, RW2; MOVW
+  @RW3+-2, A`, or `MOVW RW1, RW0` when a register is free). The block
+  there reads the original, and later blocks read the copy (ag95_d d1-d9,
+  ag95_h h3-h7, ag95_u u1, u2, ag92_s s2; ext can.c CAN_SendMessage).
+  There is no copy when a label comes before the product (d0, e0, h2), or
+  when it is read in only two blocks (d5). With five reads it goes
+  straight to the frame (e2). Not made; about 9 ext misses show this form.
+- A stand-in with seven or more reads against a far pointer local (above).
+- A pointer-to-long stand-in and a word stand-in at equal weight: gold
+  puts the pointer in RW0 in some cases and not others (ag95_t t00, t11,
+  t21, t31 against t10). Not solved.
+- The other group 3 functions (f_can_receive, CAN_SendMessage,
+  CAN_ReceiveMessage, udp_send, hex_convert, getReadResultNetworkDict,
+  erase, ...) also differ in CSE forms, not only in registers.
+- pop3c_run (group 6): gold keeps `pop3_client+16` in the frame and keeps
+  the widened word in RL0, a CSE of the global member's long. This is
+  a difference in form, not in the register choice.
+- Wrong code already on the base (68c154b), not from these rules:
+  longgen 101665 at COMPACT and LARGE, -O 3 and -O 4. The ninth line is
+  wrong (f0(1911, ...): r and gl). Gold's own build prints the right
+  value. Not reduced.
+## Agent 94: general loop-invariant hoisting of pure integer expressions (2027-01-01, probes pa94 ag94_*)
+The rule (gold probes ag94_a-ag94_f, about 150 functions): at -O 1 and
+-O 3, not -K SIZE and not -O 4, gold moves any invariant pure integer
+subexpression out of a loop into a kept temporary, set after the loop's
+start value: &, |, ^, <<, >>, ~, unary minus, *, / and % by a constant
+(not 0 or -1), sums with any constant, and nests of these ((w & 3) << 1),
+of one or more variables (w & v, w * v), byte, word or long. It does so
+in call arguments, stored values, and sums and comparisons with a
+variant part, for for, while and do loops. The value goes to the
+outermost loop it is invariant in, with no copy in the inner loop; an
+inner loop's invariant goes to that loop's start. Not moved: a bare
+variable or cast, a value read only on a way out of the loop, a variable
+the loop start sets to a constant (folded instead), a narrowing to a
+byte, a pointer sum's index part (it stays an address displacement).
+Reads of parameters and locals (not address-taken, not volatile); reads
+of named globals only when the loop has no call and no store through a
+pointer (stores to other named globals and arrays do not block it).
+- NOLHXPURE (opt.rs lhx_key, keys at or below LHX_BASE, interned by a
+  signature of the expression and its variables' identities): the rule
+  above. Refused whenever any variable it reads is set or stepped in the
+  loop (LHX_SETV), the loop stores to a global it reads, or it calls.
+  NOLHXWH: while and do loops; NOLHXOUT/NOLHXAFT: a value read only in
+  an exit arm or after the loop; NOLHXIN: an old candidate shared by two
+  of the new values stays the old candidate (InitNDD21 i*8+10, i*8+26);
+  NOLHXKST: a variable the loop start sets to a constant; NOLHXGLOB:
+  globals; NOLHXMV: more than one variable; NOLHXMUL: a product of
+  variables; NOLHXREJ: keys the loop refuses are dropped before looking
+  again, so inner products still go (af_heard_add, rds_debounce_value);
+  NOLHXNEST: a value read outside the inner loops too gets an inner copy
+  (ag94_f f1). A byte value is kept in a word read through a cast, so no
+  ZEXT (ag94_a a6, ag94_b b26).
+- NOLHXWMEM: a local struct's byte or word member widened to a long is
+  kept widened (ag90_g3 g11).
+- NOLHXGRD (codegen.rs): at -O 3 a guard reading one of these values sets
+  it before the guard and tests the temporary (ag94_d d1 `i < (n >> 1)`).
+- NOLHGMEM: a guard reading a kept local struct's member tests the
+  member and the value is set after the guard (ag90_o2 p6).
+- NOLHWINPL: NOLHINPL's in-place `r = r + k` with a constant over 15,
+  MOVW A,#k / ADDW r,A (ag90_wk2 q4).
+- NOP54CTR (opt.rs RW4/RW5 finalize): a leaf loop of two locals, the
+  counter stepped in RW4 spanning the kept value in RW5: the counter to
+  RW5, the value to the lowest free of RW1, RW0, RW2, RW6, RW7 (ag94_a
+  a3, a9, ag94_d d5, ag94_e e1, e5, e8, e9, e13). Not when either is read
+  through @RW4/@RW5. NOP54IDX: RW5 read as @RW5+_sym keeps RW4's the
+  plain order (ag94_f f15).
+Ext: no function gained and none lost at any level (-O 0 846/846, -O 1
+683/780, -O 3 628/780, -O 4 605/764, -K SIZE 654/780, -K SPEED 605/764);
+mod unchanged. initCANopenMain, buildPDO, proceedSDO, write2 and
+bootloader _write now hoist as gold does but still differ in frame order
+or RL2/RL3 allocation. Corpus functions unchanged at every variant.
+Open: gold hoists a comparison as a value (ag94_b b30 `use(w > 3)`);
+coalesces `x = w & 3; use(x)` into the kept register (ag94_d d12); at
+-O 3 hoists whole invariant stores to globals (ag94_a a2, a8, a12
+`g = w & 3` after the guard). ag90_wk2 q5 (k before the kept value in
+register order), ag90_g3 g12 (`&s.d[s.node]`: gold takes s.d's address at once, ours &s plus 2), ag90_n K (`while
+(get(1)) break;`: gold drops the test and lines it at the break's line)
+still differ. Many -O 3 probe functions still differ in unrolling and
+line records, not in what is hoisted.
+
+## Agent 96: -O 3 endless loops inside loops, inline copy pairs and spans (2027-01-01, probes pa96 ag96_*)
+- NOINFINLP (codegen.rs For, -O 3 late): an endless `for (;;)` inside
+  another loop keeps the empty statements' lines and gives its own line
+  twice ahead of its top, as after code; an if's then label is not taken
+  as its top (ag96_a a6, ag96_b b1-b5, b9, ag96_c c1, c2, c4-c8, ag96_d
+  d3, d4, u73 il.c r5; ext http_server.c https_init).
+- NOINFOWNL: when the label just before is the loop's own top (only its
+  own jump back refers to it), NOFORINFL's lines stay as they are, being
+  its body's (ag96_a a2, ag96_b b6, b8, ag96_c c3, ag96_d d6, u73 dl.c q2).
+- NOINFCASE: NOINFEMPTY also past an unconditional jump, a case label
+  (ag96_d d1).
+- NOPREINF: a for loop's pre step label is not taken when the body's
+  first if has an arm ending in a loop that never ends (ag96_a a6, ag96_b
+  b1, b2, b10, ag96_c c1, c2, c4-c6, ag96_d d4).
+- NOINLPAIR (inlbody.rs take): a later operand whose only effects are
+  calls made in line too, with arguments that have none, no longer stops
+  the earlier one being inlined: both go in, in order (ag96_e e1; ext
+  PakUart.c `CRC(..) == Calc(..)`).
+- NOCPYSPAN (codegen.rs inl_end): a copy whose last return was taken out
+  as its value takes one more label in its span (ag96_j j1-j9, ag96_h h2,
+  h3, h6, m11in c3-c5). Not when loops are made late (-O 3/-O 4/-K SPEED):
+  there the late numbering differs on the base already, and the +1 drifts
+  further (ag96_l l1-l3, ag96_k k1-k5).
+Ext: -O 3, -O 4 and -K SPEED gain https_init (630/780, 606/764, 606/764);
+the others are unchanged (-O 0 846/846, -O 1 684/780, -K SIZE 654/780),
+none lost; mod unchanged. Corpus unchanged at every variant. Whole
+programs right except arrgen 102089 -O 1 (SMALL, MEDIUM), the base's
+NOLHXPURE ordering bug (right with NOLHXPURE=1, wrong on the base too).
+Open: at -O 3 an inline copy's span differs from gold's (ag96_k, ag96_l:
+ours one label short with a returned value, so later functions drift).
+m11in c7's constant-argument copy of f3 has span 8 in gold and 9 in ours
+(gold seems to count only the labels used). ag96_f and c7 differ only in
+register allocation. uil r5 -O 3: gold keeps `NEGW A` after `MOVW RW0,A`.
+ag90_n K, ag90_g3 g12, ag94_a a2/a8/a12 store hoists, ag94_b b30 and
+ag94_d d12/d17/d18 are still open (d17: gold `ADD A,#1` byte add for
+`(unsigned char)(b + 1)`; d18: gold reads w inside the loop and does not
+keep it).

@@ -40,6 +40,9 @@ pub struct Copy {
     pub value: bool,
     /// a copy put in for a statement `f();`: the call's line (NOINLCALLN)
     pub bare_line: u32,
+    /// its last return taken out as its value (NOINLRET): a label more in
+    /// its span (NOCPYSPAN)
+    pub ret_tail: bool,
 }
 
 thread_local! {
@@ -495,10 +498,29 @@ impl Inl<'_> {
             return self.take(kids.into_iter().next().unwrap());
         }
         let at = kids.iter().position(|k| holds(k))?;
-        if kids.iter().enumerate().any(|(i, k)| i != at && side_effects(k)) {
+        // (another operand's only effect a call made in line too, its
+        // arguments without any: that one after it (NOINLPAIR; gold probe
+        // pa96 ag96_e e1, ext PakUart.c GetPak_Uart `CRC(..) == Calc(..)`))
+        let pair = std::env::var("NOINLPAIR").is_err();
+        if kids.iter().enumerate().any(|(i, k)| i != at && side_effects(k) && !(pair && i > at && self.only_cands(k))) {
             return None;
         }
         self.take(kids.into_iter().nth(at).unwrap())
+    }
+
+    /// Nothing with an effect in `e` but calls made in line whose
+    /// arguments have none (NOINLPAIR).
+    fn only_cands(&self, e: &Expr) -> bool {
+        if self.cand(e).is_some() {
+            let ExprKind::Call(_, args) = &e.kind else { return false };
+            return args.iter().all(|a| !side_effects(a));
+        }
+        if matches!(e.kind, ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) | ExprKind::Builtin(..)) || e.ty.q & (Q_VOLATILE | crate::ast::Q_IO) != 0 {
+            return false;
+        }
+        let mut ok = true;
+        crate::ast::walk_children(e, &mut |x| ok &= self.only_cands(x));
+        ok
     }
 
     /// The call's statements; its value's variable.
@@ -629,6 +651,7 @@ impl Inl<'_> {
             x.tail = (both || sw || logic) as u32;
             x.cond = cond;
             x.value = matches!(&tail, Some((e, _)) if !matches!(e.kind, ExprKind::Var(_)));
+            x.ret_tail = tail.is_some();
         });
         // (all on one line)
         if let Some(e) = sets.into_iter().reduce(|a, b| { let ty = b.ty.clone(); Expr { kind: ExprKind::Comma(Box::new(a), Box::new(b)), ty, line } }) {
