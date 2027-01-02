@@ -10336,3 +10336,49 @@ Open:
   done: the offset is often applied outside binop.
 - Leads 2-6 from agent 115 (writeNetworkDict, LED_START, tcp.c, the
   tcp.c label drift) and agent 111's e1/e3/h2/h3/t3 were not reached.
+
+### Agent 121: -O 1 ext survey groups; kept static objects, RL0 crowding, loop-first `.g`, chained loop tests, pre-step byte compares (2027-01-02, probes pa121 ag121_*)
+
+Rules (each behind its own flag):
+- NOACOBJ (cse_addrval): a static object that is not an array (a struct
+  or a scalar) may have its address kept too, but only by the late
+  placement, never as the first use (ag121_a-e; ext global.c
+  CyclicModules).
+- NORL0CROWD (long allocation): a long temporary is not given RL0 when
+  two or more other values already hold RW0 and none holds RW1; it is
+  then a frame temporary (CSET_FR), so the function is not remade
+  without its temporaries (ag121_i, j, k, l, m, n; CyclicModules).
+- NOGTWOHV (the loop-first rule for `.g`): at -O 1 a kept global
+  address is not placed first when two named word locals meet it and
+  each other and both are heavier than its loop weight (ag121 w1, w4,
+  w5, t1-t3, p2 against u1-u5 and w2; dhcpc_send_message stays exact).
+- NOLXCHAIN (loop_exit_jump): a loop test is not inverted when another
+  conditional branch in the same block targets either of its labels
+  (ag121_y y2-y4, y6, ag121_x x1, x2 against y1).
+- NOCSESSYMA (NOCSESADDRD): "uses A" now means an operand that is A, AH,
+  AL or @A..., not any letter A in the text (`#_STR_BOOTLOADER`)
+  (ag121_pa q1, q2).
+- NOBSTEPCMP (new `.bq` temporary, cse_bstep_cmp): a byte local's
+  pre-step compared in a test with a byte that is not a constant
+  (`if (++i < n)`, also `!=`, `&&`, signed, `--i`) is made in a
+  temporary: the local is set from it, then the temporary is compared.
+  Its register is RW0 or RW1 only when nothing else holds that
+  register, otherwise RW4 or RW5. A word local, or a constant on the
+  other side, does not do this (ag121_z z1, z3, z7, z8, ag121_zb b1,
+  b3-b6, b8, b9 against b2, z2; parse_cmd x3). `.bq` is in the
+  NOINNERDEF list and is not live into its node.
+
+Results: ext -O 1 708 -> 712 (CyclicModules,
+bootloader.c, global.c parse_cmd, Terminal.c parse_cmd_t); every other
+level, mod and corpus unchanged; none lost; the runtime library
+byte-identical at -O 0, -O 1, -O 4, -K SIZE; fallbacks at -O 1 154 -> 148.
+
+Open:
+- RW6/RW7 group (e.g. canOpenDriver.c canRcvHardMB90591, variahw.c
+  hex_convert): gold keeps a reread member load in RW5 rather than a
+  kept address in RW6; not reached.
+- Frame against register: readNetworkDict's pSize (ours frame, w=5
+  after two `.cse`s lose their registers), pop3c_run (gold keeps a long
+  in the frame, ours RL0). Not reached.
+- Probes still missing: ag121_e e3/e4/e7, k2, k3, l2, m3-m6, n1-n5 (gold's
+  weights seem to count occurrences), w3, zb b5, b7.

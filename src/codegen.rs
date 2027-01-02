@@ -7095,6 +7095,7 @@ impl<'a> Gen<'a> {
                     if self.level() == 1 && std::env::var("NOADDRCSE").is_err() {
                         tmps.extend(crate::opt::cse_addrval(&mut b2));
                     }
+                    if self.level() >= 1 { tmps.extend(crate::opt::cse_bstep_cmp(&mut b2)); }
                     if self.loops_late() { tmps.extend(crate::opt::cse_stepinc(&mut b2)); }
                     if self.loops_late() { tmps.extend(crate::opt::cse_postdec_test(&mut b2)); }
                     tmps.extend(crate::opt::cse_iftests(&mut b2));
@@ -9151,7 +9152,14 @@ impl<'a> Gen<'a> {
                                         break;
                                     }
                                     // (a bit's too (NOCSESADDRB; ext uart.c irq_uart0_rx))
-                                    Line::Ins(o, a) if (matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVZ") || o == "MOVB" && std::env::var("NOCSESADDRB").is_err()) && a.starts_with("A, ") && !a[3..].contains('A') => {
+                                    Line::Ins(o, a) if (matches!(o.as_str(), "MOV" | "MOVW" | "MOVN" | "MOVX" | "MOVZ") || o == "MOVB" && std::env::var("NOCSESADDRB").is_err()) && a.starts_with("A, ") && if std::env::var("NOCSESSYMA").is_err() {
+                                        // (A itself, not a symbol's letter A:
+                                        // `MOVW A, #_STR_A` loads A all the same
+                                        // (NOCSESSYMA; gold probe pa121 ag121_pa
+                                        // q1, q2; ext bootloader.c, global.c
+                                        // parse_cmd))
+                                        !a[3..].split(", ").any(|x| x == "A" || x == "AH" || x == "AL" || x.starts_with("@A"))
+                                    } else { !a[3..].contains('A') } => {
                                         ok = match rest.get(k) {
                                             // (a one-operand step of AL alone reads no AH
                                             // (NOCSESADDRB))
@@ -19624,7 +19632,10 @@ impl<'a> Gen<'a> {
             fn tsets(e: &Expr) -> bool {
                 match &e.kind {
                     ExprKind::Comma(a, b) => tsets(a) && tsets(b),
-                    ExprKind::Assign(_, l, _) => matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.')),
+                    ExprKind::Assign(_, l, r) => matches!(&l.kind, ExprKind::Var(v) if v.borrow().name.starts_with('.'))
+                        // (a local set from a stepped byte's temporary
+                        // (NOBSTEPCMP))
+                        || std::env::var("NOBSTEPCMP").is_err() && matches!(&r.kind, ExprKind::Var(v) if &*v.borrow().name == ".bq"),
                     _ => false,
                 }
             }
