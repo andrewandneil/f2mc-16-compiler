@@ -416,6 +416,8 @@ pub struct Gen<'a> {
     next_leaves: bool,
     /// (optimized) the next statement of the block an if on a constant
     next_lit: bool,
+    /// the statement after this one an endless loop (NOELSEKL)
+    next_inf: Option<*const Stmt>,
     /// (optimized) a constant if's line held for the next one's (None: no line)
     lit_held: Option<Option<u32>>,
     /// the LS_ number of each string literal
@@ -1307,6 +1309,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             st_fold: false,
             next_leaves: false,
             next_lit: false,
+            next_inf: None,
             lit_held: None,
             str_ls: HashMap::new(),
             sw_regs: HashMap::new(),
@@ -2071,6 +2074,79 @@ impl<'a> Gen<'a> {
                 let byte_top = top && std::env::var("NOSINKLC").is_err() && crate::opt::lc_subst(e.line);
                 if reads > 0 && reads < usize::MAX / 2 && sets > 0 && (!top || !read_after) && !byte_top && !guarded && guard_ok {
                     out.insert(j);
+                }
+            }
+            // (a pointer local set from an unsigned constant of its own
+            // size, no conversion made, the loop stepping it and reading
+            // through it, none of the statements between mentioning it, nor
+            // any after the loop: sunk to the loop, past those statements
+            // too (NOSINKUPTR; gold probe pa117 ag117_k6 m1-m4, m6, m9
+            // against m0, m5, m7, ag117_k7 m0, m2, m3, m7 against m1,
+            // ag117_k8; ext bootloader.c CopyLoaderToRam at -O 3 and up))
+            if std::env::var("NOSINKUPTR").is_err() {
+                let mentions = |s: &Stmt, vk: *const std::cell::RefCell<crate::ast::Var>| -> bool {
+                    let mut hit = false;
+                    crate::ast::walk_stmt(s, &mut |y| hit |= matches!(&y.kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk));
+                    // (a declaration's setting, or anything else not walked: counted)
+                    hit || !matches!(s, Stmt::Expr(_) | Stmt::Empty(_) | Stmt::Asm(..) | Stmt::Block(..) | Stmt::If(..) | Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::Switch(..) | Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Case(..) | Stmt::Default(_) | Stmt::Label(..) | Stmt::Goto(..) | Stmt::Decl(..))
+                        || matches!(s, Stmt::Decl(d, _) if d.borrow().init.is_some())
+                };
+                let mut j = k;
+                while j > 0 {
+                    j -= 1;
+                    if out.contains(&j) {
+                        continue;
+                    }
+                    match &v[j] {
+                        Stmt::Empty(_) => continue,
+                        Stmt::Expr(e) => {
+                            let cand = match &e.kind {
+                                ExprKind::Assign(None, l, r) => match (&strip_casts(l).kind, &r.kind) {
+                                    (ExprKind::Var(var), ExprKind::Const(kk)) if r.ty.is_ptr() && crate::parse::UPTRK.with(|m| m.borrow().contains(&(r.line, *kk))) => Some(var.clone()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let Some(var) = cand else {
+                                // (a statement between: passed over unless it
+                                // jumps; checked against the candidate below)
+                                if matches!(e.kind, ExprKind::Call(..)) && !matches!(&e.kind, ExprKind::Call(f, _) if matches!(&f.kind, ExprKind::Var(w) if w.borrow().name.starts_with("__"))) {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let vk = Rc::as_ptr(&var);
+                            {
+                                let b = var.borrow();
+                                if b.global || b.addr_taken || matches!(b.storage, Storage::Static | Storage::Extern) || b.ty.q & Q_VOLATILE != 0 {
+                                    break;
+                                }
+                            }
+                            if v[j + 1..k].iter().any(|x| mentions(x, vk)) || v[k + 1..].iter().any(|x| mentions(x, vk)) {
+                                break;
+                            }
+                            let is_v = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk);
+                            let mut in_ctl = false;
+                            for x in [Some(finit), fc.as_ref(), fst.as_ref()].into_iter().flatten() {
+                                crate::ast::walk_expr(x, &mut |y| in_ctl |= is_v(y));
+                            }
+                            let (mut step_rd, mut other) = (0usize, 0usize);
+                            crate::ast::walk_stmt(body, &mut |y| match &y.kind {
+                                ExprKind::Deref(p) if matches!(&strip_casts(p).kind, ExprKind::IncDec(_, _, l) if is_v(l)) => step_rd += 1,
+                                ExprKind::Var(w) if Rc::as_ptr(w) == vk => other += 1,
+                                _ => {}
+                            });
+                            // (the written setting: the first of a comma chain the unrolling made)
+                            let mut fi: &Expr = finit;
+                            while let ExprKind::Comma(a, _) = &fi.kind { fi = a; }
+                            let enters = fc.as_ref().map_or(false, |c| first_test_passes(finit, c) || first_test_uns(finit, c) || first_test_passes(fi, c));
+                            if !in_ctl && enters && step_rd > 0 && other == step_rd && !stmt_has_decl_init(body) {
+                                out.insert(j);
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
             }
         }
@@ -7613,6 +7689,7 @@ impl<'a> Gen<'a> {
 
     fn func_inner(&mut self, f: &Func) {
         self.pend = 0;
+        self.next_inf = None;
         self.fork = 0;
         let v = f.var.borrow();
         let fty = v.ty.func().unwrap().clone();
@@ -11184,6 +11261,7 @@ impl<'a> Gen<'a> {
                     self.block_kdefs = bc.kdefs(k);
                     self.last_stmt = k + 1 == v.len();
                     self.next_lit = matches!(v[k + 1..].iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))), Some(Stmt::If(c2, _, _, _)) if matches!(c2.kind, ExprKind::Const(_)));
+                    self.next_inf = (matches!(v.get(k + 1), Some(Stmt::While(c2, ..)) if matches!(strip_casts(c2).kind, ExprKind::Const(k2) if k2 != 0)) || matches!(v.get(k + 1), Some(Stmt::For(_, None, None, ..)))).then(|| s as *const Stmt);
                     // a written `;` among a block's statements: its line
                     self.empty_stmt_line(s);
                     if sink.contains(&k) {
@@ -11496,6 +11574,7 @@ impl<'a> Gen<'a> {
                         matches!(rest.last(), Some(Stmt::Break(_) | Stmt::Return(..))) && rest[..rest.len() - 1].iter().all(|x| matches!(x, Stmt::Expr(_)))
                     };
                     self.next_lit = matches!(v[k + 1..].iter().find(|x| !matches!(x, Stmt::Empty(_) | Stmt::Decl(..))), Some(Stmt::If(c2, _, _, _)) if matches!(c2.kind, ExprKind::Const(_)));
+                    self.next_inf = (matches!(v.get(k + 1), Some(Stmt::While(c2, ..)) if matches!(strip_casts(c2).kind, ExprKind::Const(k2) if k2 != 0)) || matches!(v.get(k + 1), Some(Stmt::For(_, None, None, ..)))).then(|| s as *const Stmt);
                     // a written `;` among a block's statements: its line (NOEMPTYLN)
                     self.empty_stmt_line(s);
                     if sink.contains(&k) {
@@ -12166,6 +12245,7 @@ impl<'a> Gen<'a> {
                 self.out.push(Line::Dbg("\u{0}blk".into()));
             }
             Stmt::If(c, a, b, line) => {
+                let next_inf = self.next_inf.take() == Some(s as *const Stmt);
                 // (-O 0: an empty else as none, its end label numbered all
                 // the same (NOEMPTYELSE; ext sdo.c proceedSDO, gold probe ee))
                 let no_else: Option<Box<Stmt>> = None;
@@ -12806,6 +12886,14 @@ impl<'a> Gen<'a> {
                         self.label_n += 1;
                     }
                     self.label(&lend);
+                    // (a then arm that never falls through, the else arm falling
+                    // into an endless loop: the end label, not jumped to, goes
+                    // alone, the loop's line kept
+                    // (NOELSEKL; gold probe pa117 ag117_g f4 at -O 1, pa112
+                    // ag112_q f6))
+                    if next_inf && self.level() >= 1 && !stmt_falls(a) && stmt_falls(b) && std::env::var("NOELSEKL").is_err() && matches!(self.out.last(), Some(Line::Label(n)) if *n == lend) {
+                        self.out.push(Line::Dbg("\u{0}keepln".into()));
+                    }
                     // (the function's exit: marked, taken away at the end when
                     // code follows it (NOEXITMID))
                     if as_exit && std::env::var("NOEXITMID").is_err() {
@@ -13045,8 +13133,10 @@ impl<'a> Gen<'a> {
                     (Some(p1), Some((p2, _))) if !first_test_passes(p1, c) && first_test_passes(p2, c) => {
                         let ExprKind::Assign(None, l, _) = &strip_casts(p2).kind else { unreachable!() };
                         let ExprKind::Var(v) = &strip_casts(l).kind else { unreachable!() };
+                        // (a call does not reach a plain local (NOWPCALLOK, below))
+                        let pl = { let b = v.borrow(); std::env::var("NOWPCALLOK").is_err() && !b.global && !b.addr_taken && b.storage != Storage::Static && b.storage != Storage::Extern && b.ty.q & Q_VOLATILE == 0 };
                         let mut hit = false;
-                        crate::ast::walk_expr(p1, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || matches!(x.kind, ExprKind::Call(..)));
+                        crate::ast::walk_expr(p1, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || !pl && matches!(x.kind, ExprKind::Call(..)));
                         !hit
                     }
                     _ => false,
@@ -13057,7 +13147,11 @@ impl<'a> Gen<'a> {
                 // Flash_write))
                 let far = if !early && std::env::var("NOWPREVN").is_err() && (!self.loops_late() || std::env::var("WPREV2").as_deref() != Ok("1")) && prev_stmt.is_some() && prev_stmt2.is_some() {
                     let tv = |e: &Expr| -> bool { first_test_passes(e, c) };
-                    let touches = |e: &Expr, v: &crate::ast::VarRef| { let mut hit = false; crate::ast::walk_expr(e, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || matches!(x.kind, ExprKind::Call(..))); hit };
+                    // (a call does not reach a plain local, its address never
+                    // taken (NOWPCALLOK; gold probe pa117 ag117_d d4-d7, ext
+                    // bootloader.c write))
+                    let plain = |v: &crate::ast::VarRef| { let b = v.borrow(); std::env::var("NOWPCALLOK").is_err() && !b.global && !b.addr_taken && b.storage != Storage::Static && b.storage != Storage::Extern && b.ty.q & Q_VOLATILE == 0 };
+                    let touches = |e: &Expr, v: &crate::ast::VarRef| { let pl = plain(v); let mut hit = false; crate::ast::walk_expr(e, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(w) if Rc::ptr_eq(v, w)) || !pl && matches!(x.kind, ExprKind::Call(..))); hit };
                     let (p1, (p2, _)) = (prev_stmt.as_ref().unwrap(), prev_stmt2.as_ref().unwrap());
                     let mut pick = None;
                     for (e, d, at) in prev_far.iter() {
@@ -50730,6 +50824,16 @@ fn const_logic(e: &Expr) -> bool {
     }
 }
 
+/// A statement tree holding a declaration with a setting (not walked by walk_stmt).
+fn stmt_has_decl_init(s: &Stmt) -> bool {
+    match s {
+        Stmt::Decl(d, _) => d.borrow().init.is_some(),
+        Stmt::Block(v, ..) => v.iter().any(stmt_has_decl_init),
+        Stmt::If(_, a, b, _) => stmt_has_decl_init(a) || b.as_deref().map_or(false, stmt_has_decl_init),
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => stmt_has_decl_init(b),
+        _ => false,
+    }
+}
 fn const_of(e: &Expr) -> Option<i64> {
     match &e.kind {
         ExprKind::Const(k) => Some(*k),

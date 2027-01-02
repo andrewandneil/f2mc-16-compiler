@@ -10137,3 +10137,46 @@ address in RW1 for `net_buf[8 + i++] = hw[2]`, ours `@RW1+sym`) and t3
 ## Coordinator: NOSTEPINTO's kept-address case (wrong code)
 
 Agent 115's NOSTEPINTO writes `v = x++` as `MOVW RWv, x` then `INCW x`. When x is read through a kept global address and the allocator gives v the same register (the address dies at this statement), `i = gi--` became `MOVW RW0, @RW0; DECW @RW0`: the step went through the new value. Wrong code: lg2 l169 f3 at -K SIZE, SMALL and MEDIUM (gate on 03587d0). The rule now skips a kept address held in v's own register, so the old copy through RW4 is used there. l169 is right in all four models at all six levels.
+### Agent 117: RL0 for a far pointer's scratch, while entry across calls, sunk pointer constants (2027-01-02, probes pa117 ag117_*)
+- NOLDLRL0 (finalize_regs, the segment split): a code scratch long is not
+  given RL0 by a dead long local's pair (NOLSEGDEAD) nor as a register not
+  live by flow (NOLUB0) while a local is still to be set in RW0/RW1: gold
+  takes RL2 there (ag114_g g2, ag114_h h1, h2, ag117_c c1, c6). RL0 is
+  still taken when RW0/RW1 are not used again, or the local's last read is
+  in the same statement (a corpus function needed this). When that refusal
+  leaves every setting in one register, the split is kept all the same
+  (runtime library fwrite: RL2 in each statement, not RL3 over all).
+- NOWPCALLOK (the NOWPREVN far path and its first-test check): a call
+  between the setting and a `while` no longer stops the test being skipped
+  when the variable is a plain local, its address never taken (ag117_d
+  d4-d7, ag117_w; ext bootloader.c write at -O 1). Gold skips it for a
+  global, a static or an address-taken local too, which is wrong code
+  (docs/ORIGINAL-BUGS.md #17, not matched; ag117_e e1-e3).
+- NOSINKUPTR (pre_loop_sinks, -O 3 and up): a pointer local set from an
+  unsigned constant of its own size (`(T *)0x1000u`; the parser records
+  these in UPTRK, since the folded constant loses the cast), read only as
+  `*p++` in an always-entered `for`, not mentioned between or after the
+  loop, is sunk to the loop past the statements between (those calls to
+  `__` builtins only). ag117_k6, k7, k8; ext CopyLoaderToRam at -O 3, -O 4,
+  -K SPEED.
+- NOELSEKL (If codegen, -O 1 and up): `if (c) return; else S;` falling into
+  an endless loop keeps the loop's line after the unused end label
+  (ag117_g f4, ag112_q f6; ag117_x x1 is one line worse, a one-line
+  function).
+Ext: -O 1 703 -> 704, -O 3 672 -> 673, -O 4 652 -> 653, -K SPEED 652 ->
+653; no LOST; mod and the corpus unchanged.
+Open:
+- `._FPARAM` misses: the register named is the next function's parameter
+  stand-in; every such miss is followed by a function that is itself a
+  large allocation miss. No separate rule.
+- -O 3 if/else before an endless loop: gold numbers the else label one
+  higher, gives it the next statement's line and drops an unbraced else
+  arm's own line (ag117_f f3, f4, f7, ag117_g f3, f4, ag117_h f7, f8). No
+  ext function found that this alone reaches.
+- bootloader.c write: `(ulong)adr + 0x554` where gold reuses the masked
+  value in RL2 (`MOVW A,#k; ZEXTW; ADDL A,RL2`); ours recomputes it. At -O
+  1 ag117_c c1, c3 differ only in operand order.
+- process_ip_out (NOPSLATE, about 33 statements after the loop): a copy
+  with up to 40 calls after the loop (ag117_p) keeps the copy after the
+  store in gold each time, so the count is not of statements.
+- getReadResultNetworkDict: not reached.

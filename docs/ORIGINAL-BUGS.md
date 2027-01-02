@@ -201,6 +201,39 @@ int k(int x) { return fp(x); }
   build with ours either. Found 2026-12-31 by the nested-call work's
   runtime generator (its generator no longer uses function pointers).
 
+### 17. A `while` entered without its test after a call that may change the value tested (-O 1 and up)
+
+```c
+extern unsigned char gf;
+extern volatile unsigned int vr;
+void fw(unsigned long);
+unsigned char e1(void)
+{
+	gf = 0;
+	fw(100);            /* may set gf */
+	while (gf == 0) {
+		if ((vr & 0x80) == 0x80) gf = 1;
+	}
+	return gf;
+}
+```
+
+- **Wrong:** when the variable a `while` tests was set, earlier in the run
+  of expression statements before the loop, to a value that passes the
+  test, the original enters the body without testing, even when a call
+  comes between the setting and the loop. That call may change the
+  variable if it is a global, a static, or a local whose address has been
+  passed out (`fp(&flag)`). The body then runs once when it should not run
+  at all.
+- **Right:** test first (jump to the test) unless nothing between can
+  change the variable. For a plain local whose address is never taken, a
+  call cannot change it, so entering the body is correct there.
+- **Ours:** correct. We enter the body directly only for a plain local
+  (rule NOWPCALLOK, which matches the original in that case), and test
+  first for a global, a static or an address-taken local, so such
+  functions differ from the original. Found 2027-01-02; probes pa117
+  ag117_e e1 (global), e2 (address passed), e3 (static).
+
 ## C library
 
 These are deviations recorded by the runtime-library work in asm/LIB-NOTES.md.

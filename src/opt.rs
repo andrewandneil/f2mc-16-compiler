@@ -22130,10 +22130,30 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     if segs.len() > 1 && flat && std::env::var("NOLSEG").is_err() {
                         let mut chosen = vec![];
                         let mut hl = held.clone();
+                        // (not RL0 by a dead long local's pair: RL0 only free,
+                        // or a local's not yet set there (NOLDLRL0; gold probe
+                        // pa117 ag117_c c1, c6, ag114_g g2, ag114_h h1, h2))
+                        let ldl0 = std::env::var("NOLDLRL0").is_err();
+                        let (ldl_o, lub_o) = (&ldl, &lub);
+                        let ldl = |w: u8, s: (usize, usize)| (w >= 4 || !ldl0) && ldl(w, s);
+                        // (RL0 still taken when the local's last read is in the
+                        // same statement, as the original does there)
+                        let m01 = |l: &Line| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains("VL0") || a.contains("VW0") || a.contains("VW1"));
+                        let first01 = body.iter().position(|l| m01(l));
+                        let last01 = body.iter().rposition(|l| m01(l));
+                        let same01 = |s: (usize, usize)| last01.map_or(false, |x| x < s.0 && !body[x..s.0].iter().any(|l| matches!(l, Line::Dbg(d) if d.contains("._LINE"))));
+                        let lub = |hl: &Vec<(u8, (usize, usize))>, w: u8, s: (usize, usize)| lub(hl, w, s) && (w >= 4 || !ldl0 || first01.map_or(true, |f| s.1 < f) || same01(s));
+                        // (RL0 refused by that rule somewhere: the split kept,
+                        // one register or not (gold library fwrite, RL2 in each
+                        // statement, not RL3 over all))
+                        let mut cut0 = false;
                         for s in &segs {
                             // (never RL2 over a call, which changes it: RL3,
                             // as the original (NOLSEGCALL; bug case qs1))
                             let over = std::env::var("NOLSEGCALL").is_err() && body[(s.0 + 1).min(s.1)..s.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
+                            if ldl0 && !lsh(0, *s) && !lsh(1, *s) && (0..2u8).all(|w| free(&hl, w, *s) || lsd && ldl_o(w, *s) || lsub && lub_o(&hl, w, *s)) && !(0..2u8).all(|w| free(&hl, w, *s) || lsd && ldl(w, *s) || lsub && lub(&hl, w, *s)) {
+                                cut0 = true;
+                            }
                             match [0u8, 2, 3].iter().find(|l| !(over && **l == 2) && !lsh(2 * **l, *s) && !lsh(2 * **l + 1, *s) && (free(&hl, 2 * **l, *s) || lsd && ldl(2 * **l, *s) || lsub && lub(&hl, 2 * **l, *s)) && (free(&hl, 2 * **l + 1, *s) || lsd && ldl(2 * **l + 1, *s) || lsub && lub(&hl, 2 * **l + 1, *s))) {
                                 Some(l) => {
                                     hl.push((2 * *l, *s));
@@ -22144,7 +22164,7 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                             }
                         }
                         if std::env::var("DBGLSEG").is_ok() { eprintln!("LCHOSEN {:?}", chosen); }
-                        if chosen.len() == segs.len() && chosen.iter().any(|c| c.1 != chosen[0].1) {
+                        if chosen.len() == segs.len() && (chosen.iter().any(|c| c.1 != chosen[0].1) || cut0) {
                             held = hl;
                             split.insert(*r);
                             let pos: Vec<usize> = (0..body.len()).filter(|&i| !fixed[i] && matches!(&body[i], Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == *r))).collect();

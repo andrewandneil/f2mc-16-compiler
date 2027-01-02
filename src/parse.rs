@@ -2149,8 +2149,13 @@ impl<'a> Parser<'a> {
                     if crate::codegen::fid_cast(&ty, &e, &self.o.model) {
                         return e;
                     }
+                    let uk = match e.kind { ExprKind::Const(k) if ty.is_ptr() && e.ty.is_integer() && !e.ty.is_signed() && e.ty.size(&self.o.model) == ty.size(&self.o.model) => Some(k), _ => None };
                     let c = self.mk(ExprKind::Cast(Box::new(e), false), ty.unqual(), line);
-                    return fold_expr(c);
+                    let c = fold_expr(c);
+                    if let (Some(k), ExprKind::Const(k2)) = (uk, &c.kind) {
+                        if *k2 == k { UPTRK.with(|m| m.borrow_mut().insert((c.line, k))); }
+                    }
+                    return c;
                 }
             }
         }
@@ -3252,6 +3257,9 @@ thread_local! {
     /// each variable's references in the whole file (by its cell's
     /// address): the original's count, never reset between functions
     pub static REF_COUNT: RefCell<std::collections::HashMap<usize, u32>> = Default::default();
+    /// pointer constants cast from an unsigned constant of the pointer's
+    /// own size, no conversion made (line, value; NOSINKUPTR)
+    pub static UPTRK: RefCell<std::collections::HashSet<(u32, i64)>> = Default::default();
 }
 
 /// A statement whose parse ends by reading the token after it: an if
