@@ -38100,7 +38100,17 @@ pub fn cse_lhprev(body: &mut Stmt) -> Vec<VarRef> {
                 if let Stmt::For(Some(init), ..) = &mut v[s] {
                     walk_mut(init, &mut |y| {
                         if let ExprKind::Assign(None, l, r) = &mut y.kind {
-                            if matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".lh") && sx(strip_casts(r)) == key { let ln = r.line; **r = tvar.clone(); r.line = ln; return true; }
+                            if matches!(&l.kind, ExprKind::Var(t) if &*t.borrow().name == ".lh") && sx(strip_casts(r)) == key {
+                                // (the casts around X kept: `.lh = (long)(r * 2)` is
+                                // `.lh = (long).lp`, the widening still made (callgen
+                                // c20370: the long got the high word of A unset))
+                                fn put(y: &mut Expr, key: &str, t: &Expr) {
+                                    if sx(y) != key { if let ExprKind::Cast(z, _) = &mut y.kind { return put(z, key, t); } }
+                                    let ln = y.line; *y = t.clone(); y.line = ln;
+                                }
+                                put(r, &key, &tvar);
+                                return true;
+                            }
                         }
                         false
                     });

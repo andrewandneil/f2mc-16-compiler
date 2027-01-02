@@ -9862,3 +9862,44 @@ Open:
   a variable).
 Ext, mod, the corpus and the runtime library results are unchanged file for
 file at every level; fallbacks unchanged.
+
+### Agent 116: a hoisted product keeps its casts; a sunk constant set read after the enclosing block (2027-01-02, probes pa116 ag116_a, ag116_c, ag116_l, csh85, csh86)
+- NOLHPREV (opt.rs cse_lhprev): WRONG CODE at -O 1 and -O 3, all four
+  models (callgen c20370 f2, `vg = vc = r * 2; for (; k < 8; k++) tl[j] =
+  r * 2;`). The rule matches the loop's `.lh = (long)(r * 2)` through its
+  casts, keeps `r * 2` from the statement before the loop in `.lp`, and
+  then replaced the whole right-hand side, casts and all, with the word
+  `.lp`: the long was loaded with MOVW and stored with MOVL, its high word
+  whatever A held (the `j * 4` offset), no EXTW/ZEXTW. Only X itself is
+  replaced now, inside the casts, so `.lh = (long).lp` widens as gold does
+  (gold: `MOVW A, RW4; EXTW; MOVL RL0, A`). No new flag: a correction.
+- The code came in with 0d1c004 (2026-12-12) but could not be reached until
+  b8f7db6 (NOLHXPURE, 2027-01-01) made widened pure products hoisted
+  values; b8f7db6 is the first master commit with the wrong code (bisected
+  on csh85).
+- csh85: int to long (f2, negative and positive), unsigned to unsigned
+  long (f3), an indexed store in the loop (f4); wrong on the old binary at
+  -O 1/-O 3 in every model, right now.
+- Callgen 123001-123400 (four models, six levels) all right; nothing
+  related found.
+- NOSINKAFT (codegen.rs pre_loop_sinks, NOPRESINK's): WRONG CODE at -O 3,
+  all four models (longgen l23 f3 edited, `if (s < k) { n = k++; s = 2;
+  while (..) { .. s += t; .. } } return s + ..;`). The sinking of a
+  constant set past the loop's own setting asks whether the variable is
+  read after the loop (NOPRESINKDEAD) only in the loop's own block: inside
+  an if, with the only read after the if, it was taken as dead, so the set
+  went past the loop's guard and was never made when the loop was not
+  entered (the return read the old 0). Now the reads after each enclosing
+  block count too; an enclosing loop counts when its test or step reads
+  the variable, or its body does before a plain set of it at the body's
+  top (mod kernel key_read's `mask = 1` at the outer body's top is still
+  sunk, as gold does; counting the whole loop lost it at -O 3, -O 4 and
+  -K SPEED); any read counts when the function has a goto. Gold sets `s = 2` before the guard (probe pa116
+  ag116_l). The rule is from e4741f8 (2026-12-13); not bisected.
+- csh86: that f3 (the loop entered and not), and a set inside an outer
+  loop read after the inner loop (f4).
+- Volgen 119009 (off by 512 at every level but -O 0) is original bug #12:
+  gold's own -O 1 program prints the same wrong 725; both keep f1's
+  `UC h` (h = a | 3, 255) in RW1 and step it with INCW, h * 2 giving 512.
+Ext, mod, the corpus and the runtime library results are unchanged file for
+file at every level; fallbacks unchanged.

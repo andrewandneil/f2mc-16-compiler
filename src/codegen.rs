@@ -717,6 +717,8 @@ pub struct Gen<'a> {
     addr_locals: Vec<VarRef>,
     /// the function body's last statement (a loop there ends the function)
     fn_last: *const Stmt,
+    /// the function's body being made (NOSINKAFT)
+    fn_body: *const Stmt,
     ret_known: std::collections::HashMap<*const Stmt, i64>,
     /// every return gives the same local: loaded once, at the exit
     ret_same: bool,
@@ -1173,6 +1175,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             bf_test: false,
             addr_locals: Vec::new(),
             fn_last: std::ptr::null(),
+            fn_body: std::ptr::null(),
             ret_known: Default::default(),
             ret_same: false,
             ifr_brk: Default::default(),
@@ -1956,7 +1959,57 @@ impl<'a> Gen<'a> {
                     let mut hit = false;
                     walk_s(x, &mut |e| crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk)));
                     hit
-                });
+                }) || std::env::var("NOSINKAFT").is_err() && !self.fn_body.is_null() && {
+                    // (or read after the block itself, the loop inside an
+                    // if or another loop: `if (s < k) { s = 2; while (..)
+                    // .. } return s ..;` (NOSINKAFT; wrong code at -O 3
+                    // before, probe pa116 ag116_l, csh86: the set sunk past
+                    // the guard as if dead, gold sets it before))
+                    let body = unsafe { &*self.fn_body };
+                    let rd = |x: &Stmt| { let mut hit = false; walk_s(x, &mut |e| crate::ast::walk_expr(e, &mut |y| hit |= matches!(&y.kind, ExprKind::Var(w) if Rc::as_ptr(w) == vk))); hit };
+                    fn after(s: &Stmt, tgt: *const Stmt, rd: &dyn std::ops::Fn(&Stmt) -> bool) -> Option<bool> {
+                        if std::ptr::eq(s, tgt) { return Some(false); }
+                        match s {
+                            Stmt::Block(w, ..) => w.iter().enumerate().find_map(|(i, x)| after(x, tgt, rd).map(|r| r || w[i + 1..].iter().any(|y| rd(y)))),
+                            Stmt::If(_, a, b, _) => after(a, tgt, rd).or_else(|| b.as_ref().and_then(|b| after(b, tgt, rd))),
+                            // (an enclosing loop: read again only when its
+                            // test, its step or its body before any plain set
+                            // of the variable reads it (ext key_read `mask = 1`
+                            // at the outer body's top, gold sinks it))
+                            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => after(b, tgt, rd).map(|r| r || {
+                                let (c, st) = match s { Stmt::While(c, ..) | Stmt::DoWhile(_, c, ..) => (Some(c), None), Stmt::For(_, c, st, ..) => (c.as_ref(), st.as_ref()), _ => (None, None) };
+                                let ex = |e: &Expr| rd(&Stmt::Expr(e.clone()));
+                                c.map_or(false, |c| ex(c)) || st.map_or(false, |x| ex(x)) || {
+                                    let w: &[Stmt] = match &**b { Stmt::Block(w, ..) => w, x => std::slice::from_ref(x) };
+                                    let mut live = false;
+                                    for x in w {
+                                        if let Stmt::Expr(e) = x {
+                                            if let ExprKind::Assign(None, l, r) = &e.kind {
+                                                if matches!(&strip_casts(l).kind, ExprKind::Var(_)) && ex(l) && !ex(r) { break; }
+                                            }
+                                        }
+                                        if rd(x) { live = true; break; }
+                                    }
+                                    live
+                                }
+                            }),
+                            Stmt::Switch(_, b, _) => after(b, tgt, rd),
+                            _ => None,
+                        }
+                    }
+                    let mut goto = false;
+                    fn gotos(s: &Stmt, g: &mut bool) {
+                        match s {
+                            Stmt::Goto(..) => *g = true,
+                            Stmt::Block(w, ..) => w.iter().for_each(|x| gotos(x, g)),
+                            Stmt::If(_, a, b, _) => { gotos(a, g); if let Some(b) = b { gotos(b, g); } }
+                            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => gotos(b, g),
+                            _ => {}
+                        }
+                    }
+                    gotos(body, &mut goto);
+                    match after(body, &v[k] as *const Stmt, &rd) { Some(r) => r || goto && rd(body), None => false }
+                };
                 // (not one read after the loop when the loop is guarded, its
                 // first test not known to pass: the set past the guard left
                 // it unset when the loop is not entered (NOSINKGRD; wrong code
@@ -8349,7 +8402,9 @@ impl<'a> Gen<'a> {
         }
         crate::emptyhead::start(self.out.len());
         crate::emptyhead::set_noret(!crate::inlbody::has_return(&f.body));
+        self.fn_body = &f.body as *const Stmt;
         self.stmt_t(&f.body, true);
+        self.fn_body = std::ptr::null();
         if std::env::var("DBGIE").is_ok() { for l in self.out.iter().rev().take(6) { eprintln!("TAIL {:?}", l); } }
         // (ELBRKNOL: an else of a bare break: its test sent to the break's label)
         loop {
