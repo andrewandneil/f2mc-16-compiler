@@ -10508,3 +10508,70 @@ rules fix that:
 
 Agent 120's probes (ag120_b, ag120_c, ag120_cq, ag120_d, ag120_l,
 ag120_m) give the same results with and without the two rules.
+
+### Agent 124: -O 1 loop-body locals in RW4/RW5, a frame array's element address in place, kept long loop tests (2027-01-02, probes pa124 ag124_*)
+
+Rules (each behind its own flag):
+- NOLLBODY (allocate_w0 base registers): at -O 1 in a leaf function, a
+  named word or byte local (or a post-step's old value `~pi`) that is set
+  once and read only within one pass of a loop's body, never live round
+  the loop nor out of it, and not a switch's value, takes RW4 then RW5,
+  even with a pointer or a long about; one live over a shift through R0
+  (a variable count, or a long) takes RW5 first (ag124_r r1-r5, ag124_h1,
+  ag124_h2 h1-h4, ag124_la la1-la3). Set again on a branch it stays low
+  (Terminal.c hextoB, global.c StrHexToLong_R); a switch's value too
+  (mod text_check).
+- NOLBLONG: such a local is not pushed off RW4/RW5 by a long in RL0
+  (NOLONG012) (ag124_la la1, la2).
+- NOLLIXG: such a `~pi` indexing a global array has the symbol added in
+  its register, `MOVW A, #_out; ADDW RW5, A`, as NOIXGADDR (ag124_la).
+- NOOLDTIE (the comparator): at -O 1 in a leaf, a `~pi` tied with a
+  named local goes after it (ag124_r r5).
+- NOSTRET (st_only): `return p` does not stop a pointer counting as
+  only stored through (ag124_p p1, p4-p6, ag124_w a1-a3).
+- NOSTEPADDIN (assign_in): at -O 1, `num[pos++] = v` with `num` a frame
+  array: `MOVEA A, @RW3+d; ADDW RWn, A; ... MOV @RWn, A`, the old value's
+  own register made the address (ag124_r, ag124_h1).
+- NOBUSYSEG (finalize_regs): a VW4/VW5 shared by locals each set and
+  read in straight code is busy only when the statements one of them
+  lives through use the code's own registers, not when the code between
+  them does (hex_convert: `c`, then the shift's R0, then the old value).
+- NOIMMSTA (a_dead_past): `MOV @RWn, #k` leaves A alone (ag124_s).
+- NOKALONG (loop tests): a long tested by `MOVL A, x; BNE` (register,
+  frame or global) is still in A at the body's first use of it, as
+  NOKEEPABR does for words (ag124_lt t2, t4-t6, t9).
+- NOIXXCAST, NOSYMXCAST: an unsigned byte register local widened by an
+  explicit cast as an index, `tab[(unsigned)c]` and
+  `"0123..."[(unsigned)c]`, is used as the implicit widening is
+  (`@RWn+_tab`; `MOVW A, #LS_0; ADDW A, RW4`) (ag124_ix x2, ag124_ls l3).
+- NOLHTESTK (NOLHHI): a hoisted `.lh` only compared with a constant (a
+  loop's test) does not push the local it lies in to RW5; the local
+  takes RW4 (ag124_m m1, m3, m5; agent 118's ag118_k k1).
+
+Results: ext -O 1 712 -> 714 (variahw.c hex_convert, both copies);
+other levels, mod and the corpus unchanged; none lost; the runtime
+library the same file for file at -O 0, -O 1, -O 4, -K SIZE.
+Fallbacks (300 generated programs, MEDIUM) unchanged at every level
+(HOLD/PLAIN -O 0 112, -O 1 137, -O 3 133, -O 4 134, -K SIZE 147,
+-K SPEED 152). Whole programs (all four models, six levels) right in
+csh, mg, mgd, cg, ag, ag2, fl, fl2, lg, lg2, 100 longgen (131601-131700)
+and the 60 longgen (62400-62459, four levels); 200 mixed generated
+programs (131001-131200) right but g131069 (volgen) at -O 4, -K SIZE and
+-K SPEED, the same code as the base (original bug #12's class). detext
+10 deterministic.
+
+A global weight change (no x3 pointer multiplier, with or without a
+parameter's load penalty) was tried and loses 5-14 ext -O 1 functions:
+too many rules are fitted to the present weights.
+
+Open:
+- A bare `*p` hoisted (ag118_k k3, k4): gold copies p into a register
+  and keeps the value low (RW0/RW1); ours RW4. Not done.
+- `c = v & 15` from a long: gold has `ZEXTW; ZEXT` for a byte `c`
+  (ag124_lt t6, t8; ours no ZEXT) and no ZEXTW when it is an `int c`
+  declaration's initialiser (ag124_la la1). Not done.
+- Indexing a string literal by a register local (ag124_ls l1, l2, l4):
+  gold gives the local RW4 and adds the symbol; ours puts it in RW0 for
+  `@RW0+LS_n`. Not done.
+- ObrCmd, readNetworkDict, pop3c_run and canRcvHardMB90591 (volatile
+  bit-field read order, and the address form) were not reached.

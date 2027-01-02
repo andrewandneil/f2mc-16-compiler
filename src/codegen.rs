@@ -17492,7 +17492,12 @@ impl<'a> Gen<'a> {
                         // (a register word tested by its load alone (NOKEEPABR;
                         // gold u74 ta.c a1-a4, l79t r5))
                         || std::env::var("NOKEEPABR").is_err() && self.level() >= 1 && !self.loops_late() && matches!(&self.out[t], Line::Ins(o, a) if o == "MOVW" && (a.starts_with("A, RW") || a.starts_with("A, VW")) && a.len() == 6) && matches!(self.out.get(t + 1), Some(Line::Br(o, p, _)) if (o == "BNE" || o == "BEQ") && p.is_empty());
-                    let load = matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))) && !(std::env::var("NOKEEPAGL").is_err() && (a.starts_with("A, @RL") || a.starts_with("A, @VL"))));
+                    // (a long so, in a register, the frame or a global
+                    // (NOKALONG; gold probes pa124 ag124_lt t2, t4-t6, t9,
+                    // ag124_la la1, ext variahw.c hex_convert))
+                    let kal = std::env::var("NOKALONG").is_err() && self.level() >= 1 && !self.loops_late() && matches!(&self.out[t], Line::Ins(o, a) if o == "MOVL" && a.strip_prefix("A, ").map_or(false, |x| (x.starts_with("RL") || x.starts_with("VL")) && x.len() == 3 || x.strip_prefix("@RW3+").map_or(false, |k| k.parse::<i32>().is_ok()) || x.starts_with('_') && !x.contains(['@', '+', '-', ':', ',']))) && matches!(self.out.get(t + 1), Some(Line::Br(o, p, _)) if (o == "BNE" || o == "BEQ") && p.is_empty());
+                    let keeps_a = keeps_a || kal;
+                    let load = kal || matches!(&self.out[t], Line::Ins(o, a) if o.starts_with("MOV") && a.starts_with("A, ") && !a.starts_with("A, #") && !(std::env::var("NOKEEPAG").is_err() && (a.starts_with("A, @RW") || a.starts_with("A, @VW"))) && !(std::env::var("NOKEEPAGL").is_err() && (a.starts_with("A, @RL") || a.starts_with("A, @VL"))));
                     // (nor through a far pointer kept in a long register
                     // (NOKEEPAGL; gold probe lblreto1 t3))
                     // (a register local's value copied into another register
@@ -26812,6 +26817,21 @@ impl<'a> Gen<'a> {
                             }
                         }
                     }
+                    // (an unsigned byte's explicit widening, `tab[(unsigned)c]`,
+                    // as the implicit one: the register as the index
+                    // (NOIXXCAST; gold probe pa124 ag124_ix x2, ext variahw.c
+                    // hex_convert))
+                    if d == 0 && self.level() >= 1 && std::env::var("NOIXXCAST").is_err() && e.ty.size(&self.m) <= 2 && matches!(e.kind, ExprKind::Deref(_)) {
+                        if let ExprKind::Cast(x, false) = &strip_casts(o).kind {
+                            let x = strip_casts(x);
+                            let so = strip_casts(o);
+                            if so.ty.is_integer() && !so.ty.is_ptr() && so.ty.size(&self.m) == 2 && x.ty.is_integer() && x.ty.size(&self.m) == 1 && !x.ty.is_signed() && matches!(&x.kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) {
+                                if let Some(Mem::Rv(r)) = self.mem_operand(x) {
+                                    return Mem::Ix(r | 0x80, sym);
+                                }
+                            }
+                        }
+                    }
                     if let ExprKind::Var(_) = &strip_casts(o).kind {
                         if let Some(Mem::Rv(r)) = self.mem_operand(strip_casts(o)) {
                             // (a member's offset: the element's address by
@@ -32106,6 +32126,22 @@ impl<'a> Gen<'a> {
                     let breg = std::env::var("NOBREGIX").is_err() && self.level() >= 1
                         && matches!(self.mem_operand(strip_casts(b)), Some(Mem::Rv(_)))
                         && matches!(self.mem_operand(a), Some(Mem::Rv(_)) | Some(Mem::Frame(_)) if !matches!(self.mem_operand(a), Some(Mem::Frame(_))) || std::env::var("NOBREGFR").is_err());
+                    // (an unsigned byte's explicit widening in a register,
+                    // `"0123"[(unsigned)c]`: the symbol first, the register
+                    // added, as for the implicit one (NOSYMXCAST; gold probe
+                    // pa124 ag124_ls l3, ext variahw.c hex_convert))
+                    if self.level() >= 1 && std::env::var("NOSYMXCAST").is_err() && b.ty.size(&self.m) == 2 && b.ty.is_integer() && !b.ty.is_ptr() {
+                        if let ExprKind::Cast(x, false) = &strip_casts(b).kind {
+                            let x = strip_casts(x);
+                            if x.ty.is_integer() && x.ty.size(&self.m) == 1 && !x.ty.is_signed() && matches!(&x.kind, ExprKind::Var(_)) {
+                                if let (Some(m @ Mem::Rv(_)), Some(sym)) = (self.mem_operand(x), self.sym_address(a)) {
+                                    self.emit("MOVW", &format!("A, #{}", sym));
+                                    self.emit(&format!("{}W", ins), &format!("A, {}", m.fmt()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     if (strip_casts(b).ty.size(&self.m) == 2 || breg) && (self.mem_operand(a).is_some() || self.sym_address(a).is_some()) {
                         if let Some(m) = self.mem_operand(strip_casts(b)) {
                             self.ev(a);
@@ -39244,6 +39280,35 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                 // (the address a pointer read from the frame alone: loaded
                 // straight into the register (NOLSTFR; gold probe rm m1-m3))
                 let fr_ld = std::env::var("NOLSTFR").is_err() && matches!(self.out.last(), Some(Line::Ins(o, a)) if o == "MOVW" && a.starts_with("A, @RW3+") && !a.contains('('));
+                // (-O 1, a frame array's element at a post-step's old value
+                // (`num[pos++] = v`): the array's address added into the old
+                // value's own register, read nowhere else, and stored through
+                // it: `MOVEA A, @RW3+d; ADDW RWn, A; ... MOV @RWn, A`
+                // (NOSTEPADDIN; gold probes pa124 ag124_r r1-r5, ag124_h1;
+                // ext variahw.c hex_convert))
+                let pi_in: Option<u8> = if matches!(m, Mem::AtA) && self.level() == 1 && std::env::var("NOSTEPADDIN").is_err() && !self.m.far_data && self.out.len() >= 2 && !has_call(r) && !calls_helper(r) && {
+                    let mut eff = false;
+                    crate::ast::walk_expr(r, &mut |y| eff |= matches!(y.kind, ExprKind::Assign(..) | ExprKind::IncDec(..)));
+                    !eff
+                } {
+                    let n = self.out.len();
+                    let vw = match (&self.out[n - 2], &self.out[n - 1]) {
+                        (Line::Ins(o1, a1), Line::Ins(o2, a2)) if o1 == "MOVEA" && a1.starts_with("A, @RW3+") && o2 == "ADDW" => a2.strip_prefix("A, VW").and_then(|x| x.parse::<u8>().ok()),
+                        _ => None,
+                    };
+                    vw.filter(|&x| {
+                        let mut own = false;
+                        crate::ast::walk_expr(l, &mut |e| if let ExprKind::Var(w) = &e.kind { if &*w.borrow().name == "~pi" && self.reg_vars.get(&Rc::as_ptr(w)) == Some(&x) { own = true; } });
+                        let mut inr = false;
+                        crate::ast::walk_expr(r, &mut |e| if let ExprKind::Var(w) = &e.kind { if &*w.borrow().name == "~pi" { inr = true; } });
+                        own && !inr
+                    })
+                } else { None };
+                if let Some(x) = pi_in {
+                    self.out.pop();
+                    self.emit("ADDW", &format!("VW{}, A", x));
+                }
+                let m = if let Some(x) = pi_in { Mem::Vp(x, 0) } else { m };
                 let m = match m {
                     Mem::AtA if fr_ld => {
                         let n0 = self.out.len();
