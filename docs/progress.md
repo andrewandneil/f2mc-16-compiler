@@ -92,7 +92,7 @@ README). It is compiled only, never run, and none of it is included here.
 | Options | Files identical | Functions exact |
 |---|---|---|
 | `-O 0` | 160/171 | 846/846 (100%) |
-| `-O 1` | 117/171 | 712/780 (91%) |
+| `-O 1` | 117/171 | 714/780 (92%) |
 | `-O 3` | 107/171 | 675/780 (87%) |
 | `-O 4` | 106/170 | 663/764 (87%) |
 | `-K SIZE` | 113/171 | 690/780 (88%) |
