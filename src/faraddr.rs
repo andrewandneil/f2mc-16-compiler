@@ -99,6 +99,11 @@ impl<'a> Gen<'a> {
     /// l04_fix j3, j4: `xa[i] = xa[j]`, `xa[i] = *px`).  The symbol, the
     /// displacement and the shift scaling it.
     pub(super) fn far_dst_index(&mut self, l: &Expr) -> Option<(String, i32, u32)> {
+        self.far_dst_index_h(l, false)
+    }
+
+    /// The same, `hlp`: an index taking a helper too.
+    pub(super) fn far_dst_index_h(&mut self, l: &Expr, hlp: bool) -> Option<(String, i32, u32)> {
         if std::env::var("NOFARDIX").is_ok() {
             return None;
         }
@@ -111,7 +116,10 @@ impl<'a> Gen<'a> {
             ExprKind::Bin(BinOp::Shl, a, k) => (a, const_of(k)? as u32),
             _ => return None,
         };
-        if calls_helper(a) {
+        // (an index taking a helper too: made first all the same, CALLP
+        // MODW before the value's helpers (NOFDIXHLP; gold probe pa93
+        // ag93_f f1, f2, f5))
+        if calls_helper(a) && (!hlp || has_call(a)) {
             return None;
         }
         let a = (**a).clone();

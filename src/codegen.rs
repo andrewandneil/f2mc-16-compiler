@@ -19,6 +19,8 @@ mod fhoist;
 mod oplong;
 #[path = "volord.rs"]
 mod volord;
+#[path = "hxord.rs"]
+mod hxord;
 #[path = "fprop.rs"]
 mod fprop;
 pub(crate) use fprop::fsink_ok;
@@ -7561,7 +7563,11 @@ impl<'a> Gen<'a> {
         CONDLA.with(|m| m.borrow_mut().clear());
         CONDEFF_TOP.with(|c| c.set(true));
         float::fhold_reset(self.reg_vars.values().any(|r| *r <= 1));
+        CASLOT.with(|c| c.borrow_mut().clear());
+        CAS_HOOK.with(|c| *c.borrow_mut() = None);
+        PLAN_TOP.with(|t| t.set(self.level() == 0));
         let mut temps = cond_temps(&f.body);
+        PLAN_TOP.with(|t| t.set(false));
         let marks = CT_MARKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
         // (double temporaries: those for a mixed op='s left operand at the
         // top, above the ?: ones, in their order; the rest after the word
@@ -23341,7 +23347,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        if let Some(m) = fhoist::held_mem(e).or_else(|| oplong::held(e)).or_else(|| volord::held(e)) {
+        if let Some(m) = fhoist::held_mem(e).or_else(|| oplong::held(e)).or_else(|| volord::held(e)).or_else(|| hxord::held(e)) {
             return Some(m);
         }
         if let Some(m) = float::pinned(e) {
@@ -24740,6 +24746,21 @@ impl<'a> Gen<'a> {
     }
 
     fn cond_to_temp(&mut self, e: &Expr) -> Mem {
+        let t = self.cond_to_temp0(e);
+        // (NOCSPADDR: the address made again after the last ?:)
+        let hook = CAS_HOOK.with(|c| { let mut c = c.borrow_mut(); if c.as_ref().is_some_and(|(p, _)| std::ptr::eq(*p, e)) { c.take() } else { None } });
+        if let Some((_, lines)) = hook {
+            self.use_reg(0);
+            if self.m.far_data {
+                self.use_reg(1);
+            }
+            self.out.extend(lines);
+            CAS_AT.with(|c| c.set(Some(self.out.len())));
+        }
+        t
+    }
+
+    fn cond_to_temp0(&mut self, e: &Expr) -> Mem {
         if CONDLA.with(|m| m.borrow().contains(&(e as *const Expr))) {
             eprintln!("INTERNAL: CONDLA temp desync at line {}", e.line);
         }
@@ -27125,6 +27146,62 @@ impl<'a> Gen<'a> {
         if self.level() >= 1 && !is_cmp(op) && ty.is_integer() && ty.size(&self.m) == 2 && self.vol_order(whole, &mut |g, x| g.ev(x)) {
             return;
         }
+        // (-O 0: the helper calls first, each kept (NOHXORD; gold probes pa93
+        // ag93_b, ag93_d, ag93_e))
+        if self.level() == 0 && self.hx_order(whole) {
+            return;
+        }
+        // (-O 0: a ?: operand made first, then used from its temporary
+        // (NOCTOPND; gold probe pa93 ag93_t))
+        if self.level() == 0 && self.cond_operand(op, a, b, whole) {
+            return;
+        }
+        // (-O 0: a && / || value made first, then used from its temporary,
+        // a computed left side spilled before it (NOLANDOPND; gold probe
+        // pa93 ag93_s))
+        if self.level() == 0 && self.land_operand(op, a, b, whole) {
+            return;
+        }
+        if self.far_left_first(op, a, b, whole) || self.far_left_elem(op, a, b, whole) {
+            return;
+        }
+        // (far data, -O 0: a global on the left, the right computed (made
+        // first): the bank named by the global (NOBNKFIRST; gold probe pa93
+        // ag93_k k1, k4, k5, k7-k12))
+        if self.m.far_data && self.level() == 0 && !self.f16 && std::env::var("NOBNKFIRST").is_err() && !is_cmp(op) && !matches!(op, BinOp::LAnd | BinOp::LOr) && !whole.ty.is_float() && !has_call(b) && !calls_helper(b) && self.mem_operand(strip_casts(b)).is_none() && const_of(b).is_none()
+            // (not the right read through a pointer (gold ptrgen 99029 f0
+            // `g -= *gqu`: the pointer's bank))
+            // (a read through one inside a computed right: named by the
+            // global still (gold probe pa93 ag93_j j2, j3))
+            && !matches!(strip_casts(b).kind, ExprKind::Deref(_) | ExprKind::Member(..))
+        {
+            let pend = self.out.iter().rev().take_while(|l| matches!(l, Line::Dbg(_))).any(|l| matches!(l, Line::Dbg(d) if d.starts_with("\u{0}bnkn ")));
+            if pend {
+            } else if let ExprKind::Var(v) = &strip_casts(a).kind {
+                if !v.borrow().name.starts_with('.') && v.borrow().ty.q & (Q_VOLATILE | Q_IO) == 0 {
+                    if let Some(Mem::Sym(n, _, _)) = self.mem_operand(strip_casts(a)) {
+                        self.out.push(Line::Dbg(format!("\u{0}bnkn {}", n)));
+                    }
+                }
+            } else if let Some(n) = self.bnk_name(a, true) {
+                self.out.push(Line::Dbg(format!("\u{0}bnkn {}", n)));
+            }
+        } else if self.m.far_data && self.level() == 0 && !self.f16 && !whole.ty.is_float() && !has_call(b) {
+            // (a shift by a computed count, the count made first: the bank
+            // named by the shifted global (NOBNKSHV; gold probe pa93 ag93_n
+            // n2, n13); a long helper's right operand read first: named by
+            // the left, converted too (NOBNKHLP; n11))
+            let shv = matches!(op, BinOp::Shl | BinOp::Shr) && const_of(b).is_none() && std::env::var("NOBNKSHV").is_err();
+            let hlp = matches!(op, BinOp::Mul | BinOp::Div | BinOp::Mod) && whole.ty.size(&self.m) == 4 && calls_helper(whole) && !calls_helper(a) && !calls_helper(b)
+                && std::env::var("NOBNKHLP").is_err() && { let mut y = b; while let ExprKind::Cast(z, _) = &y.kind { if !z.ty.is_integer() { break; } y = z; } self.mem_operand(y).is_some() };
+            // (not over a hint just given, by the operation holding it)
+            let pend = self.out.iter().rev().take_while(|l| matches!(l, Line::Dbg(_))).any(|l| matches!(l, Line::Dbg(d) if d.starts_with("\u{0}bnkn ")));
+            if (shv || hlp) && !pend {
+                if let Some(n) = self.bnk_name(a, false) {
+                    self.out.push(Line::Dbg(format!("\u{0}bnkn {}", n)));
+                }
+            }
+        }
         // (-O 0: the low byte of a word in memory, `x & 255`, is loaded as a
         // byte variable is: no register for it beside a computed side
         // (NOAND255B; gold probe o0a))
@@ -28868,13 +28945,45 @@ impl<'a> Gen<'a> {
                     while let ExprKind::Cast(x, _) = &sa.kind {
                         sa = x;
                     }
-                    let o0c = o0c || self.rt == 0 && std::env::var("NODIVLF").is_err() && !ty.is_float() && !a.ty.is_float() && const_of(a).is_none() && self.mem_operand(sa).is_none()
+                    // (so too a helper made first with RW0 held: RL3 (NOHXDIVL3;
+                    // gold probe pa93 ag93_v v3))
+                    let hx3 = hxord::hoisting() && self.taken_mask & 0x03 != 0 && self.taken_mask & 0xC0 == 0 && std::env::var("NOHXDIVL3").is_err();
+                    // (far data, the dividend read through a far pointer
+                    // variable, the divisor a constant: the pointer first, in
+                    // RW7, its bank set, then the divisor (NOHXDIVP7; gold
+                    // probe pa93 ag93_g g1))
+                    if hx3 && self.m.far_data && std::env::var("NOHXDIVP7").is_err() && const_of(b).is_some() && sa.ty.size(&self.m) == 4 && sa.ty.q & (Q_VOLATILE | Q_IO) == 0 && !sa.ty.is_float() {
+                        if let ExprKind::Deref(p) = &sa.kind {
+                            if matches!(&p.kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.')) && p.ty.is_far_ptr(&self.m) && self.mem_operand(p).is_some() {
+                                self.ev(p);
+                                self.use_reg(6);
+                                self.use_reg(7);
+                                self.emit("MOVW", "RW7, A");
+                                self.emit0("SWAPW");
+                                self.emit("MOV", "ADB, A");
+                                self.ev(b);
+                                self.emit("MOVL", "RL2, A");
+                                self.load_mem(&Mem::Adb(7, 0), &sa.ty);
+                                let h = match (op, ty.is_signed()) {
+                                    (BinOp::Div, true) => "DIVL",
+                                    (BinOp::Div, false) => "DIVUL",
+                                    (_, true) => "MODL",
+                                    (_, false) => "MODUL",
+                                };
+                                self.helper(h);
+                                let c = self.call_op();
+                                self.emit(c, h);
+                                return;
+                            }
+                        }
+                    }
+                    let o0c = o0c || (self.rt == 0 || hx3) && std::env::var("NODIVLF").is_err() && !ty.is_float() && !a.ty.is_float() && const_of(a).is_none() && self.mem_operand(sa).is_none()
                         && !has_call(b) && !calls_helper(b) && !has_call(a)
                         && (self.m.far_data || !matches!(sa.kind, ExprKind::Deref(_) | ExprKind::Member(..)));
                     if calls_helper(a) || self.rt == 0 && touches_rl2(a) || o0c {
                         // a dividend that calls a helper: first, kept in RL0
                         // (RL3 when RW0 is taken)
-                        let (lr, r0) = if self.rt == 0 { (0, 0) } else { (3, 6) };
+                        let (lr, r0) = if self.rt == 0 && !hx3 { (0, 0) } else { (3, 6) };
                         let pd0 = std::mem::replace(&mut self.pdiff_div, pdiff);
                         self.ev(a);
                         self.pdiff_div = pd0;
@@ -30014,6 +30123,29 @@ impl<'a> Gen<'a> {
                         // (-O 0, a long in the frame less a computed value:
                         // the value first, kept in RL0 (NOLSUBR; rtl ftell
                         // `p - stream->rs`))
+                        // (a global variable too, the value reading nothing
+                        // through an address in far data (NOGLSUBR; gold probe
+                        // pa93 ag93_j j5, j6, near j1))
+                        let gsub = op == BinOp::Sub && self.level() == 0 && self.cfg.level() == 0 && std::env::var("NOGLSUBR").is_err() && !self.f16
+                            && matches!(&strip_casts(a).kind, ExprKind::Var(v) if !v.borrow().name.starts_with('.') && v.borrow().ty.q & (Q_VOLATILE | Q_IO) == 0)
+                            && matches!(self.mem_operand(strip_casts(a)), Some(Mem::Sym(..)))
+                            && !has_call(b) && !calls_helper(b)
+                            && { let mut q = true; crate::ast::walk_expr(b, &mut |e| match &e.kind {
+                                ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) | ExprKind::Builtin(..) | ExprKind::Cond(..) | ExprKind::Comma(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) => q = false,
+                                _ => if e.ty.q & (Q_VOLATILE | crate::ast::Q_IO) != 0 || e.ty.is_float() { q = false; },
+                            }); q }
+                            && (!self.m.far_data || !reads_ptr(b) && { let mut q = true; crate::ast::walk_expr(b, &mut |e| if matches!(e.kind, ExprKind::Deref(_) | ExprKind::Member(..)) && self.mem_operand(e).is_none() { q = false; }); q });
+                        if gsub && strip_casts(a).ty.size(&self.m) == 4 {
+                            if let Some(ma) = self.mem_operand(strip_casts(a)) {
+                                self.ev(b);
+                                self.use_reg(0);
+                                self.use_reg(1);
+                                self.emit("MOVL", "RL0, A");
+                                self.emit("MOVL", &format!("A, {}", ma.fmt()));
+                                self.emit("SUBL", "A, RL0");
+                                return;
+                            }
+                        }
                         if op == BinOp::Sub && self.level() == 0 && strip_casts(a).ty.size(&self.m) == 4 && std::env::var("NOLSUBR").is_err() {
                             if let Some(ma @ Mem::Frame(_)) = self.mem_operand(strip_casts(a)) {
                                 self.ev(b);
@@ -30076,6 +30208,24 @@ impl<'a> Gen<'a> {
                                 && std::ptr::eq(strip_casts(b), b) && b.ty.size(&self.m) == 4 && b.ty.is_integer() && !b.ty.is_ptr()
                                 && matches!(b.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) | ExprKind::Un(UnOp::Neg | UnOp::Not, _))
                                 && quiet(b) && !calls_helper(b) && !needs_r0(b);
+                            // (-O 0: a product by a constant on the right too
+                            // (NOWLRMUL), or another narrower value widened
+                            // (NOWLRCAST) (gold probe pa93 ag93_q2 w1-w4,
+                            // ag93_q q10))
+                            let mut sb = b;
+                            while let ExprKind::Cast(x, _) = &sb.kind { if !x.ty.is_integer() || x.ty.is_ptr() { break; } sb = x; }
+                            // (the left a product by 1 too (gold w1))
+                            let (a1, sa) = match &a.kind { ExprKind::Bin(BinOp::Mul, x, k) if const_of(k) == Some(1) && std::env::var("NOWLRMUL").is_err() => {
+                                let mut y: &Expr = x; while let ExprKind::Cast(z, _) = &y.kind { if !z.ty.is_integer() || z.ty.is_ptr() { break; } y = z; } (&**x, y) }
+                                _ => (a, sa) };
+                            let wlr = wlr || self.level() == 0 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)
+                                && !std::ptr::eq(sa, a1) && a.ty.size(&self.m) == 4 && sa.ty.size(&self.m) < 4 && sa.ty.is_integer() && !sa.ty.is_ptr()
+                                && matches!(sa.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_)) && self.mem_operand(sa).is_some() && quiet(a)
+                                && b.ty.size(&self.m) == 4 && b.ty.is_integer() && !b.ty.is_ptr() && quiet(b) && !calls_helper(b)
+                                // (not an index scaled for an address (mod
+                                // audio_set_tone: the column first))
+                                && (std::env::var("NOWLRMUL").is_err() && std::ptr::eq(strip_casts(b), b) && matches!(&b.kind, ExprKind::Bin(BinOp::Mul, x, k) if const_of(k).is_some() && k.ty.tdef.as_deref() != Some("$scale") && { let mut y: &Expr = x; while let ExprKind::Cast(z, _) = &y.kind { if !z.ty.is_integer() || z.ty.is_ptr() { break; } y = z; } matches!(y.kind, ExprKind::Var(_) | ExprKind::Member(..)) && y.ty.size(&self.m) < 4 && self.mem_operand(y).is_some() })
+                                    || std::env::var("NOWLRCAST").is_err() && !std::ptr::eq(sb, b) && sb.ty.size(&self.m) < 4 && sb.ty.is_integer() && !sb.ty.is_ptr() && matches!(sb.kind, ExprKind::Var(_) | ExprKind::Member(..) | ExprKind::Deref(_)) && self.mem_operand(sb).is_some());
                             if wlr {
                                 self.ev(b);
                                 self.use_reg(0);
@@ -32886,6 +33036,43 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
     }
 
     fn assign(&mut self, op: Option<BinOp>, l: &Expr, r: &Expr, want: bool) {
+        // (-O 0, near data: the helpers of the address and the value first
+        // (NOHXSTORE; gold probe pa93 ag93_v))
+        if op.is_none() && !want && self.level() == 0 && self.hx_store(l, r, &l.ty.unqual()) {
+            return;
+        }
+        // (far data, -O 0: `g op= v`, v computed: the bank named by g
+        // (NOBNKCOMP; gold probe pa93 ag93_n n3, n4))
+        if op.is_some() && self.level() == 0 && self.m.far_data && !self.f16 && std::env::var("NOBNKCOMP").is_err() && !has_call(r) && const_of(r).is_none() && self.mem_operand(strip_casts(r)).is_none()
+            && !matches!(hxord::peel_int(r).kind, ExprKind::Deref(_) | ExprKind::Member(..)) && !l.ty.is_float() && !r.ty.is_float()
+        {
+            if let Some(n) = self.bnk_name(l, false) {
+                self.out.push(Line::Dbg(format!("\u{0}bnkn {}", n)));
+            }
+        }
+        // (far data, an element at a scaled index, the value more than one
+        // long helper: the helper first (NOFXHROW; gold probe pa93 ag93_g g1))
+        if op.is_none() && !want && self.level() == 0 && self.m.far_data && std::env::var("NOFXHROW").is_err() && std::env::var("NOFXHROW2").is_err() && self.far_helper_row(l, r, &l.ty.unqual()) {
+            return;
+        }
+        // (-O 0: a ?: inside the value: the address spilled first (NOCSPADDR;
+        // gold probe pa93 ag93_c))
+        if op.is_none() && !want && self.level() == 0 && CAS_SKIP.with(|c| c.get()) != r as *const Expr {
+            if let Some(end) = CASLOT.with(|c| c.borrow().get(&(r as *const Expr)).copied()) {
+                if self.cas_store(l, r) {
+                    return;
+                }
+                // (not so after all: made as before, the slots passed over)
+                let n = cond_addr_spill(l, r).map_or(0, |x| x.1);
+                let sv = CAS_SKIP.with(|c| c.replace(r as *const Expr));
+                self.assign(op, l, r, want);
+                CAS_SKIP.with(|c| c.set(sv));
+                if let Some(f) = self.f.as_mut() {
+                    f.temp_next = f.temp_next.max(end + n);
+                }
+                return;
+            }
+        }
         // (a parameter's kept test read, its value wanted: loaded through A
         // as gold has it, not direct (NOIFPKEEP; gold probe pa85 ag85_q c7))
         if want && op.is_none() && matches!(&l.kind, ExprKind::Var(v) if &*v.borrow().name == ".pk") && std::env::var("NOIFPKEEP").is_err() {
@@ -37802,7 +37989,20 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             // aside in RL0 first, the value kept in RL3
                             // (NOFARIXH; gold probe l21_fixh))
                             if std::env::var("NOFARIXH").is_err() {
-                                if let Some((sym, dd, sh)) = self.far_dst_index(l) {
+                                // (an index taking a helper too, the value one
+                                // alone: made first all the same, CALLP MODW
+                                // before the value's helper (NOFDIXHLP; gold
+                                // probe pa93 ag93_f f2))
+                                let bare = matches!(&sr.kind, ExprKind::Bin(BinOp::Div | BinOp::Mod | BinOp::Mul, x, y) if !calls_helper(x) && !calls_helper(y));
+                                let hlp = bare && self.level() == 0 && std::env::var("NOFDIXHLP").is_err();
+                                // (-O 0, the value more than its helper: the helper
+                                // made first into RL3, the address into RL0, the
+                                // rest, the store from RL2 (NOFXHROW; gold probe
+                                // pa93 ag93_g g1, g6))
+                                if !bare && self.level() == 0 && std::env::var("NOFXHROW").is_err() && self.far_helper_row(l, r, &ty) {
+                                    return;
+                                }
+                                if let Some((sym, dd, sh)) = self.far_dst_index_h(l, hlp) {
                                     let tm = self.taken_mask;
                                     self.taken_mask |= 0x03;
                                     self.rt = 4;
@@ -38166,8 +38366,15 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
                             }
                         }
                         let val = &self.out[n_val..ve];
+                        // (a far symbol read or written there too: its bank
+                        // load, placed later, sets ADB (NOADBSYM; wrong code
+                        // before: far data, `*lp = c ? (gl >> (gc & 15)) : 5L`
+                        // made the general way, the store in _gc's bank;
+                        // pq305 q.c, longgen 101665))
+                        let adb_sym = std::env::var("NOADBSYM").is_err();
                         let hazard = val.iter().any(|x| match x {
                             Line::Ins(o, a) => o.starts_with("CALL") || a == "ADB, A" || a.starts_with(&format!("{}, ", aw)) || a.starts_with(&format!("{}, ", al))
+                                || adb_sym && a.contains("ADB:_")
                                 || o.starts_with("XCH") && (a.contains(&aw) || a.contains(&al))
                                 || temp_l0 && toks(a).iter().any(|t| t.starts_with("VL") || t.starts_with("VW")),
                             _ => false,
@@ -48614,7 +48821,124 @@ fn fixc_case(e: &Expr) -> bool {
     c
 }
 
+thread_local! {
+    /// Planning the function's body (not a part of it again).
+    static PLAN_TOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// NOCSPADDR: the value planned, its first slot.
+    static CASLOT: std::cell::RefCell<HashMap<*const Expr, usize>> = std::cell::RefCell::new(HashMap::new());
+    /// NOCSPADDR: after this ?: made, these lines (the address again).
+    static CAS_HOOK: std::cell::RefCell<Option<(*const Expr, Vec<Line>)>> = const { std::cell::RefCell::new(None) };
+    /// NOCSPADDR: a value made as before.
+    static CAS_SKIP: std::cell::Cell<*const Expr> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// NOCSPADDR: where those lines were put.
+    static CAS_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// -O 0: `x op (a && b)`, x computed (not a variable, constant or ?:),
+/// plain: x spilled to a frame slot before the value's; the slot's size.
+pub(super) fn land_spill_left(op: BinOp, a: &Expr, b: &Expr) -> Option<u32> {
+    if crate::opt::OPT_LEVEL.with(|o| o.get()) != 0 || std::env::var("NOLANDSPL").is_ok() || is_cmp(op) || matches!(op, BinOp::LAnd | BinOp::LOr) {
+        return None;
+    }
+    let m = Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() };
+    let sb = hxord::peel_int(b);
+    if !matches!(sb.kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..)) || !a.ty.is_integer() || a.ty.is_ptr() || !b.ty.is_integer() || !matches!(a.ty.size(&m), 2 | 4) {
+        return None;
+    }
+    let sa = strip_casts(a);
+    if matches!(sa.kind, ExprKind::Var(_) | ExprKind::Const(_) | ExprKind::Member(_, _, _, None) | ExprKind::Cond(..)) {
+        return None;
+    }
+    let mut bad = false;
+    crate::ast::walk_expr(a, &mut |y| bad |= matches!(y.kind, ExprKind::Call(..) | ExprKind::Cond(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Comma(..) | ExprKind::Builtin(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Un(UnOp::LNot, _)) || matches!(&y.kind, ExprKind::Bin(o, ..) if is_cmp(*o)) || y.ty.is_float() || y.ty.q & (Q_VOLATILE | Q_IO) != 0);
+    if bad {
+        return None;
+    }
+    Some(a.ty.size(&m))
+}
+
+/// -O 0: `*p = v`, `p->m = v`, `g[i] = v` or `p[i] = v`, with a ?: inside
+/// v (v not the ?: itself): the pointer and the scaled index spilled first,
+/// in slots after the statement's ?: temporaries, the address made again
+/// after the last ?: (NOCSPADDR; gold probe pa93 ag93_c c1-c6, c10-c12).
+/// The kind (0 the pointer, 1 a global and the index, 2 the pointer and the
+/// index), the slot count and the last ?:.
+fn cond_addr_spill(l: &Expr, r: &Expr) -> Option<(u8, usize, *const Expr)> {
+    if crate::opt::OPT_LEVEL.with(|o| o.get()) != 0 || std::env::var("NOCSPADDR").is_ok() {
+        return None;
+    }
+    let m = Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() };
+    let sr = strip_casts(r);
+    if matches!(sr.kind, ExprKind::Cond(..)) || !matches!(l.ty.size(&m), 2 | 4) || !l.ty.is_integer() || l.ty.is_ptr() || l.ty.q & (Q_VOLATILE | Q_IO) != 0 || r.ty.size(&m) != l.ty.size(&m) || !r.ty.is_integer() || r.ty.is_ptr() {
+        return None;
+    }
+    // (the ?:s not nested, nothing else taking a temporary or calling)
+    let mut tops: Vec<*const Expr> = vec![];
+    let mut bad = false;
+    fn walk(e: &Expr, tops: &mut Vec<*const Expr>, bad: &mut bool, m: &Model) {
+        match &e.kind {
+            ExprKind::Cond(c, a, b) => {
+                let mut inner = false;
+                for x in [c, a, b] {
+                    crate::ast::walk_expr(x, &mut |y| inner |= matches!(y.kind, ExprKind::Cond(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Comma(..)));
+                }
+                if inner || e.ty.is_float() || !e.ty.is_integer() || e.ty.size(m) > 4 {
+                    *bad = true;
+                }
+                tops.push(e as *const Expr);
+            }
+            ExprKind::Call(..) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Comma(..) | ExprKind::Builtin(..) | ExprKind::Un(UnOp::LNot, _) => *bad = true,
+            ExprKind::Bin(o, a, b) => {
+                if is_cmp(*o) {
+                    *bad = true;
+                }
+                walk(a, tops, bad, m);
+                walk(b, tops, bad, m);
+            }
+            ExprKind::Cast(x, _) | ExprKind::Un(_, x) => walk(x, tops, bad, m),
+            _ => {
+                if e.ty.is_float() || e.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+                    *bad = true;
+                }
+            }
+        }
+    }
+    walk(r, &mut tops, &mut bad, &m);
+    if bad || tops.is_empty() {
+        return None;
+    }
+    let pvar = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.ty.is_ptr() && !vb.ty.is_array() && !vb.name.starts_with('.') && vb.ty.q & Q_VOLATILE == 0 });
+    let kind = match ptr_disp(l) {
+        Some((pb, d)) if pvar(pb) && (0..=127).contains(&d) && !matches!(l.kind, ExprKind::Member(_, _, _, Some(_))) => 0,
+        _ => {
+            let ExprKind::Deref(p) = &l.kind else { return None };
+            let ExprKind::Bin(BinOp::Add, base, idx) = &p.kind else { return None };
+            if const_of(idx).is_some() || idx.ty.size(&m) != p.ty.size(&m) || has_call(idx) {
+                return None;
+            }
+            let mut st = false;
+            crate::ast::walk_expr(idx, &mut |z| st |= matches!(z.kind, ExprKind::IncDec(..) | ExprKind::Assign(..) | ExprKind::Cond(..) | ExprKind::Call(..)) || z.ty.q & Q_VOLATILE != 0);
+            if st {
+                return None;
+            }
+            match &strip_casts(base).kind {
+                ExprKind::Addr(x) if matches!(&x.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.global || vb.storage == Storage::Static }) => 1,
+                _ if pvar(base) => 2,
+                _ => return None,
+            }
+        }
+    };
+    Some((kind, if kind == 2 { 2 } else { 1 }, *tops.last().unwrap()))
+}
+
 fn cond_temps(body: &Stmt) -> Vec<u32> {
+    let top = PLAN_TOP.with(|t| t.replace(false));
+    let v = cond_temps_in(body, top);
+    PLAN_TOP.with(|t| t.set(top));
+    v
+}
+
+fn cond_temps_in(body: &Stmt, top: bool) -> Vec<u32> {
     let m = Model { far_data: FAR_DATA.load(std::sync::atomic::Ordering::Relaxed), ..Model::default() };
     let mut v = vec![];
     // && / || in a condition (else a value, which needs a temporary)
@@ -48687,11 +49011,30 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
     // (where each temporary's need was found, for the label numbers)
     let mut marks: Vec<(*const Expr, usize)> = vec![];
     let mut last: (*const Expr, usize) = (std::ptr::null(), 0);
+    // (NOCSPADDR: the last ?: of a value, its value, the slots' sizes)
+    let mut cas_pend: Vec<(*const Expr, *const Expr, u32, usize)> = vec![];
+    let psz = if m.far_data { 4 } else { 2 };
     crate::ast::walk_stmt(body, &mut |e| {
         if v.len() > last.1 {
             marks.push((last.0, v.len()));
         }
         last = (e as *const Expr, v.len());
+        if top {
+            if let ExprKind::Assign(None, l, r) = &e.kind {
+                if let Some((_, n, lc)) = cond_addr_spill(l, r) {
+                    cas_pend.push((lc, r.as_ref() as *const Expr, psz, n));
+                }
+            }
+        }
+        let cas_at = |v: &mut Vec<u32>, x: *const Expr, cas_pend: &mut Vec<(*const Expr, *const Expr, u32, usize)>| {
+            if let Some(i) = cas_pend.iter().position(|(c, ..)| *c == x) {
+                let (_, rp, sz, n) = cas_pend.remove(i);
+                CASLOT.with(|c| c.borrow_mut().insert(rp, v.len()));
+                for _ in 0..n {
+                    v.push(sz);
+                }
+            }
+        };
         if inside.contains(&(e as *const Expr)) {} else { match &e.kind {
         ExprKind::Call(_, args) if carg_spills(args, &m).is_some() => {
             let (ci, sp) = carg_spills(args, &m).unwrap();
@@ -48813,6 +49156,12 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
         ExprKind::Bin(op, a, b) if float::cond_spill_left_f(*op, a, b).is_some() => {
             spill.push((float::cond_spill_left_f(*op, a, b).unwrap() as *const Expr, 2));
         }
+        // (-O 0: a computed left side spilled about a && / || value on the
+        // right, its slot after the value's (NOLANDSPL; gold probe pa93
+        // ag93_s s1, s5, s6))
+        ExprKind::Bin(op, a, b) if land_spill_left(*op, a, b).is_some() => {
+            spill.push((hxord::peel_int(b) as *const Expr, land_spill_left(*op, a, b).unwrap()));
+        }
         ExprKind::Bin(op, a, b) if !matches!(op, BinOp::LAnd | BinOp::LOr) && cond_spill_left(a, b).is_some() => {
             spill.push((cond_shl(b).unwrap_or(strip_casts(b)) as *const Expr, cond_spill_left(a, b).unwrap()));
             *bin_n.borrow_mut().entry(cond_shl(b).unwrap_or(strip_casts(b)) as *const Expr).or_insert(0) += 1;
@@ -48831,6 +49180,7 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
                     mine.reverse();
                 }
                 v.extend(mine);
+                cas_at(&mut v, x.as_ref() as *const Expr, &mut cas_pend);
             }
         }
         ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) if !conds.contains(&(e as *const Expr)) => {
@@ -48854,6 +49204,7 @@ fn cond_temps(body: &Stmt) -> Vec<u32> {
                     mine.reverse();
                 }
                 v.extend(mine);
+                cas_at(&mut v, e as *const Expr, &mut cas_pend);
             }
         }
         _ => {}

@@ -569,6 +569,9 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         // far data))
         let left = failed(&asm);
         if !left.is_empty() && std::env::var("NOSIMPLE").is_err() {
+            if std::env::var_os("DBGPLAINFN").is_some() {
+                for n in &left { eprintln!("SIMPLEFN {} {}", display, n); }
+            }
             hold.extend(left.iter().cloned());
             let plain = plain.union(&left).cloned().collect();
             simple::FNS.with(|f| *f.borrow_mut() = left);

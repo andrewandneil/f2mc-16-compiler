@@ -9032,3 +9032,95 @@ got wrong:
   into it (a7549 f4, `MOVW RW5, RW2` over the address in RW5).
 Ext and mod are unchanged at every level, with nothing lost; the corpus
 is unchanged.
+
+## Agent 93: -O 0 helper order, ?: and &&/|| values as operands, far element stores and left operands, bank names (2027-01-01, probes pa93 ag93_*)
+
+Matching gold at -O 0 (new code in src/hxord.rs unless said):
+- word helper calls (signed `%`, `/`) in an expression are all made first,
+  in order, each kept in a register (RW0, RW1 while free, then the last in
+  RW4, the others from RW7 down; longs RL0, else the last in RL2, the
+  others in RL3), then the rest reads them (NOHXORD; ag93_b, ag93_d,
+  ag93_e). One helper alone that the plain order makes first anyway (the
+  same lines up to its call): the plain way, nothing kept (NOHXPLAIN1;
+  `rp[2 - 1 - k % 2]`: CALLP MODW; MOVN A, #1; SUBW A; NEGW A). A near `*addr = val` statement makes the address's helpers,
+  then the value's, the address, then the rest (NOHXSTORE; ag93_v); a
+  computed dividend there with RW0 held goes in RL3 (NOHXDIVL3).
+- a ?: operand (the other a variable or constant) is made into its
+  temporary first and then used as a local variable would be (NOCTOPND;
+  ag93_t, ag93_u). A && / || value likewise, a computed left operand
+  spilled to a frame slot planned after the value's (NOLANDOPND,
+  NOLANDSPL; ag93_s, agent 91's lead).
+- `*p = v`, `p->m = v`, `g[i] = v`, `p[i] = v` with a ?: inside v (not v
+  itself): the pointer and the scaled index go to frame slots planned
+  after the statement's ?: temporaries, the address is made again after
+  the last ?: (NOCSPADDR in codegen.rs; ag93_c c1-c3, c5, c6, c10-c12,
+  ag93_a; agent 91's lead 1). Two ?:s with a spilled left (c4, a3) are
+  left open.
+- far data, a long element store whose value is more than one long
+  helper: the helper first into RL3, the address into RL0, the rest, the
+  store through RL2 and ADB from RW1 (NOFXHROW, NOFXHROW2; ag93_g). With
+  RW0 held and the dividend read through a far pointer variable: the
+  pointer in RW7 first, its bank set, then the divisor (NOHXDIVP7). A bare
+  helper value keeps the index made first even when it calls a helper
+  (NOFDIXHLP in faraddr.rs; ag93_f).
+- far data, a long global `op` a value read through a far pointer
+  (`g + *p`, `g ^ (*p | 3)`, `b + sp->y`): the global first in RL0
+  (NOFLLEFTP, NOFLLEFTM; ag93_j, ag93_h h1, ag93_n n16); `g op a[i]`
+  with a computed index: the index in RL0, the global in RL3, the address
+  in RW0 and ADB (NOFLLEFTE; ag93_j j7-j9). These were refused before and
+  made the last-resort way.
+- a long global less a computed value: the value first, in RL0 (as for a
+  frame long; not in far data when the value reads through an address)
+  (NOGLSUBR in codegen.rs; ag93_j j5, j6).
+- a narrower value widened on the left, a long product by a constant or
+  another widened value on the right: the right first (NOWLRMUL,
+  NOWLRCAST in codegen.rs; ag93_q2, ag93_q q10); not an index scaled for
+  an address (the column first there; mod audio).
+- far data bank names: a global on the left of a computed right names the
+  bank (NOBNKFIRST; ag93_k), a member of one too (NOBNKMEMB); a variable
+  shift's shifted global (NOBNKSHV; ag93_n n2, n13); a long helper's left
+  when its right is read first (NOBNKHLP; n11); `g op= v` names g
+  (NOBNKCOMP; n3, n4). A hint already given is not replaced. Gold seems to
+  name the bank by the first global in source order among those read
+  before the next bank change; these rules cover the cases seen.
+
+Wrong code fixed (found by the whole-program checks and by the coordinator):
+- -O 1 and up, far data, finalisation: a word of a pair read after a
+  branch join was taken as the word's own, not the pair's, and moved with
+  the word (`lp` in RL0, `*lp = c ? x : y` stored through RW0 after the
+  ?:'s join; the store went to ADB:@RW7, an earlier pointer's low word,
+  so the wrong element was written). The word's owner is now followed
+  over branches (a label takes the join of its fall-through and every
+  branch to it); a read where the paths disagree is refused and the
+  function made again (NOHALFJOIN in opt.rs finalize_regs; longgen
+  101665, pq305 q.c, added to the csh set as csh80 and csh81).
+- far data, a store through ADB made the general way (the address and
+  its bank first): a far symbol read in the value (its bank load placed
+  later) now counts as setting ADB, so the value is made first and the
+  address after it (NOADBSYM; with NOFARLCOMP the store of
+  `*lp = c ? (gl >> (gc & 15)) : 5L` went to _gc's bank). Probes pa93
+  ag93_fb, ag93_fbm, ag93_fc (?:, &&, ||; longs, words, bytes; pointer
+  arguments, globals, elements, members, compound stores), all models
+  and levels, right; none of the whole-program sets has an ADB:@RWn
+  access after a bank symbol's load in far data (pa93 adbscan.py).
+- -O 0 (my own rules): the helper-first order (NOHXORD, NOHXSTORE) no
+  longer runs with a table address pending after a helper call
+  (byte_call_store), and a failed try puts that back (csh27-29
+  `buf[j] = (unsigned char)('a' + j % 5)` lost the address); the
+  address made again after a ?: (NOCSPADDR) is refused when the value
+  keeps a register it uses over the ?: (mg m12 `p->u = (short)(head->v &
+  (c ? x : y))` read p for head->v).
+
+Measured on 40 longgen (L, 192 functions a model and level) and 40 mixed
+generated programs (G; 371 at -O 0, 351 at -O 1), exact functions, base ->
+now: L SMALL/MEDIUM -O 0 32 -> 42, -O 1 18 -> 19; L COMPACT/LARGE -O 0 23
+-> 35, -O 1 16 -> 22; G SMALL/MEDIUM -O 0 146 -> 168, -O 1 59 -> 59; G
+COMPACT/LARGE -O 0 114 -> 115, -O 1 43 -> 43. Last-resort fallbacks
+(SIMPLEFN): L COMPACT/LARGE -O 0 25 -> 16, -O 1 24 -> 15; L SMALL/MEDIUM
+-O 0 13 -> 11, -O 1 7 -> 6; G unchanged (22/19/13/47/44/39).
+Open (far data, -O 0): element stores whose value reads other elements at
+computed indices (gold makes every index first, RL0, RL2, RL3, then each
+address; ag93_r, ag93_r2 x5, x7), chained element stores (x2, x3: the
+symbol added after the value), `la[i] += b` (ag93_n n9), bank loads after
+a && value's zeroing (ag93_s s4), struct arrays of odd element size with
+long helper indices (ag93_p p4).

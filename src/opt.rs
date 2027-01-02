@@ -20107,25 +20107,62 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // (whose value the word holds: the pair's, its own, unknown)
             let mut st = 0u8;
             let mut bad = false;
-            for (i, ln) in body.iter().enumerate() {
-                match ln {
-                    Line::Label(_) | Line::Br(..) => st = 0,
-                    Line::Ins(o, a) => {
-                        if fixed[i] { continue; }
-                        let ts = reg_tokens(a);
-                        let has_r = ts.iter().any(|t| t.2 == r);
-                        let has_l = ts.iter().any(|t| t.2 == l);
-                        if ts.iter().any(|t| matches!(t.2, Reg::B(_))) && (has_r || has_l) { bad = true; }
-                        let wn = reg_name(r);
-                        let ln_ = reg_name(l);
-                        let w_alone = has_r && (a.starts_with(&format!("{}, ", wn)) || a == &wn || o.starts_with("XCH") || o.starts_with("POP"));
-                        let l_write = has_l && a.starts_with(&format!("{}, ", ln_)) && o.starts_with("MOV");
-                        if has_r && !w_alone && st == 1 { owned.insert(i); }
-                        if has_r && st == 1 && w_alone { st = 2; }
-                        if l_write { st = 1; } else if w_alone { st = 2; } else if has_l && st != 1 { st = 0; }
+            // (the state carried over branches: a label's the join of its
+            // fall-through and of every branch to it, 3 when they differ; a
+            // read there then refused (NOHALFJOIN; wrong code before: far
+            // data -O 1, `lp` in RL0, `*lp = c ? x : y` stored through
+            // RW0 after the ?:'s join, that read moved with the word to
+            // RW7, the earlier pointer's; longgen 101665, pq305 q.c))
+            let join_on = std::env::var("NOHALFJOIN").is_err();
+            let jn = |a: u8, b: u8| -> u8 { if a == 0 { b } else if b == 0 || a == b { a } else { 3 } };
+            let mut labst: std::collections::HashMap<String, u8> = Default::default();
+            let mut mixed = false;
+            for _pass in 0..(if join_on { 4 } else { 1 }) {
+                owned.clear();
+                bad = false;
+                mixed = false;
+                st = 0;
+                let mut live = true;
+                let mut next: std::collections::HashMap<String, u8> = Default::default();
+                for (i, ln) in body.iter().enumerate() {
+                    match ln {
+                        Line::Label(n) if join_on => {
+                            let inc = labst.get(n).copied().unwrap_or(0);
+                            st = if live { jn(st, inc) } else { inc };
+                            live = true;
+                        }
+                        Line::Br(o, _, t) if join_on => {
+                            let e = next.entry(t.clone()).or_insert(0);
+                            *e = jn(*e, st);
+                            if matches!(o.as_str(), "BRA" | "JMP" | "JMPP") { live = false; }
+                        }
+                        Line::Label(_) | Line::Br(..) => st = 0,
+                        Line::Ins(o, a) => {
+                            if matches!(o.as_str(), "RET" | "RETP" | "RETI" | "JMP" | "JMPP") { live = false; }
+                            if fixed[i] { continue; }
+                            let ts = reg_tokens(a);
+                            let has_r = ts.iter().any(|t| t.2 == r);
+                            let has_l = ts.iter().any(|t| t.2 == l);
+                            if ts.iter().any(|t| matches!(t.2, Reg::B(_))) && (has_r || has_l) { bad = true; }
+                            let wn = reg_name(r);
+                            let ln_ = reg_name(l);
+                            let w_alone = has_r && (a.starts_with(&format!("{}, ", wn)) || a == &wn || o.starts_with("XCH") || o.starts_with("POP"));
+                            let l_write = has_l && a.starts_with(&format!("{}, ", ln_)) && o.starts_with("MOV");
+                            if has_r && !w_alone && st == 1 { owned.insert(i); }
+                            if has_r && !w_alone && st == 3 { mixed = true; }
+                            if has_r && (st == 1 || st == 3) && w_alone { st = 2; }
+                            if l_write { st = 1; } else if w_alone { st = 2; } else if has_l && st != 1 { st = 0; }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                if next == labst { break; }
+                labst = next;
+            }
+            if mixed {
+                let i = body.iter().position(|l| matches!(l, Line::Ins(..))).unwrap_or(0);
+                body.insert(i, Line::Ins("???".into(), "a pair's half read where its value may be the word's own".into()));
+                return finish_clash(body, vars);
             }
             // (only when the word is also its own somewhere: else NOPAIRHALF's)
             let own_too = body.iter().enumerate().any(|(i, ln)| !fixed[i] && !owned.contains(&i) && matches!(ln, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == r)));
