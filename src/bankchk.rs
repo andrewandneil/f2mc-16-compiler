@@ -1026,6 +1026,22 @@ fn live_over(v: &[Line]) -> Option<(usize, u8)> {
         })
         .collect();
     let at: HashMap<&str, usize> = v.iter().enumerate().filter_map(|(i, l)| if let Line::Label(x) = l { Some((x.as_str(), i)) } else { None }).collect();
+    // (a switch's `JMP @A` through the table after it: on to each case's
+    // label, not out of the function (NOOVJMPTAB; a value in RW4/RW5 over
+    // a call before the switch, read in its cases, was not seen live)
+    let tabs: HashMap<usize, Vec<usize>> = if std::env::var("NOOVJMPTAB").is_err() {
+        v.iter().enumerate().filter(|(_, l)| matches!(l, Line::Ins(o, a) if o == "JMP" && a == "@A")).map(|(i, _)| {
+            let mut t = vec![];
+            for l in v[i + 1..].iter().skip_while(|l| matches!(l, Line::Label(_) | Line::Dbg(_))) {
+                match l {
+                    Line::Ins(o, a) if o == ".DATA.H" => if let Some(&k) = at.get(a.as_str()) { t.push(k) },
+                    Line::Dbg(_) => {}
+                    _ => break,
+                }
+            }
+            (i, t)
+        }).collect()
+    } else { Default::default() };
     let mut live = vec![0u8; v.len() + 1];
     loop {
         let mut ch = false;
@@ -1038,6 +1054,7 @@ fn live_over(v: &[Line]) -> Option<(usize, u8)> {
                     }
                     out |= at.get(l.as_str()).map_or(0, |&k| live[k]);
                 }
+                Line::Ins(o, _) if o == "JMP" && tabs.contains_key(&i) => out = tabs[&i].iter().fold(0, |m, &k| m | live[k]),
                 Line::Ins(o, _) if matches!(o.as_str(), "RET" | "RETP" | "RETI" | "JMP" | "JMPP") => out = 0,
                 _ => {}
             }

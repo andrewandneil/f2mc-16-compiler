@@ -9577,3 +9577,288 @@ Open:
   (NOAWBF keeps brk_first off).
 - ag103_p p19 (`if (a || b) continue;` after a leading break) and do-while
   continues at -O 3 (ag103_w w6) differ in code, not numbering.
+
+### Agent 106: calls and reads the flow did not see; unrolled-loop bounds (2027-01-02, probes pa106 ag106_*, csh83)
+Every place deciding "leaf" or "no call over this range" was checked. The
+allocator's ~95 readers (across_call, the leaf tests, NOX45CALL,
+NOINCALL45, NOLLEAFRL3 and the rest) all read the flow's `call`, `uses`
+and `live_out`, so the flow is the one place to mend. Codegen's `fn_leaf`
+counts user calls only, but guards only statement-local RW4 temporaries,
+which check_rl2, bankchk's over_call and ALLOCCHK catch. NOUCLEAF and
+NOCALLEDLATE rank only. `.uc` trip counts sit in the tree and are seen.
+What the flow missed, and the rules:
+- NOUXFLOW: -O 4 and -K SPEED kept products (`.ux = x * k`, set at the top
+  of the first copy out of the tree, UNR_SETS) get a flow node of their own
+  ahead of the body, with their reads, sets and MULL/MULUL calls. WRONG CODE
+  before: a local read only by such a set (`iw * 5`) was taken for dead and
+  its register handed to the inner counter (csh83 u10); two long products of
+  one copy were never set and both got RL0 (csh83 u12). About 30 of 200
+  ag106gen programs were wrong in every model at -O 4 and -K SPEED, and so
+  was master.
+- NOUXLFRAME: a long `.ux` stays in the frame, as gold keeps it (mod kernel
+  key_read at -O 4 and -K SPEED, which was lost once its set was seen).
+- NOHLPPOW2: a signed long `/` or `%` by a power of two calls DIVL or MODL in
+  our code too, so helper_op now counts it as a call (csh83 u5, u6).
+- NOWPDSHIFT: a near pointer difference divided by 2, 4 or 8 at -O 1 and up
+  is ASRW, as gold does (it was DIVW); refs() now leaves it uncounted, as
+  NOPDIFFSH does for the far ASRL (csh83 u9).
+- NOOVJMPTAB: bankchk's live_over follows a `JMP @A` into the labels of its
+  `.DATA.H` table, where liveness used to stop (a checker gap; no failing
+  case was found).
+- NOUCTESTW: -O 3 and up, in a loop unrolled with a counted trip (`.uc`), a
+  test bound that the step leaves alone and the body reads is not weighed at
+  the test (the copies count `.uc`). i2c_Func.c LowDensSequentialRead and
+  HighDensSequentialRead get `data` before `numbytes` at -O 3. A bound read
+  only by the test is weighed as before (Uart.c puts).
+Gains: ext -O 3 659 -> 662. Other levels and mod are unchanged, with no
+losses. The corpus and library results are unchanged, file for file.
+Fallbacks over 200 mixed programs, 100 longgen and 200 ag106gen, in four
+models at five levels: HOLD/PLAIN 6345 -> 6313, SIMPLE 3099 unchanged
+(fewer finished-code catches now that the flow sees the MULLs).
+Left open:
+- WriteFlashBuff at -O 3 and up: a far pointer parameter's stand-in is
+  ranked ahead of a DWORD's heavier one, so RL0 goes to the pointer.
+- The i2c reads at -O 4 and -K SPEED: gold makes `numbytes - 1` in each copy.
+- csh83 u5 in COMPACT and LARGE at -K SIZE, -O 4 and -K SPEED falls back to
+  SIMPLE: a MODL result held in RL2 while DIVL needs RL2.
+- A long sum of many MULLs falls back to SIMPLE even at -O 0 (ag106_f g3).
+## Agent 108: an addressed local's row hoisted, reaching constants before a return, leading breaks (2027-01-02, probes pa108 ag108_*)
+
+Base c84049c. Rules, each with its flag:
+- NOLHXADDR: loop_hoist treats a read of an addressed plain integer local
+  (in the frame, not volatile) as a memory load, so an invariant row built
+  from it (`line * 40 + bus_row`) is hoisted, any call or store through a
+  pointer in the loop stopping it. Ext sdo.c writeNetworkDict (both copies).
+- NOLHRPS (-O 1, functions with calls): a hoisted row not across a call,
+  read once at loop depth 1 or more, goes before a parameter's stand-in
+  across a call weighing less than twice as much (ag108_m m1 yes at 19 vs
+  11, m2 no at 23 vs 11). A row read three times keeps the old order (mod
+  af_demote_freq, af_heard_reset).
+- NOLCDRCALL, NOLCDRRET, NOLCDRINC, NOCKNDEAD (with NOLCDEADRET): a store of
+  a call's value followed by a return is not counted as a write, so the
+  local's one constant store is propagated while both stores are kept
+  (ag103_d d4); `x = k; return x;` returns k, that store dropped, the
+  initialising store kept (d5); a dead `x++` before a return not reading x
+  goes (d7); a byte local left with no reads after NOCALLKEEPN's narrowing
+  is emitted as "A, 0" (ag108_n n7).
+- NOLCIFK (-O 1 up): an if-else one arm of which only returns while the
+  other sets a plain local to a constant once: that constant is read after
+  the if (up to its next store; not at all if a later store exists, t6),
+  the arm's store kept, two-constant tests decided (ag103_d d9 from 11
+  lines to 1, ag108_t t3-t5 exact).
+- NOLEADAW, NOLBRKLREC: a stepped loop with no test led by `if (c) break;`
+  numbers its break label after the if's labels, as with a test, and drops
+  the for line after the back jump when the body ends in an if or has a
+  continue (ag103_r r1, r3; ag108_s s1-s5, s7, s8 exact at -O 1, -K SIZE).
+Ext: -O 1 696 -> 698 (writeNetworkDict twice), other levels unchanged; no
+LOST; mod, corpus and the library match unchanged.
+Open:
+- ag103_d d9 and ag108_t t1, t7: one extra `._LINE` for a decided `if`
+  with no else (ours holds the line for the function's end); t2 (a true
+  test) numbers two labels fewer than gold.
+- ag103_c c8 / ag108_c c1-c4: an empty if-else after an if that returns:
+  gold gives it two labels and no line; ours one label and a line.
+- ag103_x x2, x4-x6, x8: gold keeps a member's value in RW1 across the `--`
+  and addresses the row through `DTB:@RW2+sym`, expanding `--` as load, add,
+  store; not attempted.
+- ag108_k k7-k12: the `&line` address temporary gets RW0 in ours, RW7 in
+  gold.
+- csh83 at -O 4 (u10) is wrong in every model on the base binary too
+  (agent 106's file, not touched here).
+
+## Agent 107: a step's old value after the others, continue targets, io bytes shifted, no pointer copy at -O 4 (probes pa107 ag107_*)
+
+- NOPILAST (opt.rs allocate_w0): a step's old value `~pi` (`t[i++] = v`,
+  cse_postidx) kept over no call, in a function with calls, is ranked
+  after all the others and takes RW0, RW1, RW4, RW5, RW2 in that order,
+  none that a named local holds anywhere, live there or not. So RW1 when
+  only `i` holds a register (ag107_d v1, ag107_c u2, ag107_e w5), RW4
+  when RW1 is a named local's even though RW2 is free (ag107_c u1, u3,
+  u4, ag107_e w4, ag107_b t6; ext uart.c receive_line_echo). A byte
+  call's widened value a named word only copies (NOBCVAN's) is no named
+  local's (w5). Not one that a kept global's address meets (that stays
+  NOIXGADDR's: Terminal.c build_cmd was lost without this). NOPIO3: -O 3
+  and up too. NOPIFAR: near data only; in far data the old value in RW0
+  or RW1 met the RL0 addresses and the function was made again plainly
+  (generated ca114590 f1, ca114592 f4 in the fallback count).
+- NOIDXSTRUNS (finalize_regs, NOT4IDXST): several such copies that share
+  RW4, three lines each, all get `MOVW A, #sym; ADDW RW4, A`. Without it
+  RW4 used twice was moved to RW2 (`MOVEA`, `DTB:@RW2`).
+- NOGTWOLW (NOG2X narrowed): the pair's member that is referenced between
+  the address's reads must weigh more than the address's loop weight and
+  must not be a pointer. In ext arp.c arp_manage, `j` (12) is lighter
+  than `aenext`'s address (24) and `qstruct` is a pointer: gold gives
+  qstruct RW0, the address RW1 and i RW2. The corpus af_store_freq (`i`
+  283 against 58) still yields.
+- NOTAILCNT (codegen, beside NOCONTTAIL): the last if of a for's body (no
+  else), or the last if of that if's arm, followed down the chain, whose
+  arm leaves by a return or a break and holds a continue, has the step as
+  its false target too (ag107_j j2-j5, ag107_i i1; arp_manage's
+  `ARP_FIXED_IP` test). Gold keeps a label of its own when that if's arm
+  holds no continue (j1, ag107_h h1-h4, ag107_f c1). NOTAILCO3: -O 3 and
+  up too.
+- NOCTOPENLN: at -O 1, in a for left by a continue whose body ends in an
+  open if (or in NOTAILCNT's own if), neither the body's closing line
+  nor the loop's line goes before the continue's label (ag107_f c4,
+  ag107_g c9; `L_77: L_73:` with nothing between).
+- NOIOSHL8: at -O 1 and up, a volatile or I/O byte shifted left by 8 gets
+  ZEXT before the SWAP, as at -O 0 (NOVOLSHL8B), either sign (`MOVX`
+  then ZEXT; ag107_l l1, l2, l4, l5). A plain byte gets none (l3).
+- NORMWO4: at -O 4 and -K SPEED, no copy of a pointer local into RW4 for
+  an operation in place through it (neither NORMWCOPY's nor
+  rmw_ptr_copy's): `DEC @RW0+3` (ag107_n n1, ag107_i i1; arp_manage at
+  -O 4). At -O 1 and -O 3 gold still copies.
+- Debug aid: DBGG2X=1 prints NOG2X's heavier locals.
+Gains on ext (base c5167bd): -O 1 693 -> 695 (receive_line_echo,
+arp_manage), -O 3 659 -> 661 (the same two), -K SIZE 677 -> 678
+(arp_manage), -O 4 635 -> 638 and -K SPEED 635 -> 638 (arp_manage, and
+NORMWO4's tcp.c tcp_close and udp.c udp_getsocket). -O 0 846 is
+unchanged. Nothing is lost at any level, the mod lines are
+clean and the runtime library per-file results are unchanged.
+Open:
+- bootpc_run: gold folds the constant index of `net_buf[8 + i++]` through
+  the run of stores, and it also differs in the switch (gold merges the
+  `BOOTPC_STATE_REPLY_GET` case into the default), in `CMPL A, RL0`
+  against a memory operand and in a word kept in RW4 for two stores.
+  Too many separate causes to take on here.
+- ReadAdc: the ZEXT is fixed (NOIOSHL8). Left: gold keeps `&TimerSpi` as a
+  kept address in RW0 for the loops and, in each arm, copies it to RW2 for
+  the straight-line `setTimer` calls (ag107_m m1). With one arm (m2) gold
+  keeps no address at all and only orders the block copy and `ret` the
+  other way round from ours (RW1/RW0).
+- CreateAndSend_Pkt_UART0: the inlined CRC's frame slots and
+  `tx_pak_uart` in RW1 with `@RW1+k` stores (gold LINK #4); not probed
+  further.
+- In a leaf function gold gives the stepped index RW5 and its old value
+  RW4 (ag107_a s1, s8); ours gives RW0 and RW2. `p[i++] = 0` through a
+  pointer in the frame: gold adds the pointer into the copy's register
+  (`ADDW RW1, A`); ours goes through A into RW4 (s4).
+- ag107_d v2 at -O 3: gold drops `j` (its value is known, 0 and then 1),
+  so RW1 is free for the old value; we keep `j` in RW1.
+
+### Agent 109: far pointer against long stand-ins, unrolled copies' kept values, the -O 3 row sum, implied while guards (2027-01-02, probes pa109 ag109_*)
+- NOUCTWSET (opt.rs allocate_w0, NOUCTESTW's bound list): a bound the
+  loop's body sets (`while (len > 15) { ..; len -= 16; }`) is weighed as
+  before. Agent 106's rule had swapped tcp.c tcp_check_cs's parameter
+  registers (ipframe RW2, len RW1 in gold), whose records fall in
+  tcp_getfreeport's chunk: that function was lost at -O 3 against master.
+  The i2c reads keep their gains.
+- NOFPLPW (opt.rs allocate_w0, after the sort, -O 3 and up): a far pointer
+  parameter's stand-in ranked ahead of a long parameter's stand-in (by
+  NOFPFIRST) yields to it when the long is heavier, or of equal weight and
+  the later parameter's (gold probes ag109_a a1-a6, ag109_b b1-b6: 5 against
+  5, the later one RL0; 6 against 5, the heavier). flash.c WriteFlashBuff
+  (and Flash_sector_erase, label drift) at -O 3, -O 4, -K SPEED.
+- NOUYKEEP (codegen.rs unr_cse, -O 4 and -K SPEED): in an unrolled body,
+  any value of plain locals the body leaves alone and constants (`n - 1`,
+  `k + 3`, `k & 7`, `k << 2`, `k * 2`, `k - m`, a long's `k - 1`) is made
+  once at the top of the first copy into a `.uy` temporary, which takes a
+  register as any temporary (gold probes ag109_d d1-d6, d8, ag109_e
+  e1-e13, f1-f4, f6); a global's is made in each copy (d7). NOUYFV: so too
+  in a loop counted to a variable (the usual case), whose copies left over
+  work the value out again from its own expression (UNR_ORIG), as gold
+  does. The operands' casts are part of the key. `.uy` is in NOINNERDEF's
+  list. i2c_Func.c LowDensSequentialRead, HighDensSequentialRead and
+  HighDensByteRead's records at -O 4 and -K SPEED.
+- NOSUMLH3 (opt.rs, the two-product row CSE, -O 3 only): a row sum that a
+  loop's hoisted row copies (NOSUMLHK) is set whole, `.cse = a*k + b*j`
+  (first product in RW4, then `ADDW A, RW4; MOVW RWn, A`), not made in
+  place; without such a loop it is still made in place (gold probes
+  ag109_h h1, h2, ag109_i i1-i4). NOBCLHO3: NOBCNTLH (the byte counter
+  RW1, the row RW0) at -O 3 and up too. sdo.c resetSDOline at -O 3 in both
+  projects. Agent 104's NOCSELH45 widening is not wanted: with it the row
+  goes to RW2 and the stores through it.
+- NOIMPKW, NOIMPKLN (codegen.rs, -O 3 and up): a while that leads an if's
+  arm whose test implies its own (NOIMPKN, now for whiles as well as fors,
+  noted in stmt_t too since arms do not all pass through stmt_x) gets no
+  guard and no line of its own; NOIMPKV: an unsigned variable tested alone
+  implies it is at least one (gold probe ag109_j w1, w2, w4, w5). The two
+  extra `._LINE` at bootloader.c SendCanBuf's nested while are gone.
+Ext (base 9b8f89e): -O 3 663 -> 668, -O 4 636 -> 642, -K SPEED 636 -> 642;
+-O 0 846, -O 1 696 and -K SIZE 680 unchanged; none lost at any level (and
+none against master at -O 3); mod unchanged, no LOST lines.
+Open:
+- SendCanBuf at -O 3 up: `len` still takes a stand-in (RW2). Gold leaves it
+  in the frame, keeps the stored `msg.len` in RW4 for `len -= msg.len` and
+  the for's guard, then hoists `msg.len` into RW2 after the guard; our late
+  pass makes no `.lh` for it.
+- ag109_e e2 and similar, fixed-trip unrolled loops: gold gives a pointer
+  parameter read in each copy a stand-in (RW1, the counter RW6); the
+  stand-in count does not multiply a fixed unroll's reads as NOPGUARD does
+  for counted-to-a-variable loops.
+- resetSDOline at -O 4, -K SIZE and -K SPEED: gold makes the row in place
+  in RW1 and stores through `MOVEA RW4, @RW1+sym`.
+- The -O 3 misses exact at -O 1 not reached: setNodeId, masterReadNodeState,
+  buildPDO, sendPDOevent, Getch2, CanSendMsg, CopyLoaderToRam,
+  CAN_GetRxBuffer, receiveMsgHandler, ResetCan, CRC, write_spi_reg,
+  upcase (label drift from Inputhex, not exact at -O 1), PUL main, dhcpc_*,
+  ip_checksum_buf, pop3c_parsestat, bufsearch, tcp_check_cs, tcp_poll.
+## Agent 110: decided ifs' lines, empty if-elses after a return, a local's address passed twice, frame-kept rows (2027-01-02, probes pa110 ag110_*)
+- NOEHJTOP (-O 1): after an else that returned, a join label jumped to
+  already is not taken as a label fallen into, so the decided `if`'s line
+  is not held a second time (ag108_t t1, t7, ag103_d d9 exact).
+- NOLITLIVEJ (-O 1): a true constant `if` with no else whose arm follows a
+  jump or a used join label: the arm's first label takes that join's name
+  and the held line is dropped (ag108_t t2; ag110_w w7, w8, u1, v7).
+- NOEIELAB (-O 1, not -K SIZE): an empty if-else on a pure test, no
+  pointer read, straight after an if whose end label sits just before it:
+  that label is renamed to the new one and no line is given (ag108_c c1-c4,
+  ag103_c c8, ag110_e e2, e3, e7, e8).
+- NOCOMMASET: a test whose left side is a comma of temporary sets is made
+  as a value compare like NOCOMMACOND (ext getReadResultNetworkDict's
+  NCC compare; registers there still differ).
+- NOCSEARX (-O 1): an address temporary holding `&x` of a local scalar,
+  read only as a call argument, two or more times, all in the body's own
+  statements (none inside an if or loop), joins the NOAREXCL last group and
+  takes RW7 (ag108_k k7-k12, ag110_l l3-l5, ag110_l2 k7). Not for a value's
+  stand-in (pa60 a7), an array's address (pa44 c6; mod lcd functions), or
+  when a use sits inside an if (ext sendSYNC, writeNetworkDict).
+- NOHOIST7 (-O 1, not -K SIZE): a loop's hoisted row value (`.lh`) does
+  not take RW7 while RW6 is taken and no pointer walk is in play: it stays
+  in the frame (ext initCANopenMain exact; ag110_n n5, ag110_p p6 closer).
+- NOSTAND67 (-O 1): a named local does not take RW6/RW7 beside a
+  parameter's stand-in in the other; ag110_h2 hd4 now matches gold's
+  register set (`add` in the frame); an A reuse across the loop label is
+  left.
+Ext: -O 1 698 -> 699 (initCANopenMain), other levels unchanged; no LOST;
+mod, corpus and the library match unchanged.
+Open:
+- ag103_x x2, x4-x6, x8 (a member's value kept in RW1 across `--`): not
+  attempted.
+- The largest ext -O 1 group is still allocation: ours uses RW6/RW7 where
+  gold pushes fewer registers or keeps values in the frame (heartbeatMGR,
+  proceedPDO, proceedSDO, Terminal, ObrCmd, process_udp_in, udp_send,
+  f_can_send and others); probes ag110_o, ag110_p show gold's choice
+  depends on more than loop depth.
+- getReadResultNetworkDict: gold makes the 2-D row in two registers (b*68
+  in RW1, the sum in RW0) where getSDOerror uses one in place; the rule
+  between them was not found (ag110_r r1-r3 show it for tests on the row;
+  r4, r5 use one register).
+- Six ext misses are only the next function's `._FPARAM` register line.
+
+### Agent 113: an unrolled body's kept values live over the whole body (2027-01-02, probes pa113 ag113_*, csh84)
+- NOUXTHRU (opt.rs, the flow's For): WRONG CODE at -O 4 and -K SPEED. An
+  unrolled body's kept values and products (`.uy = k & 7`, `.ux = k * 6`,
+  NOUYKEEP's and NOUXFLOW's) are set once at the top of the first copy and
+  read in every copy, but the flow holds one body, with the set on the node
+  ahead of it: each value was live only up to its last read in that body.
+  A value read at the body's start had its register given to later
+  temporaries of the same copy (fl2 f8189 f1: `.uy = k & 7` in RW6, then
+  `g[k & 7]`'s element and a `?:` sum's first half in RW6, the next copy
+  indexing `g` with them). The step node now keeps the sets' values live
+  (a `keep` list, added to the liveness only, not counted as reads, so no
+  weight changes), so they meet everything in the body. NOUYKEEP=1,
+  NOGTWOLW=1 and NOUXFLOW=1 each only hid it by moving registers; none of
+  those rules is at fault. In f8189 f1 the value now goes to the frame, as
+  gold keeps its `(k & 7) << 1` (`@RW3+-2`).
+- Stress: ag113gen.py (pa113; unrolled loops at constant and variable
+  trips, some in an outer loop, reading `.uy`/`.ux` values early, then many
+  temporaries, `%` calls and kept global addresses, with continues): seeds
+  120201-120500 in four models at -O 4 and -K SPEED, 78 of 2400 wrong with
+  NOUXTHRU=1, none now; 120201-120300 at -O 0, -O 1, -O 3, -K SIZE all
+  right; agent 106's ag106gen 120501-120600 at -O 4, -K SPEED all right.
+- csh84: the reduced cases (u1 `k & 7` in SMALL/MEDIUM, u3 a word product
+  and `(k + 3) & 7` in COMPACT/LARGE; u2 `(n - 1) & 7` in a loop counted to
+  a variable).
+Ext, mod, the corpus and the runtime library results are unchanged file for
+file at every level; fallbacks unchanged.

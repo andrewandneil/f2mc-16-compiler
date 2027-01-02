@@ -144,7 +144,11 @@ pub fn after_empty(out: &mut Vec<Line>, at: usize, to: usize, lit: bool) {
         }
         let before = out[s0..p].iter().rev().find(|l| !matches!(l, Line::Label(_) | Line::Dbg(_)));
         // (a loop's top: not jumped to yet, its entry jump put in later)
-        top = matches!(before, Some(Line::Br(o, ..)) if o.starts_with("BRA")) || !matches!(before, Some(Line::Br(..))) && matches!(&out[p - 1], Line::Label(l) if !used(out, l));
+        // (but a join jumped to already after a jump away, an else that
+        // returned: as a label fallen into, dropped (NOEHJTOP; gold probes
+        // pa108 ag108_t t1, t7, pa103 ag103_d d9))
+        let joined = std::env::var("NOEHJTOP").is_err() && matches!(&out[p - 1], Line::Label(l) if used(out, l));
+        top = !joined && matches!(before, Some(Line::Br(o, ..)) if o.starts_with("BRA")) || !matches!(before, Some(Line::Br(..))) && matches!(&out[p - 1], Line::Label(l) if !used(out, l));
     }
     let again = lit && out[p..].iter().any(|l| matches!(l, Line::Dbg(d) if d.starts_with(MARK)));
     let mv = !again && p > s0 && (top || matches!(out[p - 1], Line::Ins(..) | Line::Raw(_)) || bar_after(out, p - 1));
@@ -391,5 +395,31 @@ pub fn place(body: &mut Vec<Line>, exit: &str) {
         if j == i {
             i += n;
         }
+    }
+}
+
+/// A true constant `if` with no else whose arm gave code from `at`: just
+/// after a label jumped to (fallen into, or after a jump away), that label
+/// takes the number `to` once the body is done; just after a branch,
+/// nothing to rename. Either way its line is dropped (NOLITLIVEJ).
+pub fn live_join(out: &[Line], at: usize, to: &str) -> bool {
+    let s0 = START.with(|s| s.get()).min(out.len());
+    let mut p = at.min(out.len());
+    while p > s0 && matches!(&out[p - 1], Line::Dbg(_)) {
+        p -= 1;
+    }
+    if p <= s0 {
+        return false;
+    }
+    match &out[p - 1] {
+        Line::Br(..) => true,
+        Line::Label(n) => {
+            if !out[s0..p].iter().any(|l| matches!(l, Line::Br(_, _, t) if t == n)) {
+                return false;
+            }
+            JOIN.with(|j| j.borrow_mut().push((n.clone(), to.to_string())));
+            true
+        }
+        _ => false,
     }
 }
