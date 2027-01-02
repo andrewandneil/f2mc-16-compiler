@@ -9862,6 +9862,181 @@ Open:
   a variable).
 Ext, mod, the corpus and the runtime library results are unchanged file for
 file at every level; fallbacks unchanged.
+## Agent 111: bootpc_run's constant index, constants past loops, RW4 shared by temporaries (probes pa111 ag111_*)
+
+All of these match gold on the pa111 probes. On ext, bootp.c bootpc_run
+now matches gold line for line at -O 1 and -K SIZE. The gate still counts
+it as a miss, because its chunk holds the next function's header and
+bootpc_eventlistener's `dlen` stays in the frame (gold: RW2). That is an
+allocator choice of which locals get registers, left alone here.
+- NOPIKOFF (cse_postidx): `net_buf[8 + i++]` as well as `net_buf[i++ + 8]`
+  and `t[i++]`, where the step is the left operand of `&t + 8` (ag111_e e2,
+  e5, ag111_b b1, b2).
+- NOPKADDR (subst_x): an offset that became a constant, added to
+  `&t + k`, is folded into `&t + (k + c)` (ag111_c c2, ag111_b).
+- NOSWRETT (break_cases): in a switch that is the function's last
+  statement, `return;` counts as a break for the case trimming
+  (ag111_f f1, f4; bootpc_run `case BOOTPC_STATE_REPLY_GET: return;`).
+- NOFPRVK2, NOFPRVKN, NOFPRVKB (codegen For, beside NOFORPREV): a for
+  with no init takes an earlier setting that the test is known to pass
+  with, if nothing after it touches the variable or calls. That setting
+  is either the statement before last, one further back (as NOWPREVN's),
+  or the last two of a `~pi` block. At -K SIZE the block's last statement
+  is the setting itself (ag111_h h1, h4, ag111_e e5, ag111_t t2, ag111_s).
+- NOLPKEEPK (propagate): a local's constant that no part of a loop sets
+  (init, test, step or body) is still known after the loop, with no label
+  or goto inside it. At -O 1 the store is kept, as after an if
+  (NOIFKEEP1's crossed line) (ag111_j j1, ag111_d v2 at -O 1 and -O 3).
+- NOCSGMUE (flow): cse_gmem's `.csgm` set in a test's first operand is not
+  live into the node, so it is not live back to the entry over a switch's
+  other cases (ag111_l l3, l5).
+- NOCSGM45 (allocate_w0): one long `.csgm` is not counted as a long for
+  NOLONGNO45 and NOLONG012, so the words still get RW4 (l3, l5). With two,
+  the rule stays as before (tcp.c process_tcp_in was lost otherwise).
+- NOBLKIXSTEP (nodes_est): `x++` added to an address is one node fewer.
+  With this, the calibration runs pa111 cal calA (`t[8 + i++] = 1`),
+  calB and calF fill at 43, 51 and 51 stores, as gold does.
+- NOTSWR1G: a switch's unread temporary takes RW4 first when RW1 is a named
+  local's and RW0 a kept address's (bootpc_run).
+- NOCTNAMED45: in a function with calls and a named local, a `.ct` that is
+  only a plain copy of a word member or global takes RW4 and RW5 first
+  (ag111_r r3, against r1 and r4). A masked or tested copy stays low (mod
+  md_rx_hw, sbus_step).
+- NOT4MANY (finalize_regs): VW4 holding two or more temporaries and no
+  named local stays in RW4 when every read follows its own `MOVW VW4, A`
+  with no label, call or code RW4/R0/R1/RL2 in between. Without it the
+  word was moved off RW4 as "busy". Applied to named locals, it lost mod
+  bcd_to_bin.
+- NOLUBONE (finalize_regs, long placement): a long temporary with a single
+  setting may also take a high local's pair where the local is not live
+  by flow, as NOLSEGUB already allows for several settings (bootpc_run's
+  shifted long in RL2).
+- Debug aids: DBGLIVEOUT=1 prints each flow node's defs, uses and live-out
+  set in allocate_w0. DBGA's LONG line names the RW0/RW1 holders that a
+  long interferes with.
+Open:
+- bootpc_eventlistener: see above. At -O 3 and -O 4 gold also unrolls
+  bootpc_run's `for (; i < 300; i++)` three times from the known 39.
+- ag107_a's leaf RW5/RW4 reaches no ext function (no gold `MOVW RW4, RW5`).
+- ReadAdc (ag111_m = ag107_m): the order of a kept address against a named
+  local (RW0/RW1), an unsolved allocator order. Not attempted.
+  CreateAndSend_Pkt_UART0 was not attempted either.
+- ag111_t t3: a global read earlier in the block keeps the entry jump
+  (NOBLKRD), where gold skips it. ag111_e e1, e3 and ag111_h h2, h3: a
+  reload `MOVW A, RW0` after the loop that gold keeps.
+
+### Agent 112: bit-field pointer copies at -O 4, endless loops' first label, hoisted member reads at -O 3 (2027-01-02, probes pa112 ag112_*)
+
+- NOBFLQ4 (opt.rs, the `.lq`/`.lv` pair for `p->m = a && b`): the bit-field
+  form -K SIZE had (NOBFLQK) at -O 4 and -K SPEED too (gold probe ag112_c
+  f3, f4, f7). appLED.c LED_POS_1 to LED_POS_5 at -O 4 and -K SPEED.
+- NOPBFST (opt.rs cse_params, the NOPRMW2 walk): a pointer parameter through
+  which a bit-field member is stored from a computed value (not a
+  constant) counts a read-modify-write, the other bits being read first
+  (gold probe ag112_d f1, f2, f4; f5, a constant, not). No ext change on its
+  own; LED_START's remaining difference is a scratch register (RW1 for
+  gold's RW5, the dead `.lv` register reused).
+- NOIFNEVAL (codegen.rs, NOFORIFNE's doubled line): not after an if whose
+  arm loads a value before its jump to the end (`return 0xFF;`): there the
+  endless loop's line is once and nothing comes ahead of its top (gold
+  probes ag112_s f1, f2, f8, ag112_q f1); an arm that is only a jump keeps
+  the line twice (mod kernel.c msg_idle).
+- NOAWPRELAB (codegen.rs, the -O 3 for arm): an endless loop (no test)
+  with code set ahead of its top (its hoisted values), just past a label
+  or run of labels: the loop's own first label number (label_n at the
+  statement) takes their place and their jumps (gold probes ag112_u,
+  ag112_t f1, f3, ag112_w, ag112_o f8). A `while (1)` made a for
+  (NOW1FOR) has its hoisted set as the statement before it (w1_pre, the
+  statement's expr_at); its line, given by that statement too, then comes
+  once (ag112_y against ag112_z). pdo.c buildPDO at -O 3, -O 4 and -K SPEED
+  in both projects.
+- NOLHMPO3 (opt.rs loop_hoist_x) and NOKMEMO3 (opt.rs cse_lhprev, codegen.rs
+  pending_lh): at -O 3 (not -O 4 nor -K) a member read in a loop is hoisted
+  as at -O 1, and the member read kept just after its store (NOLHPMEM) is
+  made too; the hoisted value is then set past the guard from the member
+  itself (LH_PMEM_SRC), the guard reading the kept value (gold probe ag112_g
+  f1). SendCanBuf at -O 3 is left with the registers only: gold gives the
+  hoisted `msg.len` RW2 and `len`'s stand-in RW6, ours the other way round
+  (weights 11 and 22; NOLHRPS's -O 1 rule would put the hoisted value
+  before `buf`'s stand-in as well).
+Ext (base 2689b43): -O 3 670 -> 672, -O 4 645 -> 652, -K SPEED 645 -> 652;
+-O 0 846, -O 1 700 and -K SIZE 681 unchanged; none lost at any level; mod
+unchanged, no LOST lines.
+Tried and dropped:
+- Each of the 83 -O 1-only allocator gates widened to -O 3 and up alone
+  (agent 104's method): none gains an ext function; 14, 23, 35, 43 and 48
+  lose.
+- Weighting the reads in a fixed-count unrolled loop's body by its copies
+  (the Send_Pkt/Getch2 record): broke Uart.c puts and others.
+- -O 4 and -K SIZE, a word sum of two computed operands made right first
+  (gold does so in ag112_sf f2, f4-f8, ag112_se, ag112_sd loops, the
+  cheaper operand first at the top): no ext gain and 17 mod functions lost
+  (af.c af_heard_clear: `bank * 20 + i * 4` is made left first). The rule
+  gold follows is not found yet.
+Open:
+- resetSDOline at -O 4: besides the operand order above, gold keeps the
+  row (a `.cse`) off the loop counter's register (ours shares RW0, the
+  ranges not meeting), so the stores go through `MOVEA RW4, @RW1+sym`;
+  the same shape differs at -O 1 in ag112_sl g1-g4 and ag112_sm h3-h6
+  (a named local live across a branch or a loop), not when the local lives
+  in one block (h1, h2).
+- An if with an else whose then arm returns, before an endless loop:
+  the else label one lower than gold's (ag112_q f6).
+- `while (1)` / `for (;;)` returns inside the loop body: an extra
+  `._LINE` pair (ag112_r f2, f3, f7; ag112_s f4).
+
+### Agent 114: a register operand first, late parameter stand-ins, a switched stand-in's weight (2027-01-02, probes pa114 ag114_*)
+- NOADDRVL (codegen, NOADDRV2's pick): `x + y`, x a word local in a
+  register on the left, y a plain local or parameter in the frame: x read
+  first, y added (`MOVW A, RW0 / ADDW A, @RW3+8`), as gold does in and out
+  of loops; at a loop's top with A holding x from the test, `ADDW A, @y`
+  alone (ag114_d d1, d2, ag114_e e1, e3, e7, ag114_f f1-f3, ag114_a a1-a3;
+  ext i2c_Func.c HighDensPageWrite `data[i+add]`). The frame operand
+  first stays for y on the left (e2, d3). At -K SIZE gold reassociates
+  `i + n + count` as `n + count + i` (ag114_e e3): left.
+- NOPSSWW (the allocation order): two parameters' stand-ins live across
+  calls, one switched on: its case compares count as reads, the heavier
+  first (ag114_i i1; ext ip.c process_ip_out's byte `pcol` in RW2 ahead
+  of `len`).
+- NOPSLATE (codegen's retry, cse_params): a stand-in never written that
+  finds no register from entry is set again late, at the start of the
+  straight run of expression statements after a loop that holds its first
+  read (no goto in the function), where the loop's registers are free
+  again (ag114_i i1, i2, ag114_l l1-l4, ag114_m m1-m8, ag114_n, ag114_o;
+  ext process_ip_out's `len` after the hardware-address loop). All levels
+  from -O 1 (the probes match at -O 3, -K SIZE, -O 4 too). The copy
+  (marked `\0pslate` for param_direct) goes through A when A is read next,
+  the load before the next statement's line and the copy after it (l4);
+  else direct, before that line. NOPSLNG0: with a long parameter still read
+  from the frame after the copy it takes RW1, not RW0 (m1 vs m6, n1-n6,
+  o1, o3, o4; why is not known).
+- NOMOVLAH (param_direct, NOPDAH): an entry copy whose next instruction is
+  `MOVL A, ...` is not kept in A for a later `PUSHW AH`: the long load sets
+  AH itself (ag114_k k1, ag114_j j1, j2; was `MOVW A, RW0` left before it).
+- NOLHO1LF (the register list): at -O 1, not -K SIZE, a loop's hoisted
+  value (`.lh`, not a pointer's read value) in a leaf takes RW6/RW7 too,
+  NOLHLEAF012 kept for the rest (ext MB96F330 init.c initCANopenMain's row
+  products in RW6 beside i, j, k in RW0-RW2; NOLHLEAF012 off everywhere lost
+  ext util.c ctobits at -O 1/-O 3, corpus af.c at -O 3, -K SIZE, mod af.c
+  at -K SIZE, -K SPEED).
+Ext: -O 1 701 -> 703 (HighDensPageWrite, MB96F330 initCANopenMain); other
+levels unchanged; no LOST; mod and the corpus unchanged.
+Open:
+- process_ip_out: gold puts the late copy after the next statement's line
+  (a store of an immediate) there, before it in every probe; it flips when
+  more than about 33 statements follow the loop (a copy of ip.c with lines
+  deleted: 4 of the SEND_NETWORK_B lines deleted keep it after, 5 move it
+  before). Not found.
+- The RW6/RW7 group (heartbeatMGR, proceedPDO, proceedSDO, Terminal,
+  ObrCmd, udp_send, f_can_send, f_can_receive): each also differs in other
+  ways (a kept `dlen + 8`, folded member displacements, a far pointer's
+  RL2 where ours takes RL3: bootloader.c write, probe ag114_h h1-h3, RL2
+  even with RL0 free, h1, h2). ag114_g/h: gold's temporary for a far store
+  through a frame pointer is RL2.
+- ag114_j j3, ag114_t: leaf loops with constant trips (gold's test at the
+  top; j in RW5), agent 111's area. ag114_n n3: ours drops `ip.fr = 0`
+  before `ip.fr = tos`, gold keeps the dead store.
+- getReadResultNetworkDict and the `._FPARAM` misses: not reached.
 
 ### Agent 116: a hoisted product keeps its casts; a sunk constant set read after the enclosing block (2027-01-02, probes pa116 ag116_a, ag116_c, ag116_l, csh85, csh86)
 - NOLHPREV (opt.rs cse_lhprev): WRONG CODE at -O 1 and -O 3, all four
@@ -9903,3 +10078,62 @@ file at every level; fallbacks unchanged.
   `UC h` (h = a | 3, 255) in RW1 and step it with INCW, h * 2 giving 512.
 Ext, mod, the corpus and the runtime library results are unchanged file for
 file at every level; fallbacks unchanged.
+## Agent 115: -K SIZE against -O 1: steps summed, `v = x++` into v, the inner counter first (2027-01-02, probes pa115 ag115_*)
+
+Of the 21 ext functions exact at -O 1 but not at -K SIZE, the causes found:
+`v = x++` and runs of constant steps at -O 4 and the two -K levels, and the
+RW4/RW5 pair order of two nested counters. Every `level() == 1`,
+`OPT_LEVEL == 1` and `< 2`/`< 3`/`< 4` gate (131 of them) was also widened
+to -K SIZE on its own over every ext file: none gained, five lost (so none
+is kept; the -K SIZE misses are not -O 1-only rules).
+- NOSTEPSUM (opt.rs merge_steps, -O 4 and -K SIZE/SPEED): a word or long
+  variable (pointer or integer, local or global, not a byte) stepped by
+  constants in statements one after the other (`p++`, `p += k`, `p -= k`,
+  the trailing step of `*p++ = v` or `v = *p++`) is stepped once at the
+  last, by the sum, keeping the last statement's operator (`p += 5; p -= 3`
+  is `SUBW #65534`); the others keep their lines only, and a sum of zero
+  leaves neither (ag115_e, ag115_f, ag115_h; dhcpc.c dhcpc_send_message's
+  `*buf_ptr++ = ..; buf_ptr += 10; buf_ptr += 192` as one `#203`).
+  kmerge's pairs of `+=` are unchanged.
+- NOSTEPINTO (assign1, -O 4 and -K SIZE/SPEED): `v = x++`, v a register
+  word, x a word global, frame word or `@RWn` through a kept address:
+  `MOVW RWv, x` / `INCW x`, not through RW4 (ag115_d d1, d5, d8, ag115_a;
+  tcp.c tcp_getfreeport, udp.c udp_getfreeport). At -K SIZE the for's init
+  step then also meets the loop's step as gold has it.
+- NONEGKW (rmw_const_s): a signed word's constant below zero is printed
+  signed from -1 down (`MOVW A, #-2`), not only below -15 (ag115_i n1-n3,
+  every level).
+- NOLKSMALL (NOLADDKA): a long in a register plus a constant a word load
+  makes (-32768..65535) is `MOVN/MOV/MOVW/MOVX A, #k`, `ZEXTW`/`EXTW`,
+  `ADDL A, RLn`; only a larger one is `ADDL A, #k` (ag115_j a1-a6, every
+  level).
+- NORVLSTEP1 (assign1): a long register local's `x += 1` / `x -= 1` is
+  `INCL`/`DECL` in place (ag115_k h1-h4).
+- NOP54STEPD (finalize_regs, beside NOP54DEEP): with both of the RW4/RW5
+  pair stepped, the one stepped in the deeper loop goes first even when
+  the other is read there too (ag115_l l1-l3; nmtMaster.c
+  initCANopenMaster at -O 4 and both -K levels, whose `i << 5` is not
+  hoisted there).
+- NOTMPRL2VAR (codegen, NORL0TMP's move of an add's RL0 scratch): not
+  to RL2 while a variable is held there (a long in RL2, or a word that
+  finalize left in RW4 or RW5). The liveness scan after the add stops at
+  a label, so a long local read again at the top of a loop was missed.
+  Wrong code before, already on the base: longgen l122664 f2 at -O 1,
+  SMALL and MEDIUM (`a` in RL2 overwritten by the hoisted
+  `(gc & 0x7FFF) + (k & 0x7FFF)`'s left operand).
+Ext (base 9a98a9e): -O 4 645 -> 649, -K SIZE 681 -> 685, -K SPEED
+645 -> 649; -O 0 846, -O 1 701, -O 3 670 unchanged; none lost; mod
+unchanged; runtime library exact files unchanged at O0, O1, O4, KSIZE.
+Open (-K SIZE only, all allocator or CSE choices): init.c initCANopenMain
+(gold keeps `80*i + 40*j` block-local in RW4, no hoist), sdo.c
+writeNetworkDict (`&line` kept in the frame, not RW6), appLED.c LED_START
+(the pointer scratch is RW5 at -O 1 but stays RW1 after finalize at
+-K SIZE), tcp.c tcp_connect, tcp_send, tcp_poll (frame temporaries,
+member loads kept), and the label drift after process_tcp_out; resetSDOline
+was left to agent 112. Agent 111's ag111_e e1/e3 (gold builds the element
+address in RW1 for `net_buf[8 + i++] = hw[2]`, ours `@RW1+sym`) and t3
+(NOBLKRD) were looked at, not changed.
+
+## Coordinator: NOSTEPINTO's kept-address case (wrong code)
+
+Agent 115's NOSTEPINTO writes `v = x++` as `MOVW RWv, x` then `INCW x`. When x is read through a kept global address and the allocator gives v the same register (the address dies at this statement), `i = gi--` became `MOVW RW0, @RW0; DECW @RW0`: the step went through the new value. Wrong code: lg2 l169 f3 at -K SIZE, SMALL and MEDIUM (gate on 03587d0). The rule now skips a kept address held in v's own register, so the old copy through RW4 is used there. l169 is right in all four models at all six levels.
