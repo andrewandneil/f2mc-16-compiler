@@ -356,6 +356,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         codegen::file_reset();
         crate::opt::SCLOOP_OFF.with(|h| h.borrow_mut().clear());
         parse::REF_COUNT.with(|m| m.borrow_mut().clear());
+        parse::AGGROW.with(|m| m.borrow_mut().clear());
     }
     let pre = pp::Pp::new(opts).run(file, &display);
     if pre.errors > 0 {

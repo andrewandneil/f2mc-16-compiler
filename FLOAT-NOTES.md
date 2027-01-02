@@ -10382,3 +10382,109 @@ Open:
   in the frame, ours RL0). Not reached.
 - Probes still missing: ag121_e e3/e4/e7, k2, k3, l2, m3-m6, n1-n5 (gold's
   weights seem to count occurrences), w3, zb b5, b7.
+## Agent 120: -O 4 row sums right first, the row's common value off the loop counter, RW1 swapped (2027-01-02, probes pa120 ag120_*)
+- NOJNCSE (allocate_w0): a named word local (not a parameter nor a
+  stand-in) read at a join and indexing, or (NOJNLOOP) live round a loop
+  where the common value's sum is made again, interferes with an indexing
+  `.cse` whose last mention is before the local's first. ag112_sl g1-g4,
+  ag112_sm h3-h6 (-O 1), ext sdo.c resetSDOline (-O 4). Not a `.cse` made
+  after a loop of the local (mod sq_check_data), nor a flag set before
+  branches (mod af_check_start).
+- NORETLNO3 (rotated loop end): at -O 3 and up too, a body ending in a
+  bare `if (c) return;` keeps the test and the jump back on the return's
+  line (ag120_f v1-v4, v6, v8-va; ag112_r f2, f3, f7; not a value returned,
+  v5, nor an arm doing more, ag112_r f1). No ext change.
+- NOLQO4 (NOCONDTMPP): not at -O 4 nor -K SPEED, where gold makes the
+  value first and the pointer after it (ag120_k m1-m3, m6, m7; ag120_j j1,
+  j3). Ext util.c ctobits at -O 4 and -K SPEED.
+- NOLINRF (binop_rest, -O 4, -K SIZE, -K SPEED): a word row sum of two
+  subscripts with a further index or constant added, and that row sum
+  itself, are made right first (ag120_b p1, p2, p4-p6); NOUWRSUM: so too a
+  sum of linear terms reading an unsigned word (ag120_l s2, s5-s9, ag120_d
+  r9, ag120_c qc). A plain two-subscript row sum stays left first (p3, r1,
+  r3, sa3), as does one already made with the smaller stride on the left
+  (mod af_heard_add).
+- NOW1DEAD (finalize_regs segments): a word temporary's setting may take
+  RW1 where RW1's local (common values only, not a `.lv`: ext appLED.c
+  LED_POS_1) is dead by span and by flow, when a later word temporary
+  sits in RW1 inside that setting and RW4 or RW5 is free for it; that one
+  then moves on, and the first one's later settings take RW1 too (ag120_m
+  w1, resetSDOline). Without the flow check a longgen function (l127657
+  f2, -O 1) set RW1 over its live local; the clash check caught it and
+  the function fell back, so it was never wrong code in the output.
+Ext: -O 4 657 -> 660, -K SPEED 657 -> 660 (resetSDOline in both sdo.c
+files, ctobits); others unchanged; mod and the corpus unchanged.
+Open:
+- Explicit int sums of linear terms (`ga[b*20+n*5]`) are right first in
+  gold at -O 4 and -K SIZE (ag120_c q1-q3, q5, q6, q8, q9, qa, qb), but
+  left first with a shift or bitwise operand (q7, qd, r7, rb); taking them
+  lost ext and mod functions, not done.
+- The -O 3 if-return-else before `while (1)` (ag117_f, g, h): no ext
+  function reaches it alone.
+- bootloader.c write at -O 3: keeping the `.ar` long in RL2 there as at -O
+  1 matches its masked value (ag120_e e1), but the rest of write still
+  differs (the seq pointers kept in the frame, `*adr` kept in the loop) and
+  it raised the fallbacks in longgen programs at -O 3 and up; not kept.
+- sendSDOabort at -O 4: the next function SDOmGR's parameters stay in
+  registers in gold.
+## Agent 122: loop entry after an aggregate row, offset-0 address sums, a moved `.lv` and dlow (2027-01-02, probes pa122 ag122_*)
+
+Rules:
+- NOAGGROWBRA (-O 1 and -K SIZE, the loop-entry scan): a statement that
+  reads or sets inside an aggregate element picked by a variable index
+  (`gb[i][j]`, `gs[i].m`, `gs[i][0].m`, `ga[i][0][j]`, `q[i][j]`,
+  `ps[i].m`) is noted by its line at parse time, before opt reassociates
+  the address into `gc[i*4+j]`. A loop after such a statement in the same
+  block is entered with a `BRA` to its test, not past it (ag122_q q3, q4,
+  ag122_a-d; init.c initCANopenMain's k loop). Not for `gc[i*4+j]`,
+  `gb[i][2]`, `gb[1][i]`, `gst.arr[i]` or `pst->arr[i]`. At -O 1 it does
+  not apply when the row index is a hoisted `.lh`. The lines are kept in
+  a set rather than as markers in the output, because markers upset
+  other peepholes (mod misc tmo_add, audio_set_tone, lcd_send_seg_a,
+  vol_calc).
+- NOADRDISP0 (-O 4 and -K, beside NOO4RSUM): for two variables'
+  products by constants, the whole index of an access with no
+  displacement and nothing else added is made row first (the larger
+  stride). Displaced by a member or a constant, or with another index
+  added, the column goes first. Two word variables' products still go
+  right first (ag122_t t1-t11, ag122_u, ag122_v, ag122_w; this settles
+  agent 119's t1/t3/t4/t6 against t2/t5/t7). The accesses are noted per
+  statement by their sorted index terms. An element under `&s[i].f`
+  does not count on its own (mod af.c af_heard_add, af_merge_heard).
+- NOIPVRFIRST (NOIPOWN1's splice): the stepped local is read first and
+  the other term added, but only when that term is made in this
+  statement (ag122_k k1; init.c initCANopenMain at -K SIZE). At -O 1 the
+  other term is often a kept `.lh` in RW6, and that case stays as
+  before.
+- NODLOWVMAP (finalize_regs, NODLOWNAMED's test): the named registers
+  are looked up through finalize's own moves (vmap). LED_START's `.lv`
+  was moved from RW4 to RW1, but NAMED_REGS still said RW4. So dlow(1)
+  gave RW1 to the pointer scratch where gold uses RW5 (appLED.c
+  LED_START at -K SIZE, -O 4, -K SPEED).
+
+Ext (base 9f56112): -K SIZE 687 -> 690 (both initCANopenMain, LED_START),
+-O 4 659 -> 660 and -K SPEED 659 -> 660 (LED_START). -O 0, -O 1 and -O 3
+are unchanged. Nothing was lost, and mod is unchanged.
+
+Open:
+- tcp.c tcp_connect at -K SIZE, -O 4 and -K SPEED: gold makes no
+  pointer copy for `soc->send_unacked = tcp_initseq()` (neither `.pcs`
+  nor NOCALLPCP's copy). It keeps the long it just stored in RL2 for the
+  next statement's read of the same member (ag122_m m1, m2, m4, m5,
+  ag122_n n6, n8). Not in RL2 when the next statement pushes arguments
+  (pul.c main). With a global source gold reads the global again
+  (ag122_m m3). Both were tried, and they make tcp_connect's body exact.
+  But process_tcp_in then loses its `len` register, which shows up in
+  tcp_init's trailing header: the `.mo`/`.cv` retry order changes. So
+  they were left out. tcp_send and tcp_poll need loads of members kept
+  across statements, and a frame temporary.
+- Flash2.c erase2 and write2: in ag118_e e1 gold keeps `*sa` and
+  `*sa & 128` in registers (RW2, RW0) across the loop's if statements,
+  and puts seq_AAAA in the frame. That is load CSE across statements in
+  a file with no static data, and it was not attempted.
+- Remaining loop-entry differences: a5, a8 and b20 (a global read as an
+  index). Remaining address-order differences: z2, z3 and z5 (symbol
+  placement, three terms), and the displacement's placement in loops
+  (y1-y8, x probes against fold_disp).
+- ag122_l l2 at -O 1 shows the same RW1-against-RW5 choice with `t` a
+  named local. Not examined.

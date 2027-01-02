@@ -6251,7 +6251,10 @@ fn cond_temp(s: &mut Stmt) {
     }
     // (the store's pointer first, in a register of its own (NOCONDTMPP;
     // gold probe cq c1-c9))
-    if pre.is_empty() && std::env::var("NOCONDTMPP").is_err() && OPT_LEVEL.with(|o| o.get()) >= 1 && !KSIZE_ON.with(|c| c.get()) {
+    // (not at -O 4 nor -K SPEED: the value first, the pointer after it
+    // (NOLQO4; gold probes pa120 ag120_k m1-m3, m6, m7, ag120_j j1, j3,
+    // ext util.c ctobits))
+    if pre.is_empty() && std::env::var("NOCONDTMPP").is_err() && OPT_LEVEL.with(|o| o.get()) >= 1 && !KSIZE_ON.with(|c| c.get()) && !(OPT_LEVEL.with(|o| o.get()) >= 4 && std::env::var("NOLQO4").is_err()) {
         fn base(x: &mut Expr) -> Option<&mut Expr> {
             match &mut x.kind {
                 ExprKind::Member(y, ..) if matches!(y.kind, ExprKind::Deref(_) | ExprKind::Member(..)) => base(y),
@@ -14672,6 +14675,17 @@ fn vol_step_base(body: &Stmt, k: VKey) -> bool {
     h
 }
 
+/// A sum's shape for NOJNLOOP: variables, constants and arithmetic only.
+fn skey(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Var(v) => Some(format!("v{:x}", std::rc::Rc::as_ptr(v) as usize)),
+        ExprKind::Const(k) => Some(format!("{}", k)),
+        ExprKind::Cast(x, _) => skey(x),
+        ExprKind::Bin(op, x, y) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => Some(format!("({:?} {} {})", op, skey(x)?, skey(y)?)),
+        _ => None,
+    }
+}
+
 fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     REG45_W.with(|m| *m.borrow_mut() = Default::default());
     ARLF45.with(|m| m.borrow_mut().clear());
@@ -16298,6 +16312,48 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         for k in &thru {
             // (one carried round a loop)
             for o in live.iter().filter(|v| named(v) || matches!(&*v.borrow().name, ".cse" | ".lc" | ".lh")).map(|v| vkey(v)).filter(|o| *o != *k && carried(o)) {
+                inter.insert((*k, o));
+                inter.insert((o, *k));
+            }
+        }
+    }
+    // (a named local live at a join (past a branch, or round a loop): a
+    // common value kept off its register though they never meet (NOJNCSE;
+    // gold probes pa112 ag112_sl g1-g4, ag112_sm h3-h6, ext sdo.c
+    // resetSDOline at -O 4))
+    if std::env::var("NOJNCSE").is_err() {
+        let mut preds = vec![0usize; fl.nodes.len()];
+        for n in &fl.nodes {
+            for s in &n.succ {
+                preds[*s] += 1;
+            }
+        }
+        let jn: Vec<VKey> = live.iter().filter(|v| !v.borrow().name.starts_with('.') && !v.borrow().param && v.borrow().ty.size(&Default::default()) <= 2).map(|v| vkey(v))
+            // (or one live round a loop, a node reached back from a later
+            // one (NOJNLOOP; ext sdo.c resetSDOline at -O 4; not a flag
+            // set before branches, mod af_check_start))
+            .filter(|k| (indexing.contains(k) || std::env::var("NOJNLOOP").is_err() && fl.nodes.iter().enumerate().any(|(j, n)| n.succ.iter().any(|&s| s <= j && (fl.nodes[s].uses.contains(k) || fl.live_out[s].contains(k)) && fl.nodes[j].uses.contains(k) | fl.nodes[j].defs.contains(k))))
+                && !PSTAND.with(|m| m.borrow().contains(k)))
+            .filter(|k| (0..fl.nodes.len()).any(|i| preds[i] >= 2 && (fl.nodes[i].uses.contains(k) || fl.live_out[i].contains(k)))).collect();
+        for k in &jn {
+            // (the common value over before the local is first set: not
+            // one made after a loop of it (mod sq_check_data))
+            let first = |x: &VKey| fl.nodes.iter().position(|n| n.defs.contains(x) || n.uses.contains(x));
+            let last = |x: &VKey| fl.nodes.iter().rposition(|n| n.defs.contains(x) || n.uses.contains(x));
+            // (a local not indexing, live round a loop (NOJNLOOP): only a
+            // common value whose sum is made again where the local is read)
+            let again = |o: &VKey| -> bool {
+                if indexing.contains(k) { return true; }
+                let mut v = None;
+                for n in fl.nodes.iter().filter(|n| n.defs.contains(o)) {
+                    if let Some(e) = n.expr {
+                        crate::ast::walk_expr(unsafe { &*e }, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if v.is_none() && matches!(&l.kind, ExprKind::Var(x) if vkey(x) == *o) { v = skey(r); } });
+                    }
+                }
+                let Some(v) = v else { return false };
+                fl.nodes.iter().filter(|n| n.uses.contains(k)).any(|n| n.expr.map_or(false, |e| { let mut f = false; crate::ast::walk_expr(unsafe { &*e }, &mut |y| f |= skey(y).as_deref() == Some(v.as_str())); f }))
+            };
+            for o in live.iter().filter(|v| &*v.borrow().name == ".cse").map(|v| vkey(v)).filter(|o| indexing.contains(o) && matches!((last(o), first(k)), (Some(a), Some(b)) if a <= b) && again(o)) {
                 inter.insert((*k, o));
                 inter.insert((o, *k));
             }
@@ -21855,15 +21911,19 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
             // (a local's register past its last mention, it set first by a
             // plain store, no jump back to before its first mention or within it)
             let seg_dead = |held: &Vec<(u8, (usize, usize))>, w: u8, sp: (usize, usize)| -> bool {
-                if std::env::var("NOSEGDEAD").is_ok() || w < 4 || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
+                if std::env::var("NOSEGDEAD").is_ok() || w < 4 && !(w == 1 && std::env::var("NOW1DEAD").is_err()) || !vars.contains(&w) || held.iter().any(|(h, s)| *h == w && s.0 <= sp.1 && sp.0 <= s.1) {
                     return false;
                 }
                 let Some(&vs) = span.get(&Reg::V(w)) else { return false };
                 if vs.1 >= sp.0 || !matches!(&body[vs.0], Line::Ins(o, a) if matches!(o.as_str(), "MOVW" | "MOV" | "MOVN" | "MOVX") && a.starts_with(&format!("VW{}, ", w)) && !a[5..].contains(&format!("VW{}", w))) {
                     return false;
                 }
-                // (nor one the code's own registers there share)
-                if body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w)))) {
+                // (nor one the code's own registers there share; for RW1,
+                // but for a word temporary placed after this one, which
+                // then finds RW1 held there and goes elsewhere (NOW1DEAD))
+                let later = |x: Reg| w == 1 && matches!(x, Reg::W(1)) && std::env::var("NOW1DEAD").is_err()
+                    && matches!((temps.iter().position(|q| *q == x), temps.iter().position(|q| q == r)), (Some(a), Some(b)) if a > b) && !map.contains_key(&x);
+                if body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w) && !later(t.2)))) {
                     return false;
                 }
                 let labels: std::collections::HashMap<&str, usize> = body.iter().enumerate().filter_map(|(i, l)| if let Line::Label(n) = l { Some((n.as_str(), i)) } else { None }).collect();
@@ -21904,11 +21964,29 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                     && !body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| !matches!(t.2, Reg::V(_)) && t.2 != *r && words(t.2).contains(&w))))
                     && !body[sp.1..].iter().take_while(|l| !matches!(l, Line::Dbg(d) if d.contains("._LINE"))).any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("VL{}, ", w & !1)) || a.starts_with(&format!("VW{}, ", w))))
             };
+            let w1took = std::cell::Cell::new(false);
+            let w1lv = if std::env::var("NOW1DEAD").is_err() && vars.contains(&1) && temps.contains(&Reg::W(1)) { vlive(body) } else { vec![(0, 0); body.len()] };
             for (si, &sp) in segs.iter().enumerate() {
                 // (held over a call: RW7, then RW6, which the callee keeps)
                 let over_call = std::env::var("NOCALLSEG").is_err() && sp.1 > sp.0 && body[sp.0 + 1..sp.1].iter().any(|l| matches!(l, Line::Ins(o, _) if o.starts_with("CALL")));
                 let seqw: &[u8] = if over_call { &[0, 1, 7, 6, 2] } else { &[0, 1, 4, 5, 6, 7, 2] };
-                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)) || seg_vcall(&held, **w, sp));
+                // (only one holding a word temporary in RW1 placed after
+                // this one: the two swapped; its later settings then too)
+                let w1_later = |sp: (usize, usize)| matches!((temps.iter().position(|q| *q == Reg::W(1)), temps.iter().position(|q| q == r)), (Some(a), Some(b)) if a > b) && !map.contains_key(&Reg::W(1))
+                    && body[sp.0..=sp.1].iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if reg_tokens(a).iter().any(|t| t.2 == Reg::W(1))))
+                    // (and a free register there for that one to go to: else
+                    // it would be left clashing (l127657 f2 at -O 1))
+                    && span.get(&Reg::W(1)).map_or(false, |&ws| [4u8, 5].iter().any(|&x| free(&held, x, ws) && !body[ws.0..=ws.1].iter().any(|l| matches!(l, Line::Ins(o, a) | Line::Br(o, a, _) if o.starts_with("CALL") || reg_tokens(a).iter().any(|t| t.2 != Reg::W(1) && !matches!(t.2, Reg::V(_)) && words(t.2).contains(&x))))));
+                // (RW1 too, held by common values alone (not a value
+                // temporary, ext appLED.c LED_POS_1), the last mention
+                // before the setting (NOW1DEAD; gold probes pa120 ag120_m w1, ext sdo.c
+                // resetSDOline at -O 4))
+                let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)) || seg_vcall(&held, **w, sp)
+                    || **w == 1 && !over_call && !NAMED_REGS.with(|m| m.borrow().contains(&1)) && seg_dead(&held, 1, sp) && (w1took.get() || w1_later(sp))
+                        // (the local dead there by flow too (l127657 f2 at -O 1))
+                        && (sp.0..=sp.1).all(|i| (w1lv[i].0 | w1lv[i].1) & 2 == 0));
+                // (and its settings after that one: RW1 as well)
+                if pickw == Some(&1) && vars.contains(&1) { w1took.set(true); }
                 // (not a word of a deferred long live there, while another
                 // will do: that long is placed later, may find no other
                 // pair and stay (NOSEGDEFER; wrong code before: LARGE -O 4,
@@ -22154,7 +22232,11 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                         // of the code's own left alone, the temporary to RW5
                         // (NODLOWNAMED; gold probe lp q3, ext appLED.c
                         // LED_POS_1, its .lq; mod isr_v28 its .cse2))
-                        if std::env::var("NODLOWNAMED").is_err() && NAMED_REGS.with(|m| m.borrow().contains(&w)) {
+                        // (the locals' registers as moved here (NODLOWVMAP; ext
+                        // appLED.c LED_START at -K SIZE, its `.lv` moved from
+                        // RW4 to RW1))
+                        let named = |w: u8| NAMED_REGS.with(|m| { let m = m.borrow(); if std::env::var("NODLOWVMAP").is_ok() { m.contains(&w) } else { m.iter().any(|n| vmap.get(n).copied().unwrap_or(*n) == w) } });
+                        if std::env::var("NODLOWNAMED").is_err() && named(w) {
                             return false;
                         }
                         let Some(&vs) = span.get(&Reg::V(w)) else { return false };

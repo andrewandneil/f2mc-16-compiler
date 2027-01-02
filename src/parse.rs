@@ -2169,6 +2169,12 @@ impl<'a> Parser<'a> {
             if self.eat("[") {
                 let idx = self.expr();
                 self.expect("]");
+                // (a non-constant index into a row of an aggregate element
+                // selected by a variable index, `gb[i][j]`: noted by line
+                // with the row's variables (NOAGGROWBRA))
+                if e.ty.is_array() && const_of_expr(&idx).is_none() {
+                    agg_row_note(&e, line);
+                }
                 let (a, b) = (self.decay(e), self.decay(idx));
                 let sum = if a.ty.is_ptr() { self.binary(BinOp::Add, a, b, line) } else { self.binary(BinOp::Add, b, a, line) };
                 e = self.deref(sum, line);
@@ -2193,6 +2199,9 @@ impl<'a> Parser<'a> {
                     let p = self.decay(e);
                     self.deref(p, line)
                 } else {
+                    // (a member of an aggregate element selected by a
+                    // variable index, `gs[i].m` (NOAGGROWBRA))
+                    agg_row_note(&e, line);
                     e
                 };
                 e = self.member(base, &name, line);
@@ -3253,7 +3262,34 @@ fn const_expr(e: &Expr, addr: bool) -> bool {
     }
 }
 
+/// (NOAGGROWBRA) `e` an aggregate element `*(base + k..)`: the variables of
+/// its non-constant indexes, noted for the line when there are any.
+fn agg_row_note(e: &Expr, line: u32) {
+    fn spine(a: &Expr, out: &mut Vec<usize>) {
+        let mut a = a;
+        while let ExprKind::Cast(x, _) = &a.kind {
+            a = x;
+        }
+        if let ExprKind::Bin(BinOp::Add, l, r) = &a.kind {
+            let (p, k) = if l.ty.is_ptr() { (l, r) } else if r.ty.is_ptr() { (r, l) } else { return };
+            if const_of_expr(k).is_none() {
+                walk_expr(k, &mut |x| if let ExprKind::Var(v) = &x.kind { out.push(Rc::as_ptr(v) as usize); });
+            }
+            spine(p, out);
+        }
+    }
+    let ExprKind::Deref(a) = &e.kind else { return };
+    let mut vs = vec![];
+    spine(a, &mut vs);
+    if !vs.is_empty() {
+        AGGROW.with(|m| m.borrow_mut().entry(line).or_default().extend(vs));
+    }
+}
+
 thread_local! {
+    /// (NOAGGROWBRA) per line, the variables of an aggregate element's
+    /// variable indexes accessed inside it (agg_row_note)
+    pub static AGGROW: RefCell<std::collections::HashMap<u32, Vec<usize>>> = Default::default();
     /// each variable's references in the whole file (by its cell's
     /// address): the original's count, never reset between functions
     pub static REF_COUNT: RefCell<std::collections::HashMap<usize, u32>> = Default::default();

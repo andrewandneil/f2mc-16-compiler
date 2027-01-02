@@ -567,6 +567,8 @@ pub struct Gen<'a> {
     /// `while (1)` made a for: where the hoisted values set just before it
     /// started (NOAWPRELAB)
     w1_pre: Option<usize>,
+    /// (NOLINRF) a row sum met as the left of a further sum: made right first
+    lin_nest: usize,
     /// where a loop's initializing statement's code began
     init_at: Option<usize>,
     /// where a for loop's hoisted sets begin, after its own init (LHLINE)
@@ -687,6 +689,9 @@ pub struct Gen<'a> {
     off_cycle: std::collections::HashMap<*const Stmt, bool>,
     /// (the statement being put out: in a loop, on its cycle)
     on_cycle: bool,
+    /// (NOAGGROWBRA) lines of statements inside an aggregate element
+    /// picked by a variable index
+    aggrow_lines: std::collections::HashSet<u32>,
     // (the element under a member being addressed (NOARRBFOLD))
     mb_base: bool,
     /// labels numbered in the late pass (placeholders), the count so far
@@ -1165,6 +1170,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             noelse_tail: Default::default(),
             off_cycle: Default::default(),
             on_cycle: false,
+            aggrow_lines: Default::default(),
             mb_base: false,
             late_ph: 0,
             pre_step: None,
@@ -1382,6 +1388,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             cond_defs: HashMap::new(),
             expr_at: 0,
             w1_pre: None,
+            lin_nest: 0,
             init_at: None,
             lh_at: None,
             scalars: Default::default(),
@@ -10392,9 +10399,13 @@ impl<'a> Gen<'a> {
             }));
             O4RSUM_SX.with(|m| m.borrow_mut().push(set));
         }
+        let dzp = self.dz_push(s);
         self.stmt0(s);
         if pushed {
             O4RSUM_SX.with(|m| m.borrow_mut().pop());
+        }
+        if dzp {
+            O4RSUM_DZ.with(|m| m.borrow_mut().pop());
         }
         self.wh_set_line(s);
     }
@@ -10495,6 +10506,52 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// (NOADRDISP0) the statement's accesses by their index terms, noted
+    fn dz_push(&mut self, s: &Stmt) -> bool {
+        if !(self.level() >= 4 && std::env::var("NOO4RSUM").is_err() && std::env::var("NOADRDISP0").is_err() && !matches!(s, Stmt::Block(..))) {
+            return false;
+        }
+        // (each access's index terms, by whether it is displaced: the
+        // member offsets over it and its constants (NOADRDISP0))
+        let mut dz = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        if std::env::var("NOADRDISP0").is_err() {
+            let mut moff: std::collections::HashMap<usize, i64> = Default::default();
+            let mut skip: std::collections::HashSet<usize> = Default::default();
+            crate::opt::each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                let (mut y, mut off, under_addr) = match &x.kind { ExprKind::Addr(m) => (&**m, 0i64, true), _ => (x, 0i64, false) };
+                let mut any = false;
+                while let ExprKind::Member(b, _, o, None) = &y.kind {
+                    off += *o as i64;
+                    y = b;
+                    any = true;
+                }
+                // (an element under `&...m`, `s[i].f[k]`: not an access of
+                // its own, the index added to it is (gold probe pa122
+                // ag122_z z1, z2, mod af.c af_heard_add))
+                if let ExprKind::Deref(_) = &y.kind {
+                    let k = y as *const Expr as usize;
+                    if under_addr {
+                        skip.insert(k);
+                    } else if any {
+                        moff.entry(k).or_insert(off);
+                    }
+                }
+            }));
+            crate::opt::each_expr(s, &mut |e| crate::ast::walk_expr(e, &mut |x| {
+                if let ExprKind::Deref(p) = &x.kind {
+                    let k = x as *const Expr as usize;
+                    if skip.contains(&k) { return; }
+                    let (key, d) = addr_terms(p);
+                    let d = d + moff.get(&k).copied().unwrap_or(0);
+                    if key.is_empty() { return; }
+                    if d == 0 { dz.0.insert(key); } else { dz.1.insert(key); }
+                }
+            }));
+        }
+        O4RSUM_DZ.with(|m| m.borrow_mut().push(dz));
+        true
+    }
+
     fn stmt_t(&mut self, s: &Stmt, tail: bool) {
         // (an if's arm led by a while, reached not through stmt_x: noted
         // as there (NOIMPKW))
@@ -10505,7 +10562,11 @@ impl<'a> Gen<'a> {
             }
         }
         self.wo3_line(s);
+        let dzp = self.dz_push(s);
         self.stmt_t9(s, tail);
+        if dzp {
+            O4RSUM_DZ.with(|m| m.borrow_mut().pop());
+        }
         // (a stand-in's copy set late (NOPSLATE): marked for param_direct)
         if let Stmt::Expr(e) = s {
             if let ExprKind::Assign(None, l, _) = &e.kind {
@@ -11421,6 +11482,24 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::Expr(e) => {
+                // (-O 1 and -K SIZE: a statement reading or setting inside an
+                // aggregate element picked by a variable index, `gb[i][j]`,
+                // `gs[i].m`, that index still made here (not a kept value):
+                // marked, a loop after it in the block entered at its test
+                // (NOAGGROWBRA; gold probes pa122 ag122_q q3, q4, ag122_a,
+                // ag122_b, ag122_c, ag122_d; ext init.c initCANopenMain))
+                let mut aggrow = false;
+                if self.level() >= 1 && !self.loops_late() && std::env::var("NOAGGROWBRA").is_err() {
+                    let vs = crate::parse::AGGROW.with(|m| m.borrow().get(&(e.line & !crate::opt::SUBST_MARK)).cloned());
+                    if let Some(vs) = vs {
+                        let mut hit = false;
+                        crate::ast::walk_expr(e, &mut |x| if let ExprKind::Deref(a) = &x.kind {
+                            // (or a block-local temporary made of them, `.csb`)
+                            crate::ast::walk_expr(a, &mut |y| hit |= matches!(&y.kind, ExprKind::Var(v) if vs.contains(&(Rc::as_ptr(v) as usize)) || &*v.borrow().name == ".csb"));
+                        });
+                        aggrow = hit;
+                    }
+                }
                 self.expr_at_prev = self.expr_at;
                 self.expr_at = self.out.len();
                 self.pre_step = match &e.kind {
@@ -11428,6 +11507,10 @@ impl<'a> Gen<'a> {
                     _ => None,
                 };
                 // (optimized: a parameter loaded on entry has no line)
+                // (noted by its line: a mark among the lines moved others)
+                if aggrow {
+                    self.aggrow_lines.insert(e.line & !crate::opt::SUBST_MARK);
+                }
                 if (e.line != 0 || self.level() == 0) && cj != Some(e.line) {
                     self.line(e.line);
                 }
@@ -15169,6 +15252,10 @@ impl<'a> Gen<'a> {
             let first_line = self.out.iter().position(|x| matches!(x, Line::Dbg(d) if d.contains("._LINE"))).unwrap_or(usize::MAX);
             while p > 0 {
                 p -= 1;
+                // (NOAGGROWBRA: a noted statement's line)
+                if !self.aggrow_lines.is_empty() && matches!(&self.out[p], Line::Dbg(d) if d.trim_start_matches('\u{0}').strip_prefix("._LINE\t0, ").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| self.aggrow_lines.contains(&n))) {
+                    return false;
+                }
                 if p < first_line {
                     return true;
                 }
@@ -17289,7 +17376,13 @@ impl<'a> Gen<'a> {
         // by a return: its closing line after it too (NOFORRETLN; msg_idle))
         // (`while (1)` too (NOW1NOLN; gold probe m08ln c7-e5))
         let forever = c.is_none() || std::env::var("NOW1NOLN").is_err() && !self.loops_late() && c.map_or(false, |c| const_of(strip_casts(c)).map_or(false, |k| k != 0));
-        let ret_only = std::env::var("NOFORRETLN").is_err() && !self.loops_late() && forever && stmt_falls(body) && brk.is_none() && !cont_used && {
+        // (-O 3 and up too, the body ending in `if (c) return;` of no
+        // value, its test then the jump back (NORETLNO3; gold probes pa120
+        // ag120_f v1-v4, v6, v8-va, pa112 ag112_r f2, f3, f7; not a value
+        // returned, ag120_f v5, nor an arm doing more, ag112_r f1)
+        let bare_ret = |s: &Stmt| matches!(s, Stmt::Return(None, _)) || matches!(s, Stmt::Block(w, ..) if matches!(w.iter().filter(|x| !matches!(x, Stmt::Empty(_))).collect::<Vec<_>>()[..], [Stmt::Return(None, _)]));
+        let ends_bret = matches!(match body { Stmt::Block(v, ..) => v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), s => Some(s) }, Some(Stmt::If(_, a, None, _)) if bare_ret(a));
+        let ret_only = std::env::var("NOFORRETLN").is_err() && (!self.loops_late() || std::env::var("NORETLNO3").is_err() && ends_bret) && forever && stmt_falls(body) && brk.is_none() && !cont_used && {
             fn ret(s: &Stmt) -> bool {
                 match s {
                     Stmt::Return(..) => true,
@@ -28089,6 +28182,14 @@ impl<'a> Gen<'a> {
     }
 
     fn binop(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
+        // (NOLINRF: a row sum of two subscripts with more added to it, an
+        // index or a constant: the row sum made right first too)
+        if op == BinOp::Add && ty.size(&self.m) == 2 && std::env::var("NOLINRF").is_err() && (self.level() >= 4 || self.cfg.kopts.iter().any(|k| k == "SIZE"))
+            && matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Add, ..)) && strip_casts(a).ty.q & Q_ROWSUM != 0 && lin_term(a)
+            && (lin_term(b) || matches!(&strip_casts(b).kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.ty.is_integer() && !vb.ty.is_ptr() }) || const_of(b).is_some())
+        {
+            self.lin_nest = strip_casts(a) as *const Expr as usize;
+        }
         if self.level() >= 1 && self.byte_step(whole) {
             return;
         }
@@ -28189,7 +28290,30 @@ impl<'a> Gen<'a> {
                 // after the row (ext init.c initCANopenMain's
                 // `readNetworkDictWaited[i][j].data[k]`, sdo.c readNetworkDict))
                 let wv = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Mul, x, k) if const_of(k).is_some() && matches!(&strip_casts(x).kind, ExprKind::Var(_)) && strip_casts(x).ty.size(&Model::default()) == 2);
-                !(same || rowoff || wv(a) && wv(b))
+                // (the whole index of an access at no displacement, nothing
+                // else added: made as written; displaced by a member or a
+                // constant, or another index added, the right first; two
+                // word variables' products the right first still
+                // (NOADRDISP0; gold probes pa122 ag122_t t1-t11, ag122_u,
+                // ag122_v v1-v18, ag122_w; ext init.c initCANopenMain's
+                // `readNetworkDictWaited[i][j].state`))
+                let dz = if std::env::var("NOADRDISP0").is_err() {
+                    let (key, d) = addr_terms(whole);
+                    // (a sum with a constant of its own as before: `row + (k + 1)`;
+                    // and one of other than two variables' products by
+                    // constants, `af_heard[af_bank][af_heard_order[..]]`)
+                    let simple = |e: &Expr| matches!(&strip_casts(e).kind, ExprKind::Bin(BinOp::Mul | BinOp::Shl, x, k) if const_of(k).is_some() && matches!(strip_casts(x).kind, ExprKind::Var(_)));
+                    if d != 0 || !simple(a) || !simple(b) { None } else { O4RSUM_DZ.with(|m| m.borrow().last().map(|(z, nz)| if z.contains(&key) && !nz.contains(&key) { Some(true) } else if z.iter().chain(nz.iter()).any(|k| k == &key || k.split('|').count() > key.split('|').count() && key.split('|').all(|t| k.split('|').any(|u| u == t))) || nz.contains(&key) { Some(false) } else { None }).flatten()) }
+                } else { None };
+                // (by the index's stride, not the order the operands have
+                // come to: the row's, the larger, first when made as
+                // written; the column's first otherwise)
+                let scale = |e: &Expr| match &strip_casts(e).kind { ExprKind::Bin(BinOp::Mul, _, k) => const_of(k), ExprKind::Bin(BinOp::Shl, _, k) => const_of(k).filter(|k| (0..16).contains(k)).map(|k| 1i64 << k), _ => None };
+                let dz = dz.and_then(|z| match (scale(a), scale(b)) { (Some(x), Some(y)) if x != y => Some(if z { x > y } else { x < y }), _ => None });
+                match dz {
+                    Some(z) => z && !(wv(a) && wv(b)),
+                    None => !(same || rowoff || wv(a) && wv(b)),
+                }
             };
             if sp(a) && sp(b) && !left {
                 let w = Expr { line: whole.line, ty: whole.ty.clone(), kind: ExprKind::Bin(op, Box::new(b.clone()), Box::new(a.clone())) };
@@ -32769,6 +32893,38 @@ impl<'a> Gen<'a> {
                         if op == BinOp::Sub {
                             self.emit("NEGW", "A");
                         }
+                        return;
+                    }
+                    // (-O 4, -K SIZE and -K SPEED: a row sum of two subscripts
+                    // with a worked-out index added to it, and that row sum
+                    // itself, both of linear terms (products by constants,
+                    // sums): the right first, then the left (NOLINRF; gold
+                    // probes pa120 ag120_b p1, p2, p4-p6, ext sdo.c
+                    // resetSDOline at -O 4; a row sum alone stays left first,
+                    // ag120_b p3, ag120_d r1, r3, ag120_l sa3; gold makes
+                    // plain sums right first too, ag120_c q1-q3, q5, q6,
+                    // q8, q9, qa-qc, not taken here)
+                    // (or one whose terms read an unsigned word (ag120_l s2,
+                    // s5-s9, ag120_d r9, ag120_c qc))
+                    let uword = |e: &Expr| { let mut u = false; crate::ast::walk_expr(e, &mut |y| u |= matches!(&y.kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.ty.is_integer() && !vb.ty.is_ptr() && !vb.ty.is_signed() && vb.ty.size(&Model::default()) == 2 })); u };
+                    let marked = whole as *const Expr as usize == self.lin_nest;
+                    if marked { self.lin_nest = 0; }
+                    let nest = marked || matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Add, ..)) && strip_casts(a).ty.q & Q_ROWSUM != 0
+                        || std::env::var("NOUWRSUM").is_err() && (uword(a) || uword(b));
+                    // (not a row sum already made column first, the smaller
+                    // stride on the left (mod af.c af_heard_add))
+                    let stride = |e: &Expr| match &strip_casts(e).kind { ExprKind::Bin(BinOp::Mul, _, k) => const_of(k), _ => None };
+                    let nest = nest && !matches!((stride(a), stride(b)), (Some(x), Some(y)) if x < y);
+                    if std::env::var("NOLINRF").is_err() && op == BinOp::Add && sz == 2 && (self.level() >= 4 || self.cfg.kopts.iter().any(|k| k == "SIZE"))
+                        && nest && lin_term(a) && lin_term(b) && !has_call(a) && !has_call(b) && !calls_helper(a) && !calls_helper(b)
+                        && !crate::opt::side_effects(a) && !crate::opt::side_effects(b) && self.rt <= 1
+                    {
+                        self.ev(b);
+                        let r = self.to_reg();
+                        self.bump(1);
+                        self.ev(a);
+                        self.unbump(1);
+                        self.emit("ADDW", &format!("A, RW{}", r));
                         return;
                     }
                     // (the right calling a float helper, which need not keep
@@ -45861,11 +46017,17 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         }
         // (the own register so taken: stepped in place first, INCW, the
         // other term then added to it (NOIPOWN1))
+        // (the stepped local read first, the other term added: gold probes
+        // pa122 ag122_k k1, ext init.c initCANopenMain at -K SIZE
+        // (NOIPVRFIRST))
         if t == r && own1 {
+            // (only when the other term is made in this statement, not a
+            // kept value (-O 1's `.lh` in RW6: as before))
+            let vf = std::env::var("NOIPVRFIRST").is_err() && self.out[b..p].iter().any(|l| matches!(l, Line::Ins(_, a) if a.starts_with(&format!("{},", xop))));
             self.out.splice(p..p + 4, [
                 Line::Ins("INCW".into(), vr.clone()),
-                Line::Ins("MOVW".into(), format!("A, {}", xop)),
-                Line::Ins("ADDW".into(), format!("A, {}", vr)),
+                Line::Ins("MOVW".into(), format!("A, {}", if vf { &vr } else { &xop })),
+                Line::Ins("ADDW".into(), format!("A, {}", if vf { &xop } else { &vr })),
             ]);
             self.emit("MOVW", &format!("A, {}", vr));
             self.emit0("ZEXT");
@@ -49351,6 +49513,28 @@ fn cond_in_arms(l: &Expr, r: &Expr) -> bool {
     l.ty.size(&m) >= 2 && l.ty.size(&m) == sr.ty.size(&m) && same(&l.ty, &sr.ty)
 }
 
+/// A worked-out linear word term for NOLINRF: a product by a constant,
+/// or a sum or difference whose sides are such terms, plain variables or
+/// constants; no address, no shift, no bitwise operator.
+fn lin_term(e: &Expr) -> bool {
+    fn leaf(e: &Expr) -> bool {
+        let s = strip_casts(e);
+        matches!(&s.kind, ExprKind::Const(_)) || matches!(&s.kind, ExprKind::Var(v) if { let b = v.borrow(); b.ty.is_integer() && !b.ty.is_ptr() && b.ty.q & Q_VOLATILE == 0 && b.ty.size(&Model::default()) <= 2 })
+    }
+    fn lin(e: &Expr) -> bool {
+        let s = strip_casts(e);
+        if s.ty.is_ptr() || s.ty.is_float() || !s.ty.is_integer() {
+            return false;
+        }
+        match &s.kind {
+            ExprKind::Bin(BinOp::Mul, x, k) => const_of(k).is_some() && (leaf(x) || lin(x)),
+            ExprKind::Bin(BinOp::Add | BinOp::Sub, x, y) => (leaf(x) || lin(x)) && (leaf(y) || lin(y)),
+            _ => false,
+        }
+    }
+    e.ty.size(&Model::default()) == 2 && lin(e)
+}
+
 /// -O 0: a byte or word ?: stored through a near pointer variable: the
 /// pointer spilled first, then the ?: into its temporary (NOCSPTR; ext
 /// util.c ctobits, gold probe ct t1-t4, t6, t7; not t5).
@@ -51140,6 +51324,37 @@ enum IxBase {
     Ptr(String),
     /// an array in the frame, at this offset
     Frame(i32),
+}
+
+/// (NOADRDISP0) an address's or index sum's variable terms, sorted and
+/// joined, and its constant displacement (members taken through `&`)
+fn addr_terms(e: &Expr) -> (String, i64) {
+    fn go(e: &Expr, t: &mut Vec<String>, d: &mut i64) {
+        let x = strip_casts(e);
+        match &x.kind {
+            ExprKind::Bin(BinOp::Add, a, b) => {
+                go(a, t, d);
+                go(b, t, d);
+            }
+            ExprKind::Const(k) => *d += *k,
+            ExprKind::Addr(m) => {
+                let mut y: &Expr = m;
+                while let ExprKind::Member(b, _, o, None) = &y.kind {
+                    *d += *o as i64;
+                    y = b;
+                }
+                if let ExprKind::Deref(q) = &y.kind {
+                    go(q, t, d);
+                }
+            }
+            _ if x.ty.is_ptr() || x.ty.is_array() => {}
+            _ => t.push(crate::opt::sx(x)),
+        }
+    }
+    let (mut t, mut d) = (vec![], 0);
+    go(e, &mut t, &mut d);
+    t.sort();
+    (t.join("|"), d)
 }
 
 pub fn split_disp(p: &Expr) -> (&Expr, i32) {
@@ -55820,6 +56035,9 @@ fn chain_bit2(c: &Expr) -> bool {
 thread_local! {
     /// (each statement's index sums by text, innermost last (NOO4RCOST))
     static O4RSUM_SX: std::cell::RefCell<Vec<std::collections::HashSet<String>>> = Default::default();
+    /// (each statement's accesses by their index terms, innermost last: at
+    /// no displacement, at one (NOADRDISP0))
+    static O4RSUM_DZ: std::cell::RefCell<Vec<(std::collections::HashSet<String>, std::collections::HashSet<String>)>> = Default::default();
     /// (the address whose index sums are noted (NOO4RCOST))
     static O4RSUM_NOTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// (sums met as an address's index (NOO4RCOST))
