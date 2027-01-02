@@ -10180,3 +10180,159 @@ Open:
   with up to 40 calls after the loop (ag117_p) keeps the copy after the
   store in gold each time, so the count is not of statements.
 - getReadResultNetworkDict: not reached.
+
+### Agent 118: -O 1 ext survey; short-circuit rows, loop-test invariant loads, far stand-ins, kept loop flags, negation forms (2027-01-02, probes pa118)
+Survey of the 77 ext misses at -O 1 on 03810d9 (first differing line
+against gold and a one-line cause; the full list is pa118 survey_O1.txt):
+
+| Group | n | Functions | Cause |
+|---|---|---|---|
+| Next function's header only | 7 | bootpc_run, https_findfile, fwait, CAN_ReceiveMessage, receiveMsgHandler, Send_Pkt, udp_close | the following function's `._FPARAM`/header; agent 117's area |
+| RW6/RW7 pushed | 17 | f_can_receive, canRcvHardMB90591, f_can_send, heartbeatMGR, proceedPDO x2, Terminal, hex_convert x2, CAN_SendMessage, GetPak_Uart x2, ObrCmd, ObrCmd_R, process_udp_in, CreateAndSend_Pkt_UART0, DriverCanOpen | allocator; each also differs in other ways |
+| Kept global address | 8 | parse_cmd x3 (bootloader, global, Terminal), OWSearch, DriverNDD, InitProgrammVar, CyclicModules, ReadAdc | ours keeps another global's address (`i_str`), gold keeps `#cmd_str` for the strcmp calls |
+| Frame against register | 10 | buildPDO_CASH x2, SDOmGR x2, proceedSDO x2, readNetworkDict x2, proceedSYNC x2 | a named `pSize = &size` and the like in RW2 in gold, the frame in ours |
+| Far long stand-in against named far pointer | 6 | erase, fwait, erase2, write2, write_MHX_com, write_MHX_com_R | gold's RL0 stand-in for a far parameter, the named pointer in the frame |
+| Row CSE inside `||` | 2 | scanOD x2 | fixed (NOSCROWAV) |
+| Interrupt handlers | 3 | CAN_0/1/2_IRQ | `MsgNbr` in a register in gold, frame in ours; RW6 against RW7 |
+| DIO main | 1 | main | RW7 against RW0 for a kept `#LI_1` |
+| Other, one each | 23 | arp_get_response (i and qstruct's registers swapped), pop3c_parselist (i in the frame), https_run (DTB: prefix), dhcpc/dns/smtp/tcp/udp/icmp line-level differences, PIN main (shared LUT), write (fixed, agent 117 NOWPCALLOK; the same rule as this entry's NOWPNCALL, which was dropped at the merge) | mixed |
+
+Rules:
+- NOSCROWAV (opt.rs cse_lrow): an if whose short-circuit test makes its
+  longest far row once, with no use in either arm, now keeps the row
+  (`.lc`) when it is available past the if. The true/false availability is
+  worked out through `||`, `&&` and `!` (a || b: T = aT & (aF | bT), F =
+  aF | bF; a && b the dual), and which arms fall through decides which set
+  counts. Such a row goes in the frame (not RL0/RL2), the first made
+  deepest. Gold probes ag118_t t1, t3, t5-t9, ag118_v, v2, v3. Ext
+  objacces.c scanOD in both projects, all optimised levels.
+- NOSHWVCMP (codegen.rs): the compare-reload marker (NOWVCMP) sees through
+  the promotion of a word variable to its own size. Gold probe ag118_w w2,
+  w7; scanOD.
+- NOWHDEREF (opt.rs, -O 1 and -O 3 without -K SIZE): a while or do loop
+  without calls, inner loops, labels or short circuits, whose body sets
+  only plain locals: the largest invariant word or byte subexpressions of
+  its test that read memory (derefs of non-volatile pointees, members
+  through them, arithmetic on them) are loaded once before the loop into
+  `.lh`. Gold probes ag118_h h1, h2, h5-h8, ag118_i; ext bootloader.c
+  erase and fwait.
+- NOFPSTDW (opt.rs allocator order): a named far pointer with the
+  long-first weight and a heavier far pointer stand-in (PSTAND): by
+  weight, the stand-in first. Only in a file whose functions refer to some
+  static data that is not volatile (GPDEREF, set in codegen.rs generate()):
+  in a file referring to none gold keeps the far loads in registers and
+  makes no stand-in (ag118_e e1, not modelled; Flash2.c erase2). Gold
+  probes ag118_e5 e1, ag118_e6 (a global pointer's read or store, an array
+  element, a struct member, a scalar's store, an array passed: all switch
+  it on; only I/O registers, parameters and pointers to locals do not).
+- NOWPNCALL (codegen.rs while, NOWPREV2/NOWPREVN): a call between the
+  loop flag's set and the loop no longer stops the flag's value being
+  known when the flag is a plain local whose address is never taken (gold
+  probe ag118_x x2, x5, x7; a global flag still stops, x6). Ext
+  bootloader.c write (`flag` over `fwait(100)`).
+  (Coordinator: dropped at the merge onto the branch. Agent 117's
+  NOWPCALLOK is the same rule at the same two places, and is kept.)
+- Negation (gold probes ag118_m, ag118_m2-m5; own whole program
+  ag118_neg.c):
+  - NOMULMNEG (opt.rs optimize, -O 1 up): a signed product with -1 is the
+    negation; `(y * -1) * k` is `y * -k`. Not unsigned (`u * -1` stays
+    MULUW).
+  - NOSUBZNEG (codegen.rs ev): a signed word `0 - x` is made as `-x`
+    (gold makes the two alike); at -O 1 up a promoted byte keeps the
+    `0 - c` form.
+  - NONEGWPTR (codegen.rs neg_word): `-*p`, `-p->m`, `-p[k]` through a near
+    pointer variable: `MOVN A, #0; MOVW RWn, p; SUBW A, @RWn+d`; a leaf's
+    pointer in RW4 only with a displacement, else RW0 (pushed).
+  - NONEGBYTE1 (codegen.rs neg_word, -O 1 up): `-c` of a promoted byte,
+    written cast or not, is gold's `0 - c` (`MOVN A, #0; MOV A, c; SUBW
+    A`; through a byte pointer the swapped form with RW4). -O 0 keeps
+    NEGW.
+  - NOLNEGRW0 (codegen.rs, long negation through a pointer): a leaf's
+    pointer in RW4 only with a displacement (i5: `-*p`, long, RW0).
+- NOGULATER (codegen.rs rotated_loop's -O 3 guard): WRONG CODE at -O 3,
+  SMALL and MEDIUM, already on 03810d9 (loopgen 125158 f1, `for (i = gi;
+  (p->v || k > i) && (ga[k & 7] || i < (short)gu); i++)` after loops that
+  keep gi's address in RW0 as `.g`). The init is `i = *.g, .lh = (k & 7)
+  * 2`, and the allocator gave .lh RW0 once .g was dead past `i = *.g`;
+  the guard, the test with the starting value substituted, then read
+  `*.g` as `@RW0` after .lh's store (`CMPW A, @RW0` comparing with the
+  index). When a later part of the init sets a register the starting value
+  reads, the test now reads the variable as it is. Probe pa118 ag118_r1
+  (f1 alone), right at every level in all four models.
+Ext gains: -O 1 703 -> 708 (scanOD x2, erase, fwait, write), -O 3 672 ->
+674, -O 4 652 -> 654, -K SIZE 681 -> 683, -K SPEED 652 -> 654 (scanOD x2);
+-O 0 846/846. No losses at any level; mod unchanged (1632/1632 at -O 0,
+1626/1632 elsewhere), no LOST lines.
+Checks on the final binary: the runtime library match unchanged file for
+file at -O 0, -O 1, -O 4 and -K SIZE (194, 136, 116, 130 of 196); corpus
+r1001 1659/1659 in all four variants, r955 1734/1734, r967 1875/1875;
+detext 10 deterministic; fallbacks over 200 generated programs (six levels,
+four models) unchanged; whole programs (all four models, six levels) right
+in csh, mg, mgd, cg, ag, ag2, fl, fl2, lg, 200 mixed generated programs
+(125001-125200), 100 longgen (125601-125700), and 60 longgen
+(61800-61859) at -O 0, -O 1, -O 3, -K SIZE (loopgen 125158 of the mixed
+set was wrong at -O 3 SMALL/MEDIUM before NOGULATER, on the base too).
+Open:
+- Flash2.c erase2 and write2: in a file referring to no static data gold
+  keeps the far parameter's loads in registers without a stand-in
+  (ag118_e e1); not modelled.
+- A leaf's RW4/RW5 order for a loop-test `.lh` against a counter: gold
+  gives the counter RW4 and `.lh` RW5, ours the other way (also
+  NOGMEMWH's k1); a bare `*p` hoisted: gold RW0/RW1 with a copy of p,
+  ours RW4 (ag118_h h5, ag118_k k3, k4).
+- parse_cmd x3: gold keeps `#cmd_str` (9 uses) in a register, ours
+  `i_str`'s address (7 uses, given first at weight 3).
+- Negation at -O 4 and -K SIZE: gold reassociates further (`s + r * -1`
+  as `s - r`, `-r + r` as 0, `(r + 1) * -1` as `-1 - r`; ag118_m3 k4-k6,
+  ag118_m5 i9, i16); at -O 0 `r * 0xFFFF` and `c * -1` load the
+  constant as `MOVX A, #-1` and `*p * -1` multiplies `@RW0` (ag118_m2 n6,
+  n9, ag118_m3 k8, k11, ag118_m4 j5, j6). Not done.
+- ObrCmd (bootloader.c, global.c): past the negation, gold keeps `#LI_4`
+  and `#LI_14` in RW0/RW1 across the function (NOT @RW0), ours uses the
+  symbols; with the RW6/RW7 group.
+
+## Agent 119: -O 4 and -K evaluation order of word sums, a block's row sum split (2027-01-02, probes pa119 ag119_*)
+
+- NOO4RSUM (binop, -O 4 and both -K levels): a word sum whose operands
+  are both sums or products (`a * 3 + b * 5`, `x * k + (y + 7)`) makes
+  the right operand first (ag119_i i1, i2, i4, ag119_j j1, j2, ag119_m
+  m1-m14, ag119_u u1-u8). Not a shift written `<<`, an xor or a
+  difference (j3, j4, j6, j10).
+- NOO4RCOST (beside it): inside an address the right goes first only for
+  a pair of one kind. That means two byte indexes' products by non-powers
+  of two, both in registers or both in memory (ag119_c c1, ag119_h h4),
+  or both by 16 or more (h2). It also covers two word variables' products
+  (ag119_n n7), and a row's two products with an offset index
+  `(v * k + w * j) + (x + c)`, c not 1 (h1, c1). Any other address pair
+  is made as written (n1-n3, n5, n6; sdo.c getSDOfreeLine, lifegrd.c
+  getNodeState). An address sum is found three ways:
+  - under a pointer sum being made;
+  - by its text among the statement's address sums, either way round
+    (the `@RWn+sym` path reassociates and meets them outside a pointer
+    sum; mod af.c af_merge_heard);
+  - by holding a kept temporary (af.c af_heard_add's `.cse * 32`).
+- NOO4SPINE (o4_sum terms): only the left spine of a sum is flattened. A
+  right operand that is itself a sum stays one term (ag119_j j1,
+  ag119_i i4).
+- NOCSBPSUM (cse_block): the block-local `(&g + t) + q` uses of a
+  scaled-index temporary, q the same unchanged scaled local in each,
+  take `t += q` at the set and `&g + t` at the uses (ag119_d d1, d4,
+  ag119_c c1, init.c initCANopenMain).
+
+Also cherry-picked the coordinator's NOSTEPINTO fix (b54f983).
+
+Ext (base 03587d0): every level unchanged (-O 0 846, -O 1 703, -O 3 672,
+-O 4 656, -K SIZE 685, -K SPEED 656); none lost; mod unchanged. init.c
+initCANopenMain gets nearer: -K SIZE 78 -> 13 differing lines, -O 4 117
+-> 50 (label drift only from earlier functions).
+
+Open:
+- -K SIZE initCANopenMain: gold keeps the k loop's entry `BRA` to its
+  test, and ours skips it (DBGLOOP loop 16 skip=true). Cause not found;
+  ag119_q q3 and q4 have the same missing entry jump.
+- An address sum right under a pointer sum, the member at offset 0:
+  gold makes `68*i + 34*j` as written, but once there is an offset it
+  makes the right first (ag119_t t1, t3, t4, t6 against t2, t5, t7). Not
+  done: the offset is often applied outside binop.
+- Leads 2-6 from agent 115 (writeNetworkDict, LED_START, tcp.c, the
+  tcp.c label drift) and agent 111's e1/e3/h2/h3/t3 were not reached.
