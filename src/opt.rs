@@ -355,6 +355,8 @@ pub fn optimize(mut body: Stmt) -> Stmt {
     LH_NEST.with(|m| m.borrow_mut().clear());
     LH_PAIR.with(|m| m.borrow_mut().clear());
     LH_KEEP.with(|m| m.borrow_mut().clear());
+    LHX_TEMPS.with(|m| m.borrow_mut().clear());
+    LHM_TEMPS.with(|m| m.borrow_mut().clear());
     if std::env::var("NOLHOIST").is_err() && (OPT_LEVEL.with(|l| l.get()) <= 2 || std::env::var("NOLHO3").is_err() && OPT_LEVEL.with(|l| l.get()) == 3 || ks("lh")) {
         LH_AFTCP.with(|m| m.borrow_mut().clear());
         LH_LW.with(|m| m.borrow_mut().clear());
@@ -2789,6 +2791,10 @@ thread_local! {
     pub(crate) static LH_WID: std::cell::RefCell<Vec<VKey>> = Default::default();
     /// (NOWIDWH's kept widenings set before a while or a do loop)
     pub(crate) static LH_WHS: std::cell::RefCell<Vec<VKey>> = Default::default();
+    /// (NOLHXPURE's kept values, for the -O 3 guard (NOLHXGRD))
+    pub(crate) static LHX_TEMPS: std::cell::RefCell<Vec<VKey>> = Default::default();
+    /// (a local struct's member kept, for the -O 3 guard (NOLHGMEM))
+    pub(crate) static LHM_TEMPS: std::cell::RefCell<Vec<VKey>> = Default::default();
     /// (NOWO3KEEP: the locals NOWIDWO3 widened before a loop)
     pub(crate) static LH_WO3K: std::cell::RefCell<Vec<VKey>> = Default::default();
     /// (NOWO3LINE: NOWIDWO3's kept widenings)
@@ -3276,6 +3282,18 @@ fn lh_widen(e: &Expr) -> Option<VarRef> {
     }
 }
 
+/// NOLHXWMEM: `e` a long made by widening a byte or word member (no
+/// narrowing on the way): the member.
+fn lh_wmem(e: &Expr) -> Option<&Expr> {
+    let d: crate::ast::Model = Default::default();
+    let mut x = e;
+    while let ExprKind::Cast(y, _) = &x.kind {
+        if !y.ty.is_integer() || y.ty.is_ptr() || y.ty.size(&d) > x.ty.size(&d) { return None; }
+        x = y;
+    }
+    (x.ty.size(&d) <= 2 && matches!(x.kind, ExprKind::Member(..))).then_some(x)
+}
+
 /// NOWIDLH: `x = (long)k` to a named variable: the widening made where it
 /// stands, not read from the kept value (gold probe pa62 ag62_e f1, ag62_c f4).
 fn lh_wstore(x: &Expr) -> bool {
@@ -3287,6 +3305,8 @@ thread_local! {
     static LH_ARGCTX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// (NOWIDSUM: the value a plain store makes, being walked)
     static LH_STVAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// (NOLHXPURE: an address sum's integer operand, being walked)
+    static LH_IDXP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 fn lhbarg_on() -> bool {
     let l = OPT_LEVEL.with(|l| l.get());
@@ -3300,6 +3320,147 @@ fn lh_argw(x: &Expr) -> bool {
     if x.ty.size(&d) != 2 || !x.ty.is_integer() || x.ty.is_ptr() { return false; }
     matches!(&a.kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && (b.param || matches!(b.storage, Storage::Auto | Storage::Register)) && !b.addr_taken && b.ty.is_integer() && !b.ty.is_ptr() && !b.ty.is_array() && b.ty.size(&d) == 1 && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !b.name.starts_with('.') })
 }
+/// NOLHXPURE's keys: at or below this, one per expression shape (LHX_SIGS).
+pub const LHX_BASE: i64 = -(1i64 << 50);
+thread_local! {
+    static LHX_SIGS: std::cell::RefCell<Vec<String>> = Default::default();
+    /// (NOLHXIN: the older rules' candidates looked for alone)
+    static LHX_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn lhx_var_ok(b: &Var) -> bool {
+    let d: crate::ast::Model = Default::default();
+    !b.global && (b.param || matches!(b.storage, Storage::Auto | Storage::Register)) && !b.addr_taken && b.ty.is_integer() && !b.ty.is_ptr() && !b.ty.is_array() && !b.ty.is_struct() && matches!(b.ty.size(&d), 1 | 2 | 4) && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !b.name.starts_with('.')
+}
+/// (NOLHXGLOB: a named global's, a scalar or a struct's)
+fn lhx_gvar_ok(b: &Var, st: bool) -> bool {
+    let d: crate::ast::Model = Default::default();
+    b.global && !matches!(b.storage, Storage::Register) && (if st { b.ty.is_struct() } else { b.ty.is_integer() && !b.ty.is_ptr() && !b.ty.is_array() && !b.ty.is_struct() && matches!(b.ty.size(&d), 1 | 2 | 4) }) && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !b.name.starts_with('.') && std::env::var("NOLHXGLOB").is_err()
+}
+/// NOLHXPURE's variables: the variables read, in order, and whether any is global.
+#[derive(Clone, Default)]
+pub struct LhxVars { pub vars: Vec<(VKey, bool)> }
+fn lhx_vidx(v: &mut LhxVars, k: VKey, g: bool) -> Option<usize> {
+    if let Some(i) = v.vars.iter().position(|x| x.0 == k) { return Some(i); }
+    // (more than one variable (NOLHXMV; gold probes pa94 ag94_a a24, a25, ag94_e e5, e13-e15))
+    if !v.vars.is_empty() && std::env::var("NOLHXMV").is_ok() { return None; }
+    v.vars.push((k, g));
+    Some(v.vars.len() - 1)
+}
+/// NOLHXPURE: `e` an integer expression of variables (lhx_var_ok,
+/// lhx_gvar_ok) and constants with an operator in it: its shape, the
+/// variables, the operators.
+fn lhx_sig(e: &Expr, v: &mut LhxVars, s: &mut String, ops: &mut u32) -> bool {
+    let d: crate::ast::Model = Default::default();
+    if !e.ty.is_integer() || e.ty.is_ptr() || !matches!(e.ty.size(&d), 1 | 2 | 4) || e.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+        return false;
+    }
+    let t = format!("{}{}", e.ty.size(&d), if e.ty.is_signed() { 's' } else { 'u' });
+    match &e.kind {
+        ExprKind::Const(c) => { s.push_str(&format!("k{}:{}", c, t)); true }
+        ExprKind::Var(w) => {
+            let g = { let b = w.borrow(); if lhx_var_ok(&b) { false } else if lhx_gvar_ok(&b, false) { true } else { return false } };
+            let Some(i) = lhx_vidx(v, vkey(w), g) else { return false };
+            s.push_str(&format!("v{}:{}", i, t));
+            true
+        }
+        // (a global struct's member, no bit-field)
+        ExprKind::Member(b, _, off, None) => {
+            let ExprKind::Var(w) = &b.kind else { return false };
+            if !lhx_gvar_ok(&w.borrow(), true) || b.ty.q & (Q_VOLATILE | Q_IO) != 0 { return false; }
+            let Some(i) = lhx_vidx(v, vkey(w), true) else { return false };
+            s.push_str(&format!("m{}.{}:{}", i, off, t));
+            true
+        }
+        ExprKind::Cast(x, _) => { s.push_str(&format!("(c{} ", t)); let ok = lhx_sig(x, v, s, ops); s.push(')'); ok }
+        ExprKind::Un(op @ (UnOp::Neg | UnOp::Not), x) => { *ops += 1; s.push_str(&format!("({:?}{} ", op, t)); let ok = lhx_sig(x, v, s, ops); s.push(')'); ok }
+        ExprKind::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor), a, b) => {
+            // (no division that could fault or overflow when the loop runs
+            // no time)
+            if matches!(op, BinOp::Div | BinOp::Mod) && const_val(b).map_or(true, |k| k == 0 || k == -1) { return false; }
+            *ops += 1;
+            s.push_str(&format!("({:?}{} ", op, t));
+            let ok = lhx_sig(a, v, s, ops) && { s.push(' '); lhx_sig(b, v, s, ops) };
+            s.push(')');
+            ok
+        }
+        _ => false,
+    }
+}
+thread_local! {
+    /// (NOLHXPURE: each key's variables, by its place in LHX_SIGS)
+    static LHX_VARS: std::cell::RefCell<Vec<LhxVars>> = Default::default();
+    /// (NOLHXPURE: the variables the loop looked at sets or steps, or
+    /// whose part it stores to)
+    pub static LHX_SETV: std::cell::RefCell<Option<Vec<VKey>>> = Default::default();
+    /// (NOLHXREJ: the loop's keys refused)
+    pub static LHX_REJ: std::cell::RefCell<Vec<(VKey, i64)>> = Default::default();
+    /// (NOLHXIN: older candidates inside more than one of the loop's)
+    pub static LHX_SHARED: std::cell::RefCell<Vec<(VKey, i64)>> = Default::default();
+    /// (NOLHXGLOB: the roots the kept value reads, while its loop is looked at)
+    pub static LHX_GROOTS: std::cell::RefCell<Option<Vec<VKey>>> = Default::default();
+}
+/// NOLHXPURE: a key's variables.
+fn lhx_info(k: i64) -> LhxVars {
+    LHX_VARS.with(|m| m.borrow().get((LHX_BASE - k) as usize).cloned().unwrap_or_default())
+}
+fn lhx_key(e: &Expr) -> Option<(VKey, i64)> {
+    if !lhbarg_on() || LHX_OFF.with(|c| c.get()) || std::env::var("NOLHXPURE").is_ok() { return None; }
+    let d: crate::ast::Model = Default::default();
+    // (a narrowing: what it narrows kept, the narrowing made where read
+    // (gold probe pa94 ag94_b b25))
+    // (to a byte only; a long narrowed to a word kept so (gold probe pa94
+    // ag94_e e17))
+    if let ExprKind::Cast(x, _) = &e.kind { if x.ty.size(&d) > e.ty.size(&d) && e.ty.size(&d) == 1 { return None; } }
+    // (an element's index with a constant: the constant left to the
+    // address (gold probe pa94 ag94_c0 c19 `arr[b + 1]`))
+    if LH_IDXP.with(|c| c.get()) == e as *const Expr as usize && matches!(&e.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, _, k) if const_val(k).is_some()) { return None; }
+    let (mut v, mut s, mut ops) = (LhxVars::default(), String::new(), 0u32);
+    if !lhx_sig(e, &mut v, &mut s, &mut ops) || ops == 0 || v.vars.is_empty() { return None; }
+    // (none the loop sets: not the expression, what in it the loop does not
+    // change looked for instead (gold probe pa94 ag94_a a4 `(b & 3) + i`))
+    if LHX_SETV.with(|m| m.borrow().as_ref().map_or(false, |set| v.vars.iter().any(|(k, _)| set.contains(k)))) { return None; }
+    // (the variables themselves in the shape: one key, one expression)
+    for (k, _) in &v.vars { s.push_str(&format!(" {:x}", *k as usize)); }
+    let first = v.vars[0].0;
+    let i = LHX_SIGS.with(|m| { let mut m = m.borrow_mut(); match m.iter().position(|x| *x == s) { Some(i) => i, None => { m.push(s); LHX_VARS.with(|x| x.borrow_mut().push(v)); m.len() - 1 } } });
+    let key = (first, LHX_BASE - i as i64);
+    if LHX_REJ.with(|m| m.borrow().contains(&key)) { return None; }
+    Some(key)
+}
+/// NOLHXPURE: the variables `es` set or step, or store to a part of.
+fn lhx_setv(es: &mut dyn FnMut(&mut dyn FnMut(&Expr))) -> Vec<VKey> {
+    let mut out = vec![];
+    es(&mut |e: &Expr| crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+        let mut y = strip_casts(l);
+        while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); }
+        if let ExprKind::Var(w) = &y.kind { if !out.contains(&vkey(w)) { out.push(vkey(w)); } }
+    }));
+    out
+}
+/// NOLHXGLOB: a store's target, a named global or part of one: that global.
+fn lhx_store_root(l: &Expr) -> Option<VKey> {
+    let mut y = strip_casts(l);
+    while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); }
+    match &y.kind {
+        ExprKind::Var(w) if w.borrow().global => Some(vkey(w)),
+        ExprKind::Deref(p) => {
+            let mut q = strip_casts(p);
+            while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) = &q.kind { q = strip_casts(if a.ty.is_ptr() || a.ty.is_array() { a } else { b }); }
+            match &q.kind {
+                // (the address of a global, or of part of one)
+                ExprKind::Addr(a) => {
+                    let mut y = strip_casts(a);
+                    while let ExprKind::Member(z, ..) = &y.kind { y = strip_casts(z); }
+                    match &y.kind { ExprKind::Var(w) if w.borrow().global => Some(vkey(w)), _ => None }
+                }
+                // (a global array itself; not a pointer)
+                ExprKind::Var(w) if w.borrow().global && w.borrow().ty.is_array() => Some(vkey(w)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 /// walk_mut, a call's byte-promotion arguments walked with LH_ARGCTX set.
 fn lh_walk(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     if f(e) {
@@ -3311,6 +3472,13 @@ fn lh_walk(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
             let old = LH_STVAL.with(|c| c.replace(&**b as *const Expr as usize));
             lh_walk(b, f);
             LH_STVAL.with(|c| c.set(old));
+        }
+        ExprKind::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() => {
+            for x in [a, b] {
+                let old = LH_IDXP.with(|c| c.replace(if x.ty.is_ptr() { 0 } else { &**x as *const Expr as usize }));
+                lh_walk(x, f);
+                LH_IDXP.with(|c| c.set(old));
+            }
         }
         ExprKind::Bin(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
             lh_walk(a, f);
@@ -3423,6 +3591,12 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         }
                     }
                 }
+                // (-O 1 and -O 3: a kept member's widening to a long, kept
+                // whole (NOLHXWMEM; gold probe pa90 ag90_g3 g11))
+                ExprKind::Cast(..) if sz == 4 && e.ty.is_integer() && !e.ty.is_ptr() && lhbarg_on() && std::env::var("NOLHXWMEM").is_err() && lh_wmem(e).map_or(false, |a| cand(a).map_or(false, |(_, q)| q <= -2 && q > -100)) => {
+                    let (v, q) = cand(lh_wmem(e).unwrap()).unwrap();
+                    return Some((v, -4_000_000 + q));
+                }
                 ExprKind::Cast(..) if sz == 4 && e.ty.is_integer() && !e.ty.is_ptr() && (OPT_LEVEL.with(|l| l.get()) < 3 || OPT_LEVEL.with(|l| l.get()) == 3 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOWIDO3").is_err()) && lh_widen(e).is_some() => {
                     let v = lh_widen(e).unwrap();
                     let vb = v.borrow();
@@ -3465,8 +3639,10 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 }
             }
         }
+        // (a product by no constant: NOLHXPURE's (NOLHXMUL; gold probe pa94
+        // ag94_e e15))
         if let ExprKind::Bin(BinOp::Mul, a, k) = &e.kind {
-            let k = const_val(k)?;
+            let Some(k) = const_val(k) else { return if std::env::var("NOLHXMUL").is_err() { lhx_key(e) } else { None } };
             let pw = std::env::var("NOLHPOW2").is_err() && k >= 4 && matches!(&strip_casts(a).kind, ExprKind::Var(v) if v.borrow().global || std::env::var("NOLHPOWL").is_err());
             // (a long product of a widened local by a constant not a power
             // of two: a helper's call, kept (NOLHLONG); no copy for a loop inside)
@@ -3493,6 +3669,27 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         return Some((vkey(v), k));
                     }
                 }
+            }
+        }
+        // (-O 1 and -O 3, not -O 4 nor -K: any other pure integer
+        // expression of one local or parameter and constants (NOLHXPURE;
+        // gold probes pa94 ag94_a, ag94_b))
+        if let Some(k) = lhx_key(e) {
+            // (not over an older rule's candidate inside it: that one kept,
+            // the rest made from it (NOLHXIN; ext NDD21.c InitNDD21, the
+            // element rows `i * 8 + 10`, `i * 8 + 26`))
+            // (only one read inside more than one such expression of the
+            // loop (LHX_SHARED); d13 `w * 3 + 1` is kept whole (gold probe
+            // pa94 ag94_d d13, d14))
+            let mut inner = false;
+            if std::env::var("NOLHXIN").is_err() && LHX_SHARED.with(|m| !m.borrow().is_empty()) {
+                let root = e as *const Expr;
+                let old = LHX_OFF.with(|c| c.replace(true));
+                crate::ast::walk_expr(e, &mut |x| if x as *const Expr != root && !inner { inner = cand(x).map_or(false, |q| LHX_SHARED.with(|m| m.borrow().contains(&q))); });
+                LHX_OFF.with(|c| c.set(old));
+            }
+            if !inner {
+                return Some(k);
             }
         }
         None
@@ -3550,7 +3747,11 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     // pa81 ag81_m m1, m2, m4-m6, ag78_s17))
                     let gmem = std::env::var("NOGMEMST").is_err() && LH_MOFF.with(|m| m.get()).is_some();
                     let other = std::env::var("NOGWIDST").is_err() && (LH_GWID.with(|c| c.get()) || gmem) && matches!(&l.kind, ExprKind::Var(w) if { let b = w.borrow(); vkey(w) != v && b.global && !b.ty.is_array() && !b.ty.is_struct() && b.ty.q & (Q_VOLATILE | Q_IO) == 0 });
-                    hit |= !local && !other;
+                    // (NOLHXGLOB: a store to a named global the kept value does
+                    // not read, not through a pointer (gold probe pa94 ag94_e
+                    // e1, e2, e6, not e3, e4))
+                    let xg = LHX_GROOTS.with(|m| m.borrow().as_ref().map_or(false, |r| lhx_store_root(l).map_or(false, |k| !r.contains(&k))));
+                    hit |= !local && !other && !xg;
                 }
                 // (a global's product: a store through a pointer variable (NOLHPST))
                 if global && std::env::var("NOLHPST").is_err() && matches!(&strip_casts(l).kind, ExprKind::Deref(p) if { let mut q = strip_casts(p); while let ExprKind::Bin(BinOp::Add | BinOp::Sub, a, _) = &q.kind { q = strip_casts(a); } matches!(&q.kind, ExprKind::Var(w) if w.borrow().ty.is_ptr()) }) {
@@ -3717,8 +3918,13 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     if let Some(k) = cand(r) {
                         let local = matches!(&strip_casts(match &r.kind { ExprKind::Bin(_, a, _) => a, _ => r }).kind, ExprKind::Var(w) if { let b = w.borrow(); !b.global && !b.param && matches!(b.storage, Storage::Auto | Storage::Register) });
                         let glob = gok && matches!(&strip_casts(match &r.kind { ExprKind::Bin(_, a, _) => a, _ => r }).kind, ExprKind::Var(w) if { let b = w.borrow(); b.global && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !b.ty.is_array() && !b.ty.is_struct() && !b.addr_taken });
-                        if k.1 > 0 && k.1 < (1 << 40) && (local || glob) {
-                            hits.push((k, l.as_ref().clone(), glob));
+                        // (NOLHXPURE's of a local or parameter too (NOLHXAFT; gold
+                        // probe pa94 ag94_d d11))
+                        if k.1 > 0 && k.1 < (1 << 40) && (local || glob) || k.1 <= LHX_BASE && std::env::var("NOLHXAFT").is_err() && { let x = lhx_info(k.1); x.vars.len() == 1 && !x.vars[0].1 } {
+                            // (a byte value kept in a word: read through a cast)
+                            let d: crate::ast::Model = Default::default();
+                            let t = if k.1 <= LHX_BASE && r.ty.size(&d) == 1 && l.ty.size(&d) == 2 { Expr { kind: ExprKind::Cast(Box::new(l.as_ref().clone()), true), ty: r.ty.clone(), line: l.line } } else { l.as_ref().clone() };
+                            hits.push((k, t, glob));
                         }
                     }
                 }
@@ -3945,24 +4151,114 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     None => false,
                 });
             }
+            {
+                let sv = lhx_setv(&mut |f| { for e in [&*init, &*c, &*step].into_iter().flatten() { f(e); } each_expr(b, &mut |e| f(e)); });
+                LHX_SETV.with(|m| *m.borrow_mut() = Some(sv));
+            }
             let mut look = |e: &Expr| look_in(e, &mut keys);
             for e in [&*c, &*step].into_iter().flatten() {
                 look(e);
             }
             each_expr(b, &mut look);
+            // (NOLHXIN: an older candidate inside two of NOLHXPURE's or more:
+            // that kept instead, looked for again)
+            if std::env::var("NOLHXIN").is_err() && keys.iter().any(|x| x.1 <= LHX_BASE) {
+                let mut cnt: Vec<((VKey, i64), usize)> = vec![];
+                for (_, k, m) in &keys {
+                    if *k > LHX_BASE { continue; }
+                    let mut seen: Vec<(VKey, i64)> = vec![];
+                    let root = m as *const Expr;
+                    let old = LHX_OFF.with(|c| c.replace(true));
+                    crate::ast::walk_expr(m, &mut |x| if x as *const Expr != root { if let Some(q) = cand(x) { if !seen.contains(&q) { seen.push(q); } } });
+                    LHX_OFF.with(|c| c.set(old));
+                    for q in seen { match cnt.iter_mut().find(|x| x.0 == q) { Some(x) => x.1 += 1, None => cnt.push((q, 1)) } }
+                }
+                let sh: Vec<(VKey, i64)> = cnt.into_iter().filter(|x| x.1 >= 2).map(|x| x.0).collect();
+                if !sh.is_empty() {
+                    LHX_SHARED.with(|m| *m.borrow_mut() = sh);
+                    keys.clear();
+                    let mut look = |e: &Expr| look_in(e, &mut keys);
+                    for e in [&*c, &*step].into_iter().flatten() {
+                        look(e);
+                    }
+                    each_expr(b, &mut look);
+                }
+            }
             let mut sets = vec![];
+            // (NOLHXPURE: not of a variable the loop's start sets to a
+            // constant, its value known (NOLHXKST; ext pdo.c sendPDOrequest
+            // `0x1400 + ind`))
+            let mut kst: Vec<VKey> = vec![];
+            if let Some(i) = init.as_ref() {
+                crate::ast::walk_expr(i, &mut |x| if let ExprKind::Assign(None, l, r) = &x.kind { if let (ExprKind::Var(w), Some(_)) = (&strip_casts(l).kind, const_val(strip_casts(r))) { kst.push(vkey(w)); } });
+            }
+            // (NOLHXREJ: one of NOLHXPURE's that would not be kept: refused,
+            // the older candidates inside it looked for instead (mod af.c
+            // af_heard_add, a row's products summed and kept))
+            if std::env::var("NOLHXREJ").is_err() {
+                for _ in 0..4 {
+                    let mut rej: Vec<(VKey, i64)> = vec![];
+                    for (v, k, _) in &keys {
+                        if *k > LHX_BASE { continue; }
+                        let xi = lhx_info(*k);
+                        let xglob = xi.vars.iter().any(|v| v.1);
+                        LHX_GROOTS.with(|m| *m.borrow_mut() = if xglob { Some(xi.vars.iter().map(|v| v.0).collect()) } else { None });
+                        LH_LOAD.with(|c| c.set(xglob));
+                        LH_GWID.with(|c| c.set(false));
+                        LH_MOFF.with(|c| c.set(None));
+                        let mut ok = !kst.contains(v) && ![&*c, &*step].into_iter().flatten().any(|e| clobbers(e, *v, xglob));
+                        for (w, wg) in xi.vars.iter().skip(1) {
+                            ok &= ![&*c, &*step].into_iter().flatten().any(|e| clobbers(e, *w, *wg || xglob)) && !stmt_clobbers(b, *w, *wg || xglob);
+                        }
+                        if ok && xglob {
+                            ok &= !xi.vars.iter().any(|(w, _)| stmt_clobbers(b, *w, true));
+                        }
+                        if ok {
+                            let mut st = St { clob: false, term: false, bad: false, n: 0 };
+                            for e in [&*c, &*step].into_iter().flatten() { let mut e2 = e.clone(); repl(&mut e2, (*v, *k), None, &mut st.n); }
+                            go(b, (*v, *k), xglob, None, &mut st);
+                            ok = !(st.bad || st.clob && !st.term || st.n == 0);
+                        }
+                        LHX_GROOTS.with(|m| *m.borrow_mut() = None);
+                        if !ok { rej.push((*v, *k)); }
+                    }
+                    if rej.is_empty() { break; }
+                    LHX_REJ.with(|m| m.borrow_mut().extend(rej));
+                    keys.clear();
+                    let mut look = |e: &Expr| look_in(e, &mut keys);
+                    for e in [&*c, &*step].into_iter().flatten() {
+                        look(e);
+                    }
+                    each_expr(b, &mut look);
+                }
+            }
             for (v, k, m) in keys {
-                LH_LOAD.with(|c| c.set(k < 0 && (k > -100 || k <= -1_000_000)));
+                if k <= LHX_BASE && kst.contains(&v) && std::env::var("NOLHXKST").is_err() {
+                    continue;
+                }
+                // (NOLHXPURE: global when a variable it reads is, every
+                // variable it reads set nowhere in the loop)
+                let xi = if k <= LHX_BASE { Some(lhx_info(k)) } else { None };
+                let xglob = xi.as_ref().map_or(false, |x| x.vars.iter().any(|v| v.1));
+                LHX_GROOTS.with(|m| *m.borrow_mut() = if xglob { Some(xi.as_ref().unwrap().vars.iter().map(|v| v.0).collect()) } else { None });
+                LH_LOAD.with(|c| c.set(k < 0 && (k > -100 || k <= -1_000_000 && k > LHX_BASE) || xglob));
                 LH_GWID.with(|c| c.set(k == -3_000_000));
                 LH_MOFF.with(|c| c.set(if k <= -2 && k > -100 { Some((-2 - k, m.ty.size(&Default::default()) as i64)) } else { None }));
                 let mut base: &Expr = match &m.kind { ExprKind::Bin(_, a, _) => a, ExprKind::Member(b, ..) => b, ExprKind::Deref(_) => lh_elem(&m).map_or(&m, |x| x.0), _ => &m };
-                if k <= -1_000_000 {
+                if k <= -1_000_000 && k > LHX_BASE {
                     base = strip_casts(base);
                     if let ExprKind::Member(b, ..) = &base.kind { base = b; }
                 }
-                let global = matches!(&strip_casts(base).kind, ExprKind::Var(w) if w.borrow().global || !matches!(w.borrow().storage, Storage::Auto | Storage::Register));
+                let global = if xi.is_some() { xglob } else { matches!(&strip_casts(base).kind, ExprKind::Var(w) if w.borrow().global || !matches!(w.borrow().storage, Storage::Auto | Storage::Register)) };
                 if [&*c, &*step].into_iter().flatten().any(|e| clobbers(e, v, global)) {
                     continue;
+                }
+                if let Some(x) = &xi {
+                    let mut bad = false;
+                    for (w, wg) in x.vars.iter().skip(1) {
+                        bad |= [&*c, &*step].into_iter().flatten().any(|e| clobbers(e, *w, *wg || global)) || stmt_clobbers(b, *w, *wg || global);
+                    }
+                    if bad { continue; }
                 }
                 let mut st = St { clob: false, term: false, bad: false, n: 0 };
                 for e in [&*c, &*step].into_iter().flatten() {
@@ -3978,7 +4274,8 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                 }
                 // (a local's product read only in arms leaving the loop: not
                 // kept (NOLHOUT))
-                if std::env::var("NOLHOUT").is_err() && k > 0 && k < (1 << 40) && {
+                // (NOLHXPURE's too (NOLHXOUT; gold probe pa94 ag94_d d9))
+                if std::env::var("NOLHOUT").is_err() && (k > 0 && k < (1 << 40) || k <= LHX_BASE && std::env::var("NOLHXOUT").is_err()) && {
                     fn ends_out(s: &Stmt) -> bool {
                         match s {
                             Stmt::Break(_) | Stmt::Return(..) => true,
@@ -4076,18 +4373,27 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         continue;
                     }
                 }
-                let mut t = atemp(&m.ty);
+                // (NOLHXPURE: a byte value kept in a word, read through a
+                // cast, no ZEXT (gold probe pa94 ag94_a a6, ag94_b b26))
+                let bw = k <= LHX_BASE && m.ty.size(&Default::default()) == 1;
+                let it = Ty::int();
+                let mut t = atemp(if bw { &it } else { &m.ty });
                 if let ExprKind::Var(x) = &t.kind {
                     x.borrow_mut().name = ".lh".into();
                     if k == -500 || k == -3_000_000 { LH_WID.with(|l| l.borrow_mut().push(vkey(x))); }
                 }
                 t.line = m.line;
+                if k <= LHX_BASE { if let ExprKind::Var(x) = &t.kind { LHX_TEMPS.with(|l| l.borrow_mut().push(vkey(x))); } }
+                if k <= -2 && k > -100 && matches!(&m.kind, ExprKind::Member(bs, ..) if matches!(&bs.kind, ExprKind::Var(w) if !w.borrow().global)) {
+                    if let ExprKind::Var(x) = &t.kind { LHM_TEMPS.with(|l| l.borrow_mut().push(vkey(x))); }
+                }
+                let tr = if bw { Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: m.ty.clone(), line: m.line } } else { t.clone() };
                 let mut n = 0;
                 for e in [&mut *c, &mut *step].into_iter().flatten() {
-                    repl(e, (v, k), Some(&t), &mut n);
+                    repl(e, (v, k), Some(&tr), &mut n);
                 }
                 let mut st = St { clob: false, term: false, bad: false, n: 0 };
-                go(b, (v, k), global, Some(&t), &mut st);
+                go(b, (v, k), global, Some(&tr), &mut st);
                 // (a loop inside reading it: a copy of its own, set as that
                 // loop starts)
                 // (-O 3: not for a global's product: a loop inside reads it
@@ -4153,7 +4459,27 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                     walk(b, &cnt, &mut outside, &mut loops);
                     outside == 0 && loops == 1
                 };
-                if std::env::var("NOLHNEST").is_err() && k < (1 << 40) && !nest_g && !wid_in {
+                // (NOLHXPURE's: no copy, the loop inside reading the kept one
+                // (gold probe pa94 ag94_b b7))
+                // (but when the loop reads it outside the loops inside too: a
+                // copy for each, as a product's (NOLHXNEST; gold probe pa94
+                // ag94_f f1))
+                let x_out = k <= LHX_BASE && std::env::var("NOLHXNEST").is_err() && {
+                    let ExprKind::Var(tv) = &t.kind else { unreachable!() };
+                    let tk = vkey(tv);
+                    let cnt = |e: &Expr| { let mut n = 0usize; crate::ast::walk_expr(e, &mut |y| n += matches!(&y.kind, ExprKind::Var(w) if vkey(w) == tk) as usize); n };
+                    fn outside(s: &Stmt, cnt: &dyn Fn(&Expr) -> usize) -> usize {
+                        match s {
+                            Stmt::For(..) | Stmt::While(..) | Stmt::DoWhile(..) => 0,
+                            Stmt::Block(v, ..) => v.iter().map(|x| outside(x, cnt)).sum(),
+                            Stmt::If(e, a, b, _) => cnt(e) + outside(a, cnt) + b.as_ref().map_or(0, |b| outside(b, cnt)),
+                            Stmt::Switch(e, b, _) => cnt(e) + outside(b, cnt),
+                            s => { let mut n = 0; each_expr(s, &mut |e| n += cnt(e)); n }
+                        }
+                    }
+                    [&*c, &*step].into_iter().flatten().map(|e| cnt(e)).sum::<usize>() + outside(b, &cnt) > 0
+                };
+                if std::env::var("NOLHNEST").is_err() && k < (1 << 40) && (k > LHX_BASE || x_out) && !nest_g && !wid_in {
                     fn nest(s: &mut Stmt, t: &Expr) {
                         let ExprKind::Var(tv) = &t.kind else { return };
                         match s {
@@ -4201,8 +4527,12 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         continue;
                     }
                 }
-                sets.push(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(m.clone())), ty: m.ty.clone(), line: m.line });
+                sets.push(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(m.clone())), ty: t.ty.clone(), line: m.line });
             }
+            LHX_GROOTS.with(|m| *m.borrow_mut() = None);
+            LHX_SETV.with(|m| *m.borrow_mut() = None);
+            LHX_SHARED.with(|m| m.borrow_mut().clear());
+            LHX_REJ.with(|m| m.borrow_mut().clear());
             // (two kept products read only as their sum: the sum kept)
             if std::env::var("NOLHSUM").is_err() {
                 let tkey = |e: &Expr| match &e.kind { ExprKind::Assign(None, l, _) => match &l.kind { ExprKind::Var(v) => Some(vkey(v)), _ => None }, _ => None };
@@ -4334,7 +4664,10 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                                 // shape checked (a member of a global hoisted
                                 // so read stale values: mg m10))
                                 let wsum = wsum || barg && ((-115..=-100).contains(&k.1) || (-215..=-200).contains(&k.1)) && x.ty.is_integer() && !x.ty.is_ptr() && x.ty.size(&Default::default()) == 2 && matches!(&x.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, a, kk) if const_val(kk).map_or(false, |c| (0..=15).contains(&c)) && a.ty.is_integer() && !a.ty.is_ptr() && matches!(&strip_casts(a).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !b.addr_taken && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.q & (Q_VOLATILE | Q_IO) == 0 && !matches!(b.storage, Storage::Static | Storage::Extern) })) && std::env::var("NOWHKSUM").is_err();
-                                if (k.1 == -500 || k.1 == -600 && barg || w2 || wsum || k.1 >= (1 << 42) && std::env::var("NOLHP2L").is_err()) && !keys.iter().any(|(a, b, _)| (*a, *b) == k) {
+                                // (NOLHXPURE's too (NOLHXWH; gold probe pa94
+                                // ag94_b b5, b6))
+                                let xp = k.1 <= LHX_BASE && barg && std::env::var("NOLHXWH").is_err() && { let x = lhx_info(k.1); x.vars.len() == 1 && !x.vars[0].1 };
+                                if (k.1 == -500 || k.1 == -600 && barg || w2 || wsum || xp || k.1 >= (1 << 42) && std::env::var("NOLHP2L").is_err()) && !keys.iter().any(|(a, b, _)| (*a, *b) == k) {
                                     keys.push((k.0, k.1, x.clone()));
                                 }
                                 true
@@ -4342,6 +4675,8 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                             None => false,
                         });
                     };
+                    let sv = lhx_setv(&mut |f| { f(&*c); each_expr(b, &mut |e| f(e)); });
+                    LHX_SETV.with(|m| *m.borrow_mut() = Some(sv));
                     look(c);
                     each_expr(b, &mut look);
                     let mut sets: Vec<Stmt> = vec![];
@@ -4358,7 +4693,10 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                         if st.bad || st.clob || st.n == 0 {
                             continue;
                         }
-                        let mut t = atemp(&m.ty);
+                        // (NOLHXPURE's byte value kept in a word, as a for loop's)
+                        let bw = k <= LHX_BASE && m.ty.size(&Default::default()) == 1;
+                        let it = Ty::int();
+                        let mut t = atemp(if bw { &it } else { &m.ty });
                         if let ExprKind::Var(x) = &t.kind {
                             x.borrow_mut().name = ".lh".into();
                             if k == -500 { LH_WID.with(|l| l.borrow_mut().push(vkey(x))); }
@@ -4366,12 +4704,14 @@ fn loop_hoist_x(s: &mut Stmt, mode: u8) {
                             if wo3 { LH_WO3K.with(|l| l.borrow_mut().push(vk)); if wconst { LH_WO3T.with(|l| l.borrow_mut().push(vkey(x))); } }
                         }
                         t.line = line;
+                        let tr = if bw { Expr { kind: ExprKind::Cast(Box::new(t.clone()), true), ty: m.ty.clone(), line } } else { t.clone() };
                         let mut n = 0;
-                        repl(c, (vk, k), Some(&t), &mut n);
+                        repl(c, (vk, k), Some(&tr), &mut n);
                         let mut st = St { clob: false, term: false, bad: false, n: 0 };
-                        go(b, (vk, k), false, Some(&t), &mut st);
-                        sets.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(Expr { line, ..m.clone() })), ty: m.ty.clone(), line }));
+                        go(b, (vk, k), false, Some(&tr), &mut st);
+                        sets.push(Stmt::Expr(Expr { kind: ExprKind::Assign(None, Box::new(t.clone()), Box::new(Expr { line, ..m.clone() })), ty: t.ty.clone(), line }));
                     }
+                    LHX_SETV.with(|m| *m.borrow_mut() = None);
                     // (-O 3, a while loop with a test: the widening set
                     // past the loop's first test, as a for loop's setting
                     // (NOWO3FOR; gold probe pa86 ag86_a a2))
@@ -19554,13 +19894,35 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 // (RW5's local set once, then only read)
                 && body.iter().filter(|l| matches!(l, Line::Ins(o, x) if x.starts_with("VW5, ") || (o.starts_with("INC") || o.starts_with("DEC")) && x == "VW5")).count() == 1;
             let todo: Vec<u8> = if p1 { vec![4] } else if pend5 { if rev { vec![5, 4] } else { vec![4, 5] } } else { vec![v] };
+            // (NOP54ONCE's pair, RW4's a counter stepped in the loop whose
+            // run covers RW5's, RW5's set once and not stepped, the code
+            // using RW4 itself, not RW5: RW5's moved to the lowest free, RW1
+            // first, RW4's into RW5 (NOP54CTR; gold probes pa94 ag94_a a3,
+            // a9, ag94_d d5, ag94_e e1, e5, e8, e9, e13: a kept value
+            // stored at an element in a leaf loop))
+            let ctr = (once45 || p1) && std::env::var("NOP54CTR").is_err() && vars.len() == 2 && ![4u8, 5].iter().any(|w| body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains(&format!("@VW{}", w))))) && stepped(4) && !stepped(5) && !phys(5) && !unr05 && matches!((vspan(4), vspan(5)), (Some((a, b)), Some((c, d))) if a < c && b > d);
+            if std::env::var("DBGP54").is_ok() { eprintln!("P54CTR ctr={} once45={} p1={} st4={} st5={} ph5={} unr05={}", ctr, once45, p1, stepped(4), stepped(5), phys(5), unr05); }
+            let todo: Vec<u8> = if ctr {
+                if let Some(to) = [1u8, 0, 2, 6, 7].iter().find(|w| !vars.contains(w)) {
+                    vars.remove(&5);
+                    vars.insert(*to);
+                    vmap.insert(5, *to);
+                    vars.remove(&4);
+                    vars.insert(5);
+                    vmap.insert(4, 5);
+                    vec![]
+                } else { todo }
+            } else { todo };
             let order: &[u8] = if p1 { &[1, 0, 2, 6, 7] } else { order };
             if p1 {
                 keep4 = Some((others1.clone(), 4));
             }
             let mspan = std::env::var("NOMOVESPAN").is_err();
             for v in todo {
-                let order: &[u8] = if once45 && v == 4 && !unr05 { &[1, 0, 2, 6, 7] } else { order };
+                // (not when RW5's is read as an index with a symbol: RW4's to
+                // the lowest free (NOP54IDX; gold probe pa94 ag94_f f15))
+                let idx5 = std::env::var("NOP54IDX").is_err() && body.iter().any(|l| matches!(l, Line::Ins(_, a) | Line::Br(_, a, _) if a.contains("@VW5+_")));
+                let order: &[u8] = if once45 && v == 4 && !unr05 && !idx5 { &[1, 0, 2, 6, 7] } else { order };
                 let sv = vspan(v);
                 let before = |w: u8| -> bool {
                     match (sv, vspan(w)) {
@@ -28170,6 +28532,32 @@ fn insert_first_cond(s: &mut Stmt, tv: &VarRef, set: &Expr) -> bool {
         }
         // (first used in a loop's start: set where first read)
         Stmt::For(Some(i), ..) if std::env::var("NOSCSEFOR").is_err() && mentions(i, k) => {
+            // (the start's first part reading it more than once, a kept
+            // value's set: set before that part, not at its first read in
+            // walk order, which need not be made first (NOLHXCSEF; wrong
+            // code at -O 1, a7619 f0 LARGE: `.lh = (k*2)%3*8 + (k*2)%4*2`,
+            // the right read first))
+            if std::env::var("NOLHXCSEF").is_err() {
+                fn part<'a>(e: &'a mut Expr, k: VKey) -> Option<&'a mut Expr> {
+                    if let ExprKind::Comma(..) = &e.kind {
+                        let ExprKind::Comma(l, r) = &mut e.kind else { unreachable!() };
+                        if mentions(l, k) { return part(l, k); }
+                        return part(r, k);
+                    }
+                    Some(e)
+                }
+                if let Some(p) = part(i, k) {
+                    let mut n = 0usize;
+                    crate::ast::walk_expr(p, &mut |x| n += matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) as usize);
+                    if n > 1 {
+                        let line = p.line;
+                        let ty = p.ty.clone();
+                        let old = std::mem::replace(p, Expr { kind: ExprKind::Const(0), ty: ty.clone(), line });
+                        *p = Expr { kind: ExprKind::Comma(Box::new(set.clone()), Box::new(old)), ty, line };
+                        return true;
+                    }
+                }
+            }
             let mut done = false;
             walk_mut(i, &mut |x| {
                 if !done && matches!(&x.kind, ExprKind::Var(v) if vkey(v) == k) {
@@ -35759,6 +36147,14 @@ thread_local! {
     pub static LH_MERGED: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
 }
 /// A loop's hoisted value, or a common value standing for one.
+/// A NOLHXPURE kept value (NOLHXGRD).
+/// A local struct's member kept (NOLHGMEM).
+pub fn is_lhm(v: &VarRef) -> bool {
+    LHM_TEMPS.with(|m| m.borrow().contains(&vkey(v)))
+}
+pub fn is_lhx(v: &VarRef) -> bool {
+    LHX_TEMPS.with(|m| m.borrow().contains(&vkey(v)))
+}
 pub fn is_lh(v: &VarRef) -> bool {
     &*v.borrow().name == ".lh" || LH_MERGED.with(|m| m.borrow().contains(&vkey(v)))
 }

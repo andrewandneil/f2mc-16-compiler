@@ -9012,3 +9012,23 @@ ag90_n K, ag90_g3 g12, ag94_a a2/a8/a12 store hoists, ag94_b b30 and
 ag94_d d12/d17/d18 are still open (d17: gold `ADD A,#1` byte add for
 `(unsigned char)(b + 1)`; d18: gold reads w inside the loop and does not
 keep it).
+### Agent 94: NOLHXPURE's wrong code at -O 1 (NOLHXCSEF, NOBCLATE1, NOBCLATEX)
+Three gate programs (csh77-csh79, agent sets a7508, a7549, a7619) and
+arrgen 102089 (csh82) gave wrong results at -O 1 with NOLHXPURE. None was
+a wrong hoist. The new kept values gave shapes that two older passes
+got wrong:
+- NOLHXCSEF (opt.rs insert_first_cond): cse_scaled's common `k * 2` in a
+  loop's start was set at its first read in walk order. In a kept
+  `.lh = (k*2)%3*8 + (k*2)%4*2` (a long sum) the right side is made first,
+  so the value was read before it was set (a7619 f0, LARGE). When the
+  start's part reads the value more than once, it is now set before
+  that part.
+- NOBCLATE1 (codegen.rs, a byte store whose value calls): the "address
+  after the last call" form is used only when the value makes one call.
+  With two, the last in walk order was not the last made, and a helper's
+  scratch register took the address (a7508 f0, SMALL and MEDIUM).
+- NOBCLATEX: once that address is made, the register stack top moves
+  past its register, so the rest of the value does not copy a kept row
+  into it (a7549 f4, `MOVW RW5, RW2` over the address in RW5).
+Ext and mod are unchanged at every level, with nothing lost; the corpus
+is unchanged.

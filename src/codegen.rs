@@ -4179,7 +4179,21 @@ impl<'a> Gen<'a> {
         // (its value wanted too, the right side the call: the value made,
         // kept in RW1 over the store (gold probe ag19_c c7-c13))
         let keep_want = keep_ix && want && direct && sz == 1 && std::ptr::eq(so0, so);
-        let late = if keep_ix { None } else if (one && sz == 1 && !want && (op.is_none() || direct) || !has_call(r) && op.is_none()) && !step && matches!(so0.kind, ExprKind::Var(_)) && (one || so0.ty.size(&self.m) == 2) && so0.ty.size(&self.m) <= 2 {
+        // (the address made after the last call only when there is one:
+        // with two, the one last in walk order need not be made last, a
+        // later helper's registers then taking the address's (NOBCLATE1;
+        // wrong code at -O 1: a7508 f0, a7549 f4 in SMALL and MEDIUM,
+        // `g3[.lh] = g2[(j+2)%3][.lh2 % 3] + 4`))
+        let ncalls = {
+            let mut n = 0usize;
+            crate::ast::walk_expr(r, &mut |y| {
+                let h = match &y.kind { ExprKind::Bin(_, a, b) => calls_helper(y) && !calls_helper(a) && !calls_helper(b), _ => false };
+                if matches!(y.kind, ExprKind::Call(..)) || h { n += 1; }
+            });
+            n
+        };
+        let late1 = ncalls <= 1 || std::env::var("NOBCLATE1").is_ok();
+        let late = if keep_ix || !late1 { None } else if (one && sz == 1 && !want && (op.is_none() || direct) || !has_call(r) && op.is_none()) && !step && matches!(so0.kind, ExprKind::Var(_)) && (one || so0.ty.size(&self.m) == 2) && so0.ty.size(&self.m) <= 2 {
             if want || disp0 != 0 { return false; }
             let Some(m) = self.mem_operand(so0) else { return false };
             Some(if so0.ty.size(&self.m) == 1 { format!("b{}", m.fmt()) } else { m.fmt() })
@@ -15088,11 +15102,21 @@ impl<'a> Gen<'a> {
         let ginit_k = ginit.map_or(false, |i| matches!(&strip_casts(i).kind, ExprKind::Assign(None, _, r) if const_of(strip_casts(r)).is_some()));
         let guard_reads_lh = guard.as_ref().map_or(false, |g| {
             let mut hit = false;
-            crate::ast::walk_expr(g, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(t) if crate::opt::is_lh(t) || &*t.borrow().name == ".lw"));
+            // (not a local struct's member: tested in the guard itself
+            // (NOLHGMEM; gold probe pa90 ag90_o2 p6))
+            let gm = std::env::var("NOLHGMEM").is_err();
+            crate::ast::walk_expr(g, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(t) if crate::opt::is_lh(t) && !(gm && crate::opt::is_lhm(t)) || &*t.borrow().name == ".lw"));
+            hit
+        });
+        // (NOLHXPURE's read by the guard: set before it, the guard reading
+        // it, whatever the start (NOLHXGRD; gold probe pa94 ag94_d d1))
+        let reads_x = std::env::var("NOLHXGRD").is_err() && guard.as_ref().map_or(false, |g| {
+            let mut hit = false;
+            crate::ast::walk_expr(g, &mut |x| hit |= matches!(&x.kind, ExprKind::Var(t) if crate::opt::is_lhx(t)));
             hit
         });
         let lh_moved: Option<Vec<Line>> = match self.lh_at {
-            Some(p) if guard.is_some() && o3_skip && std::env::var("NOLHGUARD").is_err() && (std::env::var("NOLHGK").is_ok() || !guard_reads_lh || ginit_k) && p <= self.out.len() && !self.out[p..].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) => {
+            Some(p) if guard.is_some() && o3_skip && !reads_x && std::env::var("NOLHGUARD").is_err() && (std::env::var("NOLHGK").is_ok() || !guard_reads_lh || ginit_k) && p <= self.out.len() && !self.out[p..].iter().any(|l| matches!(l, Line::Label(_) | Line::Br(..))) => {
                 self.lh_at = None;
                 Some(self.out.drain(p..).collect())
             }
@@ -15100,7 +15124,7 @@ impl<'a> Gen<'a> {
         };
         // (one the guard reads, the loop not starting at a constant: set
         // before the guard (NOLHGK))
-        if guard_reads_lh && !ginit_k && std::env::var("NOLHGK").is_err() && lh_moved.is_none() {
+        if guard_reads_lh && (!ginit_k || reads_x) && std::env::var("NOLHGK").is_err() && lh_moved.is_none() {
             for e in std::mem::take(&mut self.pending_lh) {
                 self.effect(&e);
             }
@@ -15134,7 +15158,7 @@ impl<'a> Gen<'a> {
             }
             g
         });
-        let guard = if std::env::var("NOGLHSUB").is_err() && (lh_moved.is_some() || !self.pending_lh.is_empty() || self.lh_after_guard(init, c, step)) { guard.map(lh_sub) } else { guard };
+        let guard = if std::env::var("NOGLHSUB").is_err() && !reads_x && (lh_moved.is_some() || !self.pending_lh.is_empty() || self.lh_after_guard(init, c, step)) { guard.map(lh_sub) } else { guard };
         let guard = if c_sa.is_some() { guard.map(crate::opt::saddr_guard) } else { guard };
         // (GANDKL: numbered with the loop's last labels)
         let gk_owe = if guard.is_some() && std::env::var("NOGANDKL").is_err() { std::mem::take(&mut self.gandk_owe) } else { 0 };
@@ -23884,6 +23908,14 @@ impl<'a> Gen<'a> {
                 self.emit("MOVEA", &format!("RW{}, @RW{}+{}", x, x, base));
             }
             self.call_addr_at = self.out.len();
+            // (the address's register past the registers the rest of the
+            // value works in (NOBCLATEX; wrong code at -O 1: a7549 f4 in
+            // SMALL and MEDIUM, `g0[.lh][3] = (g2[.lh2][j % 3] & 1023) - 2`,
+            // the address in RW5 and the row copied into RW5 after))
+            if !base.starts_with('@') && std::env::var("NOBCLATEX").is_err() && self.rt <= self.call_addr_x {
+                self.rt = self.call_addr_x + 1;
+                if (2..4).contains(&self.rt) { self.rt = 4; }
+            }
             if long && e.ty.size(&self.m) == 4 && self.call_addr_l { self.emit("MOVL", "A, RL2"); } else { self.emit("MOVW", &format!("A, RW{}", k)); }
         }
         // (-O 0: a volatile word read through a pointer: marked, so that a
@@ -50179,6 +50211,20 @@ fn lh_inplace(mut lines: Vec<Line>) -> Vec<Line> {
                             vec![Line::Ins(o1, a1), Line::Ins(o2, format!("{}, A", r))]
                         };
                         lines.splice(idx[0]..=idx[3], new);
+                    }
+                }
+            }
+        }
+        // (a constant over 15, `ADDW A, #k`: `MOVW A, #k / ADDW r, A`
+        // (NOLHWINPL; gold probe pa90 ag90_wk2 q4))
+        let idx: Vec<usize> = (i + 1..lines.len()).filter(|&j| !matches!(lines[j], Line::Dbg(_))).take(4).collect();
+        if idx.len() == 4 && std::env::var("NOLHWINPL").is_err() && idx[2] == idx[0] + 2 {
+            let ins = |j: usize| match &lines[j] { Line::Ins(o, a) => Some((o.as_str(), a.as_str())), _ => None };
+            if let (Some(("MOVW", a0)), Some((o1 @ ("ADDW" | "SUBW"), a1)), Some(("MOVW", a2)), true) = (ins(idx[0]), ins(idx[1]), ins(idx[2]), matches!(lines[idx[3]], Line::Label(_))) {
+                if let (Some(r), Some(k)) = (a0.strip_prefix("A, "), a1.strip_prefix("A, #").and_then(|k| k.parse::<i64>().ok())) {
+                    if r.starts_with("RW") && r.len() == 3 && a2 == format!("{}, A", r) && k > 15 {
+                        let new = vec![Line::Ins("MOVW".into(), format!("A, #{}", k)), Line::Ins(o1.to_string(), format!("{}, A", r))];
+                        lines.splice(idx[0]..=idx[2], new);
                     }
                 }
             }
