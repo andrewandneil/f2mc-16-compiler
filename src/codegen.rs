@@ -28181,10 +28181,23 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// (NOLINSTEP1) `v + 1`, v an unsigned byte local in a register: left
+    /// for step_plus1, the row first and v stepped into the sum (ext init.c
+    /// initCANopenMain's `readNetworkDictWaited[i][j].data[k]` at -K SIZE;
+    /// agent 120's ag120_b p6 adds 1 to a parameter, still right first)
+    fn lin_step1(&self, b: &Expr) -> bool {
+        std::env::var("NOLINSTEP1").is_err()
+            && matches!(&strip_casts(b).kind, ExprKind::Bin(BinOp::Add, x, k) if const_of(k) == Some(1) && matches!(&strip_casts(x).kind, ExprKind::Var(v) if {
+                let vb = v.borrow();
+                vb.ty.size(&self.m) == 1 && !vb.ty.is_signed() && !vb.param && self.reg_vars.contains_key(&Rc::as_ptr(v))
+            }))
+    }
+
     fn binop(&mut self, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, whole: &Expr) {
         // (NOLINRF: a row sum of two subscripts with more added to it, an
         // index or a constant: the row sum made right first too)
         if op == BinOp::Add && ty.size(&self.m) == 2 && std::env::var("NOLINRF").is_err() && (self.level() >= 4 || self.cfg.kopts.iter().any(|k| k == "SIZE"))
+            && !self.lin_step1(b)
             && matches!(strip_casts(a).kind, ExprKind::Bin(BinOp::Add, ..)) && strip_casts(a).ty.q & Q_ROWSUM != 0 && lin_term(a)
             && (lin_term(b) || matches!(&strip_casts(b).kind, ExprKind::Var(v) if { let vb = v.borrow(); vb.ty.is_integer() && !vb.ty.is_ptr() }) || const_of(b).is_some())
         {
@@ -32916,7 +32929,7 @@ impl<'a> Gen<'a> {
                     let stride = |e: &Expr| match &strip_casts(e).kind { ExprKind::Bin(BinOp::Mul, _, k) => const_of(k), _ => None };
                     let nest = nest && !matches!((stride(a), stride(b)), (Some(x), Some(y)) if x < y);
                     if std::env::var("NOLINRF").is_err() && op == BinOp::Add && sz == 2 && (self.level() >= 4 || self.cfg.kopts.iter().any(|k| k == "SIZE"))
-                        && nest && lin_term(a) && lin_term(b) && !has_call(a) && !has_call(b) && !calls_helper(a) && !calls_helper(b)
+                        && nest && !self.lin_step1(b) && lin_term(a) && lin_term(b) && !has_call(a) && !has_call(b) && !calls_helper(a) && !calls_helper(b)
                         && !crate::opt::side_effects(a) && !crate::opt::side_effects(b) && self.rt <= 1
                     {
                         self.ev(b);

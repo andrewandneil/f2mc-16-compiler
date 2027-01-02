@@ -21982,7 +21982,9 @@ pub fn finalize_regs(body: &mut Vec<Line>, vars: &std::collections::HashSet<u8>)
                 // before the setting (NOW1DEAD; gold probes pa120 ag120_m w1, ext sdo.c
                 // resetSDOline at -O 4))
                 let mut pickw = seqw.iter().find(|w| free(&held, **w, sp) || **w >= 4 && (seg_unborn(&held, **w, sp) || seg_dead(&held, **w, sp) || seg_lv(&held, **w, sp) || seg_gap(&held, **w, sp)) || seg_vcall(&held, **w, sp)
-                    || **w == 1 && !over_call && !NAMED_REGS.with(|m| m.borrow().contains(&1)) && seg_dead(&held, 1, sp) && (w1took.get() || w1_later(sp))
+                    // (the named registers as finalize moved them (NOW1VMAP;
+                    // ext appLED.c LED_START, its `.lv` moved from RW4 to RW1))
+                    || **w == 1 && !over_call && !NAMED_REGS.with(|m| { let m = m.borrow(); if std::env::var("NOW1VMAP").is_ok() { m.contains(&1) } else { m.iter().any(|n| vmap.get(n).copied().unwrap_or(*n) == 1) } }) && seg_dead(&held, 1, sp) && (w1took.get() || w1_later(sp))
                         // (the local dead there by flow too (l127657 f2 at -O 1))
                         && (sp.0..=sp.1).all(|i| (w1lv[i].0 | w1lv[i].1) & 2 == 0));
                 // (and its settings after that one: RW1 as well)

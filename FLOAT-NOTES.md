@@ -10488,3 +10488,23 @@ Open:
   (y1-y8, x probes against fold_disp).
 - ag122_l l2 at -O 1 shows the same RW1-against-RW5 choice with `t` a
   named local. Not examined.
+
+## Agent 122 (follow-up): agent 120's NOLINRF and NOW1DEAD made to agree with 122's gains (2027-01-02)
+
+On top of bef8c66, agent 120's batch undid agent 122's five gains. Two
+rules fix that:
+- NOW1VMAP (finalize_regs, NOW1DEAD's test): whether RW1 holds a named
+  value is looked up through finalize's own moves (vmap), as NODLOWVMAP
+  does for dlow. LED_START's `.lv` is moved from RW4 to RW1, and
+  NAMED_REGS still said RW4, so NOW1DEAD gave the pointer scratch RW1
+  (appLED.c LED_START at -K SIZE, -O 4 and -K SPEED). This also fixes
+  ag122_l l2 and l3 at -O 1.
+- NOLINSTEP1 (both NOLINRF sites): `v + 1`, with v an unsigned byte local
+  held in a register, is not made right first. It is left to
+  step_plus1, which puts the row first and steps v into the sum
+  (init.c initCANopenMain's `readNetworkDictWaited[i][j].data[k]` at -K
+  SIZE, where the member offset 1 makes `k + 1`). Agent 120's ag120_b p6
+  adds 1 to a parameter, and that case stays right first.
+
+Agent 120's probes (ag120_b, ag120_c, ag120_cq, ag120_d, ag120_l,
+ag120_m) give the same results with and without the two rules.

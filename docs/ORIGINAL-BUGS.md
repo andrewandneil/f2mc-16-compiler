@@ -132,6 +132,9 @@ int f(unsigned char a) { unsigned char h; h = a; if (g) h++; return h * 2; }
 - **Also:** a post-decrement past zero, `while (n-- > 0) f(n); g(n);`, passes
   -1 to `g` where 255 is right (`DECW RW0` from 0), and `n & 0xFF` does not
   help: the mask on a byte is dropped. Gold probe pa29 ag29_m p1, 2026-12-31.
+- **Also at -O 4 and -K SIZE/SPEED:** volgen 131069 (`h = a; ... else h++;
+  return ... h * 2 ...` with `a` 255) prints 780 where 268 is right, in every
+  model. Gold's own build of the program prints the same, 2027-01-02.
 
 ### 13. A constant `if` as a function's first statement loses the locals' debug symbols (-O 1 and up)
 - **Wrong:** when the first statement of a function body is an `if` whose
