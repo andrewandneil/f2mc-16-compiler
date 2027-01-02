@@ -1334,8 +1334,36 @@ fn for_init_const(s: &mut Stmt) {
     }
 }
 
+/// An empty if (no else) whose test local_const made `!k`: the test
+/// folded, as a written constant's (NOLCNOTK; gold probes pa103 ag103_f f2,
+/// ag103_c c1, pa100 ag100_c c1: the loop's closing line kept before it).
+fn lc_not_k(s: &mut Stmt) {
+    match s {
+        Stmt::Block(v, ..) => v.iter_mut().for_each(lc_not_k),
+        Stmt::If(c, a, b, _) => {
+            if b.is_none() && crate::codegen::stmt_empty(a) && lc_subst(c.line) {
+                if let ExprKind::Un(UnOp::LNot, x) = &strip_casts(c).kind {
+                    if let ExprKind::Const(v) = strip_casts(x).kind {
+                        let (ty, line) = (c.ty.clone(), c.line);
+                        *c = Expr { kind: ExprKind::Const((v == 0) as i64), ty, line };
+                    }
+                }
+            }
+            lc_not_k(a);
+            if let Some(b) = b {
+                lc_not_k(b);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => lc_not_k(b),
+        _ => {}
+    }
+}
+
 fn local_const(body: &mut Stmt) {
     local_const1(body);
+    if std::env::var("NOLCNOTK").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && !LC_NEST.with(|c| c.get()) {
+        lc_not_k(body);
+    }
     // (a plain block's own locals too (NOLCNEST; gold u84 vm.c m4))
     if std::env::var("NOLCNEST").is_err() {
         let Stmt::Block(v, ..) = body else { return };
@@ -1351,7 +1379,95 @@ fn local_const(body: &mut Stmt) {
     }
 }
 
+/// Stores of a constant to a local followed in their block only by
+/// statements neither reading nor writing it and then a return not reading
+/// it: never read (local_const, NOLCDEADRET).
+fn lc_dead_ret(s: &Stmt, out: &mut std::collections::HashSet<*const Expr>) {
+    fn touches(e: &Expr, k: VKey) -> bool {
+        let mut t = mentions(e, k);
+        crate::ast::walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind {
+            t |= matches!(&strip_casts(l).kind, ExprKind::Var(w) if vkey(w) == k);
+        });
+        t
+    }
+    // (or any statement not touching it that is left only by running on or
+    // by a return: no jumps or labels (ext sdo.c writeNetworkDict))
+    fn closed(s: &Stmt, lp: bool, sw: bool) -> bool {
+        match s {
+            Stmt::Goto(..) | Stmt::Label(..) | Stmt::Asm(..) => false,
+            Stmt::Case(..) | Stmt::Default(_) => sw,
+            Stmt::Break(_) => lp || sw,
+            Stmt::Continue(_) => lp,
+            Stmt::Block(v, ..) => v.iter().all(|x| closed(x, lp, sw)),
+            Stmt::If(_, a, b, _) => closed(a, lp, sw) && b.as_ref().map_or(true, |b| closed(b, lp, sw)),
+            Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) => closed(b, true, sw),
+            Stmt::Switch(_, b, _) => closed(b, lp, true),
+            _ => true,
+        }
+    }
+    let quiet = |y: &Stmt, k: VKey| -> bool {
+        if !closed(y, false, false) || matches!(y, Stmt::Decl(..)) {
+            return false;
+        }
+        let mut t = false;
+        each_expr(y, &mut |e| t |= touches(e, k));
+        !t
+    };
+    match s {
+        Stmt::Block(v, ..) => {
+            for (j, x) in v.iter().enumerate() {
+                if let Stmt::Expr(e) = x {
+                    if let ExprKind::Assign(None, l, r) = &e.kind {
+                        // (or a plain local's or parameter's value, or sums of
+                        // such and constants (gold probes ag103_d d6, ag103_e e6))
+                        fn plain(e: &Expr) -> bool {
+                            match &e.kind {
+                                ExprKind::Const(_) => true,
+                                ExprKind::Var(w) => { let b = w.borrow(); !b.global && !matches!(b.storage, Storage::Static | Storage::Extern) && b.ty.q & Q_VOLATILE == 0 && (b.ty.is_integer() || b.ty.is_ptr()) }
+                                ExprKind::Cast(x, _) => plain(x),
+                                ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr, a, b) => plain(a) && plain(b),
+                                _ => false,
+                            }
+                        }
+                        if let ExprKind::Var(w) = &l.kind {
+                            let k = vkey(w);
+                            if !(const_val(strip_casts(r)).is_some() || plain(r) && !mentions(r, k)) { lc_dead_ret(x, out); continue; }
+                            for y in v[j + 1..].iter() {
+                                match y {
+                                    Stmt::Empty(_) => continue,
+                                    Stmt::Return(None, _) => { out.insert(e as *const Expr); }
+                                    Stmt::Return(Some(e2), _) if !touches(e2, k) => { out.insert(e as *const Expr); }
+                                    Stmt::Return(..) => {}
+                                    y if quiet(y, k) && std::env::var("NOLCDRQ").is_err() => continue,
+                                    _ => {}
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                lc_dead_ret(x, out);
+            }
+        }
+        Stmt::If(_, a, b, _) => {
+            lc_dead_ret(a, out);
+            if let Some(b) = b {
+                lc_dead_ret(b, out);
+            }
+        }
+        Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => lc_dead_ret(b, out),
+        _ => {}
+    }
+}
+
 fn local_const1(body: &mut Stmt) {
+    // (-O 1 up: a constant stored only to return next not counted (NOLCDEADRET;
+    // gold probes pa103 ag103_c c1, c4, ag103_d d1-d3, d6-d8, pa100 ag100_c c1;
+    // ext sdo.c writeNetworkDict `SDOFound`))
+    let mut dead_ret: std::collections::HashSet<*const Expr> = Default::default();
+    if std::env::var("NOLCDEADRET").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1 && !LC_NEST.with(|c| c.get()) {
+        lc_dead_ret(body, &mut dead_ret);
+    }
     let Stmt::Block(v, ..) = body else { return };
     // every write of each local, and where its first read is
     let mut writes: std::collections::HashMap<VKey, usize> = Default::default();
@@ -1359,6 +1475,7 @@ fn local_const1(body: &mut Stmt) {
     for s in v.iter() {
         each_expr(s, &mut |e| {
             crate::ast::walk_expr(e, &mut |x| match &x.kind {
+                ExprKind::Assign(..) if dead_ret.contains(&(x as *const Expr)) => {}
                 ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) => {
                     if let ExprKind::Var(w) = &strip_casts(l).kind {
                         *writes.entry(vkey(w)).or_default() += 1;
@@ -1552,6 +1669,10 @@ fn local_const1(body: &mut Stmt) {
                                 }
                             }
                         }
+                    }
+                    // (a store of its own left, NOLCDEADRET's: its constant only)
+                    if matches!(&x.kind, ExprKind::Assign(_, l, _) if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k)) {
+                        return true;
                     }
                     if let ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Addr(..) = &x.kind {
                         return false;
@@ -6871,6 +6992,11 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             continue;
                         }
                         let next_l = |l: &Line| next == Some(l) || brk2 && is_line(l) || contl && is_line(l) && cur.as_ref() != Some(l);
+                        // (NOINVRETK's, the return on lines of its own: those
+                        // kept too (NOKRETL; gold probes pa103 ag103_e e1-e3,
+                        // ag103_d d8))
+                        let reta = retk && std::env::var("NOKRETL").is_err();
+                        let rl = |l: &Line| retk && (cur.as_ref() == Some(l) || reta && is_line(l));
                         for l in &body[i + 1..k] {
                             // (a bare continue's line in a loop without a test
                             // (NOAWCLINE): gone with the jump it marked)
@@ -6880,13 +7006,13 @@ fn invert_over(body: Vec<Line>) -> Vec<Line> {
                             let next_eq = next_l(l);
                             // (not a return's jump out within a loop's body (NOINVLABL))
                             let to_exit = at.map_or(false, |p| p > k && !body[p + 1..].iter().any(|y| matches!(y, Line::Br(..) | Line::Label(_) | Line::Ins(..))));
-                            if lab_next && !(inloop && to_exit && next != Some(l) && std::env::var("NOINVLABL").is_err()) && !(retk && cur.as_ref() == Some(l)) {
+                            if lab_next && !(inloop && to_exit && next != Some(l) && std::env::var("NOINVLABL").is_err()) && !(rl(l)) {
                                 break;
                             }
-                            if next_eq || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) || retk && cur.as_ref() == Some(l) {
+                            if next_eq || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l) || rl(l) {
                                 // (kept only for the target's repeat: gone if
                                 // the branch turns out far)
-                                let rk = retk && cur.as_ref() == Some(l) && !(next_eq || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l));
+                                let rk = rl(l) && !(next_eq || back && cur.as_ref() != Some(l) || inloop && cur.as_ref() != Some(l));
                                 if std::env::var("NOFARLINE").is_err() && (next_eq || rk) && !(back && cur.as_ref() != Some(l)) && !(std::env::var("NOFLINLOOP").is_err() && inloop && cur.as_ref() != Some(l)) {
                                     out.push(Line::Dbg("\u{0}fline".into()));
                                 }
@@ -14002,6 +14128,19 @@ pub(crate) fn bc_vanish(body: &Stmt, locals: &[VarRef]) -> std::collections::Has
     cand.into_iter().filter(|k| defd.contains(k) && !bad.contains(k) && acc.get(k).copied().unwrap_or(0) == total.get(k).copied().unwrap_or(0)).collect()
 }
 
+/// A volatile object's `++` or `--` addressed through `k`, near data
+/// (NOFLDIDV).
+fn vol_step_base(body: &Stmt, k: VKey) -> bool {
+    if crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let mut h = false;
+    each_expr(body, &mut |e| crate::ast::walk_expr(e, &mut |y| if let ExprKind::IncDec(_, _, x) = &y.kind {
+        h |= x.ty.q & Q_VOLATILE != 0 && mentions(x, k);
+    }));
+    h
+}
+
 fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<VKey>, given: &std::collections::HashMap<VKey, u64>, gregs: &[u8]) -> std::collections::HashMap<VKey, u8> {
     REG45_W.with(|m| *m.borrow_mut() = Default::default());
     ARLF45.with(|m| m.borrow_mut().clear());
@@ -16046,7 +16185,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // ext system.c strlen, a word counter, nor crc32.c Crc32Sum, a long; gold probes
     // p8 qs s1-s6, qt t1-t7; ext CAN.c GetCan0Data))
     // (at -K SIZE too (NOKPSWALK; ext CAN.c GetCan0Data, p8 qs, qt at -K SIZE))
-    let walkp: Option<VKey> = if std::env::var("NOPSWALK").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOKPSWALK").is_err()) && !fl.nodes.iter().any(|n| n.call) {
+    // (-O 3 and up too (NOWALKO3; ext CAN.c GetCan0Data, GetCan1Data at
+    // -O 3, -O 4, -K SPEED, as at -O 1))
+    let walkp: Option<VKey> = if std::env::var("NOPSWALK").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOKPSWALK").is_err() || OPT_LEVEL.with(|l| l.get()) >= 2 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOWALKO3").is_err()) && !fl.nodes.iter().any(|n| n.call) {
         let rmw = |k: VKey| fl.nodes.iter().filter(|n| n.depth >= 1).map(|n| {
             let Some(e) = n.expr else { return 0 };
             let e = unsafe { &*e };
@@ -16145,7 +16286,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (two kept addresses of the same weight, both kept over calls, set
         // in straight code: the one set first first (NOCSEFIRST; ext
         // appLED.c main, init's statics' memsets inlined))
-        if std::env::var("NOCSEFIRST").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+        // (-O 3 and up and -K SIZE too (NOCSEFO3; ext appLED.c main at
+        // -O 3, -O 4, -K SIZE, -K SPEED))
+        if std::env::var("NOCSEFIRST").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOCSEFO3").is_err()) {
             let ca = |v: &VarRef| &*v.borrow().name == ".cse" && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) && across_call.contains(&vkey(v)) && v.borrow().ty.is_ptr();
             let d0 = |v: &VarRef| !fl.nodes.iter().any(|n| n.depth >= 1 && (n.defs.contains(&vkey(v)) || n.uses.contains(&vkey(v))));
             if ca(a.1) && ca(b.1) && w.get(&vkey(a.1)) == w.get(&vkey(b.1)) && d0(a.1) && d0(b.1) {
@@ -16257,7 +16400,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // (in a leaf function with loops: after a named byte local used
         // in a loop, neither live across a call (NOPPLBYTE; ext tcp.c
         // tcp_mapsocket: soc RW0, i RW1, tcpframe RW2))
-        if std::env::var("NOPPLBYTE").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fl.nodes.iter().any(|n| n.call) && fl.nodes.iter().any(|n| n.depth >= 1) {
+        // (-O 3 and up and -K SIZE too (NOPLBYO3; ext global.c
+        // StrHexToLong_R, bootloader.c StrHexToLong, tcp.c tcp_initseq,
+        // tcp_mapsocket; gold probe pa104 ag104_a))
+        if std::env::var("NOPPLBYTE").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOPLBYO3").is_err()) && !fl.nodes.iter().any(|n| n.call) && fl.nodes.iter().any(|n| n.depth >= 1) {
             let pp = |v: &VarRef| PSTAND.with(|m| m.borrow().contains(&vkey(v))) && PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && v.borrow().ty.is_ptr() && v.borrow().ty.size(&Default::default()) == 2 && !across_call.contains(&vkey(v));
             let nb = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !b.ty.is_ptr() && b.ty.is_integer() && b.ty.size(&Default::default()) == 1 && !across_call.contains(&vkey(v)) }
                 && fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&vkey(v)));
@@ -16301,7 +16447,12 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // parameter's integer stand-in within a loop's step of a named integer local's weight:
         // after it (NOCALLEDLATE; gold probes dv dc, pv q3, pw p9))
         // (not in one with calls (mod md_req_config))
-        let cll = |v: &VarRef, o: &VarRef| std::env::var("NOCALLEDLATE").is_err() && FN_CALLED_LATE.with(|c| c.get()) && !fl.nodes.iter().any(|n| n.call) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && { let b = v.borrow(); let c = o.borrow(); b.ty.is_integer() && !b.ty.is_ptr() && !c.name.starts_with('.') && c.ty.is_integer() && !c.ty.is_ptr() && b.ty.size(&Default::default()) == c.ty.size(&Default::default()) } && { let (x, y) = (w.get(&vkey(v)).copied().unwrap_or(0), w.get(&vkey(o)).copied().unwrap_or(0)); x >= y && x <= y + 9 };
+        // (an unrolled loop's trip count made by a helper's division, `.uc =
+        // x / 10`: no call here, the function still a leaf for this
+        // (NOUCLEAF; gold probe pa104 ag104_b d1, ext bootloader.c Div10
+        // at -O 3: `ret` RL0, `x` in the frame))
+        let uctrip = |n: &Node| std::env::var("NOUCLEAF").is_err() && n.expr.map_or(false, |e| matches!(&unsafe { &*e }.kind, ExprKind::Assign(None, l, r) if matches!(&strip_casts(l).kind, ExprKind::Var(u) if &*u.borrow().name == ".uc") && !has_call(r)));
+        let cll = |v: &VarRef, o: &VarRef| std::env::var("NOCALLEDLATE").is_err() && FN_CALLED_LATE.with(|c| c.get()) && !fl.nodes.iter().any(|n| n.call && !uctrip(n)) && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && { let b = v.borrow(); let c = o.borrow(); b.ty.is_integer() && !b.ty.is_ptr() && !c.name.starts_with('.') && c.ty.is_integer() && !c.ty.is_ptr() && b.ty.size(&Default::default()) == c.ty.size(&Default::default()) } && { let (x, y) = (w.get(&vkey(v)).copied().unwrap_or(0), w.get(&vkey(o)).copied().unwrap_or(0)); x >= y && x <= y + 9 };
         if cll(a.1, b.1) { return std::cmp::Ordering::Greater; }
         if cll(b.1, a.1) { return std::cmp::Ordering::Less; }
         if brf(a.1) && nlv(b.1) && !brf(b.1) { return std::cmp::Ordering::Less; }
@@ -16607,8 +16758,45 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             crate::ast::walk_expr(unsafe { &*e }, &mut |x| if let ExprKind::Assign(_, l, _) = &x.kind { st |= matches!(&strip_casts(l).kind, ExprKind::Deref(p) if matches!(&p.kind, ExprKind::Var(y) if vkey(y) == vkey(v))); });
             st
         }));
-        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1) && !g2x(a.1) && !gstx(a.1) && !glight(a.1);
-        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1) && !g2x(b.1) && !gstx(b.1) && !glight(b.1);
+        // (one only an array's base in its loops, not read through there:
+        // not ahead of a named local that indexes it in none of them and
+        // weighs more than the global's whole count, its reads at computed
+        // indexes all in (NOGXHEAVY; gold probes pa105 ag105_m m1-m6,
+        // n1-n4, ag105_p p1-p6, ag105_k k2-k5; ext NDD22.c write_spi_reg))
+        let gxh = |v: &VarRef, o: &VarRef| std::env::var("NOGXHEAVY").is_err() && &*v.borrow().name == ".g" && !o.borrow().name.starts_with('.') && {
+            let gfull = GW3_OF.with(|m| m.borrow().get(&vkey(v)).copied()).and_then(|gk| GFULL.with(|m| m.borrow().get(&gk).copied()));
+            gfull.map_or(false, |gfv| w.get(&vkey(o)).copied().unwrap_or(0) > gfv) && {
+                let (mut rdl, mut ixo, mut ixb) = (false, false, false);
+                for n in fl.nodes.iter().filter(|n| n.depth >= 1 && n.uses.contains(&vkey(v))) {
+                    let Some(e) = n.expr else { continue };
+                    crate::ast::walk_expr(unsafe { &*e }, &mut |x| match &x.kind {
+                        ExprKind::Deref(p) => {
+                            let p = strip_casts(p);
+                            let isv = |y: &Expr| matches!(&strip_casts(y).kind, ExprKind::Var(y) if vkey(y) == vkey(v));
+                            if isv(p) || matches!(&p.kind, ExprKind::Bin(BinOp::Add | BinOp::Sub, a, k) if isv(a) && const_val(k).is_some()) { rdl = true; }
+                        }
+                        ExprKind::Member(p, ..) => {
+                            if matches!(&strip_casts(p).kind, ExprKind::Deref(q) if matches!(&strip_casts(q).kind, ExprKind::Var(y) if vkey(y) == vkey(v))) { rdl = true; }
+                        }
+                        ExprKind::Bin(BinOp::Add, a, b) => {
+                            for (p, q) in [(a, b), (b, a)] {
+                                if matches!(&strip_casts(p).kind, ExprKind::Var(y) if vkey(y) == vkey(v)) {
+                                    ixb = true;
+                                    // (an index held in a temporary, a hoisted row or
+                                    // a kept scaled index: whose it is not known, so
+                                    // taken as the local's (corpus af_load_lists))
+                                    crate::ast::walk_expr(q, &mut |z| ixo |= matches!(&z.kind, ExprKind::Var(y) if vkey(y) == vkey(o) || y.borrow().name.starts_with('.')));
+                                }
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+                ixb && !rdl && !ixo
+            }
+        };
+        let ga = gf && !glx && (gloop(a.1) || glh(a.1)) && heavy(a.1) && !gptr(a.1, b.1) && !g2x(a.1) && !gstx(a.1) && !glight(a.1) && !gxh(a.1, b.1);
+        let gb = gf && !glx && (gloop(b.1) || glh(b.1)) && heavy(b.1) && !gptr(b.1, a.1) && !g2x(b.1) && !gstx(b.1) && !glight(b.1) && !gxh(b.1, a.1);
         // (at equal weight: a kept global's address before a switch's value)
         let gs = |v: &VarRef| std::env::var("NOGSWTIE").is_err() && &*v.borrow().name == ".g";
         let lf = std::env::var("NOLONGFIRST").is_err();
@@ -16665,7 +16853,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // counter, tested and stepped in a loop: the counter first
         // (NOCNTPX; gold probe pa75 ag75_t t1, t4, t5, t7, t8, ag75_p;
         // ext bootloader.c SendCanBuf `i` before `len`))
-        let cntpx = |v: &VarRef, o: &VarRef| std::env::var("NOCNTPX").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !v.borrow().ty.is_ptr() && { let b = o.borrow(); !b.param && b.ty.size(&Default::default()) == 1 && b.ty.is_integer() } && (0..fl.nodes.len()).any(|i| { let n = &fl.nodes[i]; n.depth >= 1 && n.succ.len() >= 2 && n.uses.contains(&vkey(o)) }) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(o)) && n.uses.contains(&vkey(o)));
+        // (-O 3 and up and -K SIZE too (NOCPXO3; ext bootloader.c
+        // CanSendMsg, global.c CanSendMsg_R at -O 4 and -K SPEED))
+        let cntpx = |v: &VarRef, o: &VarRef| std::env::var("NOCNTPX").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOCPXO3").is_err()) && !v.borrow().ty.is_ptr() && { let b = o.borrow(); !b.param && b.ty.size(&Default::default()) == 1 && b.ty.is_integer() } && (0..fl.nodes.len()).any(|i| { let n = &fl.nodes[i]; n.depth >= 1 && n.succ.len() >= 2 && n.uses.contains(&vkey(o)) }) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(o)) && n.uses.contains(&vkey(o)));
         let px = |v: &VarRef, o: &VarRef| !pxstep(v, o) && !cntpx(v, o) && px1(v) && !o.borrow().name.starts_with('.') && !across_call.contains(&vkey(o))
             && !(std::env::var("PXWT").is_ok() && w.get(&vkey(o)).copied().unwrap_or(0) > std::env::var("PXWT").unwrap().parse::<u64>().unwrap_or(1) * w.get(&vkey(v)).copied().unwrap_or(0) / 10);
         let pxa = px(a.1, b.1);
@@ -16778,6 +16968,16 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // ext CAN.c onCANReceive_0/1))
         if std::env::var("NOLPCSBFIRST").is_err() && std::env::var("NOCSBINLP").is_err() && !crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) && fl.nodes.iter().any(|n| n.call) {
             let cl = |v: &VarRef| &*v.borrow().name == ".csb" && across_call.contains(&vkey(v)) && { let k = vkey(v); let mut r = fl.nodes.iter().filter(|n| n.defs.contains(&k) || n.uses.contains(&k)).peekable(); r.peek().is_some() && r.all(|n| n.depth >= 1) };
+            let nb = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) && b.ty.size(&Default::default()) == 1 };
+            if cl(a.1) && nb(b.1) { return std::cmp::Ordering::Less; }
+            if cl(b.1) && nb(a.1) { return std::cmp::Ordering::Greater; }
+        }
+        // (so too a hoisted load over a call, read in a loop, before a named
+        // byte local: the load RW0, the byte RW1; a word local keeps RW0
+        // (NOLHNB; gold probes pa103 ag103_b b1, b3-b5, b7, not b2, b6;
+        // pa100 ag100_a a1))
+        if std::env::var("NOLHNB").is_err() && !crate::codegen::FAR_DATA.load(std::sync::atomic::Ordering::Relaxed) && fl.nodes.iter().any(|n| n.call) {
+            let cl = |v: &VarRef| &*v.borrow().name == ".lh" && across_call.contains(&vkey(v)) && { let k = vkey(v); fl.nodes.iter().any(|n| n.depth >= 1 && n.uses.contains(&k)) };
             let nb = |v: &VarRef| { let b = v.borrow(); !b.name.starts_with('.') && !b.param && !PSTAND.with(|m| m.borrow().contains(&vkey(v))) && b.ty.size(&Default::default()) == 1 };
             if cl(a.1) && nb(b.1) { return std::cmp::Ordering::Less; }
             if cl(b.1) && nb(a.1) { return std::cmp::Ordering::Greater; }
@@ -16977,7 +17177,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // them all (NOLIGHTSTEP; gold probes pa75 ag75_p p1100-p1111, ag75_k,
     // ag75_z: a word goes first unless it is the lightest; ext
     // bootloader.c SendCanBuf, global.c SendCanBuf_R `i`, `len`, `buf`))
-    if std::env::var("NOLIGHTSTEP").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+    // (-K SIZE too (NOLTSTEPK; ext bootloader.c SendCanBuf, global.c
+    // SendCanBuf_R and the next functions' parameter records; not -O 3 up:
+    // CanSendMsg's records at -O 4 and -K SPEED))
+    if std::env::var("NOLIGHTSTEP").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOLTSTEPK").is_err()) {
         let sp = |v: &VarRef| v.borrow().ty.is_ptr() && PSTAND.with(|m| m.borrow().contains(&vkey(v))) && !PSTAND_RO.with(|m| m.borrow().contains(&vkey(v))) && fl.nodes.iter().any(|n| n.depth >= 1 && n.defs.contains(&vkey(v)) && n.uses.contains(&vkey(v)));
         let ps: Vec<usize> = (0..order.len()).filter(|&i| sp(order[i].1)).collect();
         // (with loop references weighed 1 + 3 * depth, only a stand-in live
@@ -17183,6 +17386,35 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         its.sort_by_key(|x| fs.iter().position(|y| *y == vkey(x.1)));
         for (p, it) in pos.into_iter().zip(its) {
             order[p] = it;
+        }
+        // (NOFLDIDV's scaled index weighing more than one ahead of it, or as
+        // much and read later, a parameter's stand-in aside: before it
+        // (NOFLDIDW; gold probes pa97 ag97_w w3, not w5, pa103 ag103_x x1,
+        // ag103_y y1, y4))
+        if std::env::var("NOFLDIDV").is_err() && std::env::var("NOFLDIDW").is_err() {
+            let ft = FLD_T.with(|m| m.borrow().clone());
+            for sk in fs.iter().copied() {
+                if !vol_step_base(body, sk) { continue; }
+                let Some(i) = order.iter().position(|(_, x)| vkey(x) == sk) else { continue };
+                let ws = w.get(&sk).copied().unwrap_or(0);
+                let last = |k: VKey| fl.nodes.iter().rposition(|n| n.uses.contains(&k) || n.defs.contains(&k));
+                if let Some(p) = order[..i].iter().position(|(_, x)| { let wx = w.get(&vkey(x)).copied().unwrap_or(0); (wx < ws || wx == ws && last(vkey(x)) < last(sk)) && !PSTAND.with(|m| m.borrow().contains(&vkey(x))) }) {
+                    let it = order.remove(i);
+                    order.insert(p, it);
+                }
+            }
+            // (a member temporary a volatile `--` is addressed by: after
+            // those weighing more, not after a parameter's stand-in (gold
+            // probes pa97 ag97_w w1, w2: the row's pointer `pM` RW1, the
+            // count's temporary RW2, the stand-in of `m` none))
+            for tk in ft.iter().copied() {
+                if !vol_step_base(body, tk) { continue; }
+                let Some(i) = order.iter().position(|(_, x)| vkey(x) == tk) else { continue };
+                let wt = w.get(&tk).copied().unwrap_or(0);
+                let it = order.remove(i);
+                let p = order.iter().position(|(_, x)| w.get(&vkey(x)).copied().unwrap_or(0) <= wt || PSTAND.with(|m| m.borrow().contains(&vkey(x)))).unwrap_or(order.len());
+                order.insert(p, it);
+            }
         }
     }
     // (a hoisted value copied for a loop inside, made from a named local
@@ -17930,7 +18162,20 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
             // (in a leaf function, RL0 taken by a word it meets: RL3
             // (NOLLEAFRL3; ext fifo.c fifo_pull_uint32_nocheck, gold probe
             // p8 qf))
-            if !out.contains_key(&k) && clash0 && !lps && std::env::var("NOLLEAFRL3").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && !fptr && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
+            // (-O 3 and up and -K SIZE too (NOLRL3O3; ext fifo.c
+            // fifo_pull_uint32_nocheck), but not when an unrolled loop's
+            // long product is set from its first copy (`.ux`, a MULL call
+            // the flow does not see): no leaf then (NOLRL3UX; mod kernel
+            // key_read at -O 4, -K SPEED); nor with a second named long
+            // about (NOLRL3ONE; the code then sets a temporary over a live
+            // local and the function is made again: flowgen, longgen
+            // programs at -O 3, -K SIZE); nor with far data (NOLRL3FAR; a
+            // long spill then takes RW4 within the run: narrowgen n111037
+            // f1 at -O 3, COMPACT and LARGE)
+            let lrl3 = OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOLRL3O3").is_err() && !(std::env::var("NOLRL3UX").is_err() && live.iter().any(|x| &*x.borrow().name == ".ux" && x.borrow().ty.size(&Default::default()) == 4))
+                && (std::env::var("NOLRL3ONE").is_ok() || live.iter().filter(|x| { let b = x.borrow(); !b.name.starts_with('.') && b.ty.is_integer() && !b.ty.is_ptr() && b.ty.size(&Default::default()) == 4 }).count() == 1)
+                && (std::env::var("NOLRL3FAR").is_ok() || !crate::ast::cur_model().far_data);
+            if !out.contains_key(&k) && clash0 && !lps && std::env::var("NOLLEAFRL3").is_err() && lrl3 && !fptr && !sw0.contains(&k) && !v.borrow().name.starts_with('.')
                 && !fl.nodes.iter().any(|n| n.call)
                 && !out.iter().any(|(o, rr)| (*rr == 6 || *rr == 7 || longs.contains(o) && *rr + 1 == 6) && inter.contains(&(k, *o)))
             {
@@ -18286,7 +18531,11 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         } else { regs };
         // (the scaled indexes made with a row's member temporaries:
         // RW4/RW5 first)
-        let regs: &[u8] = if std::env::var("NOFLDREGS").is_err() && FLD_S.with(|m| m.borrow().contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
+        // (not one a volatile member's `++` or `--` is addressed by, near
+        // data: `INCW @RWn+sym` wants RW0-RW3 (NOFLDIDV; gold probes pa103
+        // ag103_x x1, pa97 ag97_w w3-w5; ext can.c CAN_ReceiveMessage))
+        let fld_idv = std::env::var("NOFLDIDV").is_err() && vol_step_base(body, k);
+        let regs: &[u8] = if std::env::var("NOFLDREGS").is_err() && FLD_S.with(|m| m.borrow().contains(&k)) && !fld_idv { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         // (NOCAKEEP's temporary: RW4 first, no call across it (gold probes
         // pa88 ag88_f f1, f3))
         let regs: &[u8] = if &*v.borrow().name == ".cak" && !across_call.contains(&k) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
@@ -18385,7 +18634,9 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
         // too, not across a call: RW4 first, the code's temporary within
         // its lines moved to the lowest free (NOCNIO4; gold probe p8 zt u1,
         // ext CAN.c onCANTransmit_0))
-        let cnio = std::env::var("NOCNIO4").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && &*v.borrow().name == ".cn" && !across_call.contains(&k) && iormw_any(&fl, k) && !iormw_only(&fl, k);
+        // (-O 3 and up and -K SIZE too (NOCNIOO3; ext CAN.c
+        // onCANTransmit_0, onCANTransmit_1))
+        let cnio = std::env::var("NOCNIO4").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || OPT_LEVEL.with(|l| l.get()) >= 2 && std::env::var("NOCNIOO3").is_err()) && &*v.borrow().name == ".cn" && !across_call.contains(&k) && iormw_any(&fl, k) && !iormw_only(&fl, k);
         let regs: &[u8] = if cnio { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         let regs: &[u8] = if &*v.borrow().name == ".csg" && std::env::var("NOCSG45").is_err() && !(0..fl.nodes.len()).any(|i| fl.live_out[i].contains(&k)) { &[4, 5, 0, 1, 2, 6, 7] } else { regs };
         // (a block's kept scaled index: barred from RW4..RW7 only by a long
@@ -29563,6 +29814,7 @@ thread_local! {
     pub static GLATE_TOP: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     /// each global's references, weighed one and three more per loop
     pub static GW3: std::cell::RefCell<std::collections::HashMap<VKey, u64>> = Default::default();
+    pub static GFULL: std::cell::RefCell<std::collections::HashMap<VKey, u64>> = Default::default();
     /// a kept global's stand-in's key -> its global's key
     pub static GW3_OF: std::cell::RefCell<std::collections::HashMap<VKey, VKey>> = Default::default();
 }
@@ -29968,6 +30220,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     // (NOGIXADD; gold probes pa64 ag64_b g3, g9 kept, g5, g8 not; ag64_c
     // h3, h4, h8 kept, h1, h5 not; ag64_f k1-k3, k7 kept, k4-k6 not, the
     // loop first; ext write_spi_reg))
+    let mut ixadd_set: std::collections::HashSet<VKey> = Default::default();
     if std::env::var("NOGIXADD").is_err() {
         for (k, l) in &ixnr {
             if ixo_set.contains(k) { continue; }
@@ -29976,6 +30229,7 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
             let c3: u64 = l.iter().filter(|x| x.0 >= f0).map(|x| x.2).sum();
             if let Some(q) = w.iter_mut().find(|q| vkey(&q.0) == *k) {
                 if q.1 >= 3 && q.1 < 5 {
+                    ixadd_set.insert(*k);
                     q.1 += c;
                     *w3.entry(*k).or_insert(0) += c3;
                 }
@@ -30018,6 +30272,17 @@ pub fn cse_globals(body: &mut Stmt, pre: &Stmt, skip: &std::collections::HashSet
     let pstore = std::env::var("NOGPSTA").is_err() && has_ptr_store(body);
     let mut out = vec![];
     GW3.with(|m| *m.borrow_mut() = w3.clone());
+    // (each global's count with its reads at computed indexes all in, for
+    // NOGXHEAVY in allocate_w0)
+    GFULL.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        for (g, wt, _) in &w {
+            let k = vkey(g);
+            let add = if ixo_set.contains(&k) || ixadd_set.contains(&k) { 0 } else { ixnr.get(&k).map_or(0, |l| l.iter().map(|x| x.1).sum()) };
+            m.insert(k, wt + add);
+        }
+    });
     for (g, wt, bad) in w {
         let gk = vkey(&g);
         let b = g.borrow();
@@ -41341,7 +41606,9 @@ thread_local! {
 // NOPSMO3 retuned for it)
 // (NOLEAFNLPS at -O 1, and at -K SIZE too (NOKLEAFNL; ext util.c ctobits,
 // gold probe pa87 ag87_a, p8 qh at -K SIZE))
-fn leafnl_lvl() -> bool { OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOKLEAFNL").is_err() }
+// (-O 3 and up too (NOLFNLO3; ext util.c ctobits at -O 3, HexToBinD's
+// parameter records at -O 3, -O 4, -K SPEED))
+fn leafnl_lvl() -> bool { OPT_LEVEL.with(|l| l.get()) == 1 || KSIZE_ON.with(|c| c.get()) && std::env::var("NOKLEAFNL").is_err() || OPT_LEVEL.with(|l| l.get()) >= 2 && !KSIZE_ON.with(|c| c.get()) && std::env::var("NOLFNLO3").is_err() }
 fn lin_w() -> bool { std::env::var("NOLINW").is_err() && (KSIZE_ON.with(|c| c.get()) || OPT_LEVEL.with(|o| o.get()) == 1 || std::env::var("NOO3LW").is_err()) }
 fn lw(d: u32) -> u64 {
     if lin_w() { return 1 + 3 * d as u64; }

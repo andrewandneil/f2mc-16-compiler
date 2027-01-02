@@ -9400,3 +9400,180 @@ hold RW0/RW1 (gold's frame temporaries, e1, e2, i5, j2), h9 (a word unit
 in the frame), single-helper local elements (k3: gold pushes RW2 unused),
 -K SIZE and -O 4 (the value's units first, then the destination whole;
 no fallback there in the probes).
+
+### Agent 104: -O 1-only allocator gates widened to -O 3 and up (2027-01-02, probes pa104 ag104_*)
+Of agent 101's register/stand-in/._FPARAM group (ext functions exact at
+-O 1, not at -O 3), the largest shared cause is the function's second,
+late pass at -O 3 and up: its first pass runs at level 1 and so takes the
+-O 1-only ranking rules, the late pass (whose allocation is the one kept)
+does not. Every `OPT_LEVEL == 1` / `level() == 1` gate in opt.rs and
+codegen.rs was widened on its own (78 of them) over the ext files
+concerned, then again each on top of the winners; those gaining with no
+loss were kept, each under its own flag:
+- NOWALKO3 (NOPSWALK): a written pointer parameter's stand-in stepped in a
+  leaf's loop first (CAN.c GetCan0Data, GetCan1Data, SetupCAN's record).
+- NOCSEFO3 (NOCSEFIRST): two kept addresses over calls, the one set first
+  first (appLED.c main).
+- NOPLBYO3 (NOPPLBYTE): a read-only pointer stand-in after a named byte
+  used in a leaf's loop (StrHexToLong, StrHexToLong_R, tcp_initseq,
+  tcp_mapsocket and the next functions' records; ag104_a).
+- NOCPXO3 (NOCNTPX): CanSendMsg, CanSendMsg_R at -O 4 and -K SPEED.
+- NOLRL3O3 (NOLLEAFRL3): a leaf's long in RL3 when a word takes RL0
+  (fifo.c fifo_pull_uint32_nocheck); NOLRL3UX: not when an unrolled
+  loop's long product is a `.ux` set from the first copy: its MULL is a
+  call the flow does not see (mod kernel key_read at -O 4, -K SPEED);
+  NOLRL3ONE: only with one named long in the function (with two, flowgen
+  and longgen functions at -O 3 up and -K SIZE set a temporary over a
+  live local and were made again: fallbacks rose by 70); NOLRL3FAR: not
+  with far data (a long spill took RW4 within its run, narrowgen n111037
+  f1 at -O 3, COMPACT and LARGE).
+- NOCNIOO3 (NOCNIO4): CAN.c onCANTransmit_0, onCANTransmit_1.
+- NOLFNLO3 (NOLEAFNLPS's level test): util.c ctobits, HexToBinD's record.
+- NOLTSTEPK (NOLIGHTSTEP): -K SIZE only (SendCanBuf, SendCanBuf_R and
+  the next functions' records); at -O 4 and -K SPEED it loses
+  CanSendMsg's records.
+- NOUCLEAF: an unrolled loop's trip count made by a helper division
+  (`.uc = x / 10`) is no call for NOCALLEDLATE's leaf test (ag104_b d1;
+  bootloader.c Div10 and OstatokDiv10's record at -O 3).
+Widened gates that lost and were left: NOZXHOISTW (build_cmd_b_R,
+ServiceBootloadUpd at -O 4 and -K), NOFPBOTH (RamRead), NOLRANKCALL
+(ip_checksum, as NOLRCHI found); NOSTEPLH/NOSLHPOST and NOCSELH45 gain
+nothing alone.
+Ext (base 52d5cf0): -O 3 642 -> 659, -O 4 618 -> 634, -K SIZE 662 -> 675,
+-K SPEED 618 -> 634; -O 0 846 and -O 1 692 unchanged; none lost; mod
+unchanged; runtime library per-file lines unchanged at O0, O1, O4, KSIZE.
+Open: LowDens/HighDens i2c reads (data and numbytes stand-ins swapped at
+-O 3: the pointer only stored through is not weighted up; gold ranks it
+first), WriteFlashBuff (gold gives the long parameter's stand-in RL0
+before the far pointer's), resetSDOline (NOCSELH45 with NOBCNTLH's
+widening gets the registers, but the row's stores are then made through
+RW5, not `@RW0+sym`), SendCanBuf at -O 3 up (a byte parameter's
+promotion hoisted, and an extra line pair at the nested while), Getch2,
+CRC's record, receiveMsgHandler, masterReadNodeState, setNodeId,
+dhcpc_read_n_bytes, dhcpc_send_message, ip_checksum_buf, bufsearch,
+tcp_check_cs; CopyLoaderToRam, sendPDOevent (sinking) and
+CAN_GetRxBuffer as in agent 101's entry.
+## Agent 105: a kept global's address put first for a loop yields to a heavier local (probes pa105 ag105_*)
+
+- NOGXHEAVY (opt.rs allocate_w0, the loop-first rule): a kept global's
+  address (`.g`) that is in its loops only an array's base, never read
+  through there, no longer goes ahead of a named local that indexes it in
+  none of those loops and weighs more than the global's whole count (its
+  stores and reads at constants, with its reads at computed indexes all
+  counted, `GFULL`, set by cse_globals). Against such a local the weights
+  decide, and the loop counter that does index it is still passed.
+  Because the ranking is an insertion sort, the local then also keeps the
+  address behind the counter: in write_spi_reg gold gives `i` RW0, the
+  address RW1 and the dead `d` RW1 (ag105_c c1; ag105_g shows `d` is what
+  matters). Probes: with three stores and two indexed loops (count 5) a
+  local of weight 5 leaves the address first, 6 or more puts the counter
+  first (ag105_m m1-m6); with six stores (count 8) 8 leaves it first and
+  13 does not (n1-n4); a heavier local in the address's own loop, or live
+  with it outside the loops, leaves it no register at all, as gold does
+  (ag105_p p1-p6, ag105_k k4, k5).
+- It needs a use as an indexed base in a loop: an address put first only
+  for a loop's hoisted value (NOGLHLOOP) keeps its place (mod
+  rpt_send_queued was lost without that).
+- An index held in a temporary (a hoisted row `.lh`, a kept scaled index)
+  is taken as the local's: whose it is is not known there. Without that
+  the corpus af_load_lists was lost (`AFL[0][i]` through `.lh`).
+- Tried and rejected: the same for an address read through in its loops
+  (parse_cmd, `i < i_str`). It did not win parse_cmd and lost calc_crc8
+  and pop3c_getstate on ext and four to seven mod functions (msg_get,
+  timer_start, sq_msg, sq_start_data and more).
+Gains on ext (base fa95111): -O 1 692 -> 693 (write_spi_reg), -O 4 618 ->
+619 and -K SPEED 618 -> 619 (receive_line_echo), -K SIZE 662 -> 664 (both).
+-O 0 846 and -O 3 642 are unchanged (write_spi_reg at -O 3 now differs
+only in label numbers from an earlier function). Nothing is lost at any
+level, the mod lines are clean and the library match is unchanged.
+Open, from agent 92's group of 17 (none of the rest is this rule):
+- Gold counts a local that is later forwarded away (`x = R9; T3 = x;` in
+  a later loop, ag105_h h5, ag105_k k2, k3, k8). We drop such a local
+  before ranking, so the address still goes first.
+- receive_line_echo -O 1: the address is gone now, as in gold, but
+  `line_buffer[i--] = 0` takes a dead local's register or a free RW2
+  (MOVEA) where gold takes RW4 (`MOVW A, #sym; ADDW RW4, A`). The same
+  happens without any kept address (ag105_q q1, q2).
+- arp_manage: NOG2X wrongly holds the address back (three heavier locals,
+  gold gives qstruct RW0, the address RW1, i RW2, j the frame). With
+  NOG2X=1 only a `continue` branch target differs. The corpus shape that
+  NOG2X was made for (two counters) needs it, so it is left.
+- bootpc_run: gold folds the constant index of `net_buf[8 + i++]` through
+  the run of stores (offsets from the address). We have no such folding.
+- DIOv2 and PIN main: the addresses of inlined functions (gold RW7 in one,
+  none in the other). ReadAdc: an extra copy `MOVW RW2, RW0` and `ZEXT`.
+- parse_cmd x3: the address (`i_str`) is read in the loops' tests, so the
+  rule does not apply (see above), and gold still gives `i` and `j` RW0
+  and RW1 and keeps no address.
+- CreateAndSend_Pkt_UART0: no loops; gold keeps `tx_pak_uart` in RW1 and
+  the parameters differently, ours keeps none. Not probed.
+- CyclicModules, OWSearch, ObrCmd, ObrCmd_R, DriverNDD and DriverCanOpen:
+  the frame and the locals differ first. Not probed.
+## Agent 103: leading exits' labels, while continues, dead stores before a return, volatile steps' rows (2027-01-02, probes pa103 ag103_*)
+
+- NOLEADEXIT (codegen.rs loop, -O 1 and -K SIZE): a stepped loop's body
+  led by `if (c) break;` or `if (c) return;` (no && or ||) with more after
+  it: no step label before the body (its number given back), the step's
+  label taken at the first continue or after the body, and the break's or
+  return's label numbered after that if's own two (then and end; a placeholder
+  renamed once the arm is done). A returned value: the then's label first. The
+  body's last an if without an else falling through: its end named as the
+  step (ag103_p p2). Not a body ending in an if without an else left by its
+  arm (`... if (c) return x;`): numbered as before (ag103_s s1-s3, s5,
+  ag103_r r2; lib strchr, strncmp in COMPACT and LARGE). Gold probes
+  ag103_p p1-p20, ag103_q q1-q9, q11, ag103_r r4, pa100 ag100_g, ag100_h
+  h2-h5, ag100_k k1, k2; ext CAN.c onCANReceive_0/1.
+- NOWHCONT (codegen.rs, -O 1 and -K SIZE): a while loop's continue jumps to
+  the test's own label; the continue's label, still numbered, is dropped when
+  only markers lie between the two (ag103_w w1-w4, ag103_q q10, ag100_h h6).
+- NOLCDEADRET (opt.rs local_const1, -O 1 up): a store to a local of a
+  constant, or of plain locals and constants (+ - & | ^ << >>), followed in
+  its block only by statements that neither read nor write the local and are
+  left only by running on or by a return (no goto, label, escaping break or
+  continue), then by a return not reading it, is not counted as a write: the
+  local's one other store is then propagated. The store's own left side is
+  left alone. NOLCDRQ: only expression statements between. NOLCNOTK: an empty
+  if (no else) whose test became `!k` is folded as a written constant's, so
+  the loop's closing line stays before it. Gold probes ag103_c c1, c4,
+  ag103_d d1-d3, d6, d8, ag103_e e6, ag103_f f2, pa100 ag100_c c1; ext sdo.c
+  writeNetworkDict's `SDOFound` is gone now.
+- NOKRETL (opt.rs inverted branches): NOINVRETK's return jump out of a loop,
+  the return on lines of its own (`{ x = 1; return; }`): all the arm's lines
+  kept after the inverted branch (ag103_e e1-e3, ag103_d d8).
+- NOLHNB (opt.rs allocate_w0): near data, with calls: a hoisted load (`.lh`)
+  over a call, read in a loop, before a named byte local: the load RW0, the
+  byte RW1; a word local keeps RW0 (ag103_b b1, b3-b5, b7, not b2, b6;
+  ag100_a a1).
+- NOFLDIDV (opt.rs allocate_w0): near data, a row's scaled index (FLD_S) that
+  a volatile member's `++` or `--` is addressed by does not go to RW4/RW5
+  first (`INCW @RWn+sym` wants RW0-RW3). NOFLDIDW: such a scaled index goes
+  before any entry weighing less, or as much and last read earlier (a
+  parameter's stand-in aside); a member temporary (FLD_T) a volatile `--` is
+  addressed by goes after those weighing more, not after a parameter's
+  stand-in. Gold probes ag103_x x1, ag103_y y1-y4, pa97 ag97_w w1-w6; ext
+  can.c CAN_ReceiveMessage (its own code now matches at every level; the file
+  still counts it as differing through the next function's `._FPARAM`
+  register line, CAN_SendMessage's) and CAN2_SendMessage.
+Ext (base c2265f2): -O 1 692 -> 695, -O 3 636 -> 637, -O 4 612 -> 613,
+-K SIZE 662 -> 665, -K SPEED 612 -> 613, -O 0 846 unchanged
+(onCANReceive_0/1 at -O 1 and -K SIZE, CAN2_SendMessage at every optimised
+level). Nothing lost, mod unchanged, corpus unchanged at every variant.
+Open:
+- writeNetworkDict: SDOFound dropped as gold does, but gold hoists the whole
+  invariant row `line * 40 + bus_row` (line an addressed byte local in the
+  frame) out of the copying loop into RW2, j in RW0; ours hoists only a copy
+  of the bus row's `.cse` and computes the rest in the loop.
+- CAN_SendMessage: gold keeps NumCan's stand-in in RW2 and spills something to
+  a 4-byte frame; ours differs in which values get registers.
+- Gold's reaching-definition propagation goes further than NOLCDEADRET: a
+  call's value stored before a return (ag103_d d4, the store kept), `x++;
+  return` (d7: gold drops the local, ours folds the test but keeps it), a
+  dead store in one arm of an if-else (d9), `found = 1; return found;` (d5).
+- ag103_c c8: an empty if-else on a propagated local: a label and a line.
+- ag103_x x2, x4-x6, x8 (non-volatile rows): gold keeps a member's value in a
+  register across the `--` through `DTB:@RWn+sym`; ours not (code).
+- A loop without a test led by `if (c) break;` (ag103_r r1, r3): gold
+  numbers the break after the if's two as with a test; ours mid-if there
+  (NOAWBF keeps brk_first off).
+- ag103_p p19 (`if (a || b) continue;` after a leading break) and do-while
+  continues at -O 3 (ag103_w w6) differ in code, not numbering.

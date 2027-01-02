@@ -691,6 +691,9 @@ pub struct Gen<'a> {
     /// a loop led by `if (c) break;`: its break label made by that if
     brk_mid: bool,
     brk_aft: bool,
+    /// a loop led by `if (c) break;` or `if (c) return;` (NOLEADEXIT): that
+    /// if's exit label numbered after its own two
+    lead_x: bool,
     /// the switch being compiled (its line), for its unreached cases
     sw_cur: Option<u32>,
     /// the false target of the next leaf test (a chain's shared lead)
@@ -1156,6 +1159,7 @@ pub fn generate(cfg: &Config, unit: &Unit, files: &[String], stem: &str, m: &Mod
             fld_pre_at: None,
             brk_mid: false,
             brk_aft: false,
+            lead_x: false,
             sw_cur: None,
             lead_fail: None,
             n_emit: 0,
@@ -11617,6 +11621,7 @@ impl<'a> Gen<'a> {
                 if std::env::var("NOLITBRK").is_err() {
                     self.brk_mid = false;
                     self.brk_aft = false;
+                    self.lead_x = false;
                 }
                 // (another such if next: this one's line, or the one held
                 // before it, held for that one's (NOLITHOLD; gold probes gl27,
@@ -12046,7 +12051,9 @@ impl<'a> Gen<'a> {
                 // (NOLTHENAFT; gold probe lblret))
                 // (the if the loop body's last statement, its then arm bare:
                 // not in braces)
+                // (NOLEADEXIT: a value returned: the then's label first)
                 let then_aft = !keepj && b.is_none() && self.level() >= 1 && !self.in_late && std::env::var("NOLTHENAFT").is_err()
+                    && !(self.lead_x && (matches!(&**a, Stmt::Return(Some(_), _)) || matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Return(Some(_), _)))))
                     && self.f.as_ref().map_or(false, |f| !f.conts.is_empty()) && self.loop_do.last() == Some(&false)
                     // (the last statement only when the first too, or after
                     // an if without an else: one after others not (NOTALONE;
@@ -12216,9 +12223,18 @@ impl<'a> Gen<'a> {
                 };
                 // (an and's test: numbered after the test's own (probe mr5 s1))
                 let baft_late = baft && andc;
+                // (NOLEADEXIT: the loop's leading if: its break's or return's
+                // label numbered after the then's, itself after the arm)
+                let leadx = std::mem::take(&mut self.lead_x) && b.is_none();
+                let lead_brk = leadx && matches!(&**a, Stmt::Break(..)) || leadx && matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Break(..)));
+                let lead_ret = leadx && !lead_brk && self.f.as_ref().unwrap().exit.is_empty() && (matches!(&**a, Stmt::Return(..)) || matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Return(..))));
                 if baft && !baft_late {
-                    let l = self.new_label();
+                    let l = if lead_brk { "L_LEADX".to_string() } else { self.new_label() };
                     *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                }
+                let lead_brk = lead_brk && baft && !baft_late;
+                if lead_ret {
+                    self.f.as_mut().unwrap().exit = "L_LEADX".to_string();
                 }
                 // (a loop body's last if left by a break: false to the step)
                 let tailc = b.is_none() && self.cont_tail == Some(s as *const Stmt);
@@ -12424,6 +12440,15 @@ impl<'a> Gen<'a> {
                 self.stmt_t(a, tail && th_tail && matches!(**a, Stmt::Return(..)));
                 if then_aft {
                     self.label_n += 1;
+                }
+                if lead_brk || lead_ret {
+                    let l = self.new_label();
+                    self.rename_labels(0, &[("L_LEADX", l.clone())]);
+                    if lead_brk {
+                        *self.f.as_mut().unwrap().breaks.last_mut().unwrap() = Some(l);
+                    } else {
+                        self.f.as_mut().unwrap().exit = l;
+                    }
                 }
                 if let Stmt::Block(_, e, _) = **a {
                     self.inf_sync(e);
@@ -15608,7 +15633,29 @@ impl<'a> Gen<'a> {
         // (NOLASTIFSTEP: the step's label taken after the body, whose last
         // statement is an if without an else falling through)
         let mut last_if_step = false;
+        // (-O 1, KSIZE: a body led by `if (c) break;` or `if (c) return;`
+        // with more after it: no step label before the body, the step's
+        // label taken at the first continue or after the body, the break's
+        // or return's label after that if's own two (NOLEADEXIT; gold probes
+        // pa103 ag103_p p1-p18, pa100 ag100_g g1-g5, ag100_h h2-h5, ag100_k
+        // k1, k2; ext onCANReceive_0/1))
+        let mut lead_exit = false;
         let (pre, lazy_at) = match (&pre, body) {
+            (Some(_), Stmt::Block(v, ..)) if std::env::var("NOLEADEXIT").is_err() && !self.in_late && (self.level() == 1 || self.cfg.kopts.iter().any(|k| k == "SIZE"))
+                && v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count() >= 2
+                // (not a body ending in an if without an else left by its
+                // arm: as before (gold probes ag103_s s1-s3, s5, ag103_r r2;
+                // lib strchr, strncmp))
+                && !matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, la, None, _)) if !stmt_falls(la))
+                && matches!(v.iter().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(c0, a, None, _)) if !matches!(strip_casts(c0).kind, ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..))
+                    && (matches!(&**a, Stmt::Break(..) | Stmt::Return(..)) || matches!(&**a, Stmt::Block(w, ..) if w.len() == 1 && matches!(w[0], Stmt::Break(..) | Stmt::Return(..))))) => {
+                self.label_n -= 1;
+                lead_exit = true;
+                // (the last an if without an else falling through: its end
+                // named as the step (gold probe ag103_p p2))
+                last_if_step = matches!(v.iter().rev().find(|x| !matches!(x, Stmt::Empty(_))), Some(Stmt::If(_, la, None, _)) if stmt_falls(la) && !stmt_has_cont(la));
+                (None, None)
+            }
             (Some(_), Stmt::Block(v, ..)) if std::env::var("NOPREPOST").is_err() && (self.level() == 1 || self.cfg.kopts.iter().any(|k| k == "SIZE")) => {
                 let mut it = v.iter().filter(|x| !matches!(x, Stmt::Empty(_)));
                 let n_left = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).count();
@@ -15717,10 +15764,11 @@ impl<'a> Gen<'a> {
         let brk_first = brk_first && !(always && !self.in_late && std::env::var("NOAWBF").is_err()) && !awclab;
         let brk_first = brk_first && !(std::env::var("NOLBRKMID").is_err() && self.in_late && guard_names.is_some());
         self.brk_mid = brk_first;
+        self.lead_x = lead_exit;
         // (the next if left by a break too: the label after that if's two)
         // (a while loop's: after both too (NOBRKWH; gold probes m20h f5,
         // m20i g3, g6, g7))
-        self.brk_aft = brk_first && std::env::var("NOBRKWH").is_err() && !self.in_late && step.is_none() && c.is_some() || brk_first && std::env::var("NOBRKAFT").is_err() && match body {
+        self.brk_aft = brk_first && lead_exit && std::env::var("NOLEADEXIT").is_err() || brk_first && std::env::var("NOBRKWH").is_err() && !self.in_late && step.is_none() && c.is_some() || brk_first && std::env::var("NOBRKAFT").is_err() && match body {
             Stmt::Block(v, ..) => {
                 let ifbrk = |x: &Stmt| matches!(x, Stmt::If(_, a, None, _) if matches!(&**a, Stmt::Break(..)) || matches!(&**a, Stmt::Block(w, ..) if matches!(w.iter().rev().find(|y| !matches!(y, Stmt::Empty(_))), Some(Stmt::Break(..)))));
                 let mut w = v.iter().filter(|x| !matches!(x, Stmt::Empty(_))).skip(1);
@@ -15950,6 +15998,7 @@ impl<'a> Gen<'a> {
             (lend, ltop)
         };
         self.brk_aft = false;
+        self.lead_x = false;
         self.loop_first = saved_first;
         self.pre_at = saved_pre;
         let (lcont, cont_used, lbrk, brk) = self.pop_loop();
@@ -16521,6 +16570,29 @@ impl<'a> Gen<'a> {
         }
         if !awc_nf {
             self.label(&ltop);
+            // (-O 1, KSIZE: a while loop's continue: to its test's own label,
+            // the continue's label, numbered as before, left unused when only
+            // markers lie between them (NOWHCONT; gold probes pa103 ag103_w
+            // w1-w4, ag103_q q10, pa100 ag100_h h6))
+            if std::env::var("NOWHCONT").is_err() && cont_used && step.is_none() && c.is_some() && !always && !aw_cont && !self.in_late && !self.loops_late()
+                && (self.level() == 1 || self.cfg.kopts.iter().any(|k| k == "SIZE")) && !lcont.is_empty() && lcont != ltop
+            {
+                let n = self.out.len() - 1;
+                let mut k = n;
+                while k > at_body && matches!(&self.out[k - 1], Line::Dbg(_) | Line::Label(_)) && !matches!(&self.out[k - 1], Line::Label(t) if *t == lcont) {
+                    k -= 1;
+                }
+                if k > at_body && matches!(&self.out[k - 1], Line::Label(t) if *t == lcont) {
+                    self.out.remove(k - 1);
+                    let (from, to) = (lcont.clone(), ltop.clone());
+                    let ab = at_body.min(self.out.len());
+                    for l in self.out[ab..].iter_mut() {
+                        if let Line::Br(_, _, t) = l {
+                            if *t == from { *t = to.clone(); }
+                        }
+                    }
+                }
+            }
         }
         let at_bot = self.out.len();
         // (a while entered at its body: its closing line twice
