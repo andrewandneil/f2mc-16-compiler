@@ -15679,7 +15679,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // through a call at all (NOKPRUN; gold probes pa65 ag65_q q3, ext
     // objacces.c getODentry))
     let kprun_x45 = std::env::var("CSERUN").is_ok();
-    let cserun: std::collections::HashSet<VKey> = if (kprun_x45 || std::env::var("NOKPRUN").is_err()) && std::env::var("NOCSERUN").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 {
+    // (every level, -K SIZE too (NOKRUNLV; gold probe pa97 ag97_o o2 at -O 3,
+    // -O 4 and -K SIZE; ext objacces.c getODentry at -O 4 and -K SIZE))
+    let krunlv = std::env::var("NOKRUNLV").is_err();
+    let cserun: std::collections::HashSet<VKey> = if (kprun_x45 || std::env::var("NOKPRUN").is_err()) && std::env::var("NOCSERUN").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || krunlv && OPT_LEVEL.with(|l| l.get()) >= 1) {
         live.iter().filter(|v| { let b = v.borrow(); &*b.name == ".cse" && b.ty.is_integer() && b.ty.size(&Default::default()) == 2 }).map(|v| vkey(v)).filter(|k| {
             let at: Vec<usize> = (0..fl.nodes.len()).filter(|&i| fl.nodes[i].uses.contains(k) || fl.nodes[i].defs.contains(k)).collect();
             let (Some(&f), Some(&l)) = (at.first(), at.last()) else { return false };
@@ -15690,7 +15693,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 });
                 h
             });
-            prod && l > f && (f..l).all(|i| fl.nodes[i].succ == [i + 1] && jpreds[i + 1] == 1) && !fl.live_out[l].contains(k)
+            // (NOKRUNLV's other levels: not one live through a call, which
+            // left a product unplaced there (generated ca104382 f1 at -O 3))
+            let runlv_ok = OPT_LEVEL.with(|l| l.get()) == 1 || !(f..=l).any(|i| fl.nodes[i].call);
+            prod && runlv_ok && l > f && (f..l).all(|i| fl.nodes[i].succ == [i + 1] && jpreds[i + 1] == 1) && !fl.live_out[l].contains(k)
         }).collect()
     } else { Default::default() };
     // (or set and read within one node, an if's test: its registers only,
@@ -17220,7 +17226,10 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
     // (f43-f63). Not ahead of a stand-in the product is made from (ext
     // getODentry at -O 3: bSubindex in RW2). Not -O 4 nor -K SIZE: there
     // getODentry keeps bSubindex's stand-in in RW2)
-    if std::env::var("NOCSEPSR").is_err() && matches!(OPT_LEVEL.with(|l| l.get()), 1 | 3) && !KSIZE_ON.with(|c| c.get()) && fl.nodes.iter().any(|n| n.call) {
+    // (-K SIZE and -O 4 too (NOKSPSR; gold probes pa95 ag95_g g23-g25 at
+    // -K SIZE: `bSubindex * 6` in RW2, dwSize from the frame))
+    let psrks = std::env::var("NOKSPSR").is_err();
+    if std::env::var("NOCSEPSR").is_err() && (psrks || matches!(OPT_LEVEL.with(|l| l.get()), 1 | 3) && !KSIZE_ON.with(|c| c.get())) && fl.nodes.iter().any(|n| n.call) {
         let prod = |k: VKey| fl.nodes.iter().filter(|n| n.defs.contains(&k)).count() == 1 && fl.nodes.iter().any(|n| n.defs.contains(&k) && n.expr.map_or(false, |e| { let e: &Expr = unsafe { &*e }; let mut h = false; walk_expr(e, &mut |y| if let ExprKind::Assign(None, l, r) = &y.kind { if matches!(&l.kind, ExprKind::Var(t) if vkey(t) == k) && matches!(&strip_casts(r).kind, ExprKind::Bin(BinOp::Mul, ..)) { h = true; } }); h }));
         let mut i = 0;
         while i < order.len() {
@@ -17230,6 +17239,37 @@ fn allocate_w0(body: &Stmt, locals: &[VarRef], dead: &std::collections::HashSet<
                 if let Some(j) = (0..i).find(|&j| { let o = vkey(order[j].1); PSTAND.with(|m| m.borrow().contains(&o)) && inter.contains(&(k, o)) && !fl.nodes.iter().any(|n| n.defs.contains(&k) && n.uses.contains(&o)) }) {
                     let it = order.remove(i);
                     order.insert(j, it);
+                }
+            }
+            i += 1;
+        }
+    }
+    // (-O 1 and -O 3, with calls: a parameter's stand-in weighing four or
+    // more above a named far pointer (a long) ahead of it, the pointer put
+    // after it (NOSTDFAR; gold probes pa95 ag95_g g26-g29 (two reads of
+    // `ptrTable`, dwSize read six times or more), g37-g39 (three, seven),
+    // ag95_f f43, f52, f53, f61-f63: dwSize in RW1 beside the product in
+    // RW0, ptrTable left in the frame; g25, g36, f42, f51, f60 one fewer:
+    // ptrTable kept)
+    // (not in a function with loops: ext bootloader.c write, where gold
+    // leaves the stand-in in the frame too)
+    if std::env::var("NOSTDFAR").is_err() && (psrks || matches!(OPT_LEVEL.with(|l| l.get()), 1 | 3) && !KSIZE_ON.with(|c| c.get())) && fl.nodes.iter().any(|n| n.call) && !fl.nodes.iter().any(|n| n.depth >= 1) {
+        let farp = |v: &VarRef| { let b = v.borrow(); b.ty.is_ptr() && b.ty.size(&crate::ast::cur_model()) == 4 && !b.name.starts_with('.') && !b.param };
+        let wt = |v: &VarRef| w.get(&vkey(v)).copied().unwrap_or(0);
+        let mut i = 0;
+        while i < order.len() {
+            let v = order[i].1;
+            // (set once only: a pointer set in each arm of a switch and
+            // read twice kept its register against a stand-in weighing
+            // eleven in the mod sources)
+            // (and read at least twice: one read once stays in RL0 (pa92
+            // ag92_t t2))
+            if farp(v) && fl.nodes.iter().filter(|n| n.defs.contains(&vkey(v))).count() == 1 && fl.nodes.iter().filter(|n| n.uses.contains(&vkey(v))).count() >= 2 {
+                let kv = vkey(v);
+                if let Some(j) = (i + 1..order.len()).rev().find(|&j| { let o = order[j].1; PSTAND.with(|m| m.borrow().contains(&vkey(o))) && o.borrow().ty.size(&Default::default()) <= 2 && inter.contains(&(kv, vkey(o))) && wt(o) >= wt(v) + 4 }) {
+                    let it = order.remove(i);
+                    order.insert(j, it);
+                    continue;
                 }
             }
             i += 1;
@@ -24036,7 +24076,9 @@ pub fn cse_scaled(body: &mut Stmt) -> Vec<VarRef> {
         // not on every way: not kept across blocks (cse_block may keep the
         // later ones) (NOSCANDR; gold probe pa64 ag64_i i1; ext objacces.c
         // getODentry))
-        if std::env::var("NOSCANDR").is_err() && OPT_LEVEL.with(|l| l.get()) == 1 && g.first() == Some(&0) {
+        // (every level, -K SIZE too (NOANDRLV; gold probe pa97 ag97_o o1 at
+        // -O 3, -O 4 and -K SIZE; ext objacces.c getODentry there))
+        if std::env::var("NOSCANDR").is_err() && (OPT_LEVEL.with(|l| l.get()) == 1 || std::env::var("NOANDRLV").is_err() && OPT_LEVEL.with(|l| l.get()) >= 1) && g.first() == Some(&0) {
             fn first_in(e: &Expr, k: (VKey, i64, bool), cond: bool, key_of: &dyn Fn(&Expr) -> Option<(VKey, i64, bool)>) -> Option<bool> {
                 if key_of(e) == Some(k) { return Some(cond); }
                 if let ExprKind::Bin(BinOp::LAnd | BinOp::LOr, l, r) = &e.kind {
@@ -25057,6 +25099,8 @@ thread_local! {
     /// (those made by a read after an earlier loop (NOLHAFT))
     /// (a loop's kept value barred from RW6/RW7: in the frame (CSETFR))
     pub static CSET_FR: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
+    /// (NOJCPY's product and its copy: either may be left in the frame)
+    pub static JCPY_FR: std::cell::RefCell<std::collections::HashSet<VKey>> = Default::default();
     pub static LH_AFTCP: std::cell::RefCell<Vec<(VKey, VKey)>> = Default::default();
     pub static LH_TD: std::cell::Cell<bool> = Default::default();
     /// (-O 1 hoisting a global's product: inside how many arms leaving the loop (NOLHXARM))
@@ -27454,6 +27498,157 @@ pub fn fold_row_off(body: &mut Stmt, ts: &[VarRef]) {
             })
         });
     }
+}
+
+// (a kept product made in the function's first block, after a call there,
+// `.cse = (int)b * 6`: at the start of the next block that reads it (one
+// begun by a label, the read in its head), a copy made at that statement;
+// it, up to the next label, reads the product, every later one the copy (NOJCPY; gold
+// probes pa97 ag97_d d1-d9, e1, e2, ag97_k k1, k7-k9, ag97_m m1, m2, m4-m9,
+// ag97_p p1, p5-p7, ag97_u u5, u9; pa95 ag95_h h5-h7, ag95_u u1, u2). None
+// without a call before it (ag97_p p2, p4, q2), when a branch's body reads
+// it before that (ag97_m m3, ag97_k k3, k4), or with no read after that
+// block's next label (ag97_d d5, ag97_k k2). Only a byte's widening
+// multiplied, or one operation of word locals (ag97_t t1, t3, t6-t9 and
+// ag97_r r2 make none), by a constant not a power of two (ag97_u u8))
+pub fn cse_joincopy(body: &mut Stmt) -> Vec<VarRef> {
+    let mut out = vec![];
+    JCPY_FR.with(|m| m.borrow_mut().clear());
+    if std::env::var("NOJCPY").is_ok() {
+        return out;
+    }
+    let Stmt::Block(v, ..) = body else { return out };
+    let mut bad = false;
+    for s in v.iter() {
+        fn lab(s: &Stmt, bad: &mut bool) {
+            match s {
+                Stmt::Label(..) | Stmt::Goto(..) | Stmt::Asm(..) => *bad = true,
+                Stmt::Block(w, ..) => w.iter().for_each(|x| lab(x, bad)),
+                Stmt::If(_, a, b, _) => { lab(a, bad); if let Some(b) = b { lab(b, bad); } }
+                Stmt::While(_, b, ..) | Stmt::DoWhile(b, ..) | Stmt::For(_, _, _, b, ..) | Stmt::Switch(_, b, _) => lab(b, bad),
+                _ => {}
+            }
+        }
+        lab(s, &mut bad);
+    }
+    if bad {
+        return out;
+    }
+    let simple = |s: &Stmt| matches!(s, Stmt::Expr(_) | Stmt::Decl(..) | Stmt::Empty(_));
+    let local = |x: &Expr, size: u32| matches!(&x.kind, ExprKind::Var(w) if { let b = w.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && !b.addr_taken && b.ty.q & Q_VOLATILE == 0 && b.ty.is_integer() && !b.name.starts_with('.') && b.ty.size(&Default::default()) == size });
+    // (the product set at the head of a statement's comma chain)
+    let prod = |e: &Expr| -> Option<VarRef> {
+        let mut y = e;
+        loop {
+            let h = match &y.kind { ExprKind::Comma(a, _) => &**a, _ => y };
+            if let ExprKind::Assign(None, l, r) = &h.kind {
+                if let (ExprKind::Var(t), ExprKind::Bin(BinOp::Mul, x, c)) = (&l.kind, &r.kind) {
+                    if &*t.borrow().name == ".cse" && r.ty.size(&Default::default()) == 2 {
+                        if let ExprKind::Const(k) = c.kind {
+                            let one = match &x.kind {
+                                ExprKind::Cast(a, _) => local(a, 1) && x.ty.size(&Default::default()) == 2,
+                                ExprKind::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shr, a, b) => local(a, 2) && (local(b, 2) || matches!(b.kind, ExprKind::Const(_))),
+                                ExprKind::Un(UnOp::Not | UnOp::Neg, a) => local(a, 2),
+                                _ => false,
+                            };
+                            if one && k > 2 && k & (k - 1) != 0 {
+                                return Some(t.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if std::ptr::eq(h, y) {
+                return None;
+            }
+            y = h;
+        }
+    };
+    fn head(s: &Stmt) -> Option<&Expr> { match s { Stmt::Expr(e) | Stmt::If(e, ..) | Stmt::Return(Some(e), _) => Some(e), _ => None } }
+    let cnt_e = |e: &Expr, k: VKey| { let mut n = 0usize; walk_expr(e, &mut |x| if matches!(&x.kind, ExprKind::Var(w) if vkey(w) == k) { n += 1; }); n };
+    let cnt = |s: &Stmt, k: VKey| { let mut n = 0usize; each_expr(s, &mut |e| n += cnt_e(e, k)); n };
+    let has_call = |s: &Stmt| { let mut c = false; each_expr(s, &mut |e| walk_expr(e, &mut |x| if matches!(x.kind, ExprKind::Call(..)) { c = true; })); c };
+    // (the first block: its statements, then the first test)
+    let mut call = false;
+    let mut d = None;
+    for (i, s) in v.iter().enumerate() {
+        if let Some(t) = head(s).and_then(|e| prod(e)) {
+            if call {
+                d = Some((i, t));
+            }
+            break;
+        }
+        if !simple(s) {
+            break;
+        }
+        call |= has_call(s);
+    }
+    let Some((d, t)) = d else { return out };
+    let k = vkey(&t);
+    // (set once only)
+    let mut sets = 0usize;
+    each_expr(&*body, &mut |e| walk_expr(e, &mut |x| if let ExprKind::Assign(_, l, _) | ExprKind::IncDec(_, _, l) = &x.kind { if matches!(&l.kind, ExprKind::Var(w) if vkey(w) == k) { sets += 1; } }));
+    if sets != 1 {
+        return out;
+    }
+    // (read only as an index, added to an address (ag97_u v1: compared as
+    // a value, none))
+    let (mut all_n, mut idx_n) = (0usize, 0usize);
+    each_expr(&*body, &mut |e| walk_expr(e, &mut |x| match &x.kind {
+        ExprKind::Var(w) if vkey(w) == k => all_n += 1,
+        ExprKind::Bin(BinOp::Add, a, b) if x.ty.is_ptr() => {
+            idx_n += [a, b].iter().filter(|y| matches!(&y.kind, ExprKind::Var(w) if vkey(w) == k)).count();
+        }
+        _ => {}
+    }));
+    if idx_n + 1 != all_n {
+        return out;
+    }
+    let Stmt::Block(v, ..) = body else { return out };
+    let arms = |s: &Stmt| -> usize { match s { Stmt::If(_, a, b, _) => cnt(a, k) + b.as_deref().map_or(0, |b| cnt(b, k)), _ => 0 } };
+    let else_n = |s: &Stmt| -> usize { match s { Stmt::If(_, _, Some(b), _) => cnt(b, k), _ => 0 } };
+    // (the first test ends the first block: an if, its arms not reading it)
+    let Some(c) = (d..v.len()).find(|&i| !simple(&v[i])) else { return out };
+    if !matches!(v[c], Stmt::If(..)) || arms(&v[c]) > 0 {
+        return out;
+    }
+    // (the next statement reading it, in a block begun by a label, the
+    // read in its head: the copy made at that statement (ag97_d d8, after
+    // `gw = 3;`))
+    let Some(r) = (c + 1..v.len()).find(|&i| cnt(&v[i], k) > 0) else { return out };
+    if head(&v[r]).map_or(0, |e| cnt_e(e, k)) == 0 {
+        return out;
+    }
+    // (its block: up to the next test, that if's arms with it, not its else)
+    let Some(q) = (r..v.len()).find(|&i| !simple(&v[i])) else { return out };
+    if !matches!(v[q], Stmt::If(..)) || else_n(&v[q]) > 0 {
+        return out;
+    }
+    let later: usize = v[q + 1..].iter().map(|s| cnt(s, k)).sum();
+    if later == 0 || v[q + 1..].iter().any(|s| cnt(s, k) > 0 && !matches!(s, Stmt::Expr(_) | Stmt::If(..) | Stmt::Return(..))) {
+        return out;
+    }
+    let t2 = crate::ast::newvar(t.borrow().clone());
+    for s in v[q + 1..].iter_mut() {
+        stmt_exprs_mut(s, &mut |e| walk_mut(e, &mut |x| {
+            if let ExprKind::Var(w) = &mut x.kind {
+                if vkey(w) == k {
+                    *w = t2.clone();
+                }
+            }
+            false
+        }));
+    }
+    let h = match &mut v[r] { Stmt::Expr(e) | Stmt::If(e, ..) | Stmt::Return(Some(e), _) => e, _ => return out };
+    let ty = t.borrow().ty.clone();
+    let line = h.line;
+    let cp = Expr { kind: ExprKind::Assign(None, Box::new(Expr { kind: ExprKind::Var(t2.clone()), ty: ty.clone(), line }), Box::new(Expr { kind: ExprKind::Var(t.clone()), ty: ty.clone(), line })), ty, line };
+    let old = std::mem::replace(h, Expr { kind: ExprKind::Const(0), ty: Ty::int(), line });
+    let hty = old.ty.clone();
+    *h = Expr { kind: ExprKind::Comma(Box::new(cp), Box::new(old)), ty: hty, line };
+    JCPY_FR.with(|m| { let mut m = m.borrow_mut(); m.insert(k); m.insert(vkey(&t2)); });
+    out.push(t2);
+    out
 }
 
 pub fn cse_block(body: &mut Stmt) -> Vec<VarRef> {

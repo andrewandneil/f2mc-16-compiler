@@ -6951,6 +6951,11 @@ impl<'a> Gen<'a> {
                 if self.level() >= 1 {
                     crate::opt::loop_addneg(&mut b2);
                 }
+                // (a kept product copied at the next block reading it
+                // (NOJCPY; gold probes pa97 ag97_d, ag97_k, ag97_m))
+                if self.level() >= 1 {
+                    tmps.extend(crate::opt::cse_joincopy(&mut b2));
+                }
                 crate::opt::PSTAND.with(|m| m.borrow_mut().clear());
                 crate::opt::IXGA.with(|m| m.borrow_mut().clear());
                 crate::opt::IXGA_R.with(|m| m.borrow_mut().clear());
@@ -7119,7 +7124,7 @@ impl<'a> Gen<'a> {
                     no_cak = true;
                     continue;
                 }
-                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::CT_LFR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
+                let miss: Vec<_> = tmps.iter().filter(|t| !rv.contains_key(&std::rc::Rc::as_ptr(t)) && !crate::opt::LHSUB.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::CT_LFR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !matches!(&*t.borrow().name, ".lc" | ".fe" | ".ra" | ".rb" | ".rc" | ".csf" | ".lf" | ".cx" | ".cxl" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && !crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) && !crate::opt::JCPY_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))).collect();
                 let gmiss: Vec<_> = gs.iter().filter(|(t, _, _)| !rv.contains_key(&std::rc::Rc::as_ptr(t))).map(|(_, k, _)| *k).collect();
                 if std::env::var("DBGG").is_ok() {
                     for (t, k, w) in &gs {
@@ -7325,7 +7330,7 @@ impl<'a> Gen<'a> {
                     });
                     crate::opt::G_REGKEYS.with(|m| *m.borrow_mut() = gs.iter().filter_map(|(t, k, _)| rv.get(&std::rc::Rc::as_ptr(t)).map(|r| (*r, *k))).collect());
                     let ctf = std::env::var("NOCTF").is_err();
-                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct" || crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
+                    self.frame_tmps = tmps.iter().filter(|t| (matches!(&*t.borrow().name, ".lc" | ".fe" | ".csf" | ".lf" | ".ilr" | ".lp" | ".ust" | ".fc" | ".cml") && (&*t.borrow().name != ".lp" || std::env::var("NOLPFR").is_ok()) || ctf && &*t.borrow().name == ".ct" || crate::opt::CSET_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t))) || crate::opt::JCPY_FR.with(|m| m.borrow().contains(&crate::opt::vkey(t)))) && !rv.contains_key(&std::rc::Rc::as_ptr(t))).cloned().collect();
                     // (an if's kept far row offset: past the others)
                     self.frame_tmps.sort_by_key(|t| &*t.borrow().name == ".ilr");
                     // (kept widened locals: the most deeply nested first (NOLROWBFD))
@@ -24393,6 +24398,32 @@ impl<'a> Gen<'a> {
                                     self.emit("ADDW", "A");
                                     self.load_mem(&Mem::AtA, &e.ty);
                                     return;
+                                }
+                                // (the far pointer a local left in the frame:
+                                // put in RL2 first, then the index and the
+                                // member's offset, the pointer read through
+                                // RL2 (NOMIXFR; gold probe pa95 ag95_g g26-g29,
+                                // g37-g39, ag95_f f43: ptrTable in the frame
+                                // by NOSTDFAR); not in a leaf, where the
+                                // index may be kept in RW4 or RW5)
+                                if pm.is_none() && !self.fn_leaf && std::env::var("NOMIXFR").is_err() && std::env::var("NOMIXRD").is_err() && pa.ty.is_ptr() && !pa.ty.is_far_ptr(&self.m) && pa.ty.size(&self.m) == 2 && pa.ty.q & (Q_VOLATILE | Q_IO) == 0 && matches!(strip_casts(pa).kind, ExprKind::Member(_, _, _, None)) && !ix.ty.is_ptr() && ix.ty.is_integer() && ix.ty.size(&self.m) == 2 && const_of(ix).is_none() && matches!(strip_casts(ix).kind, ExprKind::Var(_)) && matches!(self.mem_operand(ix), Some(Mem::Frame(_)) | Some(Mem::Rv(0..=3 | 6 | 7))) && !touches_rl2(ix) {
+                                    if let Some((pb, d)) = ptr_disp(strip_casts(pa)) {
+                                        if pb.ty.is_far_ptr(&self.m) && matches!(strip_casts(pb).kind, ExprKind::Var(_)) && (0..=127).contains(&d) {
+                                            if let Some(m0 @ Mem::Frame(_)) = self.mem_operand(pb) {
+                                                self.emit("MOVL", &format!("A, {}", m0.fmt()));
+                                                self.use_reg(4);
+                                                self.use_reg(5);
+                                                self.emit("MOVL", "RL2, A");
+                                                let kx = Expr { kind: ExprKind::Const(*off as i64), ty: ix.ty.clone(), line: ix.line };
+                                                let ixd = Expr { kind: ExprKind::Bin(BinOp::Add, Box::new(ix.clone()), Box::new(kx)), ty: ix.ty.clone(), line: ix.line };
+                                                self.ev(&ixd);
+                                                self.load_mem(&Mem::RegL(2, d as i32), &pa.ty);
+                                                self.emit("ADDW", "A");
+                                                self.load_mem(&Mem::AtA, &e.ty);
+                                                return;
+                                            }
+                                        }
+                                    }
                                 }
                                 if let Some(pm) = pm {
                                     let kx = Expr { kind: ExprKind::Const(*off as i64), ty: ix.ty.clone(), line: ix.line };

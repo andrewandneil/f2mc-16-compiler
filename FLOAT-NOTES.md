@@ -9124,3 +9124,40 @@ address; ag93_r, ag93_r2 x5, x7), chained element stores (x2, x3: the
 symbol added after the value), `la[i] += b` (ag93_n n9), bank loads after
 a && value's zeroing (ag93_s s4), struct arrays of odd element size with
 long helper indices (ag93_p p4).
+
+## Agent 97: a kept product copied past two labels, far table pointers against stand-ins (2027-01-01, probes pa97 ag97_*)
+
+- NOJCPY (opt.rs cse_joincopy): a kept product `(int)b * K` or
+  `(x op y) * K` (K not a power of two, at least 3, used only as an
+  address index) made in the function's first block after a call is
+  copied at the head of the first later statement that reads it, when
+  the first if's arms do not read it and the next if's else does not.
+  Later blocks read the copy; either may be left in the frame (JCPY_FR),
+  so a missing register no longer forces the plain fallback (ag97_d d1-d9,
+  ag97_k, ag97_m, ag97_p, ag97_r, ag97_u u9; pa95/pa92 copies). At every
+  CSE level.
+- NOSTDFAR: a named far pointer set once (from a call) and read at least
+  twice, in a function with a call and no loop, goes after a word stand-in
+  it interferes with whose weight is at least its own plus four, so the
+  pointer goes to the frame (ag95_f, ag95_g g2x/g3x, ag95_a a7/a8/b7/b8).
+  Not one set in each arm of a switch (mod audio_set_tone), not one read
+  once (ag92_t t2), not in a function with loops (ext bootloader.c write).
+- NOMIXFR (codegen.rs): a member of such a frame pointer indexed by a
+  simple variable, in a function that is not a leaf: `MOVL A,frame`,
+  `MOVL RL2,A`, the index's sum, then `@RL2` and `ADDW A`, as gold.
+- NOKSPSR: NOCSEPSR (and NOSTDFAR) at -K SIZE and -O 4 too (ag95_g g23-g25;
+  ext objacces.c setODentry).
+- NOKRUNLV: NOCSERUN/NOKPRUN's RW4/RW5 order for a product in one run at
+  every level (ag97_o o2; ext objacces.c getODentry at -O 3, -O 4, -K SIZE);
+  above -O 1 not for one live through a call (it left a generated
+  program's product without a register, so the function fell back).
+- NOANDRLV: NOSCANDR (a product first made by an and's later operand is not
+  kept across blocks) at every level (ag97_o o1).
+Ext: -O 3 634/780, -O 4 610/764, -K SIZE 658/780, -K SPEED 610/764 (getODentry
+and setODentry gained); -O 0 846/846 and -O 1 688/780 unchanged; none lost,
+mod unchanged.
+Open: agent 92's group 2 (next function's parameter record) does not follow
+from these; CAN_ReceiveMessage is a leaf register-order difference (gold puts
+the product in RW0 and the stand-in in RW1; ag97_w). ag97_o o3 (a product
+first read in an and's later operand, then after it) and the block-local
+`t+2`/`@RL0` load CSEs in ag97_k k8 and ag97_m m1 remain.
