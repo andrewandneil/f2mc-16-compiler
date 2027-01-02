@@ -9161,3 +9161,196 @@ from these; CAN_ReceiveMessage is a leaf register-order difference (gold puts
 the product in RW0 and the stand-in in RW1; ag97_w). ag97_o o3 (a product
 first read in an and's later operand, then after it) and the block-local
 `t+2`/`@RL0` load CSEs in ag97_k k8 and ag97_m m1 remain.
+### Agent 98: call-argument splits, switch exclusions, kept values and frame struct indexes
+Ext gains: setup_can0 and setup_can1 at -O 1 and -K SIZE (nothing lost at
+any level; mod and the corpus unchanged). Rules, each with its own flag:
+- NOACSPLIT1, NOACSBYTE, NOACSSUB, NOACSKR: the call-argument split
+  (arg_call_split) from -O 1 up as well, with a byte call widened to a
+  word, a trivial `SUBW` and a constant right operand. NOARGVBLOC: the
+  byte argument form for byte register locals too.
+- NOSWXTAB, NOSWXBYTE (switch_excluded): a switch made as a table keeps
+  every case; for a byte switch only the excluded case 0 is dropped.
+- NOBSTEPZX: an unsigned byte step's widened word is not widened again.
+  NOIPOWN1: `x + 1` where x's register is not read again is made `INCW`.
+- NOLHNSUM, NOCSBGSUM, NOCSBSIBCP, NOCSBSIBONE: a hoisted inner copy plus
+  a row product made as one kept sum, and a block row CSE shared with a
+  sibling loop's hoisted value (initCANopenMain shape; its outer value's
+  register is still open, allocator).
+- NOLHNARST: a word parameter narrowed to a byte is not hoisted when it
+  is a plain store's value (gold reads it in the loop, ag94_d d18).
+- NOLHXCMP: a comparison's or `!`'s value, of locals and parameters only,
+  as a call's argument or a store's value, is hoisted at -O 1 and -O 3
+  (ag94_b b30; not a test, not a global).
+- NOLHNAMED: a named local set once in a loop to a hoisted value, its
+  store dropped: its symbol names the kept value's register (ag94_d d12).
+- NOFRIXASSOC (pmem2.rs): outside a loop, an array member of a frame
+  struct indexed, `(&s + x) + c`, is made `&s + (x + c)`. NOFRIXBYTE: in a
+  loop with an unsigned byte index in memory, `MOVEA RWr, @RW3+(o+c)`
+  first (ag90_g3 g12).
+Left open: `while (c) break;` (ag90_n K): gold keeps only c's side
+effects, and lists the while's line at an outer loop's bottom; no ext
+function has it. Also left open: the -O 3 invariant store hoists (ag94_a
+a2, a8, a12; ag98_r c12), dns_eventlistener's byte call forwarding, and
+canRcvHardMB90591's bitfield address CSE.
+## Agent 99: the bank checker across blocks, -O 0 far bank loads and element stores (2027-01-02, probes pa99 ag99_*)
+
+- bankchk.rs `check` follows ADB over labels and branches: each block
+  starts from the join of its fall-through and every branch to it (a
+  worklist over the blocks; values that differ on two paths become a phi,
+  equal only to itself), and a far access through `ADB:@RWn` reads the
+  ADB its path set, so a bank left from another pointer on one path is a
+  mismatch (NOADBJOIN). The register checker (`alloc`) does the same for
+  ADB (NOALLOCADB), and a word helper's dividend (AH before CALLP
+  MODW/DIVW/MODUW/DIVUW/MULW) now counts as its input, a word kept in
+  RW4/RW5 over the call followed through hold_over's move (NOHLPAH).
+  Proof on 2169c70 (the NOHALFJOIN wrong code): csh80/csh81 in four
+  models at five levels were 12 wrong, with the checker all 40 right;
+  q.c's f0 is refused (block 4: ADB:@RW0 against ADB:@RW7) and made
+  plainly. With NOFARLCOMP=1 the old ADB overwrite (pa93 ag93_fb, fbm,
+  fc) left 92 accesses after another bank's load; with the checker none.
+  On the base nothing new is refused: BANKCHK 4554, ALLOCCHK 1755, the
+  same functions (ext, mod, 200 mixed and 100 longgen programs, four
+  models, -O 0/1/3/4, -K SIZE).
+- far data, a bank load after `MOVN A, #0; MOVW <frame>, A` that a
+  conditional branch follows (a && or || value zeroed first): after the
+  zeroing store (NOZEROBNK; pa99 ag99_s t1-t5, t11, pa93 ag93_s s4, s7).
+- far data, a bank load in a block starting at a used label, only index
+  work (EXTW, reads of the frame or registers into A, MOVL RLn, A)
+  before the load, A set afresh: at the label (NOLABBNK; ag99_s t1, t2,
+  t12, ag99_u u1, u3, u5, u8).
+- -O 0 far data, `a[i] = f(b[j][k])` with a helper or worked-out index:
+  every index first (the destination's into RL0, a scaled row into RL3,
+  the column into RL2), then both addresses, the element read through
+  RL2, the value, the store through RL0 (NOFARIXST; ag99_v v3, v4, v8,
+  ag99_w w1, w2, w5, w7, w12, ag99_m1 a3).
+- Debug aids: DBGHOLDWHY=1 prints the first ??? line of each failed try
+  (WHYHOLD/WHYPLAIN/WHYSIMPLE); DBGFINDUMP=fn dumps the register
+  checker's input.
+
+Far fallbacks in the mixed set (COMPACT/LARGE), by cause: a register set
+over a live local 337 (allocator), RW4/RW5 live over CALLP MODW 252,
+MOVL RLn, A over a pending RW4/RW5 152, over CALLP MULL 114, MOV R0, #N
+104, over MULUL 87. Fallbacks over the fixed set: HOLDFN 5958 -> 5956,
+SIMPLEFN 3690 -> 3686. Open: ag99_s t8 (byte operand), t9, ag99_u u4
+(comparison value), int 2-D and 4-index element stores (w8, v6: frame
+temporaries), pa93 n9, p4, c4, r's chained stores.
+
+## Agent 100: frame slots of never-tried locals, kept rows in loops over a call (2027-01-02, probes pa100 ag100_*)
+
+- NOADRFIRST (codegen.rs func_inner, after NOSPILLORD): named locals never
+  tried for a register (address taken, aggregates) take the nearest slots of
+  their size, in their own (reverse declaration) order, ahead of the spilled
+  register candidates and the temporaries. Gold's pdo.c buildPDO: the
+  addressed pointers at -2, -4, -6, then the spilled pSize at -8, `.lh` at
+  -10; the addressed byte `size` at -11 before the spilled `subInd` at -12;
+  proceedPDO and writeNetworkDict likewise. An addressed struct and one
+  passed by value keep their order (mod h18_reset).
+- NOPADDRUB: `&sym.m[b]` with b an unsigned byte register local: `MOVEA A,
+  @RWn+_sym` and the member offset added, as for a word index (ag100_a a2,
+  ext buildPDO `&process_var.data[offset]`).
+- NOCSBINLP (opt.rs allocate_w0): near data, a kept row (`.csb`) over a call
+  whose every reference is in a loop tries RW0, RW1, RW2 before RW7/RW6
+  (NOCSB67), so it is addressed `@RW0+_tab` (ag100_d d1-d4, ag100_e e3, e5,
+  e6). Never RW4/RW5, and not in far data, where the code about a helper
+  call sets RW2 and RW4 (a generated program fell back). NOLPCSBFIRST: such
+  a row goes before a named byte local, the row RW0 and the byte RW1; a word
+  local keeps RW0 (d3, d4).
+- NOVOLIXA (codegen.rs binop): in a test, a word member of an I/O or volatile
+  variable against an element at a kept index already in RW0-RW3: `MOVW A,
+  I:mem` then `ANDW A, @RW0+_tab` (ag100_f f1, f3 = pa39 ag39_a). Not in a
+  value (`g += RCR & tab[i]` keeps the register form, ag100_m m4).
+Ext (base ac0f1c2): -O 1 688 -> 690, -O 3 634 -> 636, -O 4 610 -> 612,
+-K SIZE 658 -> 660, -K SPEED 610 -> 612, -O 0 846 unchanged; buildPDO x2
+(-O 1, -K SIZE), onCANReceive_0/1 (-O 3, -O 4, -K SPEED). Nothing lost, mod
+unchanged, corpus unchanged at every variant.
+Open:
+- onCANReceive_0/1 at -O 1 and -K SIZE are label-only now. A stepped loop
+  led by `if (c) break;` (or return) with a later `if (c) continue;`: gold's
+  continue target is the continuing if's own number (+6 from the loop's
+  top), ours the step label taken before the body (+1) (ag100_g g1-g5,
+  ag100_h h2-h5). Even with no continue, the next if-else's labels are one
+  lower in gold (ag100_k k1): the leading break-if seems to number one label
+  fewer there. Pushing no step label (numbers kept) gives +7; taking its
+  number back gives the right continue but the exit one low.
+- d1/d2: a plain volatile variable (not a member) on the left of `&` with a
+  kept row: gold reads it into RW4 before the row is set (the row's setting
+  is made mid-expression there, at the statement's start in ours).
+- ag100_a a1: a parameter's stand-in passed on in a loop against a byte local
+  stepped there: gold gives the stand-in RW0, the local RW1.
+- ag100_c c1: a local whose only other store is dead before a return and whose
+  one read is an empty `if (!found);` is dropped whole by gold (constant,
+  then the empty if gone), ours keeps it in a register; this is ext sdo.c
+  writeNetworkDict's `SDOFound` (its file also has label drift from earlier
+  functions).
+- ag97_w w3-w5 (CAN_ReceiveMessage): of two `.cse` products in a leaf, gold seems to
+  give RW0 to the one live longer and the other RW1; ours puts one in RW4
+  and cannot use `INCW @RW4+LI_2`.
+- The other frame-layout functions (SDOmGR, proceedSDO, buildPDO_CASH,
+  readNetworkDict) differ first in which locals get registers, not in slot
+  order.
+
+### Coordinator: NOLABBNK only at a value's join (NOLABBNKJ)
+
+Agent 99's NOLABBNK (a far bank load moved up to a label the statement's
+part starts at) also fired at a label ending an if, the next statement's own
+operands read after it: the runtime library's _heap lost its -O 0 match in
+COMPACT and LARGE (`brk = _htop + size + _HHDR` after `if (..) return 0;`:
+gold loads _htop's bank after the index work). It now applies only when the
+first read after the label is the value set aside just before it (the join
+of a && or || value's ways), as in all its gold probes (pa99 ag99_s, ag99_u,
+unchanged).
+### Agent 101: -O 3 late loops: string numbering, line records, copy spans
+The 58 ext functions exact at -O 1 but not at -O 3 (base 2cfec71), by
+first difference:
+- Registers, parameter stand-ins, the next function's ._FPARAM or frame
+  (allocator): GetCan0Data, GetCan1Data, onCANTransmit_0, onCANTransmit_1,
+  setNodeId x2, masterReadNodeState x2, resetSDOline x2, SetupCAN,
+  Flash_sector_erase, WriteFlashBuff, HighDensByteRead x2,
+  HighDensSequentialRead x2, LowDensSequentialRead, HighDensByteWrite,
+  Getch2, ctobits, HexToBinD, CanSendMsg, conv_dec, Div10, OstatokDiv10,
+  SendCanBuf, SendCanBuf_R, StrHexToLong, StrHexToLong_R, CanSendMsg_R,
+  wait_mks_R, ResetCan, receiveMsgHandler, fifo_pull_uint32_nocheck,
+  FSMv2 main, dhcpc_read_n_bytes, dhcpc_send_message, ip_checksum_buf,
+  tcp_check_cs, tcp_initseq, tcp_mapsocket, bufsearch (stand-in place).
+- Labels: string (LS) numbering in late loops, DrawCanStatus and
+  PrintTimerService (both fixed); late label drift from an inline copy's
+  span or earlier functions, AddDataToSend0 (fixed), CRC (now a parameter
+  register record only), upcase, pop3c_parsestat, tcp_poll, PUL main
+  (mixed `||`/`&&` loop test).
+- Line records: setup_can0 and setup_can1, tcp_init (all fixed).
+- Hoisting, sinking, known values: CopyLoaderToRam, sendPDOevent x2 (gold
+  sinks constant local sets past other statements to the loop entry);
+  CAN_GetRxBuffer (a known `number = 1` folded into the guard's test).
+Rules, each with its own flag:
+- NOLTSTLS, NOLTSTSTR: in the first pass of a function whose loops are
+  made late, a late loop's test takes its byte post-step and assignment
+  temporaries' LS numbers after the body, and its strings before the body
+  (ag101_a-g; DrawCanStatus, PrintTimerService).
+- NOXJLPT: cross-jumped code is placed before a late loop's bottom line
+  record, as before a do's test (PrintTimerService).
+- NOUNREMPTY: an unrolled copy's trailing empty-statement line records are
+  given after the jump back, with the closing line (ag101_k; tcp_init).
+- NOBBEXLN: a function whose last statement is an if or loop ending at a
+  label reached only by a bit branch gives that statement's line there
+  (ag101_n; setup_can0, setup_can1).
+- NODOAFTRET: a do-while after a return or goto makes the function's loops
+  late (ag101_v).
+- NOSPANNOLP: loops made late, an inline copy with no loop that ends in a
+  taken-out return still counts the return's label in its span (ag96_k1,
+  k2, k4; AddDataToSend0).
+- NOEMITRETV: NOINLEMITLB not for an emitted inline function whose body
+  ends in a value return (ag101_x cr).
+Ext: -O 3 640/780, -O 4 616/764, -K SPEED 616/764 (from 634, 610, 610:
+setup_can0, setup_can1, DrawCanStatus, PrintTimerService, tcp_init,
+AddDataToSend0); -O 0, -O 1, -K SIZE unchanged; none lost; mod unchanged.
+Open: `?:` in a late loop's test takes a second LS at the bottom (ag101_h
+h1, ag101_i, j4); a for step's string is numbered before the body in the
+`?:` string pre-pass (ag101_i i2); -O 3 drops all but the last unrolled
+copy's store to a global (ag101_m m4); gold drops a dead loop after a known
+global store (ag101_o o3); a final `if (g) return;` is dropped by gold at
+every level (ag101_s s9); NODOAFTRET's v1 (switch default return) and w1
+(a goto label's first-pass number) are still off; the invariant store hoist
+(ag101_z z1, z4, z5, z7: gold stores once in the guard, before the unroll
+test; not in z2/z6, value read in-loop) has no ext function depending on
+it. tcp_poll: an if/else arm pair around one call, drift of one (ag101_y
+is not it).

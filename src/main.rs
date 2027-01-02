@@ -542,6 +542,23 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         bad
     };
     let mut hold = failed(&asm);
+    // (DBGHOLDWHY: each such function's first line that fails, and so
+    // too after each retry)
+    let why = |asm: &str, tag: &str| {
+        if std::env::var_os("DBGHOLDWHY").is_some() {
+            let mut cur = String::new();
+            let mut seen = std::collections::HashSet::new();
+            for l in asm.lines() {
+                if l.starts_with('_') && l.contains(':') {
+                    cur = l[1..l.find(':').unwrap()].to_string();
+                }
+                if runs_out(l) && seen.insert(cur.clone()) {
+                    eprintln!("WHY{} {} {} | {}", tag, display, cur, l.trim());
+                }
+            }
+        }
+    };
+    why(&asm, "HOLD");
     // (first again without NOSCLOOP's rule for them (NOSCLRETRY; ext sdo.c
     // SDOmGR at -K SIZE and -O 4))
     if !hold.is_empty() && cfg.level() >= 4 && std::env::var("NOSCLRETRY").is_err() && std::env::var("NOSCLOOP").is_err() {
@@ -554,6 +571,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         asm = regen(&mut dbg_pass);
         // (still not: as at -O 0, the locals in the frame too (NOPLAINRETRY))
         let plain = failed(&asm);
+        why(&asm, "PLAIN");
         // (DBGPLAINFN: the functions made again as at -O 0 named)
         if std::env::var_os("DBGPLAINFN").is_some() {
             for n in &hold { eprintln!("HOLDFN {} {}", display, n); }
@@ -568,6 +586,7 @@ fn compile_one(cfg: &Config, file: &Path) -> bool {
         // (NOSIMPLE; memgen m10: `g += f(p->a[i & 3])` and the like with
         // far data))
         let left = failed(&asm);
+        why(&asm, "SIMPLE");
         if !left.is_empty() && std::env::var("NOSIMPLE").is_err() {
             if std::env::var_os("DBGPLAINFN").is_some() {
                 for n in &left { eprintln!("SIMPLEFN {} {}", display, n); }

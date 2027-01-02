@@ -23,6 +23,9 @@ struct St {
     al: u64,
     ah: u64,
     adb: u64,
+    /// ADB as the far pointer accesses read it: set as `adb` is, but at a
+    /// block's start taken from the blocks before it (NOADBJOIN), not unknown
+    xadb: u64,
     regs: HashMap<String, u64>,
     ver: HashMap<u64, u32>,
     stack: Vec<u64>,
@@ -44,6 +47,10 @@ struct St {
     fmem: HashMap<i32, u64>,
     /// the flags PUSHW PS kept (NOCHKPS)
     pstk: Vec<(u8, u64, u64)>,
+    /// (the code after, registers given) RW4 and RW5 as a helper call left
+    /// them, what they held before it: a word kept there over the call is
+    /// moved later (hold_over), so a helper's AH read from it is the same
+    clob: HashMap<u64, u64>,
 }
 
 const NO_BANK: u64 = 1;
@@ -54,6 +61,7 @@ impl St {
             al: h(("al", seed)),
             ah: h(("ah", seed)),
             adb: 0,
+            xadb: 0,
             regs: HashMap::new(),
             ver: HashMap::new(),
             stack: vec![],
@@ -69,6 +77,7 @@ impl St {
             spill: Default::default(),
             fmem: HashMap::new(),
             pstk: Vec::new(),
+            clob: HashMap::new(),
         }
     }
     fn same(&self, o: &St) -> bool {
@@ -147,7 +156,9 @@ impl St {
             }
             None => v,
         };
-        Some(if far && self.alloc == 0 { h(("bk", self.adb, v)) } else { v })
+        // (the registers given too: the bank as the access finds it, over
+        // every path (NOALLOCADB))
+        Some(if far && (self.alloc == 0 || std::env::var("NOALLOCADB").is_err()) { h(("bk", self.xadb, v)) } else { v })
     }
     /// A memory operand's address, its registers' values in it.
     fn addr(&self, a: &str) -> u64 {
@@ -172,7 +183,7 @@ impl St {
                 } else if w == "ADB" && self.alloc > 0 {
                     i += 1;
                 } else if w == "ADB" && a[i..].starts_with(":@") {
-                    parts.push((String::new(), self.adb));
+                    parts.push((String::new(), self.xadb));
                 } else if w == "A" {
                     parts.push((String::new(), self.al));
                 } else {
@@ -288,8 +299,16 @@ impl St {
                 let mut v = vec![t];
                 if helper {
                     v.push(self.al);
+                    // (a two-word helper's dividend or multiplicand is AH
+                    // (NOHLPAH; wrong code let through before: two
+                    // `k % 5`-like MODW calls of different dividends taken
+                    // as one value, a far pointer's offset register from
+                    // the first passing for the second's; pq305 q.c on
+                    // 2169c70, longgen 101665)
                     if !word_helper(args) {
                         v.push(self.ah);
+                    } else if std::env::var("NOHLPAH").is_err() && matches!(args, "MULW" | "DIVW" | "MODW" | "DIVUW" | "MODUW") {
+                        v.push(self.clob.get(&self.ah).copied().unwrap_or(self.ah));
                     }
                     if reads_rl2(args) {
                         v.extend([self.reg("RW4"), self.reg("RW5")]);
@@ -297,6 +316,7 @@ impl St {
                 }
                 let c = h(&v);
                 self.fx.push(c);
+                let kept = (self.reg("RW4"), self.reg("RW5"));
                 // (a call through a register: its result named by the target's
                 // value, not the register's name, which the allocation may
                 // change (NOCHKCALLT; pa76 ag76_b b5: `CALLP @RL2` made `@RL3`))
@@ -305,11 +325,17 @@ impl St {
                 } else {
                     self.barrier(args);
                 }
+                if helper && self.alloc == 2 && std::env::var("NOHLPAH").is_err() {
+                    let (a, b) = (self.reg("RW4"), self.reg("RW5"));
+                    self.clob.insert(a, self.clob.get(&kept.0).copied().unwrap_or(kept.0));
+                    self.clob.insert(b, self.clob.get(&kept.1).copied().unwrap_or(kept.1));
+                }
                 if helper {
                     let p = self.split(c);
                     (self.al, self.ah) = p;
                 }
                 self.adb = NO_BANK;
+                self.xadb = NO_BANK;
             }
             "PUSHW" if args == "A" || args == "AH" => {
                 let v = self.word(args, key);
@@ -416,6 +442,7 @@ impl St {
                 }
                 if d == "ADB" {
                     self.adb = v;
+                    self.xadb = v;
                     return;
                 }
                 self.flags = (0, v, 0);
@@ -614,6 +641,7 @@ fn run(s: &mut St, v: &[Line], mut i: usize, ret: u32, key: Key) -> Stop {
         }
         if let Some(b) = plain_at(v, i) {
             s.adb = if b.is_empty() { h(("c", "#0")) } else { h(("bnk", key(b))) };
+            s.xadb = s.adb;
             i += 6;
             continue;
         }
@@ -630,6 +658,7 @@ fn run(s: &mut St, v: &[Line], mut i: usize, ret: u32, key: Key) -> Stop {
                 s.fx.push(h(("raw", r)));
                 s.barrier(r);
                 s.adb = 0;
+                s.xadb = 0;
             }
             _ => {}
         }
@@ -697,8 +726,17 @@ pub fn check(before: &[Line], after: &[Line], ret: u32, key: Key) -> Option<Stri
     if ba.len() != bb.len() {
         return Some("blocks".into());
     }
+    // (ADB at each block's start, before and after, from every way into
+    // it: a far pointer's access then needs its bank on every path, not
+    // only in its own block (NOADBJOIN; wrong code before: longgen 101665,
+    // csh80/csh81 on 2169c70, `*lp = c ? (gl >> (gc & 15)) : 5L`, the
+    // pointer's bank set before the ?: and _gl's loaded in one arm))
+    let entry = if std::env::var("NOADBJOIN").is_err() { adb_entries(before, after, &ba, &bb, ret, key) } else { None };
     for (n, (&i, &j)) in ba.iter().zip(&bb).enumerate() {
         let (mut x, mut y) = (St::new(n as u32), St::new(n as u32));
+        if let Some(e) = &entry {
+            (x.xadb, y.xadb) = e[n];
+        }
         let r = run(&mut x, before, i, ret, key);
         run(&mut y, after, j, ret, key);
         if let Some(s) = &y.bad_bank {
@@ -714,6 +752,91 @@ pub fn check(before: &[Line], after: &[Line], ret: u32, key: Key) -> Option<Stri
         }
     }
     None
+}
+
+/// The blocks each block of `v` (starting at `b`) goes on to.
+fn succs(v: &[Line], b: &[usize]) -> Vec<Vec<usize>> {
+    let at: HashMap<&str, usize> = b.iter().enumerate().filter_map(|(k, &s)| match s.checked_sub(1).and_then(|p| v.get(p)) {
+        Some(Line::Label(l)) => Some((l.as_str(), k)),
+        _ => None,
+    }).collect();
+    (0..b.len())
+        .map(|k| {
+            let e = b.get(k + 1).map_or(v.len(), |e| e - 1);
+            if v[b[k].min(e)..e].iter().any(|l| matches!(l, Line::Ins(o, _) if matches!(o.as_str(), "RET" | "RETP" | "RETI" | "JMP" | "JMPP"))) {
+                return vec![];
+            }
+            match v.get(e) {
+                Some(Line::Label(_)) => vec![k + 1],
+                Some(Line::Br(o, _, l)) => {
+                    let mut n = vec![];
+                    if !o.starts_with("BRA") {
+                        n.push(k + 1);
+                    }
+                    // (a label not found: the way out counted as unknown)
+                    n.push(at.get(l.as_str()).copied().unwrap_or(usize::MAX));
+                    n
+                }
+                _ => vec![],
+            }
+        })
+        .collect()
+}
+
+/// ADB at each block's start in the code before and after, over every way
+/// into the block, until none changes: where every way has the same value
+/// both sides, that value (or one name for the join, the same both sides);
+/// where a way has the sides apart, a name of each side's own. None where
+/// the two codes' blocks do not go on alike or the values do not settle.
+fn adb_entries(before: &[Line], after: &[Line], ba: &[usize], bb: &[usize], ret: u32, key: Key) -> Option<Vec<(u64, u64)>> {
+    let (sa, sb) = (succs(before, ba), succs(after, bb));
+    if sa != sb || sa.iter().flatten().any(|&t| t >= ba.len()) {
+        return None;
+    }
+    let n = ba.len();
+    let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
+    for (k, s) in sa.iter().enumerate() {
+        for &t in s {
+            preds[t].push(k);
+        }
+    }
+    let mut entry: Vec<Option<(u64, u64)>> = vec![None; n];
+    let mut out: Vec<Option<(u64, u64)>> = vec![None; n];
+    entry[0] = Some((0, 0));
+    let mut q = std::collections::VecDeque::from([0usize]);
+    let mut steps = 0;
+    while let Some(k) = q.pop_front() {
+        steps += 1;
+        if steps > 40 * n + 100 {
+            return None;
+        }
+        let (eb, ea) = entry[k]?;
+        let (mut x, mut y) = (St::new(k as u32), St::new(k as u32));
+        (x.xadb, y.xadb) = (eb, ea);
+        run(&mut x, before, ba[k], ret, key);
+        run(&mut y, after, bb[k], ret, key);
+        let o = Some((x.xadb, y.xadb));
+        if out[k] == o {
+            continue;
+        }
+        out[k] = o;
+        for &t in &sa[k] {
+            let v: Vec<(u64, u64)> = preds[t].iter().filter_map(|&p| out[p]).chain(if t == 0 { Some((0, 0)) } else { None }).collect();
+            let e = if v.iter().all(|(b, a)| b == a) {
+                if v.iter().all(|p| *p == v[0]) { v[0] } else { (h(("xphi", t)), h(("xphi", t))) }
+            } else {
+                (h(("xphiB", t)), h(("xphiA", t)))
+            };
+            if entry[t] != Some(e) {
+                entry[t] = Some(e);
+                if !q.contains(&t) {
+                    q.push_back(t);
+                }
+            }
+        }
+    }
+    // (a block no way reaches: as before, unknown)
+    Some(entry.into_iter().map(|e| e.unwrap_or((0, 0))).collect())
 }
 
 /// The banks placed plainly: A saved around each load.
@@ -1109,6 +1232,9 @@ fn places(s: &St) -> std::collections::BTreeMap<String, u64> {
     m.insert("al".to_string(), s.al);
     m.insert("ah".to_string(), s.ah);
     m.insert("flags".to_string(), if s.flags.0 == 250 { s.flags.1 } else { h(s.flags) });
+    if std::env::var("NOALLOCADB").is_err() {
+        m.insert("xadb".to_string(), s.xadb);
+    }
     for (r, v) in &s.regs {
         m.insert(format!("r{}", r), if byte_reg(r).is_some() { *v } else { s.reg0(r) });
     }
@@ -1158,6 +1284,7 @@ fn join(k: usize, a: (&St, &St), b: (&St, &St)) -> Option<(St, St)> {
             match (p.as_str(), p.as_bytes()[0]) {
                 ("al", _) => s.al = n,
                 ("ah", _) => s.ah = n,
+                ("xadb", _) => s.xadb = n,
                 ("flags", _) => if u != v { s.flags = (250, n, 0) },
                 (_, b'r') => { s.regs.insert(p[1..].to_string(), n); }
                 (_, b's') => s.stack[p[1..].parse::<usize>().unwrap()] = n,
@@ -1166,6 +1293,7 @@ fn join(k: usize, a: (&St, &St), b: (&St, &St)) -> Option<(St, St)> {
         }
         s.longs.extend(y.longs.iter().map(|(a, b)| (*a, *b)));
         s.sub.extend(y.sub.iter().map(|(a, b)| (*a, *b)));
+        s.clob.extend(y.clob.iter().map(|(a, b)| (*a, *b)));
         if x.n != y.n || x.ver != y.ver {
             s.n = 1_000_000 + 10_000 * k as u32;
             s.ver.clear();
@@ -1184,7 +1312,7 @@ impl St {
     /// kind cannot meet another kind's.)
     fn equal(&self, o: &St) -> bool {
         let fv = |s: &St| if s.flags.0 == 250 { s.flags.1 } else { h(s.flags) };
-        self.al == o.al && self.ah == o.ah && fv(self) == fv(o) && self.regs == o.regs && self.stack == o.stack && self.fmem == o.fmem && self.n == o.n && self.ver == o.ver
+        self.al == o.al && self.ah == o.ah && (self.xadb == o.xadb || std::env::var("NOALLOCADB").is_ok()) && fv(self) == fv(o) && self.regs == o.regs && self.stack == o.stack && self.fmem == o.fmem && self.n == o.n && self.ver == o.ver
     }
 }
 

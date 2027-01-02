@@ -376,6 +376,9 @@ pub fn index_plus(body: &mut Stmt, md: &Model) {
     stmt_exprs_mut(body, &mut |e| {
         let inl = lexp.contains(&(e as *const Expr as usize));
         walk_mut(e, &mut |x| {
+            if std::env::var("NOFRIXASSOC").is_err() && !inl {
+                fr_struct_assoc(x);
+            }
             // (only an element read or written: an address as a value,
             // `&tab[i + 1]`, matched already, and the store beside it
             // shares the row (NOIXPLUSA; corpus af.c rds_decoder_init))
@@ -393,6 +396,27 @@ pub fn index_plus(body: &mut Stmt, md: &Model) {
             false
         })
     });
+}
+
+/// (an array member of a struct in the frame, a local or a parameter,
+/// indexed: `(&s + x) + c` made `&s + (x + c)`, the member's offset added
+/// to the index, as the original (NOFRIXASSOC; gold probes pa98 ag98_q
+/// t1, t2, t4-t8, ag98_q2 u2-u7; a global's or through a pointer
+/// unchanged, t3, u8; not in a loop, ag98_q5 v1))
+fn fr_struct_assoc(x: &mut Expr) {
+    let ExprKind::Bin(BinOp::Add, a, c) = &mut x.kind else { return };
+    if !x.ty.is_ptr() || !matches!(strip(c).kind, ExprKind::Const(_)) {
+        return;
+    }
+    let ExprKind::Bin(BinOp::Add, base, m) = &strip(a).kind else { return };
+    let fr = matches!(&strip(base).kind, ExprKind::Addr(y) if matches!(&strip(y).kind, ExprKind::Var(v) if { let b = v.borrow(); !b.global && !matches!(b.storage, Storage::Extern | Storage::Static) && !b.ty.is_array() && !b.ty.is_integer() && !b.ty.is_ptr() && !b.ty.is_float() }));
+    if !fr || !base.ty.is_ptr() || !m.ty.is_integer() || m.ty.size(&Default::default()) != 2 || matches!(strip(m).kind, ExprKind::Const(_)) {
+        return;
+    }
+    let (mty, line) = (m.ty.clone(), m.line);
+    let ix2 = Expr { kind: ExprKind::Bin(BinOp::Add, m.clone(), c.clone()), ty: mty, line };
+    let b = base.clone();
+    x.kind = ExprKind::Bin(BinOp::Add, b, Box::new(ix2));
 }
 
 /// (outside a loop, a frame array as a pointer in a variable: the

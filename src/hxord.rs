@@ -1156,3 +1156,292 @@ pub(super) fn peel_int(e: &Expr) -> &Expr {
     }
     y
 }
+
+/// An element of a far global array: its symbol, its index terms (each the
+/// long index and its scale) and its constant displacement.
+struct FarEl<'e> {
+    sym: String,
+    terms: Vec<(&'e Expr, i64)>,
+    disp: i64,
+}
+
+fn far_el<'e>(e: &'e Expr, m: &Model) -> Option<FarEl<'e>> {
+    let ExprKind::Deref(p) = &e.kind else { return None };
+    if !p.ty.is_far_ptr(m) {
+        return None;
+    }
+    fn flat<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>, d: &mut i64) -> Option<()> {
+        match &e.kind {
+            ExprKind::Bin(BinOp::Add, a, b) if e.ty.is_ptr() || e.ty.is_integer() && e.ty.size(&Model::default()) == 4 && (a.ty.size(&Model::default()) == 4 && b.ty.size(&Model::default()) == 4) => {
+                flat(a, out, d)?;
+                flat(b, out, d)
+            }
+            ExprKind::Cast(x, _) if e.ty.is_ptr() && x.ty.is_ptr() => flat(x, out, d),
+            _ => {
+                if let Some(c) = const_of(e) {
+                    *d += c;
+                } else {
+                    out.push(e);
+                }
+                Some(())
+            }
+        }
+    }
+    let mut ts = vec![];
+    let mut disp = 0;
+    flat(p, &mut ts, &mut disp)?;
+    let mut sym = None;
+    let mut terms = vec![];
+    for t in ts {
+        if let ExprKind::Addr(x) = &t.kind {
+            let ExprKind::Var(v) = &x.kind else { return None };
+            let vb = v.borrow();
+            if sym.is_some() || !vb.ty.is_array() || !(vb.global || vb.storage == Storage::Static) || vb.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+                return None;
+            }
+            sym = Some(glabel(vb.id, &vb.name, vb.storage == Storage::Static));
+            continue;
+        }
+        if t.ty.is_ptr() || !t.ty.is_integer() || t.ty.size(m) != 4 {
+            return None;
+        }
+        let (x, k) = match &t.kind {
+            ExprKind::Bin(BinOp::Mul, x, k) => match const_of(k) {
+                Some(c) if c > 1 => (&**x, c),
+                _ => return None,
+            },
+            ExprKind::Bin(BinOp::Shl, x, k) => match const_of(k) {
+                Some(c) if (1..8).contains(&c) => (&**x, 1i64 << c),
+                _ => return None,
+            },
+            _ => (t, 1),
+        };
+        terms.push((x, k));
+    }
+    Some(FarEl { sym: sym?, terms, disp })
+}
+
+/// An index worked out at -O 0: locals, parameters and constants, word
+/// arithmetic and its helpers, nothing else read.
+fn ix_plain(e: &Expr) -> bool {
+    let mut ok = true;
+    crate::ast::walk_expr(e, &mut |y| {
+        ok &= match &y.kind {
+            ExprKind::Var(v) => {
+                let vb = v.borrow();
+                !vb.global && vb.storage != Storage::Static && vb.storage != Storage::Extern && vb.ty.q & (Q_VOLATILE | Q_IO) == 0 && !vb.ty.is_array() && !vb.ty.is_float() && vb.ty.size(&Model::default()) <= 2
+            }
+            ExprKind::Const(_) | ExprKind::Cast(..) | ExprKind::Un(UnOp::Neg | UnOp::Not, _) => true,
+            ExprKind::Bin(op, _, _) => !matches!(op, BinOp::LAnd | BinOp::LOr) && !y.ty.is_float(),
+            _ => false,
+        };
+    });
+    ok
+}
+
+impl<'a> Gen<'a> {
+    /// -O 0, far data: `a[i] = f(b[j][k])`, the value one element of a far
+    /// global read at computed indices, a helper in some index: every index
+    /// first (the destination's into RL0, the row scaled into RL3, the
+    /// column into RL2, RL2 only for the last with no call or shift after
+    /// it), then the destination's address into RL0, the element's into
+    /// RL2, the element read through it, the rest, the store (NOFARIXST;
+    /// gold probes pa99 ag99_v v3, v4, v8, ag99_w w1, w2, w5-w7, w10, w12;
+    /// pa93 ag93_r2's open item).
+    pub(super) fn far_ix_store(&mut self, l: &Expr, r: &Expr, ty: &Ty) -> bool {
+        if self.level() != 0 || self.f16 || !self.m.far_data || self.rt != 0 || self.taken_mask != 0 || self.call_addr.is_some() || std::env::var("NOFARIXST").is_ok() {
+            return false;
+        }
+        let m = self.m.clone();
+        let sz = ty.size(&m);
+        if !ty.is_integer() || ty.is_ptr() || !matches!(sz, 1 | 2) || l.ty.q & (Q_VOLATILE | Q_IO) != 0 || !r.ty.is_integer() {
+            return false;
+        }
+        let Some(dst) = far_el(l, &m) else { return false };
+        if dst.terms.len() != 1 {
+            return false;
+        }
+        // (the value's one far element)
+        let mut els: Vec<*const Expr> = vec![];
+        crate::ast::walk_expr(r, &mut |y| {
+            if let ExprKind::Deref(_) = &y.kind {
+                els.push(y as *const Expr);
+            }
+        });
+        // (the element's own address: its operands read too)
+        let [e] = els[..] else { return false };
+        // (a node of r, which outlives this call)
+        let e: &Expr = unsafe { &*e };
+        let Some(src) = far_el(e, &m) else { return false };
+        let esz = e.ty.size(&m);
+        if !e.ty.is_integer() || !matches!(esz, 1 | 2) || e.ty.q & (Q_VOLATILE | Q_IO) != 0 || src.disp != 0 || src.terms.is_empty() || src.terms.len() > 2 {
+            return false;
+        }
+        // (the rest: nothing read but the element, no helper)
+        {
+            let mut other2 = false;
+            crate::ast::walk_expr(r, &mut |y| {
+                if std::ptr::eq(y, e) {
+                    return;
+                }
+                other2 |= matches!(y.kind, ExprKind::Deref(_));
+            });
+            let (_, x) = stand(e);
+            let rest = hx_put(r, &[(e as *const Expr, x)]);
+            let mut glob = false;
+            crate::ast::walk_expr(&rest, &mut |y| match &y.kind {
+                ExprKind::Var(v) => {
+                    let vb = v.borrow();
+                    glob |= vb.global || vb.storage == Storage::Static || vb.storage == Storage::Extern || vb.ty.q & (Q_VOLATILE | Q_IO) != 0;
+                }
+                ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..) | ExprKind::Comma(..) | ExprKind::Builtin(..) | ExprKind::Member(..) | ExprKind::Addr(_) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) => glob = true,
+                _ => glob |= y.ty.is_float(),
+            });
+            if calls_helper(&rest) || other2 || glob {
+                return false;
+            }
+        }
+        let all: Vec<(&Expr, i64)> = dst.terms.iter().chain(src.terms.iter()).copied().collect();
+        // (an index worked out, or a helper: else the plain way (pa99
+        // ag99_w w13 `iv[k] = iv[i] + 1`, pa93 ag93_r2 x7 `ti[i & 7] = ti[k & 7] + 1`))
+        let var_ix = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(_));
+        if !all.iter().all(|(x, _)| ix_plain(x)) || !all.iter().any(|(x, k)| calls_helper(x) || *k > 1 && k & (k - 1) != 0 || !var_ix(x)) {
+            return false;
+        }
+        // (a row scaled by a helper: a local alone, or a helper inside)
+        let simple = |x: &Expr| matches!(&strip_casts(x).kind, ExprKind::Var(_));
+        for (x, k) in &all {
+            let mul = *k > 1 && k & (k - 1) != 0;
+            if mul && (*k > 15 || !(simple(x) || calls_helper(x))) {
+                return false;
+            }
+        }
+        // (two: the row, a product, then the column, a byte's, unscaled)
+        let vs: Vec<(&Expr, i64)> = if src.terms.len() == 2 {
+            let (a, b) = (src.terms[0], src.terms[1]);
+            let row = |t: &(&Expr, i64)| t.1 > 1 && t.1 & (t.1 - 1) != 0;
+            let (rw, cl) = if row(&a) && b.1 == 1 { (a, b) } else if row(&b) && a.1 == 1 { (b, a) } else { return false };
+            vec![rw, cl]
+        } else {
+            src.terms.clone()
+        };
+        let pow2 = |k: i64| k > 1 && k & (k - 1) == 0;
+        let shifts = pow2(dst.terms[0].1) || vs.iter().any(|t| pow2(t.1));
+        // (each value term's register: RL2 for one with no call or shift
+        // after it, else RL3)
+        let mut regs: Vec<u8> = vec![];
+        for (n, _) in vs.iter().enumerate() {
+            let later_call = vs[n + 1..].iter().any(|(x, k)| calls_helper(x) || *k > 1 && k & (k - 1) != 0);
+            let r = if !later_call && !shifts && !regs.contains(&2) { 2 } else if !regs.contains(&3) { 3 } else { return false };
+            regs.push(r);
+        }
+        // (one term in RL3: only with a shift after it)
+        if vs.len() == 1 && regs[0] == 3 && !pow2(vs[0].1) {
+            return false;
+        }
+        if vs.len() == 2 && regs != [3, 2] {
+            return false;
+        }
+        let st = self.hx_save();
+        let ix = |g: &mut Self, x: &Expr, k: i64, hold: u8| {
+            let mul = k > 1 && k & (k - 1) != 0;
+            let tm = g.taken_mask;
+            g.taken_mask |= hold;
+            let widen = |g: &mut Self, x: &Expr| {
+                g.ev(x);
+                if x.ty.size(&g.m) <= 2 {
+                    g.emit0(if x.ty.is_signed() { "EXTW" } else { "ZEXTW" });
+                }
+            };
+            if mul {
+                let h = "MULUL";
+                if simple(x) {
+                    g.emit("MOVN", &format!("A, #{}", k));
+                    g.emit0("ZEXTW");
+                    g.use_reg(4);
+                    g.use_reg(5);
+                    g.emit("MOVL", "RL2, A");
+                    widen(g, x);
+                } else {
+                    widen(g, x);
+                    g.use_reg(4);
+                    g.use_reg(5);
+                    g.emit("MOVL", "RL2, A");
+                    g.emit("MOVN", &format!("A, #{}", k));
+                    g.emit0("ZEXTW");
+                }
+                g.call_helper(h);
+            } else {
+                widen(g, x);
+            }
+            g.taken_mask = tm;
+        };
+        // (the indices)
+        ix(self, dst.terms[0].0, dst.terms[0].1, 0);
+        self.use_reg(0);
+        self.use_reg(1);
+        self.emit("MOVL", "RL0, A");
+        let mut hold: u8 = 0x03;
+        for ((x, k), r) in vs.iter().zip(&regs) {
+            ix(self, x, *k, hold);
+            self.use_reg(2 * *r as usize);
+            self.use_reg(2 * *r as usize + 1);
+            self.emit("MOVL", &format!("RL{}, A", r));
+            hold |= 3 << (2 * r);
+        }
+        // (the destination's address)
+        let sh = |k: i64| k.trailing_zeros();
+        if pow2(dst.terms[0].1) {
+            self.emit("MOVL", "A, RL0");
+            self.emit("MOV", &format!("R0, #{}", sh(dst.terms[0].1)));
+            self.emit("LSLL", "A, R0");
+            self.emit("ADDL", &format!("A, #{}", dst.sym));
+        } else {
+            self.emit("MOVL", &format!("A, #{}", dst.sym));
+            self.emit("ADDL", "A, RL0");
+        }
+        self.emit("MOVL", "RL0, A");
+        // (the element's)
+        if vs.len() == 2 {
+            self.emit("MOVL", "A, RL3");
+            self.emit("ADDL", "A, RL2");
+            self.emit("ADDL", &format!("A, #{}", src.sym));
+        } else if regs[0] == 3 {
+            self.emit("MOVL", "A, RL3");
+            self.emit("MOV", &format!("R0, #{}", sh(vs[0].1)));
+            self.emit("LSLL", "A, R0");
+            self.emit("ADDL", &format!("A, #{}", src.sym));
+        } else {
+            self.emit("MOVL", &format!("A, #{}", src.sym));
+            self.emit("ADDL", "A, RL2");
+        }
+        self.emit("MOVL", "RL2, A");
+        // (the rest, the element read through RL2)
+        let (v, x) = stand(e);
+        HELD.with(|h| h.borrow_mut().push((v, Mem::RegL(2, 0))));
+        let rest = hx_put(r, &[(e as *const Expr, x)]);
+        // (a cast to the stored size: the store narrows it)
+        let mut rest = &rest;
+        while let ExprKind::Cast(y, _) = &rest.kind {
+            if rest.ty.is_integer() && rest.ty.size(&m) == sz && y.ty.is_integer() && y.ty.size(&m) >= sz {
+                rest = y;
+            } else {
+                break;
+            }
+        }
+        let rest = rest.clone();
+        let tm = self.taken_mask;
+        self.taken_mask |= 0x33;
+        self.rt = 4;
+        self.ev(&rest);
+        self.rt = 0;
+        self.taken_mask = tm;
+        self.store_mem(&Mem::RegL(0, dst.disp as i32), ty);
+        HELD.with(|h| h.borrow_mut().truncate(st.nh));
+        if self.hx_ran_out(st.n0) {
+            self.hx_restore(st);
+            return false;
+        }
+        true
+    }
+}
