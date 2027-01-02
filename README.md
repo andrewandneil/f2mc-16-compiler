@@ -125,7 +125,7 @@ note the following:
   `internal error: unsupported construct`. The compiler reports this rather
   than guessing.
 - **Other code is not always byte-identical.** On public F2MC-16 code, every
-  function matches at `-O 0`, but only 80–88% do at the optimised levels
+  function matches at `-O 0`, but only 81–89% do at the optimised levels
   (see `docs/progress.md`). The differences are mostly in register choice,
   evaluation order and label numbering. They look equivalent, but that has not been
   verified.
