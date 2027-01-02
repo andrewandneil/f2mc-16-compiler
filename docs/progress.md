@@ -94,9 +94,9 @@ README). It is compiled only, never run, and none of it is included here.
 | `-O 0` | 160/171 | 846/846 (100%) |
 | `-O 1` | 117/171 | 712/780 (91%) |
 | `-O 3` | 107/171 | 675/780 (87%) |
-| `-O 4` | 106/170 | 659/764 (86%) |
+| `-O 4` | 106/170 | 662/764 (87%) |
 | `-K SIZE` | 113/171 | 687/780 (88%) |
-| `-K SPEED` | 106/170 | 659/764 (86%) |
+| `-K SPEED` | 106/170 | 662/764 (87%) |
 
 The file column ignores only the `._FILE` line, which holds the source's
 path. Earlier snapshots counted files another way, so that column can't be
