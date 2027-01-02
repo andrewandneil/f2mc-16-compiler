@@ -244,6 +244,8 @@ struct Fn {
     far3_slot: Option<i32>,
     /// two frame slots for a sum of four helper-calling terms (NOHELPSUM)
     hsum_slots: Option<i32>,
+    /// three frame slots for a far local element stored from another (NOFXULOC)
+    fxu_slots: Option<i32>,
     /// ?: temporaries: used so far, and their sizes
     temp_next: usize,
     temp_sizes: Vec<u32>,
@@ -8206,6 +8208,7 @@ impl<'a> Gen<'a> {
             fbf_slot: None,
             far3_slot: None,
             hsum_slots: None,
+            fxu_slots: None,
             case_labels,
             temp_next: 0,
             copy_temps,
@@ -9610,6 +9613,15 @@ impl<'a> Gen<'a> {
             if let Some(c) = crate::bankchk::over_call(&body) {
                 if std::env::var("DBGBANKCHK").is_ok() {
                     eprintln!("OVERCALLCHK {}: {}", f.var.borrow().name, c);
+                }
+                // (DBGOVERLINE: the source line of that call)
+                if std::env::var("DBGOVERLINE").is_ok() {
+                    let ix = crate::bankchk::over_call_ix(&body).unwrap_or(0);
+                    let ln = body[..ix].iter().rev().find_map(|l| match l {
+                        Line::Dbg(d) if d.trim_start_matches('\u{0}').trim_start().starts_with("._LINE") => Some(d.trim_start_matches('\u{0}').trim().to_string()),
+                        _ => None,
+                    });
+                    eprintln!("OVERLINE {} {} | {:?}", f.var.borrow().name, c, ln);
                 }
                 body.insert(0, Line::Ins("???".into(), format!("RW4/RW5 live over {}", c)));
             }
@@ -33329,6 +33341,12 @@ let loads: Vec<&str> = self.out[st..].iter().filter_map(|l| match l { Line::Ins(
         // (-O 0, near data: the helpers of the address and the value first
         // (NOHXSTORE; gold probe pa93 ag93_v))
         if op.is_none() && !want && self.level() == 0 && self.hx_store(l, r, &l.ty.unqual()) {
+            return;
+        }
+        // (-O 1 and -O 3, far data: an element stored from another, every
+        // index calling a helper: the helper units first (NOFXUNIT; gold
+        // probes pa102 ag102_g))
+        if op.is_none() && !want && self.level() >= 1 && self.far_unit_store(l, r, &l.ty.unqual()) {
             return;
         }
         // (-O 0, far data: every index first (NOFARIXST; gold probes pa99

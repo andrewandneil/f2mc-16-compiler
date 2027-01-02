@@ -1445,3 +1445,552 @@ impl<'a> Gen<'a> {
         true
     }
 }
+
+/// A far global array element's address: its symbol, the constant
+/// displacement and the long index terms as written (each whole, its
+/// scaling with it).
+fn far_terms<'e>(e: &'e Expr, m: &Model) -> Option<(String, i64, Vec<&'e Expr>, Option<&'e Expr>)> {
+    let ExprKind::Deref(p) = &e.kind else { return None };
+    if !p.ty.is_far_ptr(m) {
+        return None;
+    }
+    fn flat<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>, d: &mut i64) -> Option<()> {
+        match &e.kind {
+            ExprKind::Bin(BinOp::Add, a, b) if e.ty.is_ptr() || e.ty.is_integer() && e.ty.size(&Model::default()) == 4 && (a.ty.size(&Model::default()) == 4 && b.ty.size(&Model::default()) == 4) => {
+                flat(a, out, d)?;
+                flat(b, out, d)
+            }
+            ExprKind::Cast(x, _) if e.ty.is_ptr() && x.ty.is_ptr() => flat(x, out, d),
+            _ => {
+                if let Some(c) = const_of(e) {
+                    *d += c;
+                } else {
+                    out.push(e);
+                }
+                Some(())
+            }
+        }
+    }
+    let mut ts = vec![];
+    let mut disp = 0;
+    flat(p, &mut ts, &mut disp)?;
+    let mut sym = None;
+    let mut base = None;
+    let mut terms = vec![];
+    for t in ts {
+        if let ExprKind::Addr(x) = &t.kind {
+            let ExprKind::Var(v) = &x.kind else { return None };
+            let vb = v.borrow();
+            if sym.is_some() || !vb.ty.is_array() || vb.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+                return None;
+            }
+            if vb.global || vb.storage == Storage::Static {
+                sym = Some(glabel(vb.id, &vb.name, vb.storage == Storage::Static));
+            } else if vb.storage == Storage::Auto && !vb.param && std::env::var("NOFXULOC").is_err() {
+                // (a local array: its address made from the frame)
+                sym = Some(String::new());
+                base = Some(t);
+            } else {
+                return None;
+            }
+            continue;
+        }
+        if t.ty.is_ptr() || !t.ty.is_integer() || t.ty.size(m) != 4 {
+            return None;
+        }
+        terms.push(t);
+    }
+    Some((sym?, disp, terms, base))
+}
+
+/// A term's word index under its widening and its power-of-two scaling
+/// (none for a product made by MULL): the index and the scale.
+fn term_word<'e>(t: &'e Expr, m: &Model) -> Option<(&'e Expr, i64)> {
+    let (x, k) = match &t.kind {
+        ExprKind::Bin(BinOp::Mul, x, k) => match const_of(k) {
+            Some(c) if c > 1 && c & (c - 1) == 0 => (&**x, c),
+            _ => return None,
+        },
+        ExprKind::Bin(BinOp::Shl, x, k) => match const_of(k) {
+            Some(c) if (1..8).contains(&c) => (&**x, 1i64 << c),
+            _ => return None,
+        },
+        _ => (t, 1),
+    };
+    let ExprKind::Cast(w, _) = &x.kind else { return None };
+    if !w.ty.is_integer() || w.ty.is_ptr() || w.ty.size(m) != 2 || x.ty.size(m) != 4 {
+        return None;
+    }
+    Some((&**w, k))
+}
+
+/// An index worked out of word variables (globals too) and constants
+/// with word arithmetic and its helpers, nothing else read.
+fn ix_words(e: &Expr) -> bool {
+    let mut ok = true;
+    crate::ast::walk_expr(e, &mut |y| {
+        ok &= match &y.kind {
+            ExprKind::Var(v) => {
+                let vb = v.borrow();
+                vb.ty.q & (Q_VOLATILE | Q_IO) == 0 && !vb.ty.is_array() && !vb.ty.is_float() && !vb.ty.is_ptr() && vb.ty.size(&Model::default()) <= 2
+            }
+            ExprKind::Const(_) | ExprKind::Cast(..) | ExprKind::Un(UnOp::Neg | UnOp::Not, _) => true,
+            ExprKind::Bin(op, _, _) => !matches!(op, BinOp::LAnd | BinOp::LOr) && !y.ty.is_float(),
+            _ => false,
+        };
+    });
+    ok
+}
+
+/// The same index, structurally.
+fn same_ix(a: &Expr, b: &Expr) -> bool {
+    if a.ty.size(&Model::default()) != b.ty.size(&Model::default()) || a.ty.is_signed() != b.ty.is_signed() {
+        return false;
+    }
+    match (&a.kind, &b.kind) {
+        (ExprKind::Bin(o1, a1, b1), ExprKind::Bin(o2, a2, b2)) => o1 == o2 && same_ix(a1, a2) && same_ix(b1, b2),
+        (ExprKind::Un(o1, a1), ExprKind::Un(o2, a2)) => o1 == o2 && same_ix(a1, a2),
+        (ExprKind::Cast(a1, _), ExprKind::Cast(a2, _)) => same_ix(a1, a2),
+        (ExprKind::Const(k1), ExprKind::Const(k2)) => k1 == k2,
+        (ExprKind::Var(v1), ExprKind::Var(v2)) => Rc::ptr_eq(v1, v2),
+        _ => false,
+    }
+}
+
+/// A short form of `e` (DBGFXU).
+pub(super) fn sx(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Var(v) => v.borrow().name.to_string(),
+        ExprKind::Const(c) => c.to_string(),
+        ExprKind::Cast(x, _) => format!("({}){}", e.ty.size(&Model::default()), sx(x)),
+        ExprKind::Bin(op, a, b) => format!("({} {:?} {})", sx(a), op, sx(b)),
+        ExprKind::Un(op, a) => format!("{:?}{}", op, sx(a)),
+        ExprKind::Deref(a) => format!("*{}", sx(a)),
+        ExprKind::Addr(a) => format!("&{}", sx(a)),
+        ExprKind::Assign(op, a, b) => format!("({} ={:?} {})", sx(a), op, sx(b)),
+        _ => "?".to_string(),
+    }
+}
+
+/// A unit's register.
+fn unit_reg_names(r: &HR) -> Vec<&'static str> {
+    match r {
+        HR::W(0) => vec!["RW0", "RL0"],
+        HR::W(1) => vec!["RW1", "RL0"],
+        HR::W(4) => vec!["RW4", "RL2", "R0", "R1"],
+        HR::L(0) => vec!["RW0", "RW1", "RL0"],
+        HR::L(2) => vec!["RW4", "RW5", "RL2", "R0", "R1", "R2", "R3"],
+        HR::L(3) => vec!["RW6", "RW7", "RL3", "R4", "R5", "R6", "R7"],
+        _ => vec![],
+    }
+}
+
+impl<'a> Gen<'a> {
+    /// -O 1 and -O 3, far data: `D = V`, D an element of a far global
+    /// array, V reading one other element, every index term of both calling
+    /// a helper: the helper units first, in the order written (an element
+    /// with two such terms: each term whole, scaled; with one: its product
+    /// by MULL whole, else the word helper alone), each into a register
+    /// (words in RW0, RW1 while free, the last in RW4; longs in RL0 while
+    /// free, the last in RL2, the others in RL3); then the destination's
+    /// address, then the element's, each into the first of RL0, RL2, RL3
+    /// free and kept from what follows; the element read, the rest, the
+    /// store (NOFXUNIT; gold probes pa102 ag102_g h2-h5, h7, h8, h10-h12,
+    /// h14, ag102_b b2, b6, ag102_e e3; gold spills to the frame where
+    /// these do not fit (h1, h9): not so here).
+    pub(super) fn far_unit_store<'e>(&mut self, l: &'e Expr, r: &'e Expr, ty: &Ty) -> bool {
+        if !(1..=3).contains(&self.level()) || self.f16 || !self.m.far_data || self.rt != 0 || self.taken_mask != 0 || self.call_addr.is_some() || std::env::var("NOFXUNIT").is_ok() {
+            return false;
+        }
+        let m = self.m.clone();
+        if std::env::var("DBGFXU").is_ok() {
+            eprintln!("FXU {} = {}", sx(l), sx(r));
+        }
+        let sz = ty.size(&m);
+        if !ty.is_integer() || ty.is_ptr() || !matches!(sz, 1 | 2) || l.ty.q & (Q_VOLATILE | Q_IO) != 0 || !r.ty.is_integer() || r.ty.is_ptr() {
+            return false;
+        }
+        let Some((dsym, ddisp, dterms, dbase)) = far_terms(l, &m) else { return false };
+        // (the value's one element)
+        let mut els: Vec<*const Expr> = vec![];
+        crate::ast::walk_expr(r, &mut |y| {
+            if let ExprKind::Deref(_) = &y.kind {
+                els.push(y as *const Expr);
+            }
+        });
+        let [e] = els[..] else { return false };
+        // (a node of r, which outlives this call)
+        let e: &Expr = unsafe { &*e };
+        let Some((ssym, sdisp, sterms, sbase)) = far_terms(e, &m) else { return false };
+        // (local arrays: both, and no displacement)
+        let local = dbase.is_some();
+        if local != sbase.is_some() || local && (ddisp != 0 || sdisp != 0) {
+            return false;
+        }
+        let esz = e.ty.size(&m);
+        if !e.ty.is_integer() || e.ty.is_ptr() || !matches!(esz, 1 | 2) || e.ty.q & (Q_VOLATILE | Q_IO) != 0 {
+            return false;
+        }
+        // (every term a helper's, each index worked out of locals and
+        // constants alone)
+        let all: Vec<&Expr> = dterms.iter().chain(sterms.iter()).copied().collect();
+        if dterms.is_empty() || sterms.is_empty() || all.iter().any(|t| !calls_helper(t) || has_call(t) || !ix_words(t)) {
+            return false;
+        }
+        // (the rest: nothing read but the element and locals, no helper)
+        let (sv, sx) = stand(e);
+        let rest = hx_put(r, &[(e as *const Expr, sx)]);
+        {
+            let mut bad = calls_helper(&rest);
+            crate::ast::walk_expr(&rest, &mut |y| match &y.kind {
+                ExprKind::Var(v) => {
+                    let vb = v.borrow();
+                    bad |= (vb.global || vb.storage == Storage::Static || vb.storage == Storage::Extern) || vb.ty.q & (Q_VOLATILE | Q_IO) != 0;
+                }
+                ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Cond(..) | ExprKind::Comma(..) | ExprKind::Builtin(..) | ExprKind::Member(..) | ExprKind::Addr(_) | ExprKind::Deref(_) | ExprKind::Bin(BinOp::LAnd | BinOp::LOr, ..) => bad = true,
+                _ => bad |= y.ty.is_float(),
+            });
+            if bad {
+                return false;
+            }
+        }
+        // (the units: per element, (unit, its term, word scale))
+        struct El<'e> {
+            sym: String,
+            disp: i64,
+            terms: Vec<&'e Expr>,
+            units: Vec<(&'e Expr, i64)>,
+        }
+        let mk = |sym: String, disp: i64, terms: Vec<&'e Expr>| -> Option<El<'e>> {
+            let mut units = vec![];
+            if terms.len() >= 2 {
+                for t in &terms {
+                    units.push((*t, 0));
+                }
+            } else {
+                let t = terms[0];
+                match term_word(t, &m) {
+                    Some((w, k)) if is_helper(strip_casts(w), &m) && std::ptr::eq(strip_casts(w), w) => units.push((w, k)),
+                    Some(_) => return None,
+                    None => {
+                        // (a product by MULL)
+                        let ExprKind::Bin(BinOp::Mul, _, k) = &t.kind else { return None };
+                        const_of(k.as_ref()).filter(|c| *c > 1 && c & (c - 1) != 0)?;
+                        units.push((t, 0));
+                    }
+                }
+            }
+            Some(El { sym, disp, terms, units })
+        };
+        // (a node of l and r, which outlive this call)
+        let (Some(de), Some(se)) = (mk(dsym, ddisp, dterms), mk(ssym, sdisp, sterms)) else { return false };
+        let els = [de, se];
+        // (a term the same as one before: that one's register (gold probe
+        // ag102_b b2: `g1[gi % 3][gj % 5] = g3[k % 3][gj % 5]`))
+        let mut units: Vec<(&Expr, i64)> = vec![];
+        let mut uses: Vec<Vec<usize>> = vec![vec![], vec![]];
+        let mut alias: Vec<(*const Expr, usize)> = vec![];
+        for (k, el) in els.iter().enumerate() {
+            for u in &el.units {
+                match units.iter().position(|(x, s)| *s == u.1 && same_ix(x, u.0)) {
+                    Some(i) if std::env::var("NOFXUSAME").is_err() => {
+                        alias.push((u.0 as *const Expr, i));
+                        uses[k].push(i);
+                    }
+                    _ => {
+                        uses[k].push(units.len());
+                        units.push(*u);
+                    }
+                }
+            }
+        }
+        // (four: two rows and two columns, gold probes ag102_h i1, i3, i4,
+        // i7, i8: the rows in the frame, the columns in RL3 and RL2
+        // (NOFXU4))
+        let four = units.len() == 4 && uses[0].len() == 2 && uses[1].len() == 2 && uses[1].iter().all(|i| *i >= 2) && std::env::var("NOFXU4").is_err();
+        if units.len() < 2 || units.len() > 3 && !four || local && !four {
+            return false;
+        }
+        // (the registers: none a register variable's)
+        let rv: Vec<u8> = self.reg_vars.values().copied().collect();
+        let free = |w: usize| !rv.contains(&(w as u8));
+        let mut low: Vec<usize> = [0usize, 1].into_iter().filter(|w| free(*w)).collect();
+        let mut regs: Vec<HR> = vec![];
+        let mut slots: Vec<Option<i32>> = vec![None; units.len()];
+        let frame0 = self.f.as_ref().map(|f| (f.frame, f.hsum_slots, f.fxu_slots));
+        if four {
+            if !(0..8).all(free) || units.iter().any(|(u, _)| u.ty.size(&m) != 4) {
+                return false;
+            }
+            let fr = self.f.as_mut().unwrap();
+            let b = if local {
+                // (local arrays: a third slot for the destination's
+                // address, gold probe ag102_j k1, k2 (NOFXULOC))
+                if fr.fxu_slots.is_none() {
+                    fr.frame += 12;
+                    fr.fxu_slots = Some(-fr.frame);
+                }
+                fr.fxu_slots.unwrap()
+            } else {
+                if fr.hsum_slots.is_none() {
+                    fr.frame += 8;
+                    fr.hsum_slots = Some(-fr.frame);
+                }
+                fr.hsum_slots.unwrap()
+            };
+            slots = vec![Some(b), None, Some(b + 4), None];
+            // (a slot's stand-in register: none of the eight)
+            regs = vec![HR::L(9), HR::L(3), HR::L(10), HR::L(2)];
+        }
+        for (i, (u, _)) in units.iter().enumerate() {
+            if four {
+                break;
+            }
+            let last = i + 1 == units.len();
+            let long = u.ty.size(&m) == 4;
+            let r = if !long {
+                if !low.is_empty() {
+                    HR::W(low.remove(0))
+                } else if last && free(4) {
+                    HR::W(4)
+                } else {
+                    return false;
+                }
+            } else if low.len() == 2 {
+                low.clear();
+                HR::L(0)
+            } else if last && free(4) && free(5) {
+                HR::L(2)
+            } else if free(6) && free(7) && !regs.contains(&HR::L(3)) {
+                HR::L(3)
+            } else {
+                return false;
+            };
+            regs.push(r);
+        }
+        let st = self.hx_save();
+        // (the units, each made with those before it kept)
+        let mut live: Vec<usize> = vec![];
+        let mut subs: Vec<(*const Expr, Expr)> = vec![];
+        for ((u, _), r) in units.iter().zip(&regs) {
+            let tm = self.taken_mask;
+            for w in &live {
+                self.taken_mask |= 1 << w;
+            }
+            self.rt = [0usize, 1, 4, 5, 6, 7].into_iter().find(|w| !live.contains(w)).unwrap_or(7);
+            let hz = HOISTING.with(|x| x.replace(true));
+            self.ev(u);
+            HOISTING.with(|x| x.set(hz));
+            self.taken_mask = tm;
+            self.rt = 0;
+            let (v, x) = stand(u);
+            if let Some(off) = slots[subs.len()] {
+                self.emit("MOVL", &format!("@RW3+{}, A", off));
+                HELD.with(|hd| hd.borrow_mut().push((v, Mem::Frame(off))));
+            } else {
+                live.extend(r.words());
+                for w in r.words() {
+                    self.use_reg(w);
+                }
+                self.emit(if r.long() { "MOVL" } else { "MOVW" }, &format!("{}, A", r.name()));
+                HELD.with(|hd| hd.borrow_mut().push((v, Mem::Sym(r.name(), 0, Space::Near))));
+            }
+            subs.push((*u as *const Expr, x));
+        }
+        for (p, i) in &alias {
+            let x = subs[*i].1.clone();
+            subs.push((*p, x));
+        }
+        // (local arrays: the destination's address into its slot, the
+        // element's into RL0, the destination's read back into RL0 for
+        // the store)
+        if local {
+            let (Some(a), Some(b)) = (slots[0], slots[2]) else { self.hx_restore(st); self.fxu_undo(frame0); return false };
+            let c = b + 4;
+            let (Some(db), Some(sb)) = (dbase, sbase) else { unreachable!() };
+            let n0 = self.out.len();
+            self.rt = 0;
+            self.taken_mask = 0xf0;
+            self.ev(db);
+            self.use_reg(0);
+            self.use_reg(1);
+            self.emit("MOVL", "RL0, A");
+            self.emit("MOVL", &format!("A, @RW3+{}", a));
+            self.emit("ADDL", "A, RL3");
+            self.emit("ADDL", "A, RL0");
+            self.emit("MOVL", &format!("@RW3+{}, A", c));
+            self.taken_mask = 0x30;
+            self.ev(sb);
+            self.emit("MOVL", "RL3, A");
+            self.emit("MOVL", &format!("A, @RW3+{}", b));
+            self.emit("ADDL", "A, RL2");
+            self.emit("ADDL", "A, RL3");
+            self.emit("MOVL", "RL0, A");
+            self.taken_mask = 0;
+            let bad = self.out[n0..].iter().filter(|l| matches!(l, Line::Ins(o, _) if o != "MOVL" && o != "ADDL")).any(|l| ["RL2", "RW4", "RW5", "R0", "R1", "R2", "R3", "RL3", "RW6", "RW7"].iter().any(|n| writes(l, n)));
+            HELD.with(|h| h.borrow_mut().push((sv, Mem::RegL(0, 0))));
+            let mut rest = &rest;
+            while let ExprKind::Cast(y, _) = &rest.kind {
+                if rest.ty.is_integer() && rest.ty.size(&m) == sz && y.ty.is_integer() && y.ty.size(&m) >= sz {
+                    rest = y;
+                } else {
+                    break;
+                }
+            }
+            let rest = rest.clone();
+            self.taken_mask = 0x03;
+            self.rt = 4;
+            let nr = self.out.len();
+            self.ev(&rest);
+            self.rt = 0;
+            self.taken_mask = 0;
+            let clob = self.out[nr..].iter().any(|l| ["RL0", "RW0", "RW1"].iter().any(|n| writes(l, n)));
+            self.emit("MOVW", &format!("RW0, @RW3+{}", c));
+            self.emit("MOVW", &format!("RW1, @RW3+{}", c + 2));
+            self.store_mem(&Mem::RegL(0, 0), ty);
+            HELD.with(|h| h.borrow_mut().truncate(st_nh(&st)));
+            if bad || clob || self.hx_ran_out(st_n0(&st)) {
+                self.hx_restore(st);
+                self.fxu_undo(frame0);
+                return false;
+            }
+            return true;
+        }
+        // (an element's address into A from its held units)
+        let addr = |g: &mut Self, el: &El, subs: &[(*const Expr, Expr)]| {
+            let s = |d: i64| if d == 0 { el.sym.clone() } else { format!("{}{:+}", el.sym, d) };
+            if el.terms.len() >= 2 {
+                for (i, t) in el.terms.iter().enumerate() {
+                    let x = hx_put(t, subs);
+                    if i == 0 {
+                        g.ev(&x);
+                    } else {
+                        let Some(h) = held(&x) else { return false };
+                        g.emit("ADDL", &format!("A, {}", h.fmt()));
+                    }
+                }
+                g.emit("ADDL", &format!("A, #{}", s(el.disp)));
+            } else if el.units[0].1 == 0 {
+                let x = hx_put(el.terms[0], subs);
+                let Some(Mem::Sym(n, _, _)) = held(&x) else { return false };
+                if el.disp == 0 {
+                    g.emit("MOVL", &format!("A, #{}", s(0)));
+                    g.emit("ADDL", &format!("A, {}", n));
+                } else {
+                    g.emit("MOVL", &format!("A, {}", n));
+                    g.emit("ADDL", &format!("A, #{}", s(el.disp)));
+                }
+            } else {
+                let x = hx_put(el.terms[0], subs);
+                g.ev(&x);
+                g.emit("ADDL", &format!("A, #{}", s(el.disp)));
+            }
+            true
+        };
+        // (the element's address made first, to see what it sets: the
+        // destination's register not one it overwrites)
+        let regs_of = |k: usize| -> Vec<HR> { uses[k].iter().map(|i| regs[*i]).collect() };
+        let probe = self.hx_save();
+        let ok = addr(self, &els[1], &subs);
+        let s_lines: Vec<Line> = self.out[probe.n0..].to_vec();
+        self.hx_restore(probe);
+        if !ok {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        }
+        let sets = |ls: &[Line], names: &[&str]| ls.iter().any(|l| names.iter().any(|n| writes(l, n)));
+        let cands: [(u8, HR); 3] = [(0, HR::L(0)), (2, HR::L(2)), (3, HR::L(3))];
+        let s_regs = regs_of(1);
+        let busy = |rr: &HR, held: &[HR]| -> bool {
+            let ws = rr.words();
+            held.iter().any(|h| h.words().iter().any(|w| ws.contains(w)))
+        };
+        let pick = |held: &[HR], avoid: &[Line]| -> Option<u8> {
+            cands.iter().find(|(n, h)| {
+                !busy(h, held) && h.words().iter().all(|w| free(*w)) && !sets(avoid, &unit_reg_names(&HR::L(*n as usize)))
+            }).map(|(n, _)| *n)
+        };
+        let Some(dr) = pick(&s_regs, &s_lines) else {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        };
+        // (the destination's address; the value's units not overwritten)
+        let nd = self.out.len();
+        if !addr(self, &els[0], &subs) {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        }
+        if s_regs.iter().any(|h| sets(&self.out[nd..], &unit_reg_names(h))) {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        }
+        self.use_reg(2 * dr as usize);
+        self.use_reg(2 * dr as usize + 1);
+        self.emit("MOVL", &format!("RL{}, A", dr));
+        let Some(sr) = pick(&[HR::L(dr as usize)], &[]) else {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        };
+        let ns = self.out.len();
+        addr(self, &els[1], &subs);
+        if sets(&self.out[ns..], &unit_reg_names(&HR::L(dr as usize))) {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        }
+        self.use_reg(2 * sr as usize);
+        self.use_reg(2 * sr as usize + 1);
+        self.emit("MOVL", &format!("RL{}, A", sr));
+        // (the rest, the element read through its register)
+        HELD.with(|h| h.borrow_mut().push((sv, Mem::RegL(sr, 0))));
+        let mut rest = &rest;
+        while let ExprKind::Cast(y, _) = &rest.kind {
+            if rest.ty.is_integer() && rest.ty.size(&m) == sz && y.ty.is_integer() && y.ty.size(&m) >= sz {
+                rest = y;
+            } else {
+                break;
+            }
+        }
+        let rest = rest.clone();
+        let tm = self.taken_mask;
+        self.taken_mask |= 3 << (2 * dr);
+        self.rt = if dr == 2 { 6 } else { 4 };
+        let nr = self.out.len();
+        self.ev(&rest);
+        self.rt = 0;
+        self.taken_mask = tm;
+        let clob = sets(&self.out[nr..], &unit_reg_names(&HR::L(dr as usize)));
+        self.store_mem(&Mem::RegL(dr, 0), ty);
+        HELD.with(|h| h.borrow_mut().truncate(st_nh(&st)));
+        if clob || self.hx_ran_out(st_n0(&st)) {
+            self.hx_restore(st);
+            self.fxu_undo(frame0);
+            return false;
+        }
+        true
+    }
+}
+
+impl<'a> Gen<'a> {
+    /// The frame as it was before far_unit_store's slots.
+    fn fxu_undo(&mut self, frame0: Option<(i32, Option<i32>, Option<i32>)>) {
+        if let (Some(f), Some((fr, hs, xs))) = (self.f.as_mut(), frame0) {
+            f.frame = fr;
+            f.hsum_slots = hs;
+            f.fxu_slots = xs;
+        }
+    }
+}
+
+fn st_nh(s: &HxState) -> usize {
+    s.nh
+}
+
+fn st_n0(s: &HxState) -> usize {
+    s.n0
+}

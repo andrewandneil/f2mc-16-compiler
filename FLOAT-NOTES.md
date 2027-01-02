@@ -9354,3 +9354,49 @@ every level (ag101_s s9); NODOAFTRET's v1 (switch default return) and w1
 test; not in z2/z6, value read in-loop) has no ext function depending on
 it. tcp_poll: an if/else arm pair around one call, drift of one (ag101_y
 is not it).
+## Agent 102: far element stores from another element, the helper units first (2027-01-02, probes pa102 ag102_*)
+
+- -O 1 to -O 3, far data (hxord.rs far_unit_store, called from assign):
+  `D = V`, D an element of a far array, V reading one other far element,
+  every index term of both calling a helper (MODW, MULL). Gold makes the
+  helper units first, in the order written, then each element's address,
+  the element read, the rest, the store (NOFXUNIT; gold probes ag102_g h2-h5,
+  h7, h8, h10-h12, h14, ag102_b b6, ag102_e e3). A unit: each term whole
+  when the element has two helper terms, else a MULL product whole, else
+  the word helper alone (`MOVW A, RW4; EXTW; MOV R0, #3; LSLL A, R0`
+  later). Registers: words RW0, RW1 while free, the last RW4; longs RL0
+  while free, the last RL2, the others RL3. Addresses: two held terms
+  `MOVL A, T1; ADDL A, T2; ADDL A, #sym+d`; one held long `MOVL A, #sym;
+  ADDL A, T` (d 0) or `MOVL A, T; ADDL A, #sym+d`; each into the first of
+  RL0, RL2, RL3 not holding a unit still to be read and not set by the
+  element's address made after it (h14: the destination in RL3). Not
+  when a register variable holds one of the registers, nor when the
+  destination's address would overwrite the last unit (h9: gold puts a
+  word in the frame there).
+- A term the same as one before uses its register (NOFXUSAME; ag102_b b2
+  `g1[gi % 3][gj % 5] = g3[k % 3][gj % 5]`, ag102_h i2).
+- Four units, two rows and two columns: the rows in the frame (the
+  function's two NOHELPSUM slots, the destination's row deeper), the
+  columns in RL3 and RL2 (NOFXU4; ag102_h i1, i3, i4, i7, i8, ag102_g h1,
+  h6, h13).
+- Local arrays, four units: three slots (the rows, then the destination's
+  address), the bases from MOV A, USB; MOVEA, the destination's address
+  read back into RW0/RW1 before the store (NOFXULOC; ag102_j k1, k2).
+- Debug aids: DBGOVERLINE=1 prints the source line of the call a value in
+  RW4/RW5 is live over; DBGFXU=1 prints each statement far_unit_store sees.
+
+Fallbacks over the fixed set (400 mixed + 100 longgen, four models, -O 0,
+-O 1, -O 3, -K SIZE, -O 4), first cause of each: RW4/RW5 live over CALLP
+MODW SMALL 86 -> 86, MEDIUM 132 -> 132, COMPACT 752 -> 744, LARGE 816 ->
+808; the others unchanged (MULL 197/197/287/291, MOVL RLn, A over a
+pending RW4/RW5 74/74/115/115, MOV R0, #N 33/33/229/229, MULUL 0/0/54/54).
+HOLD 7770 -> 7754, OVERCALLCHK 12281 -> 12231, BANKCHK 4384 and ALLOCCHK
+2800 unchanged; no function newly falls back. Ext and mod unchanged at
+every level (no gains, no losses). The functions that no longer fall back
+still differ from gold elsewhere: most generated fallbacks have several
+such statements, and the commonest left are gold's own CSE of a helper
+inside one element (`g0[i % 2][1 - i % 2]`, RW1), loops whose counters
+hold RW0/RW1 (gold's frame temporaries, e1, e2, i5, j2), h9 (a word unit
+in the frame), single-helper local elements (k3: gold pushes RW2 unused),
+-K SIZE and -O 4 (the value's units first, then the destination whole;
+no fallback there in the probes).

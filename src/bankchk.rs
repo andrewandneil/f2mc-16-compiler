@@ -900,6 +900,11 @@ pub fn over_call(v: &[Line]) -> Option<String> {
     }
 }
 
+/// The index of that call (DBGOVERLINE).
+pub fn over_call_ix(v: &[Line]) -> Option<usize> {
+    live_over(v).map(|x| x.0)
+}
+
 /// A word set in RW4 or RW5 and read after a call, all in one block: moved to
 /// a register calls keep, one the function has no use for. That register.
 pub fn hold_over(v: &mut [Line]) -> Option<usize> {
